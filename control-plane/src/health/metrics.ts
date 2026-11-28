@@ -147,10 +147,32 @@ export const reconciliationUnclaimedRunnersTotal = new Counter({
   name: 'sardeenz_control_plane_reconciliation_unclaimed_runners_total',
   help:
     'Unclaimed runner sightings by action: "reaped" counts runners stopped by reconciliation; ' +
-    '"refused" counts mass-divergence guard refusals — worker-ticks refused by the runner sweep ' +
-    '(one per worker per tick) plus reconciliation ticks that refused wholesale instance-row ' +
-    'pruning (one per tick)',
+    '"refused_row_guard" counts reconciliation ticks that refused wholesale instance-row pruning ' +
+    '(one per tick); "refused_runner_sweep" counts worker-ticks refused by the runner sweep ' +
+    '(one per worker per tick)',
   labelNames: ['action'] as const,
+  registers: [registry],
+});
+
+/**
+ * State recovery after a Redis loss (#241), one count per ledger row that reached a verdict in a
+ * leader tick. Closed label set: the six `RecoveryVerdict` values.
+ */
+export const recoveryVerdictsTotal = new Counter({
+  name: 'sardeenz_control_plane_recovery_verdicts_total',
+  help: 'Ledger rows classified by state recovery, by verdict',
+  labelNames: ['verdict'] as const,
+  registers: [registry],
+});
+
+/**
+ * 1 while at least one ledger row has been stalled for `stalledAfterTicks` consecutive recovery
+ * ticks (its worker has not returned), 0 otherwise. Leader-only in practice — set inside the
+ * leader-gated tick.
+ */
+export const recoveryStalled = new Gauge({
+  name: 'sardeenz_control_plane_recovery_stalled',
+  help: '1 while any instance row is stalled in state recovery, 0 otherwise',
   registers: [registry],
 });
 

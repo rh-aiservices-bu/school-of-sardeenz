@@ -1,17 +1,30 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ClusterEventType, DeviceType, RunnerProcessState } from '@sardeenz/types';
 
 import { canConnect, createHarness, type TestHarness } from './helpers/harness.js';
 import { createMockRunner, type MockRunnerServer } from './helpers/mock-runner.js';
 import { createMockWorker, type MockWorkerServer } from './helpers/mock-worker.js';
 import { ReconciliationService, type ReconciliationConfig } from '../../services/reconciliation.js';
+import { StateRecoveryService } from '../../services/state-recovery.js';
+import { ClusterEventPublisher } from '../../services/cluster-events.js';
+import { CatalogService } from '../../services/catalog-service.js';
 import { WorkerClient } from '../../clients/worker.js';
+import { RunnerClient } from '../../clients/runner.js';
 import { redisKey } from '../../clients/redis.js';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 
 type ClusterEvent = ControlPlaneComponents['schemas']['ClusterEvent'];
 
 const AVAILABLE = await canConnect();
+
+const silentLogger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+
+/** Repo-root `runners.yaml` — the real catalog the recovery resolves protocols from. */
+function runnersYamlPath(): string {
+  return join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'runners.yaml');
+}
 
 // Mirrors the unit-test DEFAULT_CONFIG: the reverse sweep is always on, so nothing here is opt-in
 // beyond test duration and the delegate interval.
@@ -83,6 +96,25 @@ describe.skipIf(!AVAILABLE)('Reconciliation — unclaimed runner sweep integrati
   }
 
   function buildService(): ReconciliationService {
+    // #241: the recovery step produces the evidence snapshot the prune consumes; without it the
+    // prune deletes nothing (and the #328 'still prunes' case could not pass).
+    const stateRecovery = new StateRecoveryService({
+      instanceRepository: harness.instanceRepository,
+      modelRepository: harness.modelRepository,
+      lifecycle: harness.lifecycle,
+      workerPool: harness.workerPool,
+      routingMap: harness.routingMap,
+      memoryBudget: harness.memoryBudget,
+      resolveProtocol: (runnerType: string) =>
+        new CatalogService(runnersYamlPath(), silentLogger).resolveProtocolStrict(runnerType),
+      createWorkerClient: (baseUrl: string) => new WorkerClient({ baseUrl, timeoutMs: 5000 }),
+      createRunnerClient: (host: string, port: number) =>
+        new RunnerClient({ host, port, timeoutMs: 5000 }),
+      events: new ClusterEventPublisher(harness.redis, harness.keyPrefix),
+      logger: silentLogger,
+      stalledAfterTicks: 10,
+    });
+
     return new ReconciliationService(
       harness.lifecycle,
       harness.workerPool,
@@ -90,13 +122,18 @@ describe.skipIf(!AVAILABLE)('Reconciliation — unclaimed runner sweep integrati
       harness.routingMap,
       { isLeader: true },
       CONFIG,
-      { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+      silentLogger,
       harness.redis,
       harness.keyPrefix,
       undefined,
       harness.instanceRepository,
       harness.modelRepository,
       (baseUrl: string) => new WorkerClient({ baseUrl, timeoutMs: 5000 }),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      stateRecovery,
     );
   }
 
@@ -186,7 +223,7 @@ describe.skipIf(!AVAILABLE)('Reconciliation — unclaimed runner sweep integrati
       expect(worker.stopRequests).toEqual([]);
       const orphanEvents = events.filter((e) => e.type === ClusterEventType.RUNNER_ORPHANED);
       // One refusal per worker per divergence episode, not per tick: the second refused tick
-      // recounts `action: 'refused'` but must not repeat the red row.
+      // recounts `action: 'refused_runner_sweep'` but must not repeat the red row.
       expect(orphanEvents).toHaveLength(1);
       for (const event of orphanEvents) {
         expect(event.data).toMatchObject({ reason: 'mass-divergence' });

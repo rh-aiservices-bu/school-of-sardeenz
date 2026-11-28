@@ -1825,10 +1825,19 @@ components:
           - `unclaimed` — one leaked runner stopped: singular `runnerId`,
             `instanceId`, `modelName`.
           - `mass-divergence` — refusal, because the control plane held no
-            instance records at all: plural `runnerIds` and `modelNames`
-            arrays covering every affected runner on the event's `workerId`
-            (runner sweep), or plural `instanceIds` and `modelNames` arrays
-            with no `workerId` (instance-table guard — cluster-wide).
+            runtime state to compare against: neither instance records nor
+            ledger rows (runner sweep), or no instance records at all while
+            ledger rows exist (instance-table guard). Plural `runnerIds` and
+            `modelNames` arrays covering every affected runner on the event's
+            `workerId` (runner sweep), or plural `instanceIds` and `modelNames`
+            arrays with no `workerId` (instance-table guard — cluster-wide).
+
+        - `RECOVERY_STALLED` — a ledger row whose worker has not returned for
+          `stalledAfterTicks` reconciliation ticks: `data.reason` is
+          `recovery-stalled` with `instanceIds` / `modelNames` arrays carrying
+          exactly one entry each (one event per instance per stall episode)
+          and `stalledTicks`. The operator remedy is deleting the model
+          through the leader-gated API.
       enum:
         - MODEL_STATE_CHANGED
         - MODEL_DEPLOYED
@@ -1846,6 +1855,7 @@ components:
         - CATALOG_IMPORT_FAILED
         - CATALOG_MODULE_REMOVED
         - RUNNER_ORPHANED
+        - RECOVERY_STALLED
 
     NotificationVariant:
       type: string

@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Mock } from 'vitest';
-import { ClusterEventType, ModelLifecycleState, WorkerStatus } from '@sardeenz/types';
+import {
+  ClusterEventType,
+  ModelLifecycleState,
+  RunnerProcessState,
+  WorkerStatus,
+} from '@sardeenz/types';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 
 import { ReconciliationService } from '../reconciliation.js';
@@ -16,10 +21,22 @@ import type { InstanceRepository, InstanceRecord } from '../instance-repository.
 import type { NotificationService } from '../notification.js';
 import { ControlPlaneError } from '../../errors.js';
 import { deviceMemoryBytes, registry } from '../../health/metrics.js';
-import { WorkerHttpError, type WorkerClient } from '../../clients/worker.js';
+import { WorkerHttpError, type WorkerClient, type RunnerSummary } from '../../clients/worker.js';
 import type { Redis } from '../../clients/redis.js';
 
 type ClusterEvent = ControlPlaneComponents['schemas']['ClusterEvent'];
+
+/**
+ * Structural mirrors of `services/state-recovery.ts`'s snapshot/verdict surface (#241). Kept local
+ * (not imported) so these reconciliation tests stay independent of the recovery module: the
+ * constructor's last slot is a `StateRecoveryService`, and a fake only has to answer `run()`.
+ */
+type SnapshotEntry = { reachable: boolean; runners: RunnerSummary[] | null };
+type FakeSnapshot = Map<string, SnapshotEntry>;
+interface FakeStateRecovery {
+  run: Mock;
+}
+type StateRecoverySlot = ConstructorParameters<typeof ReconciliationService>[17];
 
 function makeModelState(overrides: Partial<InstanceState> & { modelName: string }): InstanceState {
   return {
@@ -342,6 +359,9 @@ function createService(
     withInstanceRepository?: boolean;
     config?: ReconciliationConfig;
     workerPool?: WorkerPoolService;
+    /** #241: the tick's recovery step. Unwired (undefined) = the pre-#241 posture, where the
+     * instance-table step has no evidence and must prune nothing. */
+    stateRecovery?: FakeStateRecovery;
   } = {},
 ): ReconciliationService {
   return new ReconciliationService(
@@ -379,6 +399,9 @@ function createService(
     // Phase 5 (#277): only the pool-pressure tests wire the engine/sleep-wake collaborators.
     options.withEviction ? (mocks.eviction as unknown as EvictionEngine) : undefined,
     options.withEviction ? (mocks.sleepWake as unknown as SleepWakeService) : undefined,
+    // #241: the recovery step runs between reconcileMissingRunners and reconcileInstanceTable and
+    // hands the tick its evidence snapshot.
+    options.stateRecovery as unknown as StateRecoverySlot,
   );
 }
 
@@ -387,7 +410,9 @@ describe('ReconciliationService', () => {
   let service: ReconciliationService;
 
   /** Current value of one `action` label of the #286/#328 reconciliation counter. */
-  async function unclaimedCount(action: 'reaped' | 'refused'): Promise<number> {
+  async function unclaimedCount(
+    action: 'reaped' | 'refused_row_guard' | 'refused_runner_sweep',
+  ): Promise<number> {
     const metrics = await registry.getMetricsAsJSON();
     const metric = metrics.find(
       (m) => m.name === 'sardeenz_control_plane_reconciliation_unclaimed_runners_total',
@@ -522,6 +547,32 @@ describe('ReconciliationService', () => {
       await service.tick();
 
       expect(mocks.memoryBudget.clearWorkerReservations).toHaveBeenCalledWith('w1');
+    });
+
+    it('keeps the Postgres ledger row when a worker is presumed dead (#241)', async () => {
+      // Row lifetime has one owner (the evidence-based prune in reconcileInstanceTable): a worker
+      // that is merely late must not cost the only durable record of a runner still holding VRAM.
+      const service = createService(mocks, { withInstanceRepository: true });
+      mocks.workerPool.getDeadWorkers.mockReturnValue([makeWorker({ workerId: 'w1' })]);
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({
+          modelName: 'model-a',
+          instanceId: 'inst-model-a',
+          workerId: 'w1',
+          state: ModelLifecycleState.ACTIVE,
+        }),
+      ]);
+
+      await service.tick();
+
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+      // Everything else about the dead-worker path is unchanged.
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledWith(
+        'model-a',
+        'inst-model-a',
+        'worker-unreachable',
+      );
+      expect(mocks.memoryBudget.releaseInstanceReservations).toHaveBeenCalledWith('inst-model-a');
     });
 
     it('skips models in STOPPED or ERROR state on dead workers', async () => {
@@ -2512,7 +2563,7 @@ describe('ReconciliationService', () => {
         runner('inst-a', 'runner-a'),
         runner('inst-b', 'runner-b'),
       ]);
-      const refusedBefore = await unclaimedCount('refused');
+      const refusedBefore = await unclaimedCount('refused_runner_sweep');
 
       await sweep.tick();
       await sweep.tick();
@@ -2528,7 +2579,7 @@ describe('ReconciliationService', () => {
         data: { reason: 'mass-divergence' },
       });
       expect(events[0]?.data).toMatchObject({ runnerIds: ['runner-a', 'runner-b'] });
-      expect(await unclaimedCount('refused')).toBe(refusedBefore + 2);
+      expect(await unclaimedCount('refused_runner_sweep')).toBe(refusedBefore + 2);
       expect(mocks.logger.error).toHaveBeenCalledWith(
         expect.objectContaining({ workerId: WORKER_ID }),
         expect.stringContaining('#241') as string,
@@ -2564,6 +2615,76 @@ describe('ReconciliationService', () => {
       mocks.lifecycle.getAllInstances.mockResolvedValue([]);
       await sweep.tick();
       expect(publishedOrphanEvents()).toHaveLength(2);
+    });
+
+    it('treats a surviving Postgres ledger row as a claim on its runner (#241)', async () => {
+      // A live runner whose Redis record is gone but whose durable row survived is being recovered,
+      // not leaked: the claimed set is Redis records ∪ Postgres rows.
+      const sweep = createService(mocks, {
+        withWorkerClient: true,
+        withNotifications: true,
+        withInstanceRepository: true,
+      });
+      mocks.instanceRepository.findAll.mockResolvedValue([
+        {
+          instanceId: 'inst-recovering',
+          modelName: 'model-recovering',
+          workerId: WORKER_ID,
+          deviceIndices: [0],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        } satisfies InstanceRecord,
+      ]);
+      mocks.workerPool.getAllWorkers.mockReturnValue([onlineWorker()]);
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({ modelName: 'claimed-model', instanceId: 'inst-claimed' }),
+      ]);
+      mocks.workerClient.listRunners.mockResolvedValue([runner('inst-recovering', 'runner-rec')]);
+
+      await sweep.tick();
+      await sweep.tick();
+
+      expect(mocks.workerClient.stopRunner).not.toHaveBeenCalled();
+      expect(publishedOrphanEvents()).toHaveLength(0);
+    });
+
+    it('does not refuse when only ledger rows exist (the pre-recovery tick)', async () => {
+      // Redis holds no records at all, but the ledger does: nothing is unclaimed by construction,
+      // so the mass-divergence refusal is not reachable — a truly unclaimed runner is still reaped.
+      const sweep = createService(mocks, {
+        withWorkerClient: true,
+        withNotifications: true,
+        withInstanceRepository: true,
+      });
+      mocks.instanceRepository.findAll.mockResolvedValue([
+        {
+          instanceId: 'inst-known',
+          modelName: 'model-known',
+          workerId: WORKER_ID,
+          deviceIndices: [0],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        } satisfies InstanceRecord,
+      ]);
+      mocks.workerPool.getAllWorkers.mockReturnValue([onlineWorker()]);
+      mocks.lifecycle.getAllInstances.mockResolvedValue([]);
+      mocks.workerClient.listRunners.mockResolvedValue([runner('inst-lost', 'runner-lost')]);
+
+      // Only the sweep's own rows (worker-scoped): the row-side #328 guard publishes its own
+      // cluster-wide refusal on the first tick (records are empty), which is a different surface.
+      const sweepEvents = () =>
+        publishedOrphanEvents().filter((event) => event.workerId !== undefined);
+
+      await sweep.tick();
+      expect(sweepEvents()).toHaveLength(0);
+      expect(
+        publishedOrphanEvents().some((event) => event.data?.reason === 'mass-divergence'),
+      ).toBe(true);
+      await sweep.tick();
+
+      expect(sweepEvents()).toHaveLength(1);
+      expect(sweepEvents()[0]?.data).toMatchObject({ reason: 'unclaimed' });
+      expect(mocks.workerClient.stopRunner).toHaveBeenCalledWith('runner-lost');
     });
 
     it('aborts the sweep without reaping when the instance read is partial', async () => {
@@ -2713,6 +2834,27 @@ describe('ReconciliationService', () => {
       return createService(mocks, { withInstanceRepository: true });
     }
 
+    /** A recovery snapshot marking `workerId` reachable and listing exactly these instances. */
+    function snapshotListing(workerId: string, listedInstanceIds: string[]): FakeSnapshot {
+      return new Map<string, SnapshotEntry>([
+        [
+          workerId,
+          {
+            reachable: true,
+            runners: listedInstanceIds.map((instanceId) => ({
+              runnerId: `runner-${instanceId}`,
+              instanceId,
+              modelName: `model-${instanceId}`,
+              state: RunnerProcessState.READY,
+              host: '127.0.0.1',
+              port: 8000,
+              enginePort: 8001,
+            })),
+          },
+        ],
+      ]);
+    }
+
     it('refuses to prune instance rows when Redis holds no instance records at all (#328 mass divergence)', async () => {
       const guard = buildGuardService();
       mocks.instanceRepository.findAll.mockResolvedValue([
@@ -2720,13 +2862,13 @@ describe('ReconciliationService', () => {
         pgRow('inst-b', 'model-b'),
       ]);
       mocks.lifecycle.getAllInstances.mockResolvedValue([]);
-      const refusedBefore = await unclaimedCount('refused');
+      const refusedBefore = await unclaimedCount('refused_row_guard');
 
       await guard.tick();
 
       // Nothing deleted: every row looking orphaned at once is divergence, not leakage.
       expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
-      expect(await unclaimedCount('refused')).toBe(refusedBefore + 1);
+      expect(await unclaimedCount('refused_row_guard')).toBe(refusedBefore + 1);
       const events = publishedOrphanEvents();
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({ type: ClusterEventType.RUNNER_ORPHANED });
@@ -2744,24 +2886,29 @@ describe('ReconciliationService', () => {
 
       // Episode semantics: the second refused tick recounts the refusal, not the red row.
       await guard.tick();
-      expect(await unclaimedCount('refused')).toBe(refusedBefore + 2);
+      expect(await unclaimedCount('refused_row_guard')).toBe(refusedBefore + 2);
       expect(publishedOrphanEvents()).toHaveLength(1);
       expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
     });
 
     it('does not trip when both stores are empty (legitimately empty cluster)', async () => {
       const guard = buildGuardService();
-      const refusedBefore = await unclaimedCount('refused');
+      const refusedBefore = await unclaimedCount('refused_row_guard');
 
       await guard.tick();
 
       expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
-      expect(await unclaimedCount('refused')).toBe(refusedBefore);
+      expect(await unclaimedCount('refused_row_guard')).toBe(refusedBefore);
       expect(publishedOrphanEvents()).toHaveLength(0);
     });
 
     it('still prunes a single orphaned row while other instance records exist', async () => {
-      const guard = buildGuardService();
+      // Evidence-based prune (#241): the worker is reachable and its registry does not list the
+      // orphaned row's instanceId — positive evidence of absence.
+      const guard = createService(mocks, {
+        withInstanceRepository: true,
+        stateRecovery: { run: vi.fn().mockResolvedValue(snapshotListing('w1', ['inst-live'])) },
+      });
       mocks.instanceRepository.findAll.mockResolvedValue([
         pgRow('inst-live', 'model-live'),
         pgRow('inst-lost', 'model-lost'),
@@ -2769,7 +2916,7 @@ describe('ReconciliationService', () => {
       mocks.lifecycle.getAllInstances.mockResolvedValue([
         makeModelState({ modelName: 'model-live', instanceId: 'inst-live' }),
       ]);
-      const refusedBefore = await unclaimedCount('refused');
+      const refusedBefore = await unclaimedCount('refused_row_guard');
 
       await guard.tick();
 
@@ -2780,7 +2927,53 @@ describe('ReconciliationService', () => {
         'Pruned orphaned instance row (no matching Redis state)',
       );
       expect(publishedOrphanEvents()).toHaveLength(0);
-      expect(await unclaimedCount('refused')).toBe(refusedBefore);
+      expect(await unclaimedCount('refused_row_guard')).toBe(refusedBefore);
+    });
+
+    it('prunes nothing when this tick produced no recovery snapshot', async () => {
+      // No evidence is not evidence of absence: deleting without a snapshot is exactly the
+      // destructive behaviour #241 removes.
+      const guard = buildGuardService();
+      mocks.instanceRepository.findAll.mockResolvedValue([
+        pgRow('inst-live', 'model-live'),
+        pgRow('inst-lost', 'model-lost'),
+      ]);
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({ modelName: 'model-live', instanceId: 'inst-live' }),
+      ]);
+
+      await guard.tick();
+
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+      expect(mocks.logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ instanceCount: 2 }),
+        expect.stringContaining('no recovery snapshot') as string,
+      );
+    });
+
+    it('keeps a row whose worker could not be probed', async () => {
+      const guard = createService(mocks, {
+        withInstanceRepository: true,
+        stateRecovery: {
+          run: vi
+            .fn()
+            .mockResolvedValue(
+              new Map([['w1', { reachable: false, runners: null }]]) satisfies FakeSnapshot,
+            ),
+        },
+      });
+      mocks.instanceRepository.findAll.mockResolvedValue([pgRow('inst-lost', 'model-lost')]);
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({ modelName: 'model-live', instanceId: 'inst-live' }),
+      ]);
+
+      await guard.tick();
+
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+      expect(mocks.logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ instanceId: 'inst-lost', reason: 'worker-unreachable' }),
+        expect.any(String),
+      );
     });
 
     it('clears the guard when records reappear and re-reports a later divergence', async () => {
@@ -2816,13 +3009,13 @@ describe('ReconciliationService', () => {
       });
       mocks.instanceRepository.findAll.mockResolvedValue([pgRow('inst-a', 'model-a')]);
       mocks.lifecycle.getAllInstances.mockResolvedValue([]);
-      const refusedBefore = await unclaimedCount('refused');
+      const refusedBefore = await unclaimedCount('refused_row_guard');
 
       await sweep.tick();
       await sweep.tick();
 
       expect(publishedOrphanEvents()).toHaveLength(1);
-      expect(await unclaimedCount('refused')).toBe(refusedBefore + 2);
+      expect(await unclaimedCount('refused_row_guard')).toBe(refusedBefore + 2);
       expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
     });
   });

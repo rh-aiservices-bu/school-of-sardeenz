@@ -26,6 +26,13 @@ export interface Config {
   readonly healthCheckIntervalSecs: number;
   readonly deployTimeoutSecs: number;
   readonly reconciliationIntervalSecs: number;
+  /**
+   * #241: consecutive recovery ticks a ledger row may stay unadoptable (its worker unreachable, its
+   * runner ambiguous, or its model's protocol unresolvable) before the row is reported stalled —
+   * one `RECOVERY_STALLED` cluster event and the `recovery_stalled` gauge. Integer 1–120, default
+   * 10 (≈5 min at the 30 s reconciliation interval).
+   */
+  readonly recoveryStalledAfterTicks: number;
   // Runner catalog + SIF import
   readonly runnerCatalogUrl: string;
   readonly allowInsecureCatalog: boolean;
@@ -175,6 +182,23 @@ function poolPressureDebounceTicksEnv(): number {
   return parsed;
 }
 
+/**
+ * #241: consecutive recovery ticks before a ledger row is reported stalled. Default 10 — five
+ * minutes at the 30 s reconciliation interval, long enough that a late heartbeat or a restarted
+ * worker never trips it, short enough that a genuinely gone worker surfaces within a coffee break.
+ */
+function recoveryStalledAfterTicksEnv(): number {
+  const raw = process.env['SARDEENZ_RECOVERY_STALLED_TICKS'];
+  if (raw === undefined) return 10;
+  const parsed = /^-?\d+$/.test(raw.trim()) ? parseInt(raw, 10) : NaN;
+  if (Number.isNaN(parsed) || parsed < 1 || parsed > 120) {
+    throw new Error(
+      `Environment variable SARDEENZ_RECOVERY_STALLED_TICKS must be an integer between 1 and 120, got: ${raw}`,
+    );
+  }
+  return parsed;
+}
+
 const DEFAULT_CATALOG_URL =
   'https://raw.githubusercontent.com/rh-aiservices-bu/school-of-sardeenz/refs/heads/main/runners.yaml';
 
@@ -272,6 +296,7 @@ export function loadConfig(): Config {
     // cache. Override with SARDEENZ_DEPLOY_TIMEOUT_SECS for exceptionally large models.
     deployTimeoutSecs: intEnv('SARDEENZ_DEPLOY_TIMEOUT_SECS', 900),
     reconciliationIntervalSecs: intEnv('SARDEENZ_RECONCILIATION_INTERVAL_SECS', 30),
+    recoveryStalledAfterTicks: recoveryStalledAfterTicksEnv(),
     runnerCatalogUrl: optionalEnv('SARDEENZ_RUNNER_CATALOG_URL', DEFAULT_CATALOG_URL),
     // Plaintext http:// catalog sources are rejected by default (see CatalogService); this is an
     // explicit opt-in for trusted-network / dev setups that can't use https.

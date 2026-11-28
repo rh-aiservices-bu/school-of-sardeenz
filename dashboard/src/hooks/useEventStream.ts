@@ -90,6 +90,13 @@ export function useEventStreamConnection(): EventStreamState {
             void queryClient.invalidateQueries({ queryKey: ['workers'] });
             void queryClient.invalidateQueries({ queryKey: ['cluster'] });
             break;
+          case ClusterEventType.RECOVERY_STALLED:
+            // #241: a ledger row whose worker has not returned — the model list (adoption state),
+            // the workers (the missing one) and the cluster panel all read differently now.
+            void queryClient.invalidateQueries({ queryKey: ['models'] });
+            void queryClient.invalidateQueries({ queryKey: ['workers'] });
+            void queryClient.invalidateQueries({ queryKey: ['cluster'] });
+            break;
           case ClusterEventType.PLACEMENT_COMPLETED:
             void queryClient.invalidateQueries({ queryKey: ['models'] });
             void queryClient.invalidateQueries({ queryKey: ['workers'] });

@@ -11,6 +11,12 @@ export interface MockWorkerServer {
   /** runnerId path params of every DELETE /runners/:runnerId (stop-runner) call, in order (#157). */
   stopRequests: string[];
   /**
+   * How many `GET /runners` registry enumerations this worker has answered. The control plane's
+   * tick must be exactly one per worker per tick — the recovery probe's answer is reused by the
+   * reverse sweep (#241), so this counter is the single-enumeration proof.
+   */
+  readonly listRunnersRequests: number;
+  /**
    * The registry `GET /runners` answers with (#286). Set it with `setListedRunners` to model a
    * worker that hosts runners the control plane is (or is not) aware of.
    */
@@ -72,7 +78,11 @@ export async function createMockWorker(
   // Registry enumeration (#286): the control plane's reverse sweep lists this to find runners it
   // has no instance record for. Empty unless a test populates it.
   let listedRunners: RunnerSummary[] = [];
-  app.get('/runners', () => ({ runners: listedRunners }));
+  let listRunnersRequests = 0;
+  app.get('/runners', () => {
+    listRunnersRequests += 1;
+    return { runners: listedRunners };
+  });
 
   await app.listen({ host: '127.0.0.1', port: 0 });
   const address = app.server.address();
@@ -82,8 +92,16 @@ export async function createMockWorker(
     url: `http://127.0.0.1:${port}`,
     startRequests,
     stopRequests,
+    // Live count: assertions read it mid-test, after each tick.
+    get listRunnersRequests() {
+      return listRunnersRequests;
+    },
     setListedRunners: (runners: RunnerSummary[]) => {
       listedRunners = runners;
+      // A listed runner is one the worker is actually hosting, so the liveness probe (#166) must
+      // confirm it too — otherwise `reconcileMissingRunners` reads a registry entry as a 404 and
+      // reaps the instance that owns it (#241's recovery scenarios rely on this coherence).
+      for (const listed of runners) startedRunnerIds.add(listed.runnerId);
     },
     close: () => app.close(),
   };

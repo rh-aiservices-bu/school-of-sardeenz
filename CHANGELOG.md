@@ -398,6 +398,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A Redis loss no longer destroys the durable record of live runners: the leader re-adopts them
+  from the Postgres ledger (#241).** A new `StateRecoveryService` runs on every leader tick after
+  the missing-runner probe and before the instance-table step, unions the ledger's `worker_id`s
+  with the worker pool, takes one `GET /runners` snapshot per reachable worker and classifies every
+  row Redis no longer holds a record for: a READY runner is re-adopted through a new `SET NX`
+  lifecycle primitive (the CAS map has no `PENDING → ACTIVE/SLEEPING` edge) with its memory holds
+  and, when awake, its routing endpoint rebuilt via `refreshModelRoutingState`; a worker that
+  cannot be reached or a runner that is not READY is inconclusive and the row is kept. Row pruning
+  and runner reaping are now permanently evidence-based: `reconcileInstanceTable` deletes a row
+  only when its worker is reachable and does not list the instance, `handleDeadWorkers` no longer
+  deletes ledger rows at all, and the reverse sweep's claimed set is Redis records ∪ ledger rows
+  (with the mass-divergence refusal now keyed on "nothing claimed"). Protocol comes from
+  `models.runner_type` through a strict catalog lookup that defers adoption instead of defaulting
+  to `openai`. A worker that never returns leaves its rows in place with a new
+  `RECOVERY_STALLED` cluster event after `SARDEENZ_RECOVERY_STALLED_TICKS` consecutive ticks
+  (default 10) plus `sardeenz_control_plane_recovery_stalled` and
+  `sardeenz_control_plane_recovery_verdicts_total{verdict}`; the operator remedy is the existing
+  leader-gated model delete. A row the per-tick adoption budget leaves unclassified keeps its
+  stall episode untouched rather than being cleared. The unclaimed-runner counter's `refused` label
+  is split into `refused_row_guard` and `refused_runner_sweep`.
+
 - **The BFF ends every hijacked stream on shutdown, so `app.close()` no longer waits for a client
   that never hangs up (#256 follow-up).** The three routes that take over the raw socket —
   `/api/events` (Redis-backed SSE relay), `/api/models/:name/logs` +

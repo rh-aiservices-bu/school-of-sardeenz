@@ -20,6 +20,7 @@ import { SleepWakeService } from './services/sleep-wake.js';
 import { DeployOrchestrationService } from './services/deploy-orchestration.js';
 import { LeaderElectionService } from './services/leader-election.js';
 import { ReconciliationService } from './services/reconciliation.js';
+import { StateRecoveryService } from './services/state-recovery.js';
 import { NotificationService } from './services/notification.js';
 import { CatalogService } from './services/catalog-service.js';
 import { ModuleStoreService } from './services/module-store.js';
@@ -211,6 +212,24 @@ async function main(): Promise<void> {
   // Same leaderElection object as the API app so both listeners' /readyz verdicts agree (#135).
   const adminApp = await buildAdminServer({ config, redis, db, leaderElection });
 
+  // #241: rebuild runtime state from the durable ledger after a Redis loss. Built here (rather
+  // than beside the catalog) because it is only consumed by the reconciliation tick below; its
+  // snapshot is the tick's single evidence source for row pruning and runner reaping.
+  const stateRecovery = new StateRecoveryService({
+    instanceRepository,
+    modelRepository,
+    lifecycle,
+    workerPool,
+    routingMap,
+    memoryBudget,
+    resolveProtocol: (runnerType) => catalogService.resolveProtocolStrict(runnerType),
+    createWorkerClient,
+    createRunnerClient: (host, port) => new RunnerClient({ host, port }),
+    events: clusterEvents,
+    logger: notificationLogger,
+    stalledAfterTicks: config.recoveryStalledAfterTicks,
+  });
+
   const reconciliation = new ReconciliationService(
     lifecycle,
     workerPool,
@@ -247,6 +266,7 @@ async function main(): Promise<void> {
     // never a second engine; sleepWake gives the stop action its proven teardown path.
     eviction,
     sleepWake,
+    stateRecovery,
   );
 
   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects

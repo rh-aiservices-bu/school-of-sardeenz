@@ -6,6 +6,7 @@ import {
   ClusterEventType,
   DeviceType,
   ModelLifecycleState,
+  ModelState,
   Protocol,
   RunnerProcessState,
   RunnerState,
@@ -25,9 +26,12 @@ import {
   type ReconciliationConfig,
   type ReconciliationLogger,
 } from '../../services/reconciliation.js';
+import { StateRecoveryService } from '../../services/state-recovery.js';
+import { ClusterEventPublisher } from '../../services/cluster-events.js';
 import { CatalogService } from '../../services/catalog-service.js';
 import { WorkerClient } from '../../clients/worker.js';
 import { RunnerClient } from '../../clients/runner.js';
+import { redisKey } from '../../clients/redis.js';
 import { registerInternalRoutes } from '../../routes/internal.js';
 import { registerModelRoutes } from '../../routes/models.js';
 import { ControlPlaneError } from '../../errors.js';
@@ -135,7 +139,54 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
     };
   }
 
-  function buildService(h: TestHarness, logger: ReconciliationLogger): ReconciliationService {
+  /** Repo-root `runners.yaml` — the real catalog the recovery resolves protocols from. */
+  function runnersYamlPath(): string {
+    return join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'runners.yaml');
+  }
+
+  const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
+
+  interface ServiceOptions {
+    /**
+     * Wire the #241 recovery step (default true). `false` models the pre-#241 posture, where
+     * nothing re-adopts and the #328 guard is the only protection — the #340 guard scenario's
+     * subject is the guard itself.
+     */
+    stateRecovery?: boolean;
+    stalledAfterTicks?: number;
+    /** Override the strict catalog resolution (the deferral scenario). */
+    resolveProtocol?: (runnerType: string) => Promise<Protocol | null>;
+  }
+
+  function buildService(
+    h: TestHarness,
+    logger: ReconciliationLogger,
+    options: ServiceOptions = {},
+  ): ReconciliationService {
+    const stateRecovery =
+      options.stateRecovery === false
+        ? undefined
+        : new StateRecoveryService({
+            instanceRepository: h.instanceRepository,
+            modelRepository: h.modelRepository,
+            lifecycle: h.lifecycle,
+            workerPool: h.workerPool,
+            routingMap: h.routingMap,
+            memoryBudget: h.memoryBudget,
+            resolveProtocol:
+              options.resolveProtocol ??
+              ((runnerType: string) =>
+                new CatalogService(runnersYamlPath(), silentLogger).resolveProtocolStrict(
+                  runnerType,
+                )),
+            createWorkerClient: (baseUrl: string) => new WorkerClient({ baseUrl, timeoutMs: 5000 }),
+            createRunnerClient: (host: string, port: number) =>
+              new RunnerClient({ host, port, timeoutMs: 5000 }),
+            events: new ClusterEventPublisher(h.redis, h.keyPrefix),
+            logger,
+            stalledAfterTicks: options.stalledAfterTicks ?? 10,
+          });
+
     return new ReconciliationService(
       h.lifecycle,
       h.workerPool,
@@ -150,6 +201,11 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
       h.instanceRepository,
       h.modelRepository,
       (baseUrl: string) => new WorkerClient({ baseUrl, timeoutMs: 5000 }),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      stateRecovery,
     );
   }
 
@@ -362,14 +418,16 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
 
     const refusedBaseline = await counterTotal(
       'sardeenz_control_plane_reconciliation_unclaimed_runners_total',
-      { action: 'refused' },
+      { action: 'refused_row_guard' },
     );
 
     const events: ClusterEvent[] = [];
     const unsubscribe = await harness.subscribeClusterEvents((event) => events.push(event));
     try {
       const { logger, captured } = capturingLogger();
-      const service = buildService(harness, logger);
+      // The recovery step stays unwired on purpose: this scenario is the #328 guard's own
+      // coverage (#241's wired behaviour is the 'Redis-loss recovery' describe below).
+      const service = buildService(harness, logger, { stateRecovery: false });
       await service.tick();
       await service.tick();
 
@@ -396,12 +454,12 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
         modelNames: [MODEL],
       });
 
-      // Guard surface 2 — the refusal counter. Asserted as a delta ≥ 1, never an exact total: the
-      // row guard counts per tick and the runner sweep counts per worker per tick, so two ticks
-      // with a worker registered can increment it several times.
+      // Guard surface 2 — the row-guard refusal counter. Asserted as a delta ≥ 1, never an exact
+      // total: the guard counts per tick, and with the recovery step unwired nothing adopts, so
+      // two ticks both refuse.
       const refusedAfter = await counterTotal(
         'sardeenz_control_plane_reconciliation_unclaimed_runners_total',
-        { action: 'refused' },
+        { action: 'refused_row_guard' },
       );
       expect(refusedAfter - refusedBaseline).toBeGreaterThanOrEqual(1);
 
@@ -661,5 +719,549 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
     } finally {
       await app.close();
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // #241 — Redis-loss recovery (automatic re-adoption, evidence-based prune/reap)
+  // ---------------------------------------------------------------------------
+
+  /** Current value of the recovery stall gauge. */
+  async function stallGauge(): Promise<number> {
+    const metric = registry.getSingleMetric('sardeenz_control_plane_recovery_stalled');
+    if (!metric) throw new Error('recovery stall gauge is not registered');
+    const snapshot = await metric.get();
+    return snapshot.values[0]?.value ?? 0;
+  }
+
+  /** Seed one deployed instance: worker registered, model row, ACTIVE record, ledger row. */
+  async function seedInstance(
+    h: TestHarness,
+    opts: {
+      workerId: string;
+      workerUrl: string;
+      modelName: string;
+      instanceId: string;
+      runnerType?: string;
+    },
+  ): Promise<void> {
+    await h.registerWorker({
+      workerId: opts.workerId,
+      managementUrl: opts.workerUrl,
+      devices: [{ deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16_000_000_000 }],
+    });
+    await h.modelRepository.create({
+      name: opts.modelName,
+      runnerType: opts.runnerType ?? 'vllm',
+      modelPath: `/models/${opts.modelName}`,
+      requiredMemory: MEM,
+      deviceType: 'CUDA',
+    });
+    await h.lifecycle.createInstance(
+      opts.modelName,
+      opts.instanceId,
+      opts.workerId,
+      Protocol.openai,
+    );
+    await h.lifecycle.transition(opts.modelName, opts.instanceId, ModelLifecycleState.STARTING);
+    await h.lifecycle.transition(opts.modelName, opts.instanceId, ModelLifecycleState.ACTIVE, {
+      runnerId: `runner-${opts.instanceId}`,
+      runnerHost: '127.0.0.1',
+      runnerPort: 1,
+      runnerEnginePort: 2,
+    });
+    await h.instanceRepository.create({
+      instanceId: opts.instanceId,
+      modelName: opts.modelName,
+      workerId: opts.workerId,
+      deviceIndices: [0],
+    });
+  }
+
+  /** What a mock worker's `GET /runners` answers with (its in-process registry). */
+  function listRunner(
+    targetWorker: MockWorkerServer,
+    targetRunner: MockRunnerServer,
+    opts: { instanceId: string; modelName: string; state?: RunnerProcessState },
+  ): void {
+    targetWorker.setListedRunners([
+      {
+        runnerId: `runner-${opts.instanceId}`,
+        instanceId: opts.instanceId,
+        modelName: opts.modelName,
+        state: opts.state ?? RunnerProcessState.READY,
+        host: targetRunner.host,
+        port: targetRunner.port,
+        enginePort: targetRunner.port,
+      },
+    ]);
+  }
+
+  describe('Redis-loss recovery (#241)', () => {
+    it('re-adopts a returning worker while a late worker keeps its ledger rows', async () => {
+      const MODEL_A = 'recovery-late-a';
+      const MODEL_B = 'recovery-late-b';
+      const INSTANCE_A = 'inst-recovery-late-a';
+      const INSTANCE_B = 'inst-recovery-late-b';
+      const runnerB = await createMockRunner();
+      const workerB = await createMockWorker(runnerB);
+      try {
+        await seedInstance(harness, {
+          workerId: 'w-late-a',
+          workerUrl: worker.url,
+          modelName: MODEL_A,
+          instanceId: INSTANCE_A,
+        });
+        await seedInstance(harness, {
+          workerId: 'w-late-b',
+          workerUrl: workerB.url,
+          modelName: MODEL_B,
+          instanceId: INSTANCE_B,
+        });
+
+        const stalledBaseline = await counterTotal(
+          'sardeenz_control_plane_recovery_verdicts_total',
+          {
+            verdict: 'worker_unreachable',
+          },
+        );
+        const events: ClusterEvent[] = [];
+        const unsubscribe = await harness.subscribeClusterEvents((event) => events.push(event));
+        try {
+          // Redis loss (D10): instance records, routing entries and worker heartbeats vanish.
+          await harness.redis.flushdb();
+          // Worker A re-announces itself (heartbeat/discovery self-heal) and still hosts its runner.
+          await harness.registerWorker({
+            workerId: 'w-late-a',
+            managementUrl: worker.url,
+            devices: [
+              { deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16_000_000_000 },
+            ],
+          });
+          listRunner(worker, runner, { instanceId: INSTANCE_A, modelName: MODEL_A });
+
+          const { logger, captured } = capturingLogger();
+          const service = buildService(harness, logger);
+          await service.tick();
+          await service.tick();
+
+          // B's row survives both ticks; nothing is reaped on either worker.
+          const rows = await harness.instanceRepository.findAll();
+          expect(rows.map((r) => r.instanceId).sort()).toEqual([INSTANCE_A, INSTANCE_B]);
+          expect(worker.stopRequests).toEqual([]);
+          expect(workerB.stopRequests).toEqual([]);
+          expect(await stallGauge()).toBe(0);
+
+          // A is recovered: record present and ACTIVE, endpoint rebuilt on the engine port.
+          const adopted = await harness.lifecycle.getInstance(MODEL_A, INSTANCE_A);
+          expect(adopted?.state).toBe(ModelLifecycleState.ACTIVE);
+          expect(adopted?.runnerId).toBe(`runner-${INSTANCE_A}`);
+          expect(adopted?.runnerEnginePort).toBe(runner.port);
+          expect((await harness.routingMap.getEntry(MODEL_A))?.endpoints.length).toBe(1);
+          // B is not fabricated into a record.
+          expect(await harness.lifecycle.getInstance(MODEL_B, INSTANCE_B)).toBeNull();
+          expect(
+            (await counterTotal('sardeenz_control_plane_recovery_verdicts_total', {
+              verdict: 'worker_unreachable',
+            })) - stalledBaseline,
+          ).toBeGreaterThanOrEqual(2);
+          expect(captured.warns.some((line) => /no positive evidence/i.test(line.msg))).toBe(true);
+
+          // Worker B returns: the surviving row drives the same adoption — exactly one record.
+          await harness.registerWorker({
+            workerId: 'w-late-b',
+            managementUrl: workerB.url,
+            devices: [
+              { deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16_000_000_000 },
+            ],
+          });
+          listRunner(workerB, runnerB, { instanceId: INSTANCE_B, modelName: MODEL_B });
+          await service.tick();
+
+          const recoveredB = await harness.lifecycle.getInstance(MODEL_B, INSTANCE_B);
+          expect(recoveredB?.state).toBe(ModelLifecycleState.ACTIVE);
+          const recordsB = (await harness.lifecycle.getAllInstances()).filter(
+            (instance) => instance.instanceId === INSTANCE_B,
+          );
+          expect(recordsB).toHaveLength(1);
+          expect((await harness.routingMap.getEntry(MODEL_B))?.endpoints.length).toBe(1);
+          // No stall event ever fired: B was late, not missing.
+          expect(events.filter((e) => e.type === ClusterEventType.RECOVERY_STALLED)).toHaveLength(
+            0,
+          );
+
+          // The tick after the episode is stable: rows and records unchanged, nothing reaped.
+          await service.tick();
+          expect(
+            (await harness.instanceRepository.findAll()).map((r) => r.instanceId).sort(),
+          ).toEqual([INSTANCE_A, INSTANCE_B]);
+          expect(worker.stopRequests).toEqual([]);
+          expect(workerB.stopRequests).toEqual([]);
+          expect(await stallGauge()).toBe(0);
+        } finally {
+          await unsubscribe();
+        }
+      } finally {
+        await workerB.close();
+        await runnerB.close();
+      }
+    });
+
+    it('keeps a never-returning worker’s rows, reports one stall event, and clears on operator delete', async () => {
+      const MODEL_A = 'recovery-gone-a';
+      const MODEL_B = 'recovery-gone-b';
+      const INSTANCE_A = 'inst-recovery-gone-a';
+      const INSTANCE_B = 'inst-recovery-gone-b';
+      const runnerB = await createMockRunner();
+      const workerB = await createMockWorker(runnerB);
+      try {
+        await seedInstance(harness, {
+          workerId: 'w-gone-a',
+          workerUrl: worker.url,
+          modelName: MODEL_A,
+          instanceId: INSTANCE_A,
+        });
+        await seedInstance(harness, {
+          workerId: 'w-gone-b',
+          workerUrl: workerB.url,
+          modelName: MODEL_B,
+          instanceId: INSTANCE_B,
+        });
+        await harness.redis.flushdb();
+        await harness.registerWorker({
+          workerId: 'w-gone-a',
+          managementUrl: worker.url,
+          devices: [
+            { deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16_000_000_000 },
+          ],
+        });
+        listRunner(worker, runner, { instanceId: INSTANCE_A, modelName: MODEL_A });
+
+        const events: ClusterEvent[] = [];
+        const unsubscribe = await harness.subscribeClusterEvents((event) => events.push(event));
+        try {
+          const { logger } = capturingLogger();
+          const service = buildService(harness, logger, { stalledAfterTicks: 2 });
+
+          for (let tick = 0; tick < 3; tick++) {
+            await service.tick();
+            const rows = await harness.instanceRepository.findAll();
+            expect(rows.map((r) => r.instanceId).sort()).toEqual([INSTANCE_A, INSTANCE_B]);
+          }
+
+          expect(await stallGauge()).toBe(1);
+          await until('the RECOVERY_STALLED event', () =>
+            events.some((e) => e.type === ClusterEventType.RECOVERY_STALLED),
+          );
+          const stallEvents = events.filter((e) => {
+            if (e.type !== ClusterEventType.RECOVERY_STALLED) return false;
+            const instanceIds = e.data?.instanceIds;
+            return Array.isArray(instanceIds) && instanceIds.includes(INSTANCE_B);
+          });
+          // One event per instance per episode, however many ticks the stall lasts.
+          expect(stallEvents).toHaveLength(1);
+          expect(stallEvents[0]?.data).toMatchObject({
+            reason: 'recovery-stalled',
+            modelNames: [MODEL_B],
+          });
+          expect(workerB.stopRequests).toEqual([]);
+          expect(await harness.lifecycle.getInstance(MODEL_B, INSTANCE_B)).toBeNull();
+
+          // The operator remedy: retire the model through the existing leader-gated delete API,
+          // whose FK cascade removes the row.
+          const app = await buildModelsApp(harness);
+          try {
+            const deleted = await app.inject({
+              method: 'DELETE',
+              url: `/api/v1/models/${MODEL_B}`,
+            });
+            expect(deleted.statusCode).toBe(202);
+            expect((await harness.instanceRepository.findAll()).map((r) => r.instanceId)).toEqual([
+              INSTANCE_A,
+            ]);
+            await service.tick();
+            expect(await stallGauge()).toBe(0);
+          } finally {
+            await app.close();
+          }
+        } finally {
+          await unsubscribe();
+        }
+      } finally {
+        await workerB.close();
+        await runnerB.close();
+      }
+    });
+
+    it('re-adopts a sleeping runner as SLEEPING without an endpoint', async () => {
+      const MODEL = 'recovery-sleeping';
+      const INSTANCE = 'inst-recovery-sleeping';
+
+      await seedInstance(harness, {
+        workerId: 'w-sleeping',
+        workerUrl: worker.url,
+        modelName: MODEL,
+        instanceId: INSTANCE,
+      });
+      await harness.redis.flushdb();
+      await harness.registerWorker({
+        workerId: 'w-sleeping',
+        managementUrl: worker.url,
+        devices: [
+          { deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16_000_000_000 },
+        ],
+      });
+      runner.setSleeping(true);
+      listRunner(worker, runner, { instanceId: INSTANCE, modelName: MODEL });
+
+      try {
+        const { logger } = capturingLogger();
+        const service = buildService(harness, logger);
+        await service.tick();
+
+        const record = await harness.lifecycle.getInstance(MODEL, INSTANCE);
+        expect(record?.state).toBe(ModelLifecycleState.SLEEPING);
+        expect(record?.runnerHost).toBe(runner.host);
+        expect(record?.runnerPort).toBe(runner.port);
+        expect(record?.runnerEnginePort).toBe(runner.port);
+
+        const entry = await harness.routingMap.getEntry(MODEL);
+        expect(entry?.state).toBe(ModelState.SLEEPING);
+        // Nothing added an endpoint for a sleeping runner: the entry exists solely because
+        // refreshModelRoutingState published the model-level state.
+        expect(entry?.endpoints).toEqual([]);
+        expect(
+          (await counterTotal('sardeenz_control_plane_recovery_verdicts_total', {
+            verdict: 'adopt_sleeping',
+          })) ?? 0,
+        ).toBeGreaterThanOrEqual(1);
+      } finally {
+        runner.setSleeping(false);
+      }
+    });
+
+    it('re-adopts an OIP model with its protocol, and defers when the catalog cannot resolve it', async () => {
+      const MODEL_OIP = 'recovery-oip';
+      const INSTANCE_OIP = 'inst-recovery-oip';
+      const MODEL_DEFERRED = 'recovery-deferred';
+      const INSTANCE_DEFERRED = 'inst-recovery-deferred';
+
+      await seedInstance(harness, {
+        workerId: 'w-oip',
+        workerUrl: worker.url,
+        modelName: MODEL_OIP,
+        instanceId: INSTANCE_OIP,
+        runnerType: 'mlserver',
+      });
+      await harness.redis.flushdb();
+      await harness.registerWorker({
+        workerId: 'w-oip',
+        managementUrl: worker.url,
+        devices: [
+          { deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16_000_000_000 },
+        ],
+      });
+      listRunner(worker, runner, { instanceId: INSTANCE_OIP, modelName: MODEL_OIP });
+
+      const { logger } = capturingLogger();
+      const service = buildService(harness, logger);
+      await service.tick();
+
+      // Protocol comes from models.runner_type via the real catalog (mlserver → oip), both on the
+      // rebuilt record and on the routing entry.
+      const oip = await harness.lifecycle.getInstance(MODEL_OIP, INSTANCE_OIP);
+      expect(oip?.protocol).toBe(Protocol.oip);
+      expect((await harness.routingMap.getEntry(MODEL_OIP))?.protocol).toBe(Protocol.oip);
+
+      // Now the deferral half: a ledger row whose model's protocol cannot be resolved writes no
+      // record, and its listed runner stays alive because the row claims it.
+      await harness.modelRepository.create({
+        name: MODEL_DEFERRED,
+        runnerType: 'mlserver',
+        modelPath: `/models/${MODEL_DEFERRED}`,
+        requiredMemory: MEM,
+        deviceType: 'CUDA',
+      });
+      await harness.instanceRepository.create({
+        instanceId: INSTANCE_DEFERRED,
+        modelName: MODEL_DEFERRED,
+        workerId: 'w-oip',
+        deviceIndices: [0],
+      });
+      worker.setListedRunners([
+        {
+          runnerId: `runner-${INSTANCE_OIP}`,
+          instanceId: INSTANCE_OIP,
+          modelName: MODEL_OIP,
+          state: RunnerProcessState.READY,
+          host: runner.host,
+          port: runner.port,
+          enginePort: runner.port,
+        },
+        {
+          runnerId: `runner-${INSTANCE_DEFERRED}`,
+          instanceId: INSTANCE_DEFERRED,
+          modelName: MODEL_DEFERRED,
+          state: RunnerProcessState.READY,
+          host: runner.host,
+          port: runner.port,
+          enginePort: runner.port,
+        },
+      ]);
+      // Drop the OIP record again so both rows are candidates under the deferring resolver.
+      await harness.redis.del(redisKey(harness.keyPrefix, 'models', MODEL_OIP, INSTANCE_OIP));
+      const deferring = buildService(harness, logger, {
+        resolveProtocol: () => Promise.resolve(null),
+      });
+      const deferredBaseline = await counterTotal(
+        'sardeenz_control_plane_recovery_verdicts_total',
+        { verdict: 'deferred_catalog' },
+      );
+      await deferring.tick();
+      await deferring.tick();
+      await deferring.tick();
+
+      expect(await harness.lifecycle.getInstance(MODEL_DEFERRED, INSTANCE_DEFERRED)).toBeNull();
+      expect((await harness.instanceRepository.findAll()).map((r) => r.instanceId).sort()).toEqual([
+        INSTANCE_DEFERRED,
+        INSTANCE_OIP,
+      ]);
+      expect(
+        (await counterTotal('sardeenz_control_plane_recovery_verdicts_total', {
+          verdict: 'deferred_catalog',
+        })) - deferredBaseline,
+      ).toBeGreaterThanOrEqual(2);
+      expect(worker.stopRequests).toEqual([]);
+    });
+
+    it('survives a second flush mid-recovery without deleting or duplicating anything', async () => {
+      const MODEL = 'recovery-second-flush';
+      const INSTANCE = 'inst-recovery-second-flush';
+
+      await seedInstance(harness, {
+        workerId: 'w-second-flush',
+        workerUrl: worker.url,
+        modelName: MODEL,
+        instanceId: INSTANCE,
+      });
+      await harness.redis.flushdb();
+      await harness.registerWorker({
+        workerId: 'w-second-flush',
+        managementUrl: worker.url,
+        devices: [
+          { deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16_000_000_000 },
+        ],
+      });
+      listRunner(worker, runner, { instanceId: INSTANCE, modelName: MODEL });
+
+      const events: ClusterEvent[] = [];
+      const unsubscribe = await harness.subscribeClusterEvents((event) => events.push(event));
+      try {
+        const { logger } = capturingLogger();
+        const service = buildService(harness, logger);
+        await service.tick();
+        const first = await harness.lifecycle.getInstance(MODEL, INSTANCE);
+        expect(first?.state).toBe(ModelLifecycleState.ACTIVE);
+
+        // Redis is flushed again while the recovery is still in flight.
+        await harness.redis.flushdb();
+        await harness.registerWorker({
+          workerId: 'w-second-flush',
+          managementUrl: worker.url,
+          devices: [
+            { deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16_000_000_000 },
+          ],
+        });
+        listRunner(worker, runner, { instanceId: INSTANCE, modelName: MODEL });
+        await service.tick();
+
+        const rows = await harness.instanceRepository.findAll();
+        expect(rows.map((r) => r.instanceId)).toEqual([INSTANCE]);
+        const again = await harness.lifecycle.getInstance(MODEL, INSTANCE);
+        expect(again).toMatchObject({
+          state: ModelLifecycleState.ACTIVE,
+          runnerId: first?.runnerId,
+          runnerHost: first?.runnerHost,
+          runnerPort: first?.runnerPort,
+          runnerEnginePort: first?.runnerEnginePort,
+        });
+        expect(
+          (await harness.lifecycle.getAllInstances()).filter((i) => i.instanceId === INSTANCE),
+        ).toHaveLength(1);
+        expect(worker.stopRequests).toEqual([]);
+        expect(events.filter((e) => e.type === ClusterEventType.RECOVERY_STALLED)).toHaveLength(0);
+        expect(events.filter((e) => e.type === ClusterEventType.RUNNER_ORPHANED)).toHaveLength(0);
+      } finally {
+        await unsubscribe();
+      }
+    });
+
+    it('still prunes a genuinely absent runner’s row and reaps a truly unclaimed runner', async () => {
+      const MODEL_LIVE = 'recovery-absent-live';
+      const INSTANCE_LIVE = 'inst-recovery-absent-live';
+      const MODEL_GONE = 'recovery-absent-gone';
+      const INSTANCE_GONE = 'inst-recovery-absent-gone';
+      const LEAKED = 'inst-recovery-leaked';
+
+      await seedInstance(harness, {
+        workerId: 'w-absent',
+        workerUrl: worker.url,
+        modelName: MODEL_LIVE,
+        instanceId: INSTANCE_LIVE,
+      });
+      // A ledger row whose record is gone and whose runner is genuinely not on the worker.
+      await harness.modelRepository.create({
+        name: MODEL_GONE,
+        runnerType: 'vllm',
+        modelPath: `/models/${MODEL_GONE}`,
+        requiredMemory: MEM,
+        deviceType: 'CUDA',
+      });
+      await harness.instanceRepository.create({
+        instanceId: INSTANCE_GONE,
+        modelName: MODEL_GONE,
+        workerId: 'w-absent',
+        deviceIndices: [0],
+      });
+      // The live instance's runner is still listed (so its record survives the missing-runner
+      // probe and the zero-records guard never trips); the orphan row's runner is genuinely not on
+      // the worker; and one runner nobody claims is a real leak.
+      worker.setListedRunners([
+        {
+          runnerId: `runner-${INSTANCE_LIVE}`,
+          instanceId: INSTANCE_LIVE,
+          modelName: MODEL_LIVE,
+          state: RunnerProcessState.READY,
+          host: runner.host,
+          port: runner.port,
+          enginePort: runner.port,
+        },
+        {
+          runnerId: `runner-${LEAKED}`,
+          instanceId: LEAKED,
+          modelName: MODEL_GONE,
+          state: RunnerProcessState.READY,
+          host: runner.host,
+          port: runner.port,
+          enginePort: runner.port,
+        },
+      ]);
+
+      const { logger } = capturingLogger();
+      const service = buildService(harness, logger);
+      const enumerationsBefore = worker.listRunnersRequests;
+      await service.tick();
+
+      // One registry enumeration for the tick: the sweep reused the recovery probe's answer.
+      expect(worker.listRunnersRequests - enumerationsBefore).toBe(1);
+      expect((await harness.instanceRepository.findAll()).map((r) => r.instanceId)).toEqual([
+        INSTANCE_LIVE,
+      ]);
+
+      await service.tick();
+      // Two consecutive observations, then the leaked runner is stopped — through the snapshot
+      // path, so no second enumeration happened (still one `GET /runners` per tick).
+      expect(worker.listRunnersRequests - enumerationsBefore).toBe(2);
+      expect(worker.stopRequests).toEqual([`runner-${LEAKED}`]);
+    });
   });
 });

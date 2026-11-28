@@ -36,6 +36,7 @@ function makeConfig(apiToken: string): Config {
     healthCheckIntervalSecs: 10,
     deployTimeoutSecs: 900,
     reconciliationIntervalSecs: 30,
+    recoveryStalledAfterTicks: 10,
     runnerCatalogUrl: 'http://catalog.test/runners.yaml',
     modulesDir: '/modules',
     weightsDir: '/weights',
