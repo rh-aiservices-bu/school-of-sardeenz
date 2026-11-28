@@ -5,8 +5,9 @@
 Accepted. Implements [#354](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/354).
 Amends [ADR-030](adr-030-platform-image-signing-and-scanning.md) decision 2: the code-scanning
 report carries only findings that have an upstream fix, and the unfiltered all-severity scan of the
-same digest is retained as a workflow artifact. The publish gate, the digest pins, the keyless
-signature and `.trivyignore.yaml`'s role (ADR-030 decisions 1, 3–5) are unchanged.
+same digest is retained as a workflow artifact. The publish gate (the non-report half of ADR-030
+decision 2), the digest pins, the keyless signature and `.trivyignore.yaml`'s role
+(decisions 1, 3–5) are unchanged.
 
 ## Context
 
@@ -57,17 +58,20 @@ its own noise. The filter belongs in the report scan itself.
 
 ## Consequences
 
-- **Positive:** the board becomes a short, actionable list — 17 fixable CRITICAL/HIGH alerts on
-  2026-11-28 instead of 2,354 — while the vendor-owned inventory stays retrievable per published
-  digest for 30 days without any triage work. Alert identity is preserved, so dismissed findings
-  stay dismissed and the unfixed ones close as their image is re-analysed.
+- **Positive:** the board becomes a short, actionable list — 17 fixable CRITICAL/HIGH alerts of
+  2,354 at the 2026-11-28 triage, 8 of 2,330 once #350 and #353 closed the 24 npm rows — while the
+  vendor-owned inventory stays retrievable per published digest for 30 days without any triage work.
+  Alert identity is preserved, so dismissed findings stay dismissed and the unfixed ones close as
+  their image is re-analysed.
 - **Negative/costs:** the all-severity view is no longer on the board; an operator who wants the
   complete picture downloads the artifact, and after 30 days it is gone until the image is
   republished. The board converges only when an image is re-published, so the unfixed alerts stay
   open until the next full `Publish platform images` run. One more Trivy execution per image per
   publish.
-- **Neutral:** both workflow headers, the five job comments, `containers/README.md` and
-  `.trivyignore.yaml`'s header now say "three scans, one gate" instead of "two scans, one gate".
+- **Neutral:** the five scan-step job comments now read "three scans, one gate" instead of "two
+  scans, one gate", both workflow supply-chain headers describe the three runs,
+  `containers/README.md` says the digest is scanned three times and names the inventory artifact,
+  and `.trivyignore.yaml`'s header records that the inventory scan reads no ignorefile.
 
 ## Non-goals
 
