@@ -714,7 +714,10 @@ export type components = {
         SleepLevel: SleepLevel;
     };
     responses: never;
-    parameters: never;
+    parameters: {
+        /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+        RequestIdHeader: string;
+    };
     requestBodies: never;
     headers: never;
     pathItems: never;
@@ -724,7 +727,10 @@ export interface operations {
     listRunners: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -753,7 +759,10 @@ export interface operations {
     startRunner: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -830,7 +839,10 @@ export interface operations {
     getRunner: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path: {
                 /** @description Unique identifier of the runner to check. */
                 runnerId: string;
@@ -860,7 +872,10 @@ export interface operations {
     stopRunner: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path: {
                 /** @description Unique identifier of the runner to stop. */
                 runnerId: string;
@@ -890,7 +905,10 @@ export interface operations {
     getRunnerByInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path: {
                 /** @description Control-plane-assigned instance identity. */
                 instanceId: string;
@@ -944,7 +962,10 @@ export interface operations {
     streamRunnerLogs: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path: {
                 /** @description Unique identifier of the runner whose logs to stream. */
                 runnerId: string;
@@ -985,7 +1006,10 @@ export interface operations {
     streamRunnerLogsByModel: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path: {
                 /** @description Name of the model whose runner logs to stream. */
                 modelName: string;
@@ -1026,7 +1050,10 @@ export interface operations {
     streamRunnerLogsByInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path: {
                 /** @description Instance identifier whose runner logs to stream. */
                 instanceId: string;

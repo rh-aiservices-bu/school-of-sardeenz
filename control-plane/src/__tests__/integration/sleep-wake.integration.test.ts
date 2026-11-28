@@ -1,8 +1,8 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import Fastify from 'fastify';
 import { DeviceType, ModelLifecycleState, Protocol, RunnerState } from '@sardeenz/types';
 
-import { canConnect, createHarness, type TestHarness } from './helpers/harness.js';
+import { buildApiApp, canConnect, createHarness, type TestHarness } from './helpers/harness.js';
 import { createMockRunner, type MockRunnerServer } from './helpers/mock-runner.js';
 import { createMockWorker, type MockWorkerServer } from './helpers/mock-worker.js';
 import { RunnerClient } from '../../clients/runner.js';
@@ -227,6 +227,92 @@ describe.skipIf(!AVAILABLE)('Sleep/wake integration', () => {
 
       // Let the background wake finish before teardown.
       runner.setHealthState(RunnerState.READY);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('CP → runner: instance sleep and wake deliver the request id on /sleep and /wake (#342)', async () => {
+    const MODEL = 'correlated-model';
+    const INSTANCE_ID = 'inst-correlated';
+    await deployModel(harness, runner, worker, MODEL, INSTANCE_ID);
+
+    // The real API app: `genReqId` adopts the header and `onSend` echoes it — the same adoption
+    // edge the composed hop must be proven through.
+    const app = await buildApiApp(harness);
+    const sleepMark = runner.sleepRequestIds.length;
+    const wakeMark = runner.wakeRequestIds.length;
+    try {
+      runner.setActiveRequests(0);
+      const sleep = await app.inject({
+        method: 'POST',
+        url: `/api/v1/models/${MODEL}/instances/${INSTANCE_ID}/sleep`,
+        headers: { 'x-request-id': 'rid-sleep-42' },
+      });
+      expect(sleep.statusCode).toBe(202);
+      expect(sleep.headers['x-request-id']).toBe('rid-sleep-42');
+
+      await vi.waitFor(async () => {
+        expect((await harness.lifecycle.getInstance(MODEL, INSTANCE_ID))?.state).toBe(
+          ModelLifecycleState.SLEEPING,
+        );
+      });
+      // The mock recorded the id off the wire, not the string the CP handed its client factory.
+      expect(runner.sleepRequestIds[sleepMark]).toBe('rid-sleep-42');
+
+      // Real timer on purpose: the CP polls the mock runner's /health over real HTTP, so fake
+      // timers cannot drive the READY transition (same idiom as the tests above).
+      setTimeout(() => runner.setHealthState(RunnerState.READY), 200);
+      const wake = await app.inject({
+        method: 'POST',
+        url: `/api/v1/models/${MODEL}/instances/${INSTANCE_ID}/wake`,
+        headers: { 'x-request-id': 'rid-wake-43' },
+      });
+      expect(wake.statusCode).toBe(202);
+      expect(wake.headers['x-request-id']).toBe('rid-wake-43');
+      await vi.waitFor(() => {
+        expect(runner.wakeRequestIds[wakeMark]).toBe('rid-wake-43');
+      });
+      // Let the background wake settle before teardown.
+      await vi.waitFor(async () => {
+        expect((await harness.lifecycle.getInstance(MODEL, INSTANCE_ID))?.state).toBe(
+          ModelLifecycleState.ACTIVE,
+        );
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('CP → runner: an id the adoption edge strips never reaches the runner (#342)', async () => {
+    const MODEL = 'stripped-id-model';
+    const INSTANCE_ID = 'inst-stripped-id';
+    await deployModel(harness, runner, worker, MODEL, INSTANCE_ID);
+
+    const app = await buildApiApp(harness);
+    const mark = runner.sleepRequestIds.length;
+    // 129 characters: valid charset, over the cap, so the adoption edge must replace it.
+    const tooLong = 'x'.repeat(129);
+    try {
+      runner.setActiveRequests(0);
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/v1/models/${MODEL}/instances/${INSTANCE_ID}/sleep`,
+        headers: { 'x-request-id': tooLong },
+      });
+      expect(res.statusCode).toBe(202);
+      const adopted = res.headers['x-request-id'] as string;
+      expect(adopted).not.toBe(tooLong);
+      expect(adopted.length).toBeLessThanOrEqual(128);
+
+      await vi.waitFor(async () => {
+        expect((await harness.lifecycle.getInstance(MODEL, INSTANCE_ID))?.state).toBe(
+          ModelLifecycleState.SLEEPING,
+        );
+      });
+      // The hop carries the adopted id. Were the route to forward the raw header instead, this
+      // assertion — and nothing else in the suite — would red.
+      expect(runner.sleepRequestIds[mark]).toBe(adopted);
     } finally {
       await app.close();
     }

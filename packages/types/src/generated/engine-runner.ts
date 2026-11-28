@@ -534,7 +534,10 @@ export type components = {
         };
     };
     responses: never;
-    parameters: never;
+    parameters: {
+        /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+        RequestIdHeader: string;
+    };
     requestBodies: never;
     headers: never;
     pathItems: never;
@@ -544,7 +547,10 @@ export interface operations {
     getHealth: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -591,7 +597,10 @@ export interface operations {
     getMemoryReport: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -629,7 +638,10 @@ export interface operations {
     sleep: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -683,7 +695,10 @@ export interface operations {
     wake: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -712,7 +727,10 @@ export interface operations {
     getSleepStatus: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -750,7 +768,10 @@ export interface operations {
     getProgress: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -788,7 +809,10 @@ export interface operations {
     getCapabilities: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
             path?: never;
             cookie?: never;
         };

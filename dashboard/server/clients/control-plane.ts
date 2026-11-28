@@ -40,24 +40,22 @@ export class ControlPlaneClient {
       init.headers = headers;
     }
     // Forward the identity the BFF verified so the control plane can attribute the action
-    // (#335), and the request id for BFF↔control-plane correlation. Only non-GET requests: read
-    // paths (including the SSE log stream) are untouched. The two headers are independent — with
-    // `AUTH_MODE=none`, or on any unauthenticated path, there is no actor but correlation must
-    // still work — so `x-request-id` is sent whenever the context has one; the control plane then
-    // records `actor: "service"`.
-    if (method !== 'GET') {
-      const actor = getActor();
-      const requestId = getRequestId();
-      if (actor !== undefined || requestId !== undefined) {
-        const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
-        if (actor !== undefined) {
-          headers['X-Sardeenz-Actor'] = actor;
-          const roles = getActorRoles();
-          if (roles) headers['X-Sardeenz-Actor-Roles'] = roles.join(',');
-        }
-        if (requestId) headers['x-request-id'] = requestId;
-        init.headers = headers;
+    // (#335), and the request id for BFF↔control-plane correlation (#342). The two are
+    // independent: the actor headers stay non-GET only — a read has no acting user — while the
+    // request id goes on every method, so read paths, the SSE log stream and error responses
+    // correlate too. With `AUTH_MODE=none`, or on any unauthenticated path, there is no actor but
+    // correlation still works; the control plane then records `actor: "service"`.
+    const requestId = getRequestId();
+    const actor = method !== 'GET' ? getActor() : undefined;
+    if (actor !== undefined || requestId !== undefined) {
+      const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
+      if (actor !== undefined) {
+        headers['X-Sardeenz-Actor'] = actor;
+        const roles = getActorRoles();
+        if (roles) headers['X-Sardeenz-Actor-Roles'] = roles.join(',');
       }
+      if (requestId !== undefined) headers['x-request-id'] = requestId;
+      init.headers = headers;
     }
     // No timeout here on purpose: the model-logs route streams through this method and must
     // stay untimed. Buffered callers pass a composed signal from `request()`'s call sites.

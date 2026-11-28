@@ -19,6 +19,7 @@ import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerCatalogRoutes } from './routes/catalog.js';
 import { registerWeightsRoutes } from './routes/weights.js';
 import { registerAuditHooks, captureAssertedActor } from './utils/audit-log.js';
+import { normalizeRequestId } from './utils/request-id.js';
 
 export interface ServerDeps {
   config: Config;
@@ -47,8 +48,11 @@ export async function buildServer(deps: ServerDeps) {
           ? { target: 'pino-pretty', options: { translateTime: 'HH:MM:ss Z' } }
           : undefined,
     },
-    requestIdHeader: 'x-request-id',
-    genReqId: () => crypto.randomUUID(),
+    // Adoption edge (#342): a valid inbound id is adopted, anything else replaced by a Uuid.
+    // `requestIdHeader` is deliberately NOT set — Fastify would adopt the raw header before
+    // `genReqId` runs, bypassing the validation/cap this exists to enforce.
+    genReqId: (rawReq) => normalizeRequestId(rawReq.headers['x-request-id']) ?? crypto.randomUUID(),
+    requestIdLogLabel: 'requestId',
   });
 
   app.decorate('hijackedResponses', new Set<ServerResponse>());
@@ -63,6 +67,15 @@ export async function buildServer(deps: ServerDeps) {
       error: 'Internal server error',
       code: 'INTERNAL_ERROR',
     });
+  });
+
+  // Echo the id on every reply, error replies included: `setErrorHandler` sends through this
+  // hook, so a 401/404/409 carries the same id the request was logged under (#342). Hijacked
+  // SSE replies (`hijackedResponses`, model-log streams) bypass it — their headers are already
+  // on the wire.
+  app.addHook('onSend', (request, reply, payload, done) => {
+    reply.header('x-request-id', request.id);
+    done(null, payload);
   });
 
   // Before the auth hook: an audit context must exist before the token check can throw a 401,

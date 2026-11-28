@@ -717,6 +717,13 @@ describe('POST /api/v1/models/:modelName/instances/:instanceId/move', () => {
 
     const sleeping = await app.inject({ method: 'POST', url: '/api/v1/models/m1/sleep' });
     expect(sleeping.statusCode).toBe(202);
+    // The model-wide sleep hands its request logger to every instance's background drain (#342).
+    expect(sleepModel).toHaveBeenCalledWith(
+      'm1',
+      INSTANCE_ID,
+      expect.anything(),
+      expect.anything(),
+    );
     const move = await app.inject({
       method: 'POST',
       url: `/api/v1/models/m1/instances/${INSTANCE_ID}/move`,
@@ -1734,7 +1741,7 @@ describe('teardownInstance reaps the runner process (#157)', () => {
     // ACTIVE_STATE carries workerId 'worker-1' / runnerId 'runner-1' — resolved via
     // workerPool.getWorker('worker-1') to the worker's managementUrl, then stopRunner is called
     // with the instance's runnerId.
-    expect(createWorkerClient).toHaveBeenCalledWith('http://worker-1:9000');
+    expect(createWorkerClient).toHaveBeenCalledWith('http://worker-1:9000', expect.any(String));
     expect(stopRunner).toHaveBeenCalledWith('runner-1');
     expect(removeInstance).toHaveBeenCalledWith('m1', INSTANCE_ID, 'runner-stopped');
     expect(deleteInstance).toHaveBeenCalledWith(INSTANCE_ID);
@@ -2825,6 +2832,27 @@ describe('instance-scoped op dedup (quality L4 / security L2)', () => {
 
     const statusCodes = [first.statusCode, second.statusCode].sort((a, b) => a - b);
     expect(statusCodes).toEqual([202, 409]);
+  });
+
+  it('passes the request logger to sleepModel on an instance-level sleep (#342)', async () => {
+    const sleepModel = vi.fn(() => Promise.resolve());
+    const { app } = buildApp({ sleepModel });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/v1/models/m1/instances/${INSTANCE_ID}/sleep`,
+      headers: { 'x-request-id': 'ops-42' },
+    });
+
+    expect(res.statusCode).toBe(202);
+    // The background drain's routing-map lines must carry the request id, not the service
+    // logger's — `request.log` already binds it (`requestIdLogLabel` in server.ts).
+    expect(sleepModel).toHaveBeenCalledWith(
+      'm1',
+      INSTANCE_ID,
+      expect.anything(),
+      expect.anything(),
+    );
   });
 
   it('rejects a concurrent second wake on the same instance', async () => {

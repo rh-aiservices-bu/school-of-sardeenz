@@ -251,7 +251,14 @@ async fn handle_inference_inner(
         .ok_or_else(|| ProxyError::BadRequest("missing or invalid 'model' field".to_string()))?;
     drop(body_json);
 
-    run_inference(state, model_name, parts, body_bytes, Protocol::Openai).await
+    // Inserted by the correlation layer, which runs outermost on every route (#342).
+    let request_id = parts
+        .extensions
+        .get::<crate::request_id::RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
+
+    run_inference(state, model_name, parts, body_bytes, Protocol::Openai, request_id).await
 }
 
 /// V2 (OIP) inference: `POST /oip/v2/models/{model}/infer`. The model name
@@ -302,7 +309,13 @@ async fn handle_oip_infer_inner(
         )
     })?;
 
-    run_inference(state, model_name, parts, body_bytes, Protocol::Oip).await
+    let request_id = parts
+        .extensions
+        .get::<crate::request_id::RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
+
+    run_inference(state, model_name, parts, body_bytes, Protocol::Oip, request_id).await
 }
 
 /// 503 for a request declined by an admission check. Status and error `type`
@@ -326,6 +339,7 @@ async fn run_inference(
     parts: axum::http::request::Parts,
     body_bytes: bytes::Bytes,
     protocol: Protocol,
+    request_id: String,
 ) -> Result<InferenceOutcome, ProxyError> {
     // A disconnected proxy intentionally stops admitting inference. Serving from a stale cache
     // would let a move's cutover barrier miss this process while it continues selecting the old
@@ -338,10 +352,10 @@ async fn run_inference(
 
     match &resolution {
         Resolution::Sleeping(_) => {
-            state.parking.park(&model_name, true, body_bytes.len()).await?;
+            state.parking.park(&model_name, true, body_bytes.len(), &request_id).await?;
         }
         Resolution::Starting(_) => {
-            state.parking.park(&model_name, false, body_bytes.len()).await?;
+            state.parking.park(&model_name, false, body_bytes.len(), &request_id).await?;
         }
         Resolution::Active(_) => {}
     }
@@ -431,7 +445,7 @@ async fn run_inference(
 
     match state
         .forwarding_client
-        .forward(&endpoint, path, parts.method, &parts.headers, body_bytes)
+        .forward(&endpoint, path, parts.method, &parts.headers, body_bytes, &request_id)
         .await
     {
         Ok(response) => {
@@ -539,10 +553,22 @@ async fn handle_oip_ready_inner(
 
     let (parts, _body) = request.into_parts();
     let path = parts.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(parts.uri.path());
+    let request_id = parts
+        .extensions
+        .get::<crate::request_id::RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
 
     let response = state
         .forwarding_client
-        .forward(&endpoint, path, parts.method, &parts.headers, bytes::Bytes::new())
+        .forward(
+            &endpoint,
+            path,
+            parts.method,
+            &parts.headers,
+            bytes::Bytes::new(),
+            &request_id,
+        )
         .await
         .map_err(|e| {
             // A readiness probe must not perturb circuit-breaker state — no

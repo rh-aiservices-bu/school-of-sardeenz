@@ -1,4 +1,5 @@
 import type { Config } from '../config.js';
+import { getRequestId } from '../request-context.js';
 
 /**
  * Thin client for the Rust proxy's OpenAI-compatible inference endpoint.
@@ -55,9 +56,16 @@ export class InferenceClient {
    * upstream generation.
    */
   async chatCompletions(body: unknown, signal: AbortSignal): Promise<Response> {
+    // Carry the BFF request id so a playground completion is traceable through the proxy to the
+    // runner (#342); the proxy adopts it and echoes it back.
+    const requestId = getRequestId();
     return fetch(`${this.baseUrl}/openai/v1/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...this.authHeaders() },
+      headers: {
+        'Content-Type': 'application/json',
+        ...this.authHeaders(),
+        ...(requestId !== undefined ? { 'x-request-id': requestId } : {}),
+      },
       body: JSON.stringify(body),
       signal,
     });

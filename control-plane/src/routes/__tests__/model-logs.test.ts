@@ -163,7 +163,10 @@ describe('GET /api/v1/models/:modelName/logs', () => {
     expect(res.headers['content-type']).toContain('text/event-stream');
     expect(res.body).toContain('event: log\ndata: hello world');
     expect(res.body).toContain('event: end');
-    expect(mocks.createWorkerClient).toHaveBeenCalledWith('http://worker-1:8080');
+    expect(mocks.createWorkerClient).toHaveBeenCalledWith(
+      'http://worker-1:8080',
+      expect.any(String),
+    );
     expect(streamRunnerLogsByInstance).toHaveBeenCalledWith(
       'inst-000000000001',
       expect.any(AbortSignal),
@@ -261,7 +264,10 @@ describe('GET /api/v1/models/:modelName/logs', () => {
     await app.inject({ method: 'GET', url: '/api/v1/models/test-model/logs' });
 
     // The STARTING instance's worker (worker-1) is attached to, not the older ACTIVE one.
-    expect(mocks.createWorkerClient).toHaveBeenCalledWith('http://worker-1:8080');
+    expect(mocks.createWorkerClient).toHaveBeenCalledWith(
+      'http://worker-1:8080',
+      expect.any(String),
+    );
     expect(streamRunnerLogsByInstance).toHaveBeenCalledWith(
       'inst-starting',
       expect.any(AbortSignal),

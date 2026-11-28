@@ -25,6 +25,7 @@ import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerCatalogRoutes } from './routes/catalog.js';
 import { registerWeightsRoutes } from './routes/weights.js';
 import { reqSerializer } from './log-redaction.js';
+import { normalizeRequestId } from './request-context.js';
 
 export interface ServerDeps {
   config: Config;
@@ -43,8 +44,11 @@ export async function buildServer(deps: ServerDeps) {
       // `?token=` SSE fallback into the access log (issue #269).
       serializers: { req: reqSerializer },
     },
-    requestIdHeader: 'x-request-id',
-    genReqId: () => crypto.randomUUID(),
+    // Adoption edge (#342): adopt a valid inbound id, replace anything else with a Uuid.
+    // `requestIdHeader` is deliberately NOT set — Fastify would adopt the browser header verbatim
+    // before `genReqId` runs, bypassing this validation.
+    genReqId: (rawReq) => normalizeRequestId(rawReq.headers['x-request-id']) ?? crypto.randomUUID(),
+    requestIdLogLabel: 'requestId',
     trustProxy: true,
   });
 
@@ -67,6 +71,13 @@ export async function buildServer(deps: ServerDeps) {
       error: 'Internal server error',
       code: 'INTERNAL_ERROR',
     });
+  });
+
+  // Echo the id on every reply — error and not-found replies included, since both send through
+  // this hook (#342). Hijacked SSE replies never run it: their headers are already on the wire.
+  app.addHook('onSend', (request, reply, payload, done) => {
+    reply.header('x-request-id', request.id);
+    done(null, payload);
   });
 
   await app.register(fastifyCookie);

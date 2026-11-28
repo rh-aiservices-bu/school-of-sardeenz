@@ -180,13 +180,17 @@ impl TestProxy {
         let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let admin_addr = admin_listener.local_addr().unwrap();
 
-        let proxy_app = sardeenz_proxy::routes::build_proxy_router(state.clone());
+        let proxy_app = sardeenz_proxy::routes::build_inference_app(state.clone());
 
-        let admin_app = Router::new()
-            .route("/healthz", get(handle_healthz))
-            .route("/readyz", get(handle_readyz))
-            .route("/metrics", get(handlers::handle_metrics))
-            .with_state(state.clone());
+        // Stub probe handlers (the production ones need real Redis/DB deps), wrapped with the
+        // shared correlation layer so the harness's admin surface behaves like the real one.
+        let admin_app = sardeenz_proxy::routes::with_correlation(
+            Router::new()
+                .route("/healthz", get(handle_healthz))
+                .route("/readyz", get(handle_readyz))
+                .route("/metrics", get(handlers::handle_metrics))
+                .with_state(state.clone()),
+        );
 
         let proxy_handle =
             tokio::spawn(async move { axum::serve(proxy_listener, proxy_app).await });
@@ -297,12 +301,14 @@ pub async fn spawn_drainable(
     let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin_addr = admin_listener.local_addr().unwrap();
 
-    let proxy_app = sardeenz_proxy::routes::build_proxy_router(state.clone());
-    let admin_app = Router::new()
-        .route("/healthz", get(handle_healthz))
-        .route("/readyz", get(handle_readyz))
-        .route("/metrics", get(handlers::handle_metrics))
-        .with_state(state.clone());
+    let proxy_app = sardeenz_proxy::routes::build_inference_app(state.clone());
+    let admin_app = sardeenz_proxy::routes::with_correlation(
+        Router::new()
+            .route("/healthz", get(handle_healthz))
+            .route("/readyz", get(handle_readyz))
+            .route("/metrics", get(handlers::handle_metrics))
+            .with_state(state.clone()),
+    );
 
     // Same wiring as `proxy/src/main.rs`: one shutdown channel, each serve task
     // waits on its own receiver.

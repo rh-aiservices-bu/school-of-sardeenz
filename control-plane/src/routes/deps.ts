@@ -42,8 +42,9 @@ export interface RouteDeps {
   weightsBrowser: WeightsBrowserService;
   weightsPolicy: WeightsPolicyService;
   proxyProtocols: ProxyProtocolsService;
-  createRunnerClient: (host: string, port: number) => RunnerClient;
-  createWorkerClient: (baseUrl: string) => WorkerClient;
+  /** `requestId` correlates the call with the client request that caused it (#342). */
+  createRunnerClient: (host: string, port: number, requestId?: string) => RunnerClient;
+  createWorkerClient: (baseUrl: string, requestId?: string) => WorkerClient;
   startupLogRepository?: StartupLogRepository;
   clusterEvents?: ClusterEventSink;
 }

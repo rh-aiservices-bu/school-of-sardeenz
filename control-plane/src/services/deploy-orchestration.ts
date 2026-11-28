@@ -41,6 +41,12 @@ export interface DeployModelParams {
   isStillOwner?: () => boolean;
   /** Synchronous route-claim fence checked immediately before POST /runners dispatch. */
   isCancelled?: () => boolean;
+  /**
+   * Correlation id of the client request that triggered the deployment (#342). Threaded to the
+   * worker start call and the runner health polling; omitted for background work (recovery,
+   * move-resume) that has no client request.
+   */
+  requestId?: string;
 }
 
 class DeployOwnershipLostError extends Error {
@@ -56,8 +62,12 @@ export class DeployOrchestrationService {
     private readonly routingMap: RoutingMapService,
     private readonly workerPool: WorkerPoolService,
     private readonly memoryBudget: MemoryBudgetService,
-    private readonly createWorkerClient: (baseUrl: string) => WorkerClient,
-    private readonly createRunnerClient: (host: string, port: number) => RunnerClient,
+    private readonly createWorkerClient: (baseUrl: string, requestId?: string) => WorkerClient,
+    private readonly createRunnerClient: (
+      host: string,
+      port: number,
+      requestId?: string,
+    ) => RunnerClient,
     private readonly deployTimeoutMs: number,
     private readonly healthCheckIntervalMs: number,
     private readonly notifications?: NotificationService,
@@ -93,7 +103,7 @@ export class DeployOrchestrationService {
         throw ControlPlaneError.workerNotFound(params.workerId);
       }
 
-      const workerClient = this.createWorkerClient(worker.managementUrl);
+      const workerClient = this.createWorkerClient(worker.managementUrl, params.requestId);
       await this.startupLogs?.start(params.instanceId, params.modelName, params.workerId);
       const startRequest: StartRunnerRequest = {
         modelName: params.modelName,
@@ -144,7 +154,11 @@ export class DeployOrchestrationService {
       assertStillOwner();
 
       // Health-poll the management shim, not the engine port.
-      const runnerClient = this.createRunnerClient(runnerInfo.host, runnerInfo.port);
+      const runnerClient = this.createRunnerClient(
+        runnerInfo.host,
+        runnerInfo.port,
+        params.requestId,
+      );
       await this.waitForReady(params.modelName, params.instanceId, runnerClient);
       assertStillOwner();
 

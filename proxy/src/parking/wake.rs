@@ -17,12 +17,24 @@ impl WakeTriggerClient {
         }
     }
 
-    pub async fn trigger_wake(&self, model_name: &str) -> anyhow::Result<()> {
+    /// Fire the control plane's wake trigger for `model_name`, carrying the first parked
+    /// request's correlation id both as the `x-request-id` header (so every control-plane line
+    /// for this request is correlated) and as the contract's `requestId` body field (#342).
+    ///
+    /// No retry/timeout policy here: #329 owns the leader-aware retry on this same function.
+    pub async fn trigger_wake(&self, model_name: &str, request_id: &str) -> anyhow::Result<()> {
         let url = format!("{}/api/v1/wake", self.base_url);
-        let request = WakeTriggerRequest { model_name: model_name.to_string(), request_id: None };
+        let request = WakeTriggerRequest {
+            model_name: model_name.to_string(),
+            request_id: Some(request_id.to_string()),
+        };
 
-        let mut req_builder =
-            self.client.post(&url).json(&request).timeout(std::time::Duration::from_secs(5));
+        let mut req_builder = self
+            .client
+            .post(&url)
+            .header(crate::request_id::REQUEST_ID_HEADER, request_id)
+            .json(&request)
+            .timeout(std::time::Duration::from_secs(5));
         if let Some(ref token) = self.api_token {
             req_builder = req_builder.header("Authorization", format!("Bearer {token}"));
         }

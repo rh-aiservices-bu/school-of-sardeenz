@@ -380,7 +380,7 @@ describe('ControlPlaneClient', () => {
       expect(headers['X-Sardeenz-Actor-Roles']).toBeUndefined();
     });
 
-    it('does not add the headers to a GET', async () => {
+    it('forwards the request id but not the actor headers on a GET', async () => {
       fetchSpy.mockResolvedValue(makeFetchResponse(200, { models: [] }));
 
       await runWithRequestContext(async () => {
@@ -388,6 +388,18 @@ describe('ControlPlaneClient', () => {
         setRequestId('req-1');
         return client.listModels();
       });
+
+      // #342: reads correlate too now; a read has no acting user, so the actor stays non-GET.
+      const headers = firstCallInit().headers as Record<string, string>;
+      expect(headers['x-request-id']).toBe('req-1');
+      expect(headers['X-Sardeenz-Actor']).toBeUndefined();
+      expect(headers['X-Sardeenz-Actor-Roles']).toBeUndefined();
+    });
+
+    it('adds no headers at all to a GET outside a request context', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, { models: [] }));
+
+      await client.listModels();
 
       expect(firstCallInit().headers).toBeUndefined();
     });

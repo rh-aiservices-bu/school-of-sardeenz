@@ -58,3 +58,24 @@ export function getActorRoles(): string[] | undefined {
 export function getRequestId(): string | undefined {
   return als.getStore()?.requestId;
 }
+
+/**
+ * The one rule for adopting `x-request-id` at the BFF boundary (#342).
+ *
+ * Fastify hands the browser's header through verbatim, so it is untrusted input: adopt only
+ * 1..=128 characters of `[A-Za-z0-9._:-]`, else discard and generate. An over-long id is
+ * *replaced*, never truncated. A repeated header arrives as an array; its first element is the
+ * value Fastify would have used, so it follows the same rule.
+ */
+export const MAX_REQUEST_ID_LENGTH = 128;
+
+export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** `string` only for a valid id; `undefined` for absent, non-string, illegal charset or >128. */
+export function normalizeRequestId(raw: unknown): string | undefined {
+  const value: unknown = Array.isArray(raw) ? (raw as unknown[])[0] : raw;
+  if (typeof value !== 'string') return undefined;
+  if (value.length > MAX_REQUEST_ID_LENGTH) return undefined;
+  if (!REQUEST_ID_PATTERN.test(value)) return undefined;
+  return value;
+}

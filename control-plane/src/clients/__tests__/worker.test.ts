@@ -295,6 +295,35 @@ describe('WorkerClient', () => {
     });
   });
 
+  describe('x-request-id forwarding (#342)', () => {
+    it('sends the correlation id on a call when the client was built with one', async () => {
+      mockFetch.mockResolvedValue(new Response(JSON.stringify({ runners: [] }), { status: 200 }));
+
+      const client = new WorkerClient({
+        baseUrl: 'http://worker-1:8080',
+        token: 'secret',
+        requestId: 'rid-42',
+      });
+      await client.listRunners();
+
+      const [, opts] = mockFetch.mock.calls[0] as [string, RequestInit];
+      expect((opts as Record<string, unknown>).headers).toEqual({
+        'x-request-id': 'rid-42',
+        Authorization: 'Bearer secret',
+      });
+    });
+
+    it('omits the header when no id was supplied (exact-shape compatibility)', async () => {
+      mockFetch.mockResolvedValue(new Response(JSON.stringify({ runners: [] }), { status: 200 }));
+
+      const client = new WorkerClient({ baseUrl: 'http://worker-1:8080', token: 'secret' });
+      await client.listRunners();
+
+      const [, opts] = mockFetch.mock.calls[0] as [string, RequestInit];
+      expect((opts as Record<string, unknown>).headers).toEqual({ Authorization: 'Bearer secret' });
+    });
+  });
+
   describe('redirects (#286 security review)', () => {
     it('rejects a 302 instead of following it, and never calls the redirect target', async () => {
       const METADATA = 'http://169.254.169.254/latest/meta-data';

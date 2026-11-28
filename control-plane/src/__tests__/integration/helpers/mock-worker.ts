@@ -1,8 +1,18 @@
 import Fastify from 'fastify';
+import type { IncomingHttpHeaders } from 'node:http';
 import type { WorkerAgentComponents } from '@sardeenz/types';
 import type { MockRunnerServer } from './mock-runner.js';
 
 type RunnerSummary = WorkerAgentComponents['schemas']['RunnerSummary'];
+
+/**
+ * The inbound `x-request-id` a real worker would see: Fastify's string, or the first value of a
+ * repeated header — the same first-value rule every adoption edge applies (#342).
+ */
+function inboundRequestId(headers: IncomingHttpHeaders): string | undefined {
+  const raw = headers['x-request-id'];
+  return Array.isArray(raw) ? raw[0] : raw;
+}
 
 export interface MockWorkerServer {
   url: string;
@@ -16,6 +26,13 @@ export interface MockWorkerServer {
    * reverse sweep (#241), so this counter is the single-enumeration proof.
    */
   readonly listRunnersRequests: number;
+  /**
+   * Inbound `x-request-id` of every POST /runners call, in order (#342) — `undefined` when the
+   * caller sent none. The wire-level record of what the control plane actually sent.
+   */
+  startRequestIds: Array<string | undefined>;
+  /** Inbound `x-request-id` of every DELETE /runners/:runnerId call, in order (#342). */
+  stopRequestIds: Array<string | undefined>;
   /**
    * The registry `GET /runners` answers with (#286). Set it with `setListedRunners` to model a
    * worker that hosts runners the control plane is (or is not) aware of.
@@ -39,6 +56,8 @@ export async function createMockWorker(
   const runners = Array.isArray(runner) ? runner : [runner];
   const startRequests: Array<Record<string, unknown>> = [];
   const stopRequests: string[] = [];
+  const startRequestIds: Array<string | undefined> = [];
+  const stopRequestIds: Array<string | undefined> = [];
   // Runner ids this worker has acknowledged (#340). Backs the `getRunner` liveness probe the
   // control plane's `reconcileMissingRunners` uses to decide an instance's runner is gone; without
   // it every started runner reads as absent and a live instance is reaped.
@@ -47,6 +66,7 @@ export async function createMockWorker(
   const app = Fastify({ logger: false });
 
   app.post('/runners', (req) => {
+    startRequestIds.push(inboundRequestId(req.headers));
     startRequests.push((req.body ?? {}) as Record<string, unknown>);
     // Cycle through the provided runners in call order; once past the end, the last runner is
     // reused rather than throwing — most tests only ever start one or two instances per worker.
@@ -71,6 +91,7 @@ export async function createMockWorker(
   });
 
   app.delete<{ Params: { runnerId: string } }>('/runners/:runnerId', async (req, reply) => {
+    stopRequestIds.push(inboundRequestId(req.headers));
     stopRequests.push(req.params.runnerId);
     await reply.status(204).send();
   });
@@ -96,6 +117,8 @@ export async function createMockWorker(
     get listRunnersRequests() {
       return listRunnersRequests;
     },
+    startRequestIds,
+    stopRequestIds,
     setListedRunners: (runners: RunnerSummary[]) => {
       listedRunners = runners;
       // A listed runner is one the worker is actually hosting, so the liveness probe (#166) must

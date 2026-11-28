@@ -39,12 +39,18 @@ enum WakeResponseMode {
 // Shared mock-CP state (accessible after spawn)
 // ---------------------------------------------------------------------------
 
+/// `(x-request-id header, WakeTriggerRequest.requestId)` of one wake call (#342).
+pub type WakeRequestIds = (Option<String>, Option<String>);
+
 #[derive(Clone)]
 pub struct MockCpShared {
     /// Per-model wake count.
     pub wake_counts: Arc<Mutex<HashMap<String, usize>>>,
     /// Total wake calls across all models.
     pub total_wakes: Arc<AtomicUsize>,
+    /// `(x-request-id header, WakeTriggerRequest.requestId)` for every wake call received,
+    /// in arrival order (#342).
+    pub last_wake_request_ids: Arc<Mutex<Vec<WakeRequestIds>>>,
 }
 
 impl MockCpShared {
@@ -171,6 +177,7 @@ impl MockControlPlaneBuilder {
         let shared = MockCpShared {
             wake_counts: Arc::new(Mutex::new(HashMap::new())),
             total_wakes: Arc::new(AtomicUsize::new(0)),
+            last_wake_request_ids: Arc::new(Mutex::new(Vec::new())),
         };
 
         let state = HandlerState {
@@ -192,9 +199,16 @@ impl MockControlPlaneBuilder {
 
 async fn handle_wake(
     State(state): State<HandlerState>,
+    // HeaderMap is a `FromRequestParts` extractor, `Json` consumes the body: the header must be
+    // taken first (#342).
+    headers: axum::http::HeaderMap,
     axum::Json(req): axum::Json<WakeTriggerRequest>,
 ) -> impl IntoResponse {
     state.shared.total_wakes.fetch_add(1, Ordering::SeqCst);
+
+    let header_id =
+        headers.get("x-request-id").and_then(|value| value.to_str().ok()).map(str::to_string);
+    state.shared.last_wake_request_ids.lock().await.push((header_id, req.request_id.clone()));
 
     {
         let mut counts = state.shared.wake_counts.lock().await;

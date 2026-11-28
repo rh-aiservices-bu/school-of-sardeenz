@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import logging
+import re
+import uuid
 from typing import Any
 
 import httpx
@@ -16,6 +19,12 @@ from .cli import RunnerArgs
 from .engine import MLServerEngine, scrape_active_requests
 from .memory import memory_report
 from .settings import build_model_settings, write_model_repository
+
+log = logging.getLogger("sardeenz_mlserver_runner")
+
+# The same adoption rule as every other service (#342): 1..=128 characters of
+# [A-Za-z0-9._:-]. Anything else is replaced by a generated id, never truncated.
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
 def _engine_version() -> str:
@@ -75,6 +84,29 @@ def create_app(args: RunnerArgs) -> FastAPI:
             await app.state.client.aclose()
 
     app = FastAPI(title="Sardeenz MLServer Runner", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def _request_id(request: Request, call_next):
+        """Adopt-or-generate the correlation id and echo it, logging only correlated calls (#342).
+
+        The control plane sends `x-request-id` on its lifecycle calls; engine polling
+        (`/health`) has no client request behind it, so it stays silent — otherwise every poll
+        would add a log line. The printf-style message keeps the id greppable next to the line.
+        """
+        raw = request.headers.get("x-request-id")
+        inbound = raw if raw and _REQUEST_ID_RE.fullmatch(raw) else None
+        rid = inbound or str(uuid.uuid4())
+        response = await call_next(request)
+        response.headers["x-request-id"] = rid
+        if inbound:
+            log.info(
+                "%s %s -> %d request_id=%s",
+                request.method,
+                request.url.path,
+                response.status_code,
+                rid,
+            )
+        return response
 
     def status() -> st.RunnerStatus:
         return app.state.status

@@ -1,13 +1,17 @@
 import { Redis } from 'ioredis';
 import pg from 'pg';
+import type { FastifyInstance } from 'fastify';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { ControlPlaneComponents, WorkerAgentComponents } from '@sardeenz/types';
-import { ModelType, SleepLevel } from '@sardeenz/types';
+import { ModelType, Protocol, SleepLevel } from '@sardeenz/types';
 
 import { loadRootEnv } from '../../../load-env.js';
 
+import { buildServer } from '../../../server.js';
+import type { Config } from '../../../config.js';
+import type { RouteDeps } from '../../../routes/deps.js';
 import { redisKey } from '../../../clients/redis.js';
 import { runMigrations } from '../../../clients/migrations.js';
 import { ModelRepository } from '../../../services/model-repository.js';
@@ -219,8 +223,11 @@ function buildGraph(
     routingMap,
     workerPool,
     memoryBudget,
-    (baseUrl) => new WorkerClient({ baseUrl, timeoutMs: 5000 }),
-    (host, port) => new RunnerClient({ host, port, timeoutMs: 5000 }),
+    // Same shape as src/index.ts: the route's request id reaches the wire when one is supplied.
+    (baseUrl, requestId) =>
+      new WorkerClient({ baseUrl, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
+    (host, port, requestId) =>
+      new RunnerClient({ host, port, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
     5000,
     100,
   );
@@ -368,4 +375,98 @@ export function rebuildHarnessGraph(harness: TestHarness): TestHarness {
     setup: async () => {},
     teardown: async () => {},
   };
+}
+
+/**
+ * Config for an API app built over a harness (#342). Only `weightsDir` (the deploy path's
+ * containment check) and `apiToken` (empty — no auth hook, so the tests can drive routes directly)
+ * matter to the model routes these hop tests exercise.
+ */
+const HARNESS_API_CONFIG: Config = {
+  listenAddr: '127.0.0.1',
+  listenPort: 3000,
+  adminListenAddr: '127.0.0.1',
+  adminListenPort: 3001,
+  logLevel: 'silent',
+  redisUrl: REDIS_URL,
+  databaseUrl: DATABASE_URL,
+  redisKeyPrefix: 'test',
+  leaseName: 'test-lease',
+  leaseNamespace: 'default',
+  workerHeartbeatTimeoutSecs: 30,
+  evictionMaxPerCycle: 3,
+  colocationMaxPoolHeadroomPercent: 50,
+  poolPressureEnabled: false,
+  poolPressureThresholdPercent: 90,
+  poolPressureReleaseTargetPercent: 75,
+  poolPressureDebounceTicks: 3,
+  sleepTimeoutSecs: 3000,
+  wakeTimeoutSecs: 3000,
+  healthCheckIntervalSecs: 100,
+  deployTimeoutSecs: 5000,
+  reconciliationIntervalSecs: 30,
+  runnerCatalogUrl: 'http://catalog.test/runners.yaml',
+  allowInsecureCatalog: true,
+  modulesDir: '/modules',
+  weightsDir: '/models',
+  sifImporter: 'stub',
+  apptainerBin: 'apptainer',
+  verifySif: false,
+  apiToken: '',
+  workerToken: '',
+};
+
+/**
+ * Build the **real** control-plane API app over this harness's live services (#342, blueprint hop
+ * 11). Deliberately `buildServer`, not a bare `Fastify`: the `x-request-id` adoption edge
+ * (`genReqId`), its response echo (`onSend`) and the route table are the very wiring a composed
+ * CP → worker / CP → runner hop test has to see. The two client factories mirror `src/index.ts`,
+ * so the `request.id` a route threads through is what lands on the wire.
+ *
+ * Services the exercised model routes never call (catalog, modules, weights, protocols, moves) are
+ * inert stubs — `buildServer` only registers their routes. Anything a test needs for real (e.g. a
+ * `sleepWake` spy) comes in through `overrides`.
+ */
+export async function buildApiApp(
+  harness: TestHarness,
+  overrides: Partial<RouteDeps> = {},
+): Promise<FastifyInstance> {
+  const config = HARNESS_API_CONFIG;
+  const deps = {
+    config,
+    modelRepository: harness.modelRepository,
+    instanceRepository: harness.instanceRepository,
+    lifecycle: harness.lifecycle,
+    memoryBudget: harness.memoryBudget,
+    workerPool: harness.workerPool,
+    routingMap: harness.routingMap,
+    placement: harness.placement,
+    eviction: harness.eviction,
+    sleepWake: harness.sleepWake,
+    deployOrchestration: harness.deployOrchestration,
+    leaderElection: { isLeader: true, consecutiveLeaseFailures: 0 },
+    notifications: { createNotification: () => Promise.resolve() },
+    catalogService: {
+      resolveRunnerMetadata: () => Promise.resolve({ protocol: Protocol.openai }),
+    },
+    moduleStore: {},
+    weightsBrowser: {},
+    weightsPolicy: {},
+    proxyProtocols: {},
+    moveOrchestration: {},
+    createRunnerClient: (host: string, port: number, requestId?: string) =>
+      new RunnerClient({ host, port, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
+    createWorkerClient: (baseUrl: string, requestId?: string) =>
+      new WorkerClient({ baseUrl, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
+    ...overrides,
+  } as unknown as RouteDeps;
+
+  const app = await buildServer({
+    config,
+    redis: harness.redis,
+    db: harness.db,
+    routes: deps,
+  });
+  await app.ready();
+  return app;
 }

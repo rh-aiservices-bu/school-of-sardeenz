@@ -128,8 +128,12 @@ async function main(): Promise<void> {
   );
   const weightsBrowser = new WeightsBrowserService(config.weightsDir, notificationLogger);
   const weightsPolicy = new WeightsPolicyService(notificationLogger);
-  const createWorkerClient = (baseUrl: string) =>
-    new WorkerClient({ baseUrl, token: config.workerToken });
+  const createWorkerClient = (baseUrl: string, requestId?: string) =>
+    new WorkerClient({
+      baseUrl,
+      token: config.workerToken,
+      ...(requestId ? { requestId } : {}),
+    });
   const startupLogCapture = new StartupLogCaptureService(
     startupLogRepository,
     workerPool,
@@ -143,13 +147,15 @@ async function main(): Promise<void> {
     // startRunner blocks on the worker until the runner is healthy (a large model can take many
     // minutes to load), so give it a start timeout matching the deploy budget plus a margin — the
     // worker's own health timeout should fire first with a clean error, not this abort.
-    (baseUrl) =>
+    (baseUrl, requestId) =>
       new WorkerClient({
         baseUrl,
         startTimeoutMs: config.deployTimeoutSecs * 1000 + 60_000,
         token: config.workerToken,
+        ...(requestId ? { requestId } : {}),
       }),
-    (host, port) => new RunnerClient({ host, port }),
+    (host, port, requestId) =>
+      new RunnerClient({ host, port, ...(requestId ? { requestId } : {}) }),
     config.deployTimeoutSecs * 1000,
     config.healthCheckIntervalSecs * 1000,
     notifications,
@@ -202,7 +208,8 @@ async function main(): Promise<void> {
       weightsBrowser,
       weightsPolicy,
       proxyProtocols,
-      createRunnerClient: (host, port) => new RunnerClient({ host, port }),
+      createRunnerClient: (host, port, requestId) =>
+        new RunnerClient({ host, port, ...(requestId ? { requestId } : {}) }),
       createWorkerClient,
       startupLogRepository,
       clusterEvents,

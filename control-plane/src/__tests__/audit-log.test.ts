@@ -349,7 +349,7 @@ describe('control plane audit log', () => {
     expect((lines[0]?.['params'] as Record<string, string>)['runnerType']).toHaveLength(256);
   });
 
-  it('caps a long x-request-id in the emitted line', async () => {
+  it('never puts an over-long x-request-id in the emitted line', async () => {
     const { app } = await buildApp('secret-token');
     const infoSpy = spyOnAudit(app);
 
@@ -366,7 +366,13 @@ describe('control plane audit log', () => {
     expect(res.statusCode).toBe(202);
     const lines = auditLines(infoSpy);
     expect(lines).toHaveLength(1);
-    expect(lines[0]?.['requestId']).toHaveLength(128);
+    // #342: the adoption edge replaces an over-long id with a generated one, so `request.id` is
+    // already bounded; the cap in `buildLine` stays as belt-and-braces.
+    const requestId = lines[0]?.['requestId'];
+    expect(requestId).toBeTypeOf('string');
+    expect((requestId as string).length).toBeLessThanOrEqual(128);
+    expect(requestId).not.toBe('r'.repeat(500));
+    expect(res.headers['x-request-id']).toBe(requestId);
   });
 
   it('caps targetDeviceIndices at 64 entries and targetWorkerId at 256 characters', async () => {

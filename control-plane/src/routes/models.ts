@@ -120,11 +120,12 @@ async function teardownInstance(
   modelName: string,
   instance: Pick<InstanceState, 'instanceId' | 'runnerHost' | 'runnerPort'>,
   context: string,
+  requestId?: string,
 ): Promise<boolean> {
   try {
     const runnerClient =
       instance.runnerHost && instance.runnerPort
-        ? deps.createRunnerClient(instance.runnerHost, instance.runnerPort)
+        ? deps.createRunnerClient(instance.runnerHost, instance.runnerPort, requestId)
         : null;
     // Grab workerId/runnerId up front — they survive stopModel's state transitions (it never
     // clears them), but reading them here rather than after keeps the "what do we need to reap
@@ -147,7 +148,7 @@ async function teardownInstance(
         );
         throw new Error(`worker ${state.workerId} is unknown`);
       }
-      workerClient = deps.createWorkerClient(worker.managementUrl);
+      workerClient = deps.createWorkerClient(worker.managementUrl, requestId);
       const lookup = await workerClient.getRunnerByInstance(instance.instanceId);
       if (lookup.status === 'absent') runnerConfirmedAbsent = true;
       else runnerId = lookup.runnerId;
@@ -167,7 +168,7 @@ async function teardownInstance(
           );
           throw new Error(`worker ${state.workerId} is unknown`);
         }
-        workerClient = deps.createWorkerClient(worker.managementUrl);
+        workerClient = deps.createWorkerClient(worker.managementUrl, requestId);
       }
       try {
         await workerClient.stopRunner(runnerId);
@@ -366,6 +367,8 @@ interface RouteClaims {
 }
 
 interface DeployFromRecordOptions {
+  /** Correlation id of the route's client request, threaded to the worker/runner calls (#342). */
+  requestId?: string;
   fixedPlacement?: { workerId: string; deviceIndices: number[] };
   /** A move needs this promise; ordinary deployments remain fire-and-forget. */
   awaitDeployment?: boolean;
@@ -567,6 +570,7 @@ async function deployFromRecord(
           claims.stoppingInFlight.has(record.name) ||
           claims.deletingInFlight.has(record.name) ||
           claims.instanceOpInFlight.has(`${record.name}:${instanceId}`),
+        ...(options.requestId ? { requestId: options.requestId } : {}),
         ...(options.moveOperationId ? { isStillOwner: () => deps.leaderElection.isLeader } : {}),
       });
       if (!options.awaitDeployment) {
@@ -648,6 +652,7 @@ async function deployFromRecord(
                 runnerPort: victimState?.runnerPort ?? null,
               },
               'Eviction (capacity reclamation)',
+              options.requestId,
             );
             if (ok) deps.eviction.recordEviction('capacity');
             return ok;
@@ -750,6 +755,7 @@ async function deployFromRecord(
             claims.stoppingInFlight.has(record.name) ||
             claims.deletingInFlight.has(record.name) ||
             claims.instanceOpInFlight.has(`${record.name}:${instanceId}`),
+          ...(options.requestId ? { requestId: options.requestId } : {}),
         });
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
@@ -1085,7 +1091,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
 
     const instanceId = mintInstanceId();
     try {
-      const { state, message } = await deployFromRecord(app, deps, claims, record, instanceId);
+      const { state, message } = await deployFromRecord(app, deps, claims, record, instanceId, {
+        requestId: request.id,
+      });
       return reply.code(202).send({ modelName: record.name, instanceId, state, message });
     } catch (err) {
       // Placement failed synchronously — roll back the DB row so the name is free to retry.
@@ -1114,7 +1122,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       let state: ModelLifecycleState;
       let message: string;
       try {
-        const launch = await deployFromRecord(app, deps, claims, record, instanceId);
+        const launch = await deployFromRecord(app, deps, claims, record, instanceId, {
+          requestId: request.id,
+        });
         state = launch.state;
         message = launch.message;
         // Keep the admission fence through the asynchronous runner start, not merely until its
@@ -1267,6 +1277,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         awaitDeployment: true,
         allowMoveClaim: true,
         moveOperationId: operationId,
+        requestId: request.id,
       });
       const runMove = async (): Promise<void> => {
         try {
@@ -1767,7 +1778,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           // model row / routing map cleanup below must still run so the record doesn't
           // survive a partial delete.
           const results = await Promise.allSettled(
-            instances.map((instance) => teardownInstance(app, deps, modelName, instance, 'Delete')),
+            instances.map((instance) =>
+              teardownInstance(app, deps, modelName, instance, 'Delete', request.id),
+            ),
           );
           const failures = results.filter(
             (r) => r.status === 'rejected' || r.value === false,
@@ -1896,7 +1909,10 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           deps.sleepWake.sleepModel(
             modelName,
             instance.instanceId,
-            deps.createRunnerClient(instance.runnerHost!, instance.runnerPort!),
+            deps.createRunnerClient(instance.runnerHost!, instance.runnerPort!, request.id),
+            // Correlate the background drain (#342): `request.log` already binds this request's id
+            // (`requestIdLogLabel` in server.ts), so no child is needed here.
+            request.log,
           ),
         ),
       )
@@ -2097,6 +2113,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
                         runnerPort: vs?.runnerPort ?? null,
                       },
                       'Eviction (wake capacity reclamation)',
+                      request.id,
                     );
                     if (ok) deps.eviction.recordEviction('wake');
                     return ok;
@@ -2122,6 +2139,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
             const runnerClient = deps.createRunnerClient(
               instance.runnerHost!,
               instance.runnerPort!,
+              request.id,
             );
             wakeTasks.push(
               deps.sleepWake
@@ -2247,7 +2265,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           // holding VRAM the budget no longer accounts for. Record deliberately retained — this
           // is Stop, not Delete (see #121).
           const results = await Promise.allSettled(
-            stoppable.map((instance) => teardownInstance(app, deps, modelName, instance, 'Stop')),
+            stoppable.map((instance) =>
+              teardownInstance(app, deps, modelName, instance, 'Stop', request.id),
+            ),
           );
           const failures = results.filter(
             (r) => r.status === 'rejected' || r.value === false,
@@ -2305,7 +2325,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       let newState: ModelLifecycleState;
       let message: string;
       try {
-        const launch = await deployFromRecord(app, deps, claims, record, instanceId);
+        const launch = await deployFromRecord(app, deps, claims, record, instanceId, {
+          requestId: request.id,
+        });
         newState = launch.state;
         message = launch.message;
         if (launch.deployment) {
@@ -2384,7 +2406,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
 
       void (async () => {
         try {
-          const ok = await teardownInstance(app, deps, modelName, instance, 'Instance delete');
+          const ok = await teardownInstance(
+            app,
+            deps,
+            modelName,
+            instance,
+            'Instance delete',
+            request.id,
+          );
           if (ok) {
             app.log.info({ modelName, instanceId }, 'Model instance removed');
           }
@@ -2458,10 +2487,16 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           app.log.debug({ err, modelName, instanceId }, 'Failed to create sleep notification');
         });
 
-      const runnerClient = deps.createRunnerClient(instance.runnerHost, instance.runnerPort);
+      const runnerClient = deps.createRunnerClient(
+        instance.runnerHost,
+        instance.runnerPort,
+        request.id,
+      );
 
       deps.sleepWake
-        .sleepModel(modelName, instanceId, runnerClient)
+        // `request.log` already binds this request's id (`requestIdLogLabel` in server.ts), so the
+        // background drain's routing-map lines correlate without a child logger (#342).
+        .sleepModel(modelName, instanceId, runnerClient, request.log)
         .catch((err: unknown) => {
           app.log.error({ err, modelName, instanceId }, 'Background sleep failed');
         })
@@ -2544,7 +2579,11 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           app.log.debug({ err, modelName, instanceId }, 'Failed to create wake notification');
         });
 
-      const runnerClient = deps.createRunnerClient(instance.runnerHost, instance.runnerPort);
+      const runnerClient = deps.createRunnerClient(
+        instance.runnerHost,
+        instance.runnerPort,
+        request.id,
+      );
 
       deps.sleepWake
         .wakeModel(modelName, instanceId, runnerClient, { claimed: true })

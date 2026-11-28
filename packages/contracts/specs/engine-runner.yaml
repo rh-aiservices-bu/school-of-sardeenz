@@ -56,6 +56,8 @@ paths:
         the `state` field. Only `READY` and `BUSY` states accept inference traffic.
       tags:
         - Health
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: Runner state retrieved successfully
@@ -96,6 +98,8 @@ paths:
         and the report may be incomplete or unavailable.
       tags:
         - Memory
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: Memory report retrieved successfully
@@ -133,6 +137,8 @@ paths:
         returns `409`.
       tags:
         - Sleep
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       requestBody:
         required: true
         content:
@@ -184,6 +190,8 @@ paths:
         post-wake state. There is no not-sleeping refusal.
       tags:
         - Sleep
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: |
@@ -209,6 +217,8 @@ paths:
         eviction strategies.
       tags:
         - Sleep
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: Sleep status retrieved successfully
@@ -247,6 +257,8 @@ paths:
         boundaries rather than incrementing smoothly).
       tags:
         - Progress
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: Progress retrieved successfully
@@ -281,6 +293,8 @@ paths:
         They do not change based on the loaded model or runtime conditions.
       tags:
         - Capabilities
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: Capabilities retrieved successfully
@@ -302,6 +316,18 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
 
 components:
+  parameters:
+    RequestIdHeader:
+      name: x-request-id
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 128
+        pattern: '^[A-Za-z0-9._:-]+$'
+      description: >-
+        Correlation id of the originating client request. Optional; a caller that
+        omits it still gets a response. See docs/usage/request-ids.md.
   schemas:
     # ---------------------------------------------------------------------------
     # Enums

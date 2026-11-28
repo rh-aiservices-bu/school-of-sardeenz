@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { InferenceClient } from '../../clients/inference.js';
+import { runWithRequestContext, setRequestId } from '../../request-context.js';
 import type { Config } from '../../config.js';
 
 // `inferenceApiKey` is optional on Config, so the base literal omits it and
@@ -106,6 +107,32 @@ describe('InferenceClient', () => {
       await client.chatCompletions({ model: 'm' }, new AbortController().signal);
 
       expect(firstCallHeaders()['Authorization']).toBeUndefined();
+    });
+
+    // #342: the playground completion is traceable end to end — the BFF hands the proxy the id
+    // its own request ran under.
+    it('sends the BFF request id inside a request context', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+      const client = new InferenceClient(makeConfig());
+
+      await runWithRequestContext(async () => {
+        setRequestId('playground-rid');
+        return client.chatCompletions({ model: 'm' }, new AbortController().signal);
+      });
+
+      expect(firstCallHeaders()).toEqual({
+        'Content-Type': 'application/json',
+        'x-request-id': 'playground-rid',
+      });
+    });
+
+    it('sends no x-request-id outside a request context', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+      const client = new InferenceClient(makeConfig());
+
+      await client.chatCompletions({ model: 'm' }, new AbortController().signal);
+
+      expect(firstCallHeaders()['x-request-id']).toBeUndefined();
     });
   });
 

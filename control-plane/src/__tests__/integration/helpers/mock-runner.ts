@@ -1,5 +1,15 @@
 import Fastify from 'fastify';
+import type { IncomingHttpHeaders } from 'node:http';
 import { RunnerState } from '@sardeenz/types';
+
+/**
+ * The inbound `x-request-id` a real receiver would see: Fastify's string, or the first value of a
+ * repeated header — the same first-value rule every adoption edge applies (#342).
+ */
+function inboundRequestId(headers: IncomingHttpHeaders): string | undefined {
+  const raw = headers['x-request-id'];
+  return Array.isArray(raw) ? raw[0] : raw;
+}
 
 export interface MockRunnerServer {
   host: string;
@@ -10,6 +20,14 @@ export interface MockRunnerServer {
    * per executed wake, so two concurrent wake triggers that dedupe to one wake leave this at 1.
    */
   readonly wakeRequests: number;
+  /**
+   * Inbound `x-request-id` of every `POST /sleep` call, in order (#342) — `undefined` when the
+   * caller sent none. Lets a test assert the id the control plane put on the wire, not merely the
+   * string it handed its client factory.
+   */
+  readonly sleepRequestIds: Array<string | undefined>;
+  /** Inbound `x-request-id` of every `POST /wake` call, in order (#342). */
+  readonly wakeRequestIds: Array<string | undefined>;
   setHealthState(state: RunnerState): void;
   setActiveRequests(n: number): void;
   /**
@@ -35,6 +53,8 @@ export async function createMockRunner(): Promise<MockRunnerServer> {
   // Engine-runner contract `SleepStatus` (#241): state recovery probes it to tell an awake runner
   // (re-adopt ACTIVE, route traffic) from a sleeping one (re-adopt SLEEPING, no endpoint).
   let isSleeping = false;
+  const sleepRequestIds: Array<string | undefined> = [];
+  const wakeRequestIds: Array<string | undefined> = [];
 
   // `forceCloseConnections` so `close()` resets a hanging `/wake` socket instead of waiting for a
   // handler that never resolves (#340 scenario 2's abandoned wake).
@@ -45,7 +65,8 @@ export async function createMockRunner(): Promise<MockRunnerServer> {
     activeRequests,
   }));
 
-  app.post('/sleep', () => {
+  app.post('/sleep', (req) => {
+    sleepRequestIds.push(inboundRequestId(req.headers));
     healthState = RunnerState.SLEEPING;
     return { status: 'ok' };
   });
@@ -54,8 +75,9 @@ export async function createMockRunner(): Promise<MockRunnerServer> {
   // model a READY-but-awake runner and a sleeping runner independently.
   app.get('/sleep-status', () => ({ isSleeping }));
 
-  app.post('/wake', () => {
+  app.post('/wake', (req) => {
     // Counted before the hang check so the counter is accurate while the call is stuck.
+    wakeRequestIds.push(inboundRequestId(req.headers));
     wakeRequests += 1;
     if (hangWake) return new Promise(() => {});
     healthState = RunnerState.STARTING;
@@ -73,6 +95,8 @@ export async function createMockRunner(): Promise<MockRunnerServer> {
     get wakeRequests() {
       return wakeRequests;
     },
+    sleepRequestIds,
+    wakeRequestIds,
     setHealthState(state: RunnerState) {
       healthState = state;
     },

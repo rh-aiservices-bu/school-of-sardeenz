@@ -207,6 +207,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **End-to-end `x-request-id` (#342)** — one correlation id per request, adopted from
+  `x-request-id` when the caller sends a valid one (1–128 chars of `[A-Za-z0-9._:-]`) and
+  generated otherwise, echoed on every response including error replies. It rides the proxy →
+  control-plane wake trigger (header and the contract's `requestId`), the background wake's child
+  logger, control-plane → worker and → runner calls, proxy → runner inference, and the dashboard
+  BFF → control plane / playground hops; the worker agent and both runner shims log it. See
+  `docs/usage/request-ids.md`.
 - **Parallel agent sessions have a committed coordination contract.** Two sessions share one
   checkout, one test database and one CPU, so the rules now live in the repository instead of in a
   prompt: `docs/development/parallel-sessions.md` (CPU lock around every heavy command with an
