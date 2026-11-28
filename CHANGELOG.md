@@ -229,6 +229,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   logger, control-plane → worker and → runner calls, proxy → runner inference, and the dashboard
   BFF → control plane / playground hops; the worker agent and both runner shims log it. See
   `docs/usage/request-ids.md`.
+- **Operator runbook and upgrade path (#250).** `docs/usage/operations.md` is the single
+  operator page for upgrading the stack — forward-only migrations applied at control-plane
+  startup under a Postgres advisory lock, control plane rolled before the proxy, with the
+  enum exception — and for the stuck states: the #241 Redis-loss recovery episode and its
+  `sardeenz_control_plane_recovery_stalled` gauge with the operator remedy (retire the model
+  or instance through the leader-gated delete API), the #328 mass-divergence guard, the #135
+  admin listener that now serves `/metrics`, the post-#329 readiness meaning and leader-loss
+  window, proxy parking saturation, pool pressure, routing-map health, and following a request
+  id. `deployment/README.md`'s upgrade-order section became a pointer to the page, whose
+  eleven headings are the stable anchors #341's alerts link.
 - **Parallel agent sessions have a committed coordination contract.** Two sessions share one
   checkout, one test database and one CPU, so the rules now live in the repository instead of in a
   prompt: `docs/development/parallel-sessions.md` (CPU lock around every heavy command with an
