@@ -1371,6 +1371,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `NODE_ENV=production` still bypasses `pino-pretty`. `typescript-eslint` `^8.22.0` → `^8.74.0`
   lifts `@typescript-eslint/typescript-estree` to 8.74.0 and its `minimatch` to 11.0.9, closing
   `CVE-2026-118764` / GHSA-g3hv-75wg-m249 at the source instead of suppressing it.
+- **The two unfixed CRITICAL image findings are recorded as accepted risks (#356).** The threat
+  model's accepted-risk list gains `CVE-2026-129483` — `cyrus-sasl-lib` in the worker images, no
+  RHEL fix published, and the SRP mechanism is unreachable through the token-guarded worker API —
+  and `CVE-2023-45853` — `zlib1g` in the service images, which Debian marks `<ignored>` because
+  `contrib/minizip` is not built, so the shipped package lacks the vulnerable code. Each row links
+  the re-triage issue; the fixable findings stay with the base-digest issues (#351, #352).
 
 ## [0.2.1] - 2026-10-29
 
