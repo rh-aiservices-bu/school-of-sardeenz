@@ -87,11 +87,13 @@ The workflow publishes `linux/amd64` images. It builds the three services in par
 `worker-base`, and then builds `worker` from the exact base digest produced by that run — after
 verifying that digest's cosign signature.
 
-Both workflows scan and sign every image (ADR-030). In the manual workflow every push lands on a
-staging tag, `<tag>-staging`: Trivy scans that digest, and a **CRITICAL** vulnerability that has a
-fix fails the run, while CRITICAL-unfixed and HIGH findings are uploaded to GitHub code scanning
-(suppress only via `.trivyignore.yaml`, where every entry must declare an `expired_at` date — Trivy
-enforces it and the packaging guard rejects an entry without one). Only if the scan passes is the
+Both workflows scan and sign every image (ADR-030, ADR-036). In the manual workflow every push
+lands on a staging tag, `<tag>-staging`: Trivy scans that digest three times, and a **CRITICAL**
+vulnerability that has a fix fails the run, while only CRITICAL/HIGH findings **that have an
+upstream fix** are uploaded to GitHub code scanning; the full unfiltered scan of the same digest
+is kept as a workflow artifact (30 days). Suppression stays `.trivyignore.yaml` only: every entry
+must declare an `expired_at` date, which Trivy enforces and the packaging guard rejects an entry
+without. Only if the scan passes is the
 digest signed — keyless with cosign, so the signature records this workflow's OIDC identity and no
 signing key is stored anywhere — and only then does the requested tag move onto that exact digest
 with `docker buildx imagetools create` (a manifest copy, so the digest and the signature over it are

@@ -1405,6 +1405,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and `CVE-2023-45853` — `zlib1g` in the service images, which Debian marks `<ignored>` because
   `contrib/minizip` is not built, so the shipped package lacks the vulnerable code. Each row links
   the re-triage issue; the fixable findings stay with the base-digest issues (#351, #352).
+- **Code scanning now reports only findings that have an upstream fix (#354, ADR-036).** Both publish
+  workflows' Trivy report scans gain `ignore-unfixed: 'true'` and `limit-severities-for-sarif: 'true'`
+  — the latter because `trivy-action` discards the severity filter for SARIF uploads by default, which
+  is how the board reached 2,354 open alerts. The same run now keeps the full unfiltered all-severity
+  scan of the published digest as a 30-day workflow artifact (`trivy-<role>-full-sarif`), so the
+  vendor-owned inventory stays retrievable without becoming 2,300 alerts. The publish gate, the
+  signing/promotion path and `.trivyignore.yaml`'s role are unchanged; ADR-030 decision 2 is amended
+  by ADR-036, and `containers/README.md` and the workflow comments match.
 
 ## [0.2.1] - 2026-10-29
 
