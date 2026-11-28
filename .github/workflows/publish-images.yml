@@ -19,9 +19,11 @@ name: Publish impacted images
 #   containers/worker/**                         → worker (from last worker-base)
 #   nothing matching (docs, CI, CHANGELOG only)  → no build, job exits green
 #
-# Supply chain (ADR-030): each image is scanned by digest after the push (Trivy: a fixed CRITICAL
-# fails the run; CRITICAL-unfixed and HIGH go to GitHub code scanning) and only then signed keyless
-# with cosign by digest. The signature's trust anchor is THIS FILE'S identity:
+# Supply chain (ADR-030, ADR-036): each image is scanned by digest after the push — three Trivy runs:
+# the gate (a fixable CRITICAL fails the run), the report (only fixable CRITICAL/HIGH findings go to
+# GitHub code scanning) and the inventory (the full unfiltered SARIF is kept as a workflow artifact) —
+# and only then signed keyless with cosign by digest. The signature's trust anchor is THIS FILE'S
+# identity:
 #   https://github.com/rh-aiservices-bu/school-of-sardeenz/.github/workflows/publish-images.yml@refs/heads/dev
 # Renaming this file changes the verification identity documented in ADR-030.
 
@@ -281,9 +283,9 @@ jobs:
           cache-from: type=gha,scope=publish-${{ matrix.role }}
           cache-to: type=gha,mode=max,scope=publish-${{ matrix.role }},ignore-error=true
 
-      # Two scans, one gate: Trivy's severity drives both display and exit code, so a single scan
-      # cannot both gate on a fixable CRITICAL and report HIGH. Scan before sign: a rejected image
-      # must stay unsigned.
+      # Three scans, one gate: the report scan uploads only fixable CRITICAL/HIGH findings to code
+      # scanning, the inventory scan keeps the full unfiltered SARIF as an artifact, and the gate
+      # blocks on a fixable CRITICAL. Scan before sign: a rejected image must stay unsigned.
       - name: Scan ${{ matrix.role }} by digest — report CRITICAL + HIGH
         id: scan-report
         if: matrix.build
@@ -298,7 +300,8 @@ jobs:
           format: sarif
           output: trivy-${{ matrix.role }}.sarif
           severity: CRITICAL,HIGH
-          ignore-unfixed: 'false'
+          ignore-unfixed: 'true'
+          limit-severities-for-sarif: 'true'
           exit-code: '0'
           trivyignores: .trivyignore.yaml
           version: v0.76.2
@@ -309,6 +312,34 @@ jobs:
         with:
           sarif_file: trivy-${{ matrix.role }}.sarif
           category: trivy-${{ matrix.role }}
+
+      - name: Scan ${{ matrix.role }} by digest — full inventory (all severities)
+        id: scan-inventory
+        if: matrix.build
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          # trivy-action has no `platform` input; Trivy maps every CLI flag to TRIVY_<FLAG>,
+          # so this is `trivy image --platform linux/amd64 …` (the pushed digest is an index).
+          TRIVY_PLATFORM: linux/amd64
+        with:
+          scan-type: image
+          image-ref: ${{ env.REGISTRY }}/${{ env.QUAY_NAMESPACE }}/${{ matrix.repository }}@${{ steps.build.outputs.digest }}
+          format: sarif
+          output: trivy-${{ matrix.role }}-full.sarif
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: 'false'
+          limit-severities-for-sarif: 'true'
+          exit-code: '0'
+          version: v0.76.2
+
+      - name: Upload ${{ matrix.role }} full vulnerability inventory
+        if: always() && matrix.build && steps.scan-inventory.conclusion == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: trivy-${{ matrix.role }}-full-sarif
+          path: trivy-${{ matrix.role }}-full.sarif
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Gate — fail on fixed CRITICAL vulnerabilities (${{ matrix.role }})
         if: matrix.build
@@ -437,8 +468,9 @@ jobs:
           cache-from: type=gha,scope=publish-worker
           cache-to: type=gha,mode=max,scope=publish-worker,ignore-error=true
 
-      # Two scans, one gate: the report scan feeds code scanning, the gate scan blocks on a fixable
-      # CRITICAL. Scan before sign: a rejected image must stay unsigned.
+      # Three scans, one gate: the report scan uploads only fixable CRITICAL/HIGH findings to code
+      # scanning, the inventory scan keeps the full unfiltered SARIF as an artifact, and the gate
+      # blocks on a fixable CRITICAL. Scan before sign: a rejected image must stay unsigned.
       - name: Scan worker by digest — report CRITICAL + HIGH
         id: scan-report
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
@@ -452,7 +484,8 @@ jobs:
           format: sarif
           output: trivy-worker.sarif
           severity: CRITICAL,HIGH
-          ignore-unfixed: 'false'
+          ignore-unfixed: 'true'
+          limit-severities-for-sarif: 'true'
           exit-code: '0'
           trivyignores: .trivyignore.yaml
           version: v0.76.2
@@ -463,6 +496,33 @@ jobs:
         with:
           sarif_file: trivy-worker.sarif
           category: trivy-worker
+
+      - name: Scan worker by digest — full inventory (all severities)
+        id: scan-inventory
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          # trivy-action has no `platform` input; Trivy maps every CLI flag to TRIVY_<FLAG>,
+          # so this is `trivy image --platform linux/amd64 …` (the pushed digest is an index).
+          TRIVY_PLATFORM: linux/amd64
+        with:
+          scan-type: image
+          image-ref: ${{ env.REGISTRY }}/${{ env.QUAY_NAMESPACE }}/sardeenz-worker@${{ steps.build.outputs.digest }}
+          format: sarif
+          output: trivy-worker-full.sarif
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: 'false'
+          limit-severities-for-sarif: 'true'
+          exit-code: '0'
+          version: v0.76.2
+
+      - name: Upload worker full vulnerability inventory
+        if: always() && steps.scan-inventory.conclusion == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: trivy-worker-full-sarif
+          path: trivy-worker-full.sarif
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Gate — fail on fixed CRITICAL vulnerabilities (worker)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

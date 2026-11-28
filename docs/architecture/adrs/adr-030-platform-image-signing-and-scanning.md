@@ -8,6 +8,10 @@ this ADR supplies the scan/sign half for platform images; SIF signing stays the 
 Relates to [ADR-013](adr-013-secrets-management.md) (no new long-lived secret is introduced) and
 [ADR-026](adr-026-vap-activation-labeled-namespace.md) (module-PVC write protection is a different
 control).
+Amended by [ADR-036](adr-036-fixable-only-code-scanning.md): decision 2's code-scanning report is
+filtered to findings that have an upstream fix; the unfiltered all-severity scan of the same digest
+is uploaded as a workflow artifact. Decision 2's gate, decisions 3–5 and `.trivyignore.yaml`'s role
+are unchanged.
 
 ## Context
 
