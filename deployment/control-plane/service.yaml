@@ -11,3 +11,9 @@ spec:
     - name: http
       port: 3000
       targetPort: http
+    # Scrape/probe surface (/metrics, /healthz, /readyz). Kept on the same Service so the
+    # ServiceMonitor's `port: admin` resolves; the NetworkPolicy admits it from the monitoring
+    # namespace only.
+    - name: admin
+      port: 3001
+      targetPort: admin

@@ -117,6 +117,12 @@ resources:
   - ../../monitoring # ServiceMonitors; see deployment/dashboard/README.md
 ```
 
+Applying this overlay also creates the control-plane and proxy ServiceMonitors; the control
+plane's scrape target is its admin listener (`SARDEENZ_CONTROL_PLANE_ADMIN_ADDR`, default
+`0.0.0.0:3001`, which serves `/metrics` plus the `/healthz`/`/readyz` the kubelet probes use).
+The `librarian/` base contributes only the ServiceAccount and its SCC-`use` Role/RoleBinding — its
+publishing Job still runs out of band (see [`librarian/README.md`](librarian/README.md)).
+
 Apply the full stack:
 
 ```bash

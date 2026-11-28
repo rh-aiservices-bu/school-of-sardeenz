@@ -10,6 +10,8 @@ function makeConfig(apiToken: string): Config {
   return {
     listenAddr: '0.0.0.0',
     listenPort: 3000,
+    adminListenAddr: '0.0.0.0',
+    adminListenPort: 3001,
     logLevel: 'silent',
     redisUrl: 'redis://localhost:6379',
     databaseUrl: 'postgresql://sardeenz:sardeenz@localhost:5432/sardeenz',

@@ -1,4 +1,5 @@
 import Fastify from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import type { ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 
@@ -7,7 +8,7 @@ import type { Redis } from './clients/redis.js';
 import type { DatabasePool } from './clients/database.js';
 import type { RouteDeps } from './routes/deps.js';
 import { ControlPlaneError } from './errors.js';
-import { registerProbes } from './health/probes.js';
+import { registerProbes, type ProbesDeps } from './health/probes.js';
 import { registerMetricsRoute } from './health/metrics.js';
 import { registerModelRoutes } from './routes/models.js';
 import { registerModelLogRoutes } from './routes/model-logs.js';
@@ -90,7 +91,6 @@ export async function buildServer(deps: ServerDeps) {
     db: deps.db,
     leaderElection: deps.routes.leaderElection,
   });
-  registerMetricsRoute(app);
 
   registerModelRoutes(app, deps.routes);
   registerModelLogRoutes(app, deps.routes);
@@ -101,5 +101,29 @@ export async function buildServer(deps: ServerDeps) {
   registerCatalogRoutes(app, deps.routes);
   registerWeightsRoutes(app, deps.routes);
 
+  return app;
+}
+
+export interface AdminServerDeps {
+  config: Config;
+  redis: Redis;
+  db: DatabasePool;
+  leaderElection?: ProbesDeps['leaderElection'];
+}
+
+/**
+ * The scrape/probe listener: `/metrics` plus the `/healthz` and `/readyz` the kubelet probes use.
+ * Deliberately carries no audit hooks, no auth hook, no error handler and no API routes — its only
+ * access control is the NetworkPolicy rule admitting the monitoring namespace. `leaderElection`
+ * must be the same object `buildServer` got, so both listeners' `/readyz` verdicts agree.
+ */
+export async function buildAdminServer(deps: AdminServerDeps): Promise<FastifyInstance> {
+  const app = Fastify({ logger: { level: deps.config.logLevel } });
+  registerProbes(app, {
+    redis: deps.redis,
+    db: deps.db,
+    leaderElection: deps.leaderElection,
+  });
+  registerMetricsRoute(app);
   return app;
 }

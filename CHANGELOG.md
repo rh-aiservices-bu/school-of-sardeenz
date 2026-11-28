@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The control plane's `/metrics` moved off the API listener onto a dedicated admin listener
+  (#135).** `SARDEENZ_CONTROL_PLANE_ADMIN_ADDR` (default `0.0.0.0:3001`, an address knob like the
+  proxy's `SARDEENZ_ADMIN_ADDR`) binds a second Fastify app that serves `/metrics` — now 404 on
+  port 3000 — plus the `/healthz` and `/readyz` the kubelet probes use; those two stay on the API
+  listener as well, with the same leader-election verdict, because the dashboard BFF reads them
+  there. A port collision between the listeners fails at boot. The Deployment gains the `admin`
+  container port and moves all three probes onto it, the Service gains the `admin` port, and the
+  control-plane ServiceMonitor scrapes `port: admin`; the NetworkPolicy now admits the
+  `openshift-user-workload-monitoring` namespace on 3001 only, so a client admitted to the API
+  port can no longer scrape operational detail. The documented install path (root
+  `deployment/kustomization.yaml` and the README's overlay snippet, both already listing
+  `monitoring/`) applies the ServiceMonitor on the admin port.
 - **Dashboard render and bundle cost cut on three axes (#255).** The EventStream context is split
   into a stable status context (a `ConnectionStatus` primitive) and a separate events context, so
   the polling data hooks, the degraded banner and the metrics page no longer re-render on every SSE

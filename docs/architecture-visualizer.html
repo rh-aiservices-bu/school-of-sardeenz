@@ -1002,7 +1002,7 @@ const flows = [
       ])}),
       light('7. Prometheus scrapes proxy, control plane and runners', ['prometheus'], COL.state, {detail: D('Metrics', [
         'GET proxy-1:9090/metrics',
-        'GET control-plane:3000/metrics',
+        'GET control-plane:3001/metrics  (admin listener)',
         'GET worker-1:5102/metrics  (runner shim)',
         '',
         'Dashboard panels query Prometheus directly.',

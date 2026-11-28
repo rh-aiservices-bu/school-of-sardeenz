@@ -206,7 +206,7 @@ Any caller with network access to the control plane can:
 | Stop / start models   | `POST /api/v1/models/:name/stop\|start`        | Changes resource allocation        |
 | Read cluster topology | `GET /api/v1/workers`, `GET /api/v1/cluster/*` | Reveals infrastructure details     |
 | Read routing map      | `GET /api/v1/models`                           | Reveals model endpoints            |
-| Scrape metrics        | `GET /metrics`                                 | Prometheus operational data        |
+| Scrape metrics        | `GET /metrics` (admin listener, port 3001)     | Prometheus operational data        |
 
 ### Recommended deployment constraints
 
@@ -216,9 +216,11 @@ Any caller with network access to the control plane can:
 
 3. **Service mesh mTLS** (optional): If running in a service mesh (Istio, Linkerd), enable strict mTLS between the control plane and its clients. All in-namespace traffic is plaintext by design at this stage — see [ADR-031](../architecture/adrs/adr-031-in-namespace-plaintext-traffic.md).
 
-`deployment/control-plane/networkpolicy.yaml` also allows ingress to port 3000 from the
-`openshift-user-workload-monitoring` namespace, so OpenShift's Prometheus can scrape the
-unauthenticated `GET /metrics` endpoint listed above. That endpoint has no bearer-token check;
+`deployment/control-plane/networkpolicy.yaml` admits port 3000 to the proxy and dashboard BFF
+only; that listener serves the API and the `/healthz`/`/readyz` the dashboard BFF reads. The admin
+listener on port 3001 serves `GET /metrics` plus the duplicated `/healthz`/`/readyz` the kubelet
+probes use, and the same policy admits 3001 from the `openshift-user-workload-monitoring`
+namespace only, so OpenShift's Prometheus can scrape it. `/metrics` has no bearer-token check;
 this namespace-scoped rule is its only access restriction.
 
 ## Worker Agent Network Isolation
@@ -306,7 +308,8 @@ hop-by-hop position, the trust assumptions, the TLS client options and the direc
 | proxy inference          | 8080          | platform router (ingress namespace) and the dashboard BFF (chat forwarding via `SARDEENZ_INFERENCE_URL`) | `proxy/networkpolicy.yaml`                  |
 | proxy admin              | 9099          | `openshift-user-workload-monitoring` namespace                                                           | `proxy/networkpolicy.yaml`                  |
 | dashboard BFF            | 4000          | platform router (ingress namespace)                                                                      | `dashboard/networkpolicy.yaml`              |
-| control plane            | 3000          | proxy, dashboard, `openshift-user-workload-monitoring` namespace                                         | existing `control-plane/networkpolicy.yaml` |
+| control plane API        | 3000          | proxy, dashboard                                                                                         | `control-plane/networkpolicy.yaml`          |
+| control plane admin      | 3001          | `openshift-user-workload-monitoring` namespace                                                           | `control-plane/networkpolicy.yaml`          |
 | worker agent + shim mgmt | 9100, 9101+4n | control plane                                                                                            | existing `sif-runner/networkpolicy.yaml`    |
 | worker engines           | 9102+4n       | proxy                                                                                                    | existing `sif-runner/networkpolicy.yaml`    |
 

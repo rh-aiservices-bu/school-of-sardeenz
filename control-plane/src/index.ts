@@ -7,7 +7,7 @@ import { createRedisClient } from './clients/redis.js';
 import { createDatabasePool } from './clients/database.js';
 import { runMigrations } from './clients/migrations.js';
 import { RunnerClient } from './clients/runner.js';
-import { buildServer } from './server.js';
+import { buildServer, buildAdminServer } from './server.js';
 import { ModelRepository } from './services/model-repository.js';
 import { InstanceRepository } from './services/instance-repository.js';
 import { ModelLifecycleService } from './services/model-lifecycle.js';
@@ -208,6 +208,9 @@ async function main(): Promise<void> {
     },
   });
 
+  // Same leaderElection object as the API app so both listeners' /readyz verdicts agree (#135).
+  const adminApp = await buildAdminServer({ config, redis, db, leaderElection });
+
   const reconciliation = new ReconciliationService(
     lifecycle,
     workerPool,
@@ -273,7 +276,7 @@ async function main(): Promise<void> {
     for (const res of app.hijackedResponses) {
       res.end();
     }
-    await app.close();
+    await Promise.all([app.close(), adminApp.close()]);
     // Belt-and-braces: if something still keeps the event loop alive (a connection app.close()
     // couldn't reach), don't hang the process indefinitely.
     setTimeout(() => {
@@ -293,9 +296,11 @@ async function main(): Promise<void> {
   });
 
   await app.listen({ host: config.listenAddr, port: config.listenPort });
+  await adminApp.listen({ host: config.adminListenAddr, port: config.adminListenPort });
   app.log.info(
     {
       address: `${config.listenAddr}:${config.listenPort}`,
+      adminAddress: `${config.adminListenAddr}:${config.adminListenPort}`,
       redisUrl: redactUrl(config.redisUrl),
       databaseUrl: redactUrl(config.databaseUrl),
       isLeader: leaderElection.isLeader,

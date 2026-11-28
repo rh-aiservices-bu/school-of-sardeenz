@@ -1,6 +1,10 @@
 export interface Config {
   readonly listenAddr: string;
   readonly listenPort: number;
+  // Admin listener: /metrics (plus the /healthz + /readyz the kubelet probes use). Separate from
+  // the API listener so a client admitted to the API port cannot scrape operational detail.
+  readonly adminListenAddr: string;
+  readonly adminListenPort: number;
   readonly logLevel: string;
   readonly redisUrl: string;
   readonly databaseUrl: string;
@@ -62,20 +66,27 @@ function intEnv(name: string, fallback: number): number {
   return parsed;
 }
 
+/** Split a `host:port` listen address, defaulting the port for a colon-less address. */
+function splitListenAddr(raw: string, defaultPort: string): [string | undefined, string] {
+  return raw.includes(':')
+    ? [raw.slice(0, raw.lastIndexOf(':')), raw.slice(raw.lastIndexOf(':') + 1)]
+    : [raw, defaultPort];
+}
+
 /**
  * Listen-port validation. The port is the substring after the last ':' of the listen address,
  * not its own environment variable, so intEnv (which reads process.env by name) cannot be
  * reused. Fail loudly at loadConfig, like the other numeric knobs: parseInt would read '3100abc'
- * as 3100 and leave NaN for a trailing ':' — either value only surfaces at app.listen
- * (index.ts:290) as an opaque bind error.
+ * as 3100 and leave NaN for a trailing ':' — either value only surfaces at app.listen as an
+ * opaque bind error.
  */
-function parseListenPort(portRaw: string, listenAddr: string): number {
+function parseListenPort(portRaw: string, listenAddr: string, envLabel: string): number {
   // Strict integer syntax: same posture as colocationMaxPoolHeadroomPercentEnv — '3100.5' and
   // '-1' are operator mistakes, not values to truncate or accept.
   const parsed = /^\d+$/.test(portRaw.trim()) ? parseInt(portRaw.trim(), 10) : NaN;
   if (Number.isNaN(parsed) || parsed < 1 || parsed > 65535) {
     throw new Error(
-      `Environment variable SARDEENZ_CONTROL_PLANE_LISTEN_ADDR (or the legacy SARDEENZ_LISTEN_ADDR) must have an integer port between 1 and 65535, got: ${listenAddr}`,
+      `Environment variable ${envLabel} must have an integer port between 1 and 65535, got: ${listenAddr}`,
     );
   }
   return parsed;
@@ -175,12 +186,30 @@ export function loadConfig(): Config {
     'SARDEENZ_LISTEN_ADDR',
     '0.0.0.0:3000',
   );
-  const [host, portStr] = listenAddr.includes(':')
-    ? [
-        listenAddr.slice(0, listenAddr.lastIndexOf(':')),
-        listenAddr.slice(listenAddr.lastIndexOf(':') + 1),
-      ]
-    : [listenAddr, '3000'];
+  const [host, portStr] = splitListenAddr(listenAddr, '3000');
+  const listenPort = parseListenPort(
+    portStr,
+    listenAddr,
+    'SARDEENZ_CONTROL_PLANE_LISTEN_ADDR (or the legacy SARDEENZ_LISTEN_ADDR)',
+  );
+
+  // The scrape/probe surface is separate from the API surface: a client admitted to the API port
+  // (proxy, dashboard BFF, anything else the NetworkPolicy lets in) must not be able to read
+  // operational detail. Same address-knob shape as the proxy's SARDEENZ_ADMIN_ADDR. Both ports
+  // resolve before the collision check — same fail-at-boot posture as the pool-pressure
+  // cross-check below; binding them would otherwise only surface as an opaque EADDRINUSE.
+  const adminRaw = optionalEnv('SARDEENZ_CONTROL_PLANE_ADMIN_ADDR', '0.0.0.0:3001');
+  const [adminHost, adminPortStr] = splitListenAddr(adminRaw, '3001');
+  const adminListenPort = parseListenPort(
+    adminPortStr,
+    adminRaw,
+    'SARDEENZ_CONTROL_PLANE_ADMIN_ADDR',
+  );
+  if (adminListenPort === listenPort) {
+    throw new Error(
+      `SARDEENZ_CONTROL_PLANE_ADMIN_ADDR must not bind the same port as SARDEENZ_CONTROL_PLANE_LISTEN_ADDR (both resolved to ${adminListenPort})`,
+    );
+  }
 
   // Fail closed: an empty token means the auth hook never registers (server.ts) and WorkerClient
   // sends no Authorization header. Booting with authentication silently disabled is the failure
@@ -213,7 +242,9 @@ export function loadConfig(): Config {
 
   return {
     listenAddr: host ?? '0.0.0.0',
-    listenPort: parseListenPort(portStr, listenAddr),
+    listenPort,
+    adminListenAddr: adminHost ?? '0.0.0.0',
+    adminListenPort,
     logLevel: optionalEnv('SARDEENZ_LOG_LEVEL', 'info'),
     redisUrl: optionalEnv('SARDEENZ_REDIS_URL', 'redis://localhost:6379'),
     databaseUrl: optionalEnv(
