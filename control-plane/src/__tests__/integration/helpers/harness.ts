@@ -25,6 +25,10 @@ import { PlacementPipeline } from '../../../services/placement.js';
 import { EvictionEngine } from '../../../services/eviction.js';
 import { SleepWakeService } from '../../../services/sleep-wake.js';
 import { DeployOrchestrationService } from '../../../services/deploy-orchestration.js';
+import {
+  MoveOrchestrationService,
+  type MoveOrchestrationLogger,
+} from '../../../services/move-orchestration.js';
 import { RunnerClient } from '../../../clients/runner.js';
 import { WorkerClient } from '../../../clients/worker.js';
 
@@ -130,6 +134,11 @@ export interface TestHarness {
   redis: Redis;
   db: pg.Pool;
   keyPrefix: string;
+  /**
+   * This graph's leader verdict. Flip `value` to model a Lease handover (#329): every service in
+   * the graph reads it fresh, exactly as production reads its live election object.
+   */
+  leader: LeaderCell;
   modelRepository: ModelRepository;
   instanceRepository: InstanceRepository;
   lifecycle: ModelLifecycleService;
@@ -140,6 +149,12 @@ export interface TestHarness {
   eviction: EvictionEngine;
   sleepWake: SleepWakeService;
   deployOrchestration: DeployOrchestrationService;
+  /**
+   * The resumable move executor (#329). Wired the way `src/index.ts` wires it so a reconciliation
+   * tick really runs its `resumeMoves` step, and so a standby graph can resume a durable
+   * `MoveOperation` the leader left behind.
+   */
+  moveOrchestration: MoveOrchestrationService;
   registerWorker(opts: RegisterWorkerOpts): Promise<void>;
   /**
    * Subscribe to this harness's `{prefix}:cluster-events` channel (the one the BFF relays to the
@@ -171,6 +186,31 @@ export interface RegisterWorkerOpts {
 
 let prefixCounter = 0;
 
+/**
+ * A leader verdict a test can flip, backed by a getter so a `readonly isLeader` dependency reads
+ * the current value on every access — the shape every service and route takes.
+ */
+export interface LeaderCell {
+  value: boolean;
+}
+
+/** Adapt a cell to the `{ readonly isLeader }` dependency services and route deps expect. */
+export function leaderDependency(cell: LeaderCell): { readonly isLeader: boolean } {
+  return {
+    get isLeader() {
+      return cell.value;
+    },
+  };
+}
+
+/** The move executor's logger in the harness: nothing asserts on it, so it stays silent. */
+const SILENT_MOVE_LOGGER: MoveOrchestrationLogger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
 export async function canConnect(): Promise<boolean> {
   let redis: Redis | undefined;
   let db: pg.Pool | undefined;
@@ -193,12 +233,18 @@ export async function canConnect(): Promise<boolean> {
 /**
  * Build the service graph over an existing Redis connection and Postgres pool. Extracted from
  * {@link createHarness} so {@link rebuildHarnessGraph} can mint a *fresh* graph (new service
- * objects, same durable state) — the in-process model of a control-plane restart (D10).
+ * objects, same durable state) — the in-process model of a control-plane restart (D10) — and
+ * {@link createReplicaHarness} can mint a second, concurrently live graph over the same stores
+ * (the in-process model of the standby replica, #329).
+ *
+ * `leader` is a mutable cell the graph reads through a getter, so a test can hand leadership over
+ * mid-operation exactly as a Lease change does in production.
  */
 function buildGraph(
   redis: Redis,
   db: pg.Pool,
   keyPrefix: string,
+  leader: LeaderCell = { value: true },
 ): Omit<TestHarness, 'setup' | 'teardown'> {
   const modelRepository = new ModelRepository(db);
   const instanceRepository = new InstanceRepository(db);
@@ -218,18 +264,33 @@ function buildGraph(
     circuitBreakerWindowSecs: 60,
   });
   const sleepWake = new SleepWakeService(lifecycle, routingMap, memoryBudget, 3000, 3000, 100);
+  // Same shape as src/index.ts: the route's request id reaches the wire when one is supplied.
+  const createWorkerClient = (baseUrl: string, requestId?: string) =>
+    new WorkerClient({ baseUrl, timeoutMs: 5000, ...(requestId ? { requestId } : {}) });
+  const createRunnerClient = (host: string, port: number, requestId?: string) =>
+    new RunnerClient({ host, port, timeoutMs: 5000, ...(requestId ? { requestId } : {}) });
   const deployOrchestration = new DeployOrchestrationService(
     lifecycle,
     routingMap,
     workerPool,
     memoryBudget,
-    // Same shape as src/index.ts: the route's request id reaches the wire when one is supplied.
-    (baseUrl, requestId) =>
-      new WorkerClient({ baseUrl, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
-    (host, port, requestId) =>
-      new RunnerClient({ host, port, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
+    createWorkerClient,
+    createRunnerClient,
     5000,
     100,
+  );
+  const moveOrchestration = new MoveOrchestrationService(
+    lifecycle,
+    routingMap,
+    sleepWake,
+    workerPool,
+    memoryBudget,
+    instanceRepository,
+    leaderDependency(leader),
+    createRunnerClient,
+    createWorkerClient,
+    5000,
+    SILENT_MOVE_LOGGER,
   );
 
   async function registerWorker(opts: RegisterWorkerOpts): Promise<void> {
@@ -297,6 +358,7 @@ function buildGraph(
     redis,
     db,
     keyPrefix,
+    leader,
     modelRepository,
     instanceRepository,
     lifecycle,
@@ -307,6 +369,7 @@ function buildGraph(
     eviction,
     sleepWake,
     deployOrchestration,
+    moveOrchestration,
     registerWorker,
     subscribeClusterEvents,
   };
@@ -371,9 +434,40 @@ export function createHarness(): TestHarness {
  */
 export function rebuildHarnessGraph(harness: TestHarness): TestHarness {
   return {
-    ...buildGraph(harness.redis, harness.db, harness.keyPrefix),
+    ...buildGraph(harness.redis, harness.db, harness.keyPrefix, harness.leader),
     setup: async () => {},
     teardown: async () => {},
+  };
+}
+
+/**
+ * The in-process model of the **standby replica** (#329): a second, concurrently live service
+ * graph over the **same** Redis and Postgres state, with its own connections and its own leader
+ * verdict. Independent connections are the production shape — pub/sub duplicates a connection and
+ * two live graphs must never share one client — and the shared `keyPrefix` is what makes both
+ * graphs see one cluster.
+ *
+ * Like {@link rebuildHarnessGraph} it never TRUNCATEs: the owning harness owns store lifecycle, so
+ * both `setup()` and this harness's `teardown()` only close what this graph opened.
+ */
+export async function createReplicaHarness(
+  harness: TestHarness,
+  leader: LeaderCell = { value: false },
+): Promise<TestHarness> {
+  const redis = new Redis(REDIS_URL, { lazyConnect: true });
+  await redis.connect();
+  const db = new pg.Pool({
+    connectionString: DATABASE_URL,
+    max: 5,
+    connectionTimeoutMillis: 5000,
+  });
+  return {
+    ...buildGraph(redis, db, harness.keyPrefix, leader),
+    setup: async () => {},
+    teardown: async () => {
+      redis.disconnect();
+      await db.end();
+    },
   };
 }
 

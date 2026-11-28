@@ -259,6 +259,12 @@ impl ParkingManager {
         fire_wake: bool,
         request_id: &str,
     ) -> Result<(), ProxyError> {
+        // The parking deadline is computed BEFORE the wake trigger so the trigger's retry budget
+        // and this request's wait share one budget (#329): budget spent retrying is only spent
+        // while no replica can accept the trigger, and a first-attempt success returns in
+        // milliseconds, leaving the whole wait intact.
+        let deadline = tokio::time::Instant::now() + self.config.timeout;
+
         // Thundering herd prevention: the pending_wakes entry is inserted
         // under the lock BEFORE the wake trigger HTTP call, and the lock is
         // dropped BEFORE the await — so concurrent arrivals see the entry
@@ -296,7 +302,10 @@ impl ParkingManager {
             }
         };
         if is_first {
-            match self.wake_client.trigger_wake(model_name, request_id).await {
+            // The retry loop lives inside trigger_wake: the entry stays `InFlight` across every
+            // attempt, so piggybacked parkers keep waiting instead of receiving `Failed` from a
+            // follower's 503 — the fan-out below fires only after the last attempt fails.
+            match self.wake_client.trigger_wake(model_name, request_id, deadline).await {
                 Ok(()) => {
                     counter!("sardeenz_proxy_wake_triggers_total", "result" => "accepted")
                         .increment(1);
@@ -320,9 +329,8 @@ impl ParkingManager {
             }
         }
 
-        // Wait for the model to become active
+        // Wait for the model to become active, on the budget the trigger already spent from.
         let mut receiver = self.routing_cache.subscribe();
-        let deadline = tokio::time::Instant::now() + self.config.timeout;
         // A return to SLEEPING counts as a rollback only once we have observed
         // the model leave SLEEPING (STARTING/Active). On the ordinary wake path
         // the cache still reads SLEEPING for the first iterations after the

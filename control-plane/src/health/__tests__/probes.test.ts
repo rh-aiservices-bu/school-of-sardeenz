@@ -68,16 +68,18 @@ describe('/readyz', () => {
     await app.close();
   });
 
-  it('returns 503 for a follower even when infra is healthy (regression for #36)', async () => {
+  it('returns 200 for a follower — readiness is dependencies, leadership is informational (#329)', async () => {
     const app = await buildApp(
       makeHealthyDeps({ leaderElection: { isLeader: false, consecutiveLeaseFailures: 0 } }),
     );
     const res = await app.inject({ method: 'GET', url: '/readyz' });
-    expect(res.statusCode).toBe(503);
+    expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body) as { status: string; checks: Record<string, string> };
-    expect(body.status).toBe('not_ready');
+    expect(body.status).toBe('ready');
+    // #36's regression is that a follower was indistinguishable from an unhealthy replica;
+    // it stays distinguishable through checks.leader without being pulled out of Endpoints.
     expect(body.checks['leader']).toBe('follower');
-    // Infra is still healthy — only leadership failed
+    expect(body.checks['lease_failures']).toBe('0');
     expect(body.checks['redis']).toBe('ok');
     expect(body.checks['postgres']).toBe('ok');
     await app.close();

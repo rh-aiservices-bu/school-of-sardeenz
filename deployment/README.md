@@ -285,9 +285,15 @@ oc set image deployment/sardeenz-proxy proxy=quay.io/rh-aiservices-bu/sardeenz-p
   -n "$SARDEENZ_NAMESPACE"
 ```
 
-Plan for disruption: `sardeenz-control-plane` and `sardeenz-worker` are `strategy: Recreate`
-(control plane: `/readyz` gates on the leader Lease and a single replica means a surge pod could
-never become Ready; worker: it holds an exclusive GPU). A worker rollout terminates **every runner
+Plan for disruption: `sardeenz-control-plane` runs **two replicas** with `RollingUpdate`
+(`maxSurge: 1`, `maxUnavailable: 0`) and a PodDisruptionBudget (`minAvailable: 1`). Readiness is
+"Redis + Postgres reachable", not "holds the leader Lease": a follower is Ready and answers the
+leader-gated routes with `503 NOT_LEADER` before doing any work, which the proxy's wake trigger and
+the dashboard BFF retry on a fresh connection (ADR-037). So a rollout surges a second pod, waits for
+its readiness, and the Lease moves to it when the old pod exits (its SIGTERM handler releases it), or
+within one lease duration after a hard kill — no operator intervention. A node drain evicts one pod
+and costs that same leader handover, not a request loss. `sardeenz-worker` is still `strategy:
+Recreate` (it holds an exclusive GPU). A worker rollout terminates **every runner
 on that worker**; the 60 s `terminationGracePeriodSeconds` drains in-flight runners (the agent
 SIGTERMs each runner, which drains vLLM). Restart the worker when model disruption is acceptable, or
 stop models first through the control plane. The proxy runs **two replicas** with a
@@ -311,8 +317,9 @@ The Redis-transported schemas the control plane writes and the proxy reads are a
 (`docs/development/contracts.md`, § Redis-Transported Schemas), which fixes the supported order
 for a mixed-version window:
 
-1. Roll `sardeenz-control-plane` first (`strategy: Recreate`, single replica — the old pod must
-   exit before the new one starts), and wait for readiness.
+1. Roll `sardeenz-control-plane` first (RollingUpdate, two replicas — the surge pod becomes
+   Ready once its startup and readiness probes pass and takes the Lease when the old pod exits),
+   and wait for readiness.
 2. Then roll `sardeenz-proxy`.
 
 Rationale: the still-running old proxies ignore any new optional field the new control plane

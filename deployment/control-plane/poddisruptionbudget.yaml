@@ -1,0 +1,15 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: sardeenz-control-plane
+spec:
+  # Two replicas minus one. Unlike the proxy's PDB (eviction costs nothing but a reschedule),
+  # evicting one of these two pods costs a leader handover: the survivor serves inference traffic
+  # throughout, but leader-gated mutations answer 503 NOT_LEADER until it wins the Lease —
+  # bounded by the lease duration (release on a graceful stop, expiry ≤ 30 s after a hard kill)
+  # plus one client retry round trip (ADR-037). No request is lost: the wake trigger and the
+  # dashboard BFF retry that refusal on a fresh connection.
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-control-plane

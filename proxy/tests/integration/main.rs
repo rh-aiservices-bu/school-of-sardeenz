@@ -32,6 +32,7 @@ mod test_thundering_herd;
 mod test_two_replicas;
 mod test_unknown_model;
 mod test_wake_failure;
+mod test_wake_leader_retry;
 mod test_wake_response;
 mod test_weighted_round_robin;
 

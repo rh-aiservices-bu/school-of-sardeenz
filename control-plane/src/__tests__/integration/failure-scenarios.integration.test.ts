@@ -16,7 +16,10 @@ import type { ControlPlaneComponents } from '@sardeenz/types';
 import {
   canConnect,
   createHarness,
+  createReplicaHarness,
+  leaderDependency,
   rebuildHarnessGraph,
+  type LeaderCell,
   type TestHarness,
 } from './helpers/harness.js';
 import { createMockRunner, type MockRunnerServer } from './helpers/mock-runner.js';
@@ -68,7 +71,9 @@ const CONFIG: ReconciliationConfig = {
  * Scripted failure scenarios (#340). Nothing else in the suite kills a dependency while the
  * platform is working, so the M21 fixes had no test proving them: this file flushes Redis
  * (scenario 1, the #328 guard), strands a wake across a control-plane rebuild (scenario 2), kills
- * a worker mid-launch (scenario 3) and races two wake triggers (scenario 4a, #303).
+ * a worker mid-launch (scenario 3) and races two wake triggers (scenario 4a, #303). #329 adds two
+ * standby-failover scenarios over two live graphs: a follower's refusal followed by the leader's
+ * single wake, and a durable move transaction resumed by the standby after a mid-flight handover.
  *
  * Failure injection follows D10 — in-process only: Redis loss is a `FLUSHDB` of this harness's
  * DB-1 keyspace (never `SHUTDOWN`, which would kill the CI service container), control-plane loss
@@ -156,6 +161,17 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
     stalledAfterTicks?: number;
     /** Override the strict catalog resolution (the deferral scenario). */
     resolveProtocol?: (runnerType: string) => Promise<Protocol | null>;
+    /**
+     * Leader verdict for this reconciliation graph (default `{ isLeader: true }`). #329 flips it
+     * mid-test so the standby graph runs the tick the old leader must not.
+     */
+    leader?: { readonly isLeader: boolean };
+    /**
+     * Config overrides on top of {@link CONFIG}. #329 parks a replacement start for as long as the
+     * handover takes, which the 1 s deploy timeout that strands STARTING instances elsewhere in
+     * this file would otherwise reap as stuck.
+     */
+    config?: Partial<ReconciliationConfig>;
   }
 
   function buildService(
@@ -192,8 +208,8 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
       h.workerPool,
       h.memoryBudget,
       h.routingMap,
-      { isLeader: true },
-      CONFIG,
+      options.leader ?? { isLeader: true },
+      { ...CONFIG, ...options.config },
       logger,
       h.redis,
       h.keyPrefix,
@@ -201,7 +217,7 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
       h.instanceRepository,
       h.modelRepository,
       (baseUrl: string) => new WorkerClient({ baseUrl, timeoutMs: 5000 }),
-      undefined,
+      h.moveOrchestration,
       undefined,
       undefined,
       undefined,
@@ -291,7 +307,10 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
   }
 
   /** A Fastify app over the harness graph with the internal wake routes mounted. */
-  async function buildInternalApp(h: TestHarness): Promise<FastifyInstance> {
+  async function buildInternalApp(
+    h: TestHarness,
+    leader: { readonly isLeader: boolean } = { isLeader: true },
+  ): Promise<FastifyInstance> {
     const deps = {
       config: {},
       modelRepository: h.modelRepository,
@@ -304,7 +323,7 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
       eviction: h.eviction,
       sleepWake: h.sleepWake,
       deployOrchestration: h.deployOrchestration,
-      leaderElection: { isLeader: true },
+      leaderElection: leader,
       notifications: { createNotification: () => Promise.resolve() },
       createRunnerClient: (host: string, port: number) =>
         new RunnerClient({ host, port, timeoutMs: 5000 }),
@@ -328,7 +347,10 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
    * /api/v1/models/:name/instances` runs the real launch path (catalog lookup, placement,
    * capacity reservation, background deploy), which is what scenario 3 kills mid-flight.
    */
-  async function buildModelsApp(h: TestHarness): Promise<FastifyInstance> {
+  async function buildModelsApp(
+    h: TestHarness,
+    leader: { readonly isLeader: boolean } = { isLeader: true },
+  ): Promise<FastifyInstance> {
     const runnersYamlPath = join(
       dirname(fileURLToPath(import.meta.url)),
       '..',
@@ -349,7 +371,8 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
       eviction: h.eviction,
       sleepWake: h.sleepWake,
       deployOrchestration: h.deployOrchestration,
-      leaderElection: { isLeader: true },
+      moveOrchestration: h.moveOrchestration,
+      leaderElection: leader,
       notifications: { createNotification: () => Promise.resolve() },
       catalogService: new CatalogService(runnersYamlPath, {
         info: () => {},
@@ -1263,5 +1286,250 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
       expect(worker.listRunnersRequests - enumerationsBefore).toBe(2);
       expect(worker.stopRequests).toEqual([`runner-${LEAKED}`]);
     });
+  });
+
+  // ---------------------------------------------------------------------------
+  // #329 — two Ready replicas: the follower refuses before work, the leader serves,
+  // and a durable move transaction survives the handover
+  // ---------------------------------------------------------------------------
+
+  describe('Standby failover (#329)', () => {
+    it(
+      'follower refuses the wake before doing any work, the leader runs it once',
+      { timeout: 15_000 },
+      async () => {
+        const MODEL = 'failover-wake-model';
+        const INSTANCE_ID = 'inst-failover-wake';
+
+        await deployModel(harness, runner, worker, MODEL, INSTANCE_ID);
+        runner.setActiveRequests(0);
+        await harness.sleepWake.sleepModel(
+          MODEL,
+          INSTANCE_ID,
+          new RunnerClient({ host: runner.host, port: runner.port }),
+        );
+        expect((await harness.lifecycle.getInstance(MODEL, INSTANCE_ID))?.state).toBe(
+          ModelLifecycleState.SLEEPING,
+        );
+
+        const leadB: LeaderCell = { value: false };
+        const replica = await createReplicaHarness(harness, leadB);
+        const replicaApp = await buildInternalApp(replica, leaderDependency(leadB));
+        try {
+          const startsBefore = worker.startRequests.length;
+          const wakesBefore = runner.wakeRequests;
+
+          // The follower answers 503 NOT_LEADER — thrown as the handler's first statement, so
+          // nothing is claimed, launched or woken.
+          const refused = await replicaApp.inject({
+            method: 'POST',
+            url: '/api/v1/wake',
+            payload: { modelName: MODEL },
+          });
+          expect(refused.statusCode).toBe(503);
+          expect(refused.json<{ code: string }>().code).toBe('NOT_LEADER');
+
+          expect((await harness.lifecycle.getInstance(MODEL, INSTANCE_ID))?.state).toBe(
+            ModelLifecycleState.SLEEPING,
+          );
+          expect(runner.wakeRequests).toBe(wakesBefore);
+          expect(worker.startRequests.length).toBe(startsBefore);
+          expect((await harness.routingMap.getEntry(MODEL))?.endpoints.length ?? 0).toBe(0);
+
+          // Handover: the primary pod's election object steps down, the standby's takes over.
+          harness.leader.value = false;
+          leadB.value = true;
+
+          // The retry lands on the new leader and the wake executes exactly once — the refused
+          // attempt consumed nothing, so the retried trigger is the only one.
+          const wakeBaseline = await counterTotal('sardeenz_control_plane_wake_triggers_total');
+          const accepted = await replicaApp.inject({
+            method: 'POST',
+            url: '/api/v1/wake',
+            payload: { modelName: MODEL },
+          });
+          expect(accepted.statusCode).toBe(202);
+          expect(accepted.json<WakeResponse>().message).toBe('Wake initiated');
+
+          // Flip the runner to READY only after it has received `/wake` — its handler sets
+          // STARTING first, so an earlier flip would be overwritten and the wait would time out.
+          await until(
+            'the runner to receive the wake',
+            () => runner.wakeRequests - wakesBefore >= 1,
+          );
+          runner.setHealthState(RunnerState.READY);
+          await until(
+            `instance ${INSTANCE_ID} to become ACTIVE`,
+            async () =>
+              (await harness.lifecycle.getInstance(MODEL, INSTANCE_ID))?.state ===
+              ModelLifecycleState.ACTIVE,
+          );
+          expect((await harness.routingMap.getEntry(MODEL))?.endpoints.length).toBe(1);
+
+          expect(runner.wakeRequests - wakesBefore).toBe(1);
+          expect(worker.startRequests.length).toBe(startsBefore);
+          const wakeAfter = await counterTotal('sardeenz_control_plane_wake_triggers_total');
+          expect(wakeAfter - wakeBaseline).toBe(1);
+        } finally {
+          await replicaApp.close();
+          await replica.teardown();
+        }
+      },
+    );
+
+    it(
+      'leader loss mid-move: the standby resumes the durable transaction, once',
+      { timeout: 20_000 },
+      async () => {
+        const MODEL = 'failover-move-model';
+        const SOURCE_ID = 'inst-failover-move-src';
+        const SOURCE_WORKER = 'w-move-a';
+        const TARGET_WORKER = 'w-move-b';
+
+        const sourceRunner = await createMockRunner();
+        sourceRunner.setHealthState(RunnerState.READY);
+        const sourceWorker = await createMockWorker(sourceRunner);
+        // The target worker holds its `POST /runners` reply so the move parks in
+        // REPLACEMENT_STARTING *while its launch is genuinely in flight*.
+        const targetRunner = await createMockRunner();
+        targetRunner.setHealthState(RunnerState.READY);
+        const targetWorker = await createMockWorker(targetRunner);
+        targetWorker.setHangStart(true);
+
+        try {
+          for (const [workerId, workerUrl] of [
+            [SOURCE_WORKER, sourceWorker.url],
+            [TARGET_WORKER, targetWorker.url],
+          ] as const) {
+            await harness.registerWorker({
+              workerId,
+              managementUrl: workerUrl,
+              devices: [
+                { deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16_000_000_000 },
+              ],
+            });
+          }
+
+          await harness.modelRepository.create({
+            name: MODEL,
+            runnerType: 'vllm',
+            modelPath: `/models/${MODEL}`,
+            requiredMemory: MEM,
+            deviceType: 'CUDA',
+          });
+          await harness.lifecycle.createInstance(MODEL, SOURCE_ID, SOURCE_WORKER);
+          await harness.lifecycle.transition(MODEL, SOURCE_ID, ModelLifecycleState.STARTING);
+          await harness.deployOrchestration.deployModel({
+            protocol: Protocol.openai,
+            modelName: MODEL,
+            instanceId: SOURCE_ID,
+            workerId: SOURCE_WORKER,
+            runnerType: 'vllm',
+            modelPath: `/models/${MODEL}`,
+            requiredMemory: MEM,
+            tensorParallel: 1,
+            devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+          });
+          expect((await harness.lifecycle.getInstance(MODEL, SOURCE_ID))?.state).toBe(
+            ModelLifecycleState.ACTIVE,
+          );
+
+          const leadB: LeaderCell = { value: false };
+          const replica = await createReplicaHarness(harness, leadB);
+          const app = await buildModelsApp(harness, leaderDependency(harness.leader));
+          try {
+            const moved = await app.inject({
+              method: 'POST',
+              url: `/api/v1/models/${MODEL}/instances/${SOURCE_ID}/move`,
+              payload: { targetWorkerId: TARGET_WORKER, targetDeviceIndices: [0] },
+            });
+            expect(moved.statusCode).toBe(202);
+            const replacementId = moved.json<{ replacementInstanceId: string }>()
+              .replacementInstanceId;
+
+            await until(
+              'the replacement start to reach the target worker',
+              () => targetWorker.startRequests.length === 1,
+            );
+            expect((await harness.lifecycle.getMoveOperation(MODEL))?.phase).toBe(
+              'REPLACEMENT_STARTING',
+            );
+
+            // Handover while the launch is still held on the target worker: the pod that took
+            // the move request loses the Lease, the standby wins it.
+            harness.leader.value = false;
+            leadB.value = true;
+
+            // The old leader's graph touches nothing: the durable operation stays where it was
+            // and the target worker is not even probed.
+            const probesBefore = targetWorker.byInstanceProbes;
+            await harness.moveOrchestration.resume(MODEL);
+            expect(targetWorker.byInstanceProbes).toBe(probesBefore);
+            expect((await harness.lifecycle.getMoveOperation(MODEL))?.phase).toBe(
+              'REPLACEMENT_STARTING',
+            );
+
+            // The standby's first tick picks the durable operation up (resumeAll → resume → the
+            // instance-indexed probe) and does not re-launch while that start is in flight.
+            const { logger } = capturingLogger();
+            const tickOptions: ServiceOptions = {
+              leader: leaderDependency(leadB),
+              // The start is deliberately parked across the handover; a 1 s stuck-instance
+              // timeout would fail the move instead of resuming it.
+              config: { deployTimeoutSecs: 30 },
+              // #241's ledger recovery is not this scenario's subject.
+              stateRecovery: false,
+            };
+            await buildService(replica, logger, tickOptions).tick();
+            expect(targetWorker.byInstanceProbes).toBeGreaterThan(probesBefore);
+            expect(targetWorker.startRequests).toHaveLength(1);
+            expect((await harness.lifecycle.getMoveOperation(MODEL))?.phase).toBe(
+              'REPLACEMENT_STARTING',
+            );
+
+            // Release the held launch: the worker registers the runner and answers. The old
+            // leader's deployment re-checks ownership immediately after the reply and abandons
+            // the record by design ("a new leader owns cleanup/recovery now"), so the replacement
+            // does not reach ACTIVE on its own.
+            targetWorker.releaseStart();
+            await until(
+              'the held launch reply to be delivered',
+              () => targetWorker.startReplies === 1,
+            );
+            expect(targetWorker.startRequests).toHaveLength(1);
+
+            // The standby resumes again: the worker now reports the replacement runner, so
+            // `recoverReplacementStart` adopts it (endpoint + ACTIVE) and the transaction runs to
+            // completion — without a second launch.
+            await buildService(replica, logger, tickOptions).tick();
+            await until(
+              'the move operation to be released',
+              async () => (await harness.lifecycle.getMoveOperation(MODEL)) === null,
+            );
+
+            const target = await harness.lifecycle.getInstance(MODEL, replacementId);
+            expect(target?.state).toBe(ModelLifecycleState.ACTIVE);
+            const entry = await harness.routingMap.getEntry(MODEL);
+            expect(entry?.endpoints).toHaveLength(1);
+            expect(entry?.endpoints[0]?.port).not.toBe(sourceRunner.port);
+
+            // Source torn down, once: no record and no endpoint.
+            expect(await harness.lifecycle.getInstance(MODEL, SOURCE_ID)).toBeNull();
+            expect(sourceWorker.stopRequests).toHaveLength(1);
+            // Exactly one replacement launch reached the target worker — the handover neither
+            // dropped the transaction nor duplicated the replacement.
+            expect(targetWorker.startRequests).toHaveLength(1);
+          } finally {
+            await app.close();
+            await replica.teardown();
+          }
+        } finally {
+          await sourceWorker.close();
+          await sourceRunner.close();
+          await targetWorker.close();
+          await targetRunner.close();
+        }
+      },
+    );
   });
 });

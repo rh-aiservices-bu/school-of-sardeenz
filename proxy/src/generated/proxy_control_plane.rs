@@ -52,6 +52,16 @@ pub struct WakeTriggerResponse {
     pub message: Option<String>,
 }
 
+/// Error body of a failed control-plane call. Mirrors the spec's `ErrorResponse`, which is
+/// `{ error, code? }` (control-plane `src/errors.ts` `toResponse()`); the proxy reads `code` to
+/// tell the retryable `NOT_LEADER` refusal from every other 503 (#329).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CpErrorResponse {
+    pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
 /// Routing information for a single model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

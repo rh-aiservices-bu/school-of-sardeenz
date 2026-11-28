@@ -164,18 +164,21 @@ describe('control plane admin listener (#135)', () => {
     await app.close();
   });
 
-  it('reports a follower not-ready on both listeners', async () => {
+  it('reports a follower as Ready on both listeners, leadership being informational (#329)', async () => {
     const follower = { isLeader: false, consecutiveLeaseFailures: 0 };
     const apiApp = await buildApiApp('', follower);
     const adminApp = await buildAdminApp(follower);
 
+    // Readiness is dependency reachability, so a follower stays in the Endpoints; both listeners
+    // mount the same `registerProbes` and must answer identically.
     const apiReady = await apiApp.inject({ method: 'GET', url: '/readyz' });
-    expect(apiReady.statusCode).toBe(503);
+    expect(apiReady.statusCode).toBe(200);
 
     const adminReady = await adminApp.inject({ method: 'GET', url: '/readyz' });
-    expect(adminReady.statusCode).toBe(503);
+    expect(adminReady.statusCode).toBe(200);
     const body = adminReady.json<{ checks: Record<string, string> }>();
     expect(body.checks['leader']).toBe('follower');
+    expect(body.checks['lease_failures']).toBe('0');
     await apiApp.close();
     await adminApp.close();
   });

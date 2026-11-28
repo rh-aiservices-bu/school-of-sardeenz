@@ -204,6 +204,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   weights refusal and the audit line; ADR-023's URL-fragment residual is marked closed by #136 and
   ADR-016's consequences point at the weights trust boundary; `setup.md`'s command table regains
   its `make verify-image-pins` row.
+- **The control plane runs two Ready replicas and survives a leader loss (#329).** Readiness is now
+  "Redis + Postgres reachable" — leadership is informational (`checks.leader`,
+  `sardeenz_control_plane_leader_is_leader`) instead of a 503, so a follower stays in the Service's
+  Endpoints. The Deployment ships `replicas: 2` with `RollingUpdate` (`maxSurge: 1`,
+  `maxUnavailable: 0`) plus a PodDisruptionBudget (`minAvailable: 1`); a rollout no longer needs an
+  operator, and a node drain costs a leader handover rather than a request. Leader-gated routes keep
+  answering `503 NOT_LEADER` before doing any work, and both clients that mutate through the Service
+  now retry that refusal, a transport failure, 502 and 504 on a fresh connection with a per-attempt
+  timeout inside the budget they already had (proxy: parking budget; BFF: `upstreamTimeoutMs`) —
+  schedule `0/2/5/10/20 s`, five attempts, applied to every retryable class so a leaderless pair
+  (up to 30 s lease expiry + 10 s renew tick) is retried through instead of failed. Failover is
+  proved in-process in CI (two control-plane graphs over the same stores plus
+  `LeaderElectionService` handover tests) and the real two-pod kill is a documented cluster-gated
+  procedure with the time-to-recover measured. ADR-037 records why a leader-only Service and a
+  redirect were rejected.
 
 ### Added
 

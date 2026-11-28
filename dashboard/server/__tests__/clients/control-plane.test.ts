@@ -1,10 +1,22 @@
 // @vitest-environment node
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ControlPlaneClient } from '../../clients/control-plane.js';
+import {
+  CONTROL_PLANE_RETRY_DELAYS_MS,
+  CONTROL_PLANE_RETRY_PER_ATTEMPT_MS,
+  ControlPlaneClient,
+  perAttemptTimeoutMs,
+  type ProxyResult,
+} from '../../clients/control-plane.js';
 import { ClientDisconnectedError } from '../../clients/upstream-signal.js';
 import { BffError } from '../../errors.js';
 import { runWithRequestContext, setActor, setRequestId } from '../../request-context.js';
 import type { Config } from '../../config.js';
+
+/**
+ * The file's client retries with zero delays so every case stays sub-second; the production
+ * schedule is asserted on its own below (`CONTROL_PLANE_RETRY_DELAYS_MS`).
+ */
+const ZERO_DELAYS = [0, 0, 0, 0] as const;
 
 const mockConfig: Config = {
   listenAddr: '0.0.0.0',
@@ -43,6 +55,39 @@ function makeFetchResponse(status: number, body: unknown): Response {
   } as Response;
 }
 
+/** A gateway's HTML error page: the status is real, the body is not the contract's JSON. */
+function makeNonJsonResponse(status: number): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: () =>
+      Promise.reject(new SyntaxError('Unexpected token < at position 0, "<html>" is not JSON')),
+  } as Response;
+}
+
+/**
+ * A fetch that accepts the request and never answers — the shape of a control plane that is
+ * reachable at the TCP level but wedged. It rejects only when this client's own per-attempt
+ * abort fires, which is exactly the failure the retry loop has to classify.
+ */
+function hangingFetch(): typeof fetch {
+  // The BFF's tsconfig lib predates ES2024, so `Promise.withResolvers` is unavailable here.
+  return (_url: unknown, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) return; // never answers
+      const fail = (): void => {
+        // Preserve the abort reason instance: the client checks for its own timeout error.
+        reject(signal.reason instanceof Error ? signal.reason : new Error('attempt aborted'));
+      };
+      if (signal.aborted) {
+        fail();
+        return;
+      }
+      signal.addEventListener('abort', fail, { once: true });
+    });
+}
+
 // Helpers to extract typed call args from fetch spy
 const fetchSpy = vi.fn();
 
@@ -64,7 +109,7 @@ describe('ControlPlaneClient', () => {
   beforeEach(() => {
     fetchSpy.mockReset();
     vi.stubGlobal('fetch', fetchSpy);
-    client = new ControlPlaneClient(mockConfig);
+    client = new ControlPlaneClient(mockConfig, { delaysMs: ZERO_DELAYS });
   });
 
   describe('listModels', () => {
@@ -301,23 +346,29 @@ describe('ControlPlaneClient', () => {
   });
 
   describe('upstream signal', () => {
-    it('request() passes the provided signal to fetch', async () => {
+    it('request() composes the provided signal with its per-attempt timeout', async () => {
       fetchSpy.mockResolvedValue(makeFetchResponse(200, { models: [] }));
       const controller = new AbortController();
 
       await client.request('GET', '/api/v1/models', undefined, controller.signal);
 
-      expect(firstCallInit().signal).toBe(controller.signal);
+      // The caller's signal still governs the call; the per-attempt controller is raced with it
+      // so a single attempt can time out and be retried (#329).
+      const composed = firstCallInit().signal as AbortSignal;
+      expect(composed).toBeInstanceOf(AbortSignal);
+      expect(composed.aborted).toBe(false);
+      controller.abort();
+      expect(composed.aborted).toBe(true);
     });
 
-    it('request() with no signal does not set one', async () => {
-      // The model-logs route streams through proxyRequest without a signal; the optional
-      // parameter must not leak a default timeout onto that path.
+    it('request() without a caller signal still bounds each attempt', async () => {
+      // The model-logs route streams through proxyRequest without a signal (that path stays
+      // untimed); request() always applies its own per-attempt bound.
       fetchSpy.mockResolvedValue(makeFetchResponse(200, { models: [] }));
 
       await client.listModels();
 
-      expect(firstCallInit().signal).toBeUndefined();
+      expect(firstCallInit().signal).toBeInstanceOf(AbortSignal);
     });
 
     it('proxyRequest() with a signal passes it through', async () => {
@@ -346,6 +397,244 @@ describe('ControlPlaneClient', () => {
       fetchSpy.mockRejectedValue(reason);
 
       await expect(client.request('GET', '/api/v1/models')).rejects.toBe(reason);
+    });
+  });
+
+  describe('leader-aware retry (#329, ADR-037)', () => {
+    /** The undici dispatcher each fetch call carried, in order. */
+    function dispatchers(): Array<{ closed: boolean } | undefined> {
+      return fetchSpy.mock.calls.map(
+        (call) => (call[1] as { dispatcher?: { closed: boolean } } | undefined)?.dispatcher,
+      );
+    }
+
+    function notLeaderResponse(): Response {
+      return makeFetchResponse(503, {
+        error: 'This replica is not the leader',
+        code: 'NOT_LEADER',
+      });
+    }
+
+    it('retries a 503 NOT_LEADER, on a fresh dispatcher', async () => {
+      fetchSpy
+        .mockResolvedValueOnce(notLeaderResponse())
+        .mockResolvedValueOnce(makeFetchResponse(200, { models: [] }));
+
+      const result: ProxyResult = await client.listModels();
+
+      expect(result.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const [first, second] = dispatchers();
+      expect(first).toBeDefined();
+      expect(second).toBeDefined();
+      // No keep-alive socket to a non-leader replica can be reused by the retry.
+      expect(first).not.toBe(second);
+      expect(first?.closed).toBe(true);
+    });
+
+    it('serves a delayed leader answer after the first two scheduled waits', async () => {
+      // The production schedule, driven by a fake clock: a leaderless survivor answers
+      // NOT_LEADER until it acquires the Lease, so the second and third attempts must land 2 s
+      // and then 5 s later — not back-to-back. A zero-delay retry burns all five attempts and
+      // resolves inside the first advance, so the intermediate assertions below (exactly two
+      // calls, still pending, clock at the first delay) are what make this a regression pin for
+      // the #329 round-1 finding rather than a restatement of it.
+      vi.useFakeTimers();
+      try {
+        fetchSpy
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(makeFetchResponse(200, { models: [] }));
+        const productionClient = new ControlPlaneClient({
+          ...mockConfig,
+          upstreamTimeoutMs: 60_000,
+        });
+
+        const started = Date.now();
+        let settled = false;
+        const pending = productionClient.listModels().then((result) => {
+          settled = true;
+          return result;
+        });
+
+        // First scheduled wait only: the second attempt has gone out on a fresh dispatcher and
+        // the third is still sleeping through the 5 s slot.
+        await vi.advanceTimersByTimeAsync(CONTROL_PLANE_RETRY_DELAYS_MS[0]);
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(settled).toBe(false);
+        expect(Date.now() - started).toBe(CONTROL_PLANE_RETRY_DELAYS_MS[0]);
+
+        // Second scheduled wait: the answer arrives exactly then, not earlier.
+        await vi.advanceTimersByTimeAsync(CONTROL_PLANE_RETRY_DELAYS_MS[1]);
+        const result = await pending;
+
+        expect(result.status).toBe(200);
+        expect(fetchSpy).toHaveBeenCalledTimes(3);
+        expect(Date.now() - started).toBe(
+          CONTROL_PLANE_RETRY_DELAYS_MS[0] + CONTROL_PLANE_RETRY_DELAYS_MS[1],
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('retries a transport failure (connection reset)', async () => {
+      fetchSpy
+        .mockRejectedValueOnce(new Error('read ECONNRESET'))
+        .mockResolvedValueOnce(makeFetchResponse(200, { models: [] }));
+
+      const result = await client.listModels();
+
+      expect(result.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('retries a 502 from a dead endpoint', async () => {
+      fetchSpy
+        .mockResolvedValueOnce(makeFetchResponse(502, { error: 'bad gateway' }))
+        .mockResolvedValueOnce(makeFetchResponse(200, { models: [] }));
+
+      await expect(client.listModels()).resolves.toMatchObject({ status: 200 });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('retries a 504 from an intermediary', async () => {
+      fetchSpy
+        .mockResolvedValueOnce(makeFetchResponse(504, { error: 'gateway timeout' }))
+        .mockResolvedValueOnce(makeFetchResponse(200, { models: [] }));
+
+      await expect(client.listModels()).resolves.toMatchObject({ status: 200 });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns a 400 and a 409 immediately — work may already have happened', async () => {
+      for (const status of [400, 409]) {
+        fetchSpy.mockClear();
+        fetchSpy.mockResolvedValue(makeFetchResponse(status, { error: 'nope' }));
+
+        const result = await client.listModels();
+
+        expect(result.status).toBe(status);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('does not retry a 503 with any other code', async () => {
+      fetchSpy.mockResolvedValue(
+        makeFetchResponse(503, { error: 'overloaded', code: 'OVERLOADED' }),
+      );
+
+      const result = await client.listModels();
+
+      expect(result).toMatchObject({ status: 503 });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not retry once the caller has aborted, and keeps the disconnect classification', async () => {
+      const reason = new ClientDisconnectedError();
+      const controller = new AbortController();
+      fetchSpy.mockImplementationOnce(() => {
+        controller.abort(reason);
+        return Promise.resolve(notLeaderResponse());
+      });
+
+      await expect(
+        client.request('GET', '/api/v1/models', undefined, controller.signal),
+      ).rejects.toBe(reason);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the caller-timeout classification when the budget dies between attempts', async () => {
+      const controller = new AbortController();
+      fetchSpy.mockImplementationOnce(() => {
+        controller.abort(new DOMException('timeout', 'TimeoutError'));
+        return Promise.resolve(notLeaderResponse());
+      });
+
+      await expect(
+        client.request('GET', '/api/v1/models', undefined, controller.signal),
+      ).rejects.toMatchObject({ statusCode: 504, code: 'UPSTREAM_TIMEOUT' });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('clamps retries to the caller budget and returns the last upstream answer', async () => {
+      // 1.5 s of budget cannot fit a 2 s delay plus the margin, so the 502 is handed back.
+      const tightClient = new ControlPlaneClient(
+        { ...mockConfig, upstreamTimeoutMs: 1500 },
+        { delaysMs: CONTROL_PLANE_RETRY_DELAYS_MS },
+      );
+      fetchSpy.mockResolvedValue(makeFetchResponse(502, { error: 'bad gateway' }));
+
+      const started = Date.now();
+      const result = await tightClient.listModels();
+
+      expect(result).toMatchObject({ status: 502 });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(Date.now() - started).toBeLessThan(1500);
+    });
+
+    it('carries the shared retry schedule the proxy mirrors', () => {
+      expect(CONTROL_PLANE_RETRY_DELAYS_MS).toEqual([2000, 5000, 10000, 20000]);
+      expect(CONTROL_PLANE_RETRY_DELAYS_MS.length + 1).toBe(5);
+      expect(CONTROL_PLANE_RETRY_PER_ATTEMPT_MS).toBe(5000);
+    });
+
+    it('clamps the per-attempt timer below the caller budget, never above the ceiling', () => {
+      expect(perAttemptTimeoutMs(30_000, CONTROL_PLANE_RETRY_PER_ATTEMPT_MS)).toBe(5000);
+      // 1.5 s of budget leaves 0.5 s for the attempt, so the caller's own timeout cannot fire at
+      // the same instant as this client's timer and steal the classification.
+      expect(perAttemptTimeoutMs(1500, CONTROL_PLANE_RETRY_PER_ATTEMPT_MS)).toBe(500);
+      // A spent budget still issues a real attempt instead of a zero-length timer.
+      expect(perAttemptTimeoutMs(200, CONTROL_PLANE_RETRY_PER_ATTEMPT_MS)).toBe(50);
+    });
+
+    it('hands back a residual 503 NOT_LEADER unchanged when the budget is spent', async () => {
+      fetchSpy.mockImplementation(() => Promise.resolve(notLeaderResponse()));
+
+      const result = await client.listModels();
+
+      expect(result).toMatchObject({ status: 503, data: { code: 'NOT_LEADER' } });
+      expect(fetchSpy).toHaveBeenCalledTimes(ZERO_DELAYS.length + 1);
+    });
+
+    it('exhausts to 504 UPSTREAM_TIMEOUT when attempts time out with no upstream answer', async () => {
+      // The pre-#329 shape for an upstream that never replies, and the honest label for it: a
+      // spent budget must not surface as a 502 "non-JSON response" that blames a malformed body
+      // nobody ever wrote.
+      const timingOutClient = new ControlPlaneClient(mockConfig, {
+        delaysMs: ZERO_DELAYS,
+        perAttemptMs: 10,
+      });
+      fetchSpy.mockImplementation(hangingFetch());
+
+      await expect(timingOutClient.listModels()).rejects.toMatchObject({
+        statusCode: 504,
+        code: 'UPSTREAM_TIMEOUT',
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(ZERO_DELAYS.length + 1);
+    });
+
+    it('exhausts to 502 unreachable on a non-JSON gateway reply, not a non-JSON-body claim', async () => {
+      fetchSpy.mockImplementation(() => Promise.resolve(makeNonJsonResponse(504)));
+
+      await expect(client.listModels()).rejects.toMatchObject({
+        statusCode: 502,
+        code: 'UPSTREAM_ERROR',
+        message: 'Control plane unreachable',
+        details: { status: 504 },
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(ZERO_DELAYS.length + 1);
+    });
+
+    it('leaves the streaming primitive single-shot and untimed', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+
+      await client.proxyRequest('GET', '/api/v1/models');
+
+      const init = firstCallInit() as RequestInit & { dispatcher?: unknown };
+      expect(init.signal).toBeUndefined();
+      expect(init.dispatcher).toBeUndefined();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
   });
 

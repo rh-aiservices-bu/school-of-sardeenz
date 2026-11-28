@@ -32,6 +32,12 @@ export interface LeaderElectionOptions {
   renewIntervalMs: number;
   leaseDurationMs: number;
   logger: LeaderElectionLogger;
+  /** Kubernetes API base URL. Defaults to the in-cluster service address. */
+  baseUrl?: string;
+  /** Lease holder identity. Defaults to the pod hostname (`HOSTNAME`). */
+  identity?: string;
+  /** Fetch implementation. Defaults to the global `fetch`. */
+  fetchImpl?: typeof fetch;
 }
 
 export class LeaderElectionService {
@@ -41,12 +47,18 @@ export class LeaderElectionService {
   private _consecutiveLeaseFailures = 0;
   private _leadershipMode: LeadershipMode;
   private readonly logger: LeaderElectionLogger;
+  private readonly baseUrl: string;
+  private readonly identity: string;
+  private readonly fetchImpl: typeof fetch;
   private static readonly FAILURE_LOG_INTERVAL = 10;
 
   constructor(private readonly options: LeaderElectionOptions) {
     this.kubeAvailable = this.detectKubernetes();
     this.logger = options.logger;
     this._leadershipMode = this.kubeAvailable ? 'kubernetes-lease' : 'single-instance';
+    this.baseUrl = options.baseUrl ?? 'https://kubernetes.default.svc';
+    this.identity = options.identity ?? process.env['HOSTNAME'] ?? 'unknown';
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
   }
 
   get isLeader(): boolean {
@@ -174,14 +186,19 @@ export class LeaderElectionService {
     return err.message.includes('409') || err.message.toLowerCase().includes('conflict');
   }
 
+  private get leaseCollectionUrl(): string {
+    return `${this.baseUrl}/apis/coordination.k8s.io/v1/namespaces/${this.options.leaseNamespace}/leases`;
+  }
+
+  private get leaseUrl(): string {
+    return `${this.leaseCollectionUrl}/${this.options.leaseName}`;
+  }
+
   private async getLease(): Promise<KubeLease | null> {
-    const response = await fetch(
-      `https://kubernetes.default.svc/apis/coordination.k8s.io/v1/namespaces/${this.options.leaseNamespace}/leases/${this.options.leaseName}`,
-      {
-        headers: this.kubeHeaders(),
-        signal: AbortSignal.timeout(5000),
-      },
-    );
+    const response = await this.fetchImpl(this.leaseUrl, {
+      headers: this.kubeHeaders(),
+      signal: AbortSignal.timeout(5000),
+    });
     if (response.status === 404) return null;
     if (!response.ok) throw new Error(`Lease GET failed: ${await responseError(response)}`);
     return (await response.json()) as KubeLease;
@@ -189,7 +206,7 @@ export class LeaderElectionService {
 
   private async acquireLease(existing: KubeLease | null): Promise<void> {
     const now = toKubernetesMicroTime();
-    const hostname = process.env['HOSTNAME'] ?? 'unknown';
+    const hostname = this.identity;
     const body: KubeLeaseSpec = {
       apiVersion: 'coordination.k8s.io/v1',
       kind: 'Lease',
@@ -209,11 +226,9 @@ export class LeaderElectionService {
     };
 
     const method = existing ? 'PUT' : 'POST';
-    const url = existing
-      ? `https://kubernetes.default.svc/apis/coordination.k8s.io/v1/namespaces/${this.options.leaseNamespace}/leases/${this.options.leaseName}`
-      : `https://kubernetes.default.svc/apis/coordination.k8s.io/v1/namespaces/${this.options.leaseNamespace}/leases`;
+    const url = existing ? this.leaseUrl : this.leaseCollectionUrl;
 
-    const response = await fetch(url, {
+    const response = await this.fetchImpl(url, {
       method,
       headers: { ...this.kubeHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -227,7 +242,7 @@ export class LeaderElectionService {
     const lease = await this.getLease();
     if (!lease) throw new Error('Lease disappeared');
 
-    const hostname = process.env['HOSTNAME'] ?? 'unknown';
+    const hostname = this.identity;
     if (lease.spec?.holderIdentity !== hostname) {
       throw new Error('Lease held by another instance');
     }
@@ -236,15 +251,12 @@ export class LeaderElectionService {
       lease.spec.renewTime = toKubernetesMicroTime();
     }
 
-    const response = await fetch(
-      `https://kubernetes.default.svc/apis/coordination.k8s.io/v1/namespaces/${this.options.leaseNamespace}/leases/${this.options.leaseName}`,
-      {
-        method: 'PUT',
-        headers: { ...this.kubeHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(lease),
-        signal: AbortSignal.timeout(5000),
-      },
-    );
+    const response = await this.fetchImpl(this.leaseUrl, {
+      method: 'PUT',
+      headers: { ...this.kubeHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify(lease),
+      signal: AbortSignal.timeout(5000),
+    });
 
     if (response.status === 409) throw new Error('Lease conflict — another instance took over');
     if (!response.ok) throw new Error(`Lease renew failed: ${await responseError(response)}`);
@@ -252,14 +264,11 @@ export class LeaderElectionService {
 
   private async releaseLease(): Promise<void> {
     try {
-      await fetch(
-        `https://kubernetes.default.svc/apis/coordination.k8s.io/v1/namespaces/${this.options.leaseNamespace}/leases/${this.options.leaseName}`,
-        {
-          method: 'DELETE',
-          headers: this.kubeHeaders(),
-          signal: AbortSignal.timeout(5000),
-        },
-      );
+      await this.fetchImpl(this.leaseUrl, {
+        method: 'DELETE',
+        headers: this.kubeHeaders(),
+        signal: AbortSignal.timeout(5000),
+      });
     } catch {
       // Best-effort release
     }
