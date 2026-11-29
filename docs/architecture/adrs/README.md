@@ -8,7 +8,7 @@
 - [ADR-006](adr-006-new-platform.md) — New Platform vs. V1 Refactor
 - [ADR-007](adr-007-redundancy-and-scaling.md) — Redundancy and Scaling Strategy
 - [ADR-008](adr-008-monorepo.md) — Monorepo Structure
-- [ADR-009](adr-009-state-and-persistence.md) — Shared State and Persistence Strategy
+- [ADR-009](adr-009-state-and-persistence.md) — Shared State and Persistence Strategy _(refined by ADR-038)_
 - [ADR-010](adr-010-engine-runners.md) — Engine Runners
 - [ADR-011](adr-011-worker-capabilities-and-placement.md) — Worker Capabilities and Workload Placement
 - [ADR-012](adr-012-typescript-stack.md) — TypeScript Stack for Control Plane and Dashboard
@@ -37,3 +37,5 @@
 - [ADR-035](adr-035-audit-asserted-actor.md) — The Audit Line Records an Asserted Actor, Never an Authenticated One _(extends ADR-022)_
 - [ADR-036](adr-036-fixable-only-code-scanning.md) — Code Scanning Reports Only Findings With an Upstream Fix _(amends ADR-030)_
 - [ADR-037](adr-037-standby-mutation-routing.md) — Standby Mutations Route by Retry, Not by a Leader-Only Service _(implements ADR-007)_
+- [ADR-038](adr-038-evidence-based-ledger-pruning.md) — The Instance Ledger Is Pruned and Reaped Only on Positive Evidence _(refines ADR-009)_
+- [ADR-039](adr-039-one-request-id-rule.md) — One Request-ID Rule, Echoed by a Response Layer at Every Hop _(applies ADR-005)_
