@@ -1,12 +1,11 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-11-28 (M21 — Failure-Mode Resilience — and M22 — Security Posture & Supply Chain —
-are merged, closed and recorded. M22's last items were #337 — SECURITY.md plus the one-page threat
-model — via #348 (`539fdca`), then the Trivy triage follow-ups #350/#353 via #355 (`240b66f`) and
-#354 via #358 (`34d9d78`); the full platform publish after those took the code-scanning board from
-2,354 open alerts to 10, all fixable HIGH. Next: M23 — High Availability & Operability — see
-[Next](#next); M19's #315 and the vLLM/MLServer SIF republishes remain cluster-only.)
+Last update: 2026-11-28 (M23 — High Availability & Operability — is implemented on
+`milestone/m23-high-availability-operability` at `11fadd9` (base `dev@aea58b4`), all six issues
+through review → verify → acceptance; awaiting the owner's PR and merge. M21 and M22 are merged,
+closed and recorded below. Next: the M23 follow-ups and cluster-gated proofs, M19's #315 and the
+vLLM/MLServer SIF republishes — see [Next](#next).)
 
 ## Phases (complete)
 
@@ -73,6 +72,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M20       | Dashboard Performance & Resilience (merged via #326 → `5fc0332`) — SSE re-render scope, route code splitting, one charting stack (#255); BFF timeout/abort propagation + hijacked-stream shutdown + ErrorBoundary route coverage (#256)                                                                                                                                                                                                                                   |
 | M21       | Failure-Mode Resilience (merged via #345 → `a5cee3f`) — lint honesty for `logs/` (#306), bounded catalog fetch (#296), no defaulted routing protocol tag (#309), typed wake-claim failures (#303), optional inference API key (#332), mass-divergence instance-row guard (#328), additive-only Redis-schema rule with version-skew tests (#331), `/wake` idempotency (#323), buffered-body budget (#300), two-replica proxy HA with PDB and a derived shutdown deadline (#330), ADR-031 plaintext posture (#333), scripted failure scenarios in both harnesses (#340) — milestone closed 2026-11-28 |
 | M22       | Security Posture & Supply Chain (merged via #344 → `270ade4`; decisions ADR-032…035 via #346 → `bebe3e8`) — OAuth exchange code instead of a URL-fragment JWT (#136), pinned Python test constraints (#182), pickle-weights refusal with `allowUnsafeWeights` (#336, ADR-032), gitleaks PR gate + nightly advisories + CODEOWNERS (#338, ADR-034), digest-pinned prereq images with a Dependabot coverage check (#339); #337 (SECURITY.md + threat model) via #348, then the Trivy triage follow-ups #350/#353 via #355 and ADR-036 (fixable-only code scanning) via #358 — milestone closed 2026-11-28 |
+| M23       | High Availability & Operability (implemented on `milestone/m23-high-availability-operability` @ `11fadd9`, awaiting merge) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341) |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -274,20 +274,93 @@ Deploy-only remainder: the MLServer `1.7.1-rc4` → `rc5` republish (then the `r
 `shimSource` bump) and the vLLM `rc2` republish, both on cluster; a real OpenShift OAuth round trip;
 and the new PR gate's first real runs.
 
-## Next
+## M23 — High Availability & Operability (implemented, awaiting merge)
+
+Implemented on `milestone/m23-high-availability-operability` (tip `11fadd9`, base `dev@aea58b4`,
+114 files +10,685/−659) from the approved plan (`D1–D8`, decision comments on all six issues).
+All six issues ran the Full pipeline with their assigned add-on seats; each landed through
+blueprint → implement → 2× review → fix round(s) → verify → acceptance, with ADR-037 written by
+#329 (ADR-036 was taken by #354 on `dev` mid-milestone):
+
+- **#135** — the control plane listens twice: `SARDEENZ_CONTROL_PLANE_ADMIN_ADDR` (default
+  `0.0.0.0:3001`) serves `/metrics` (404 on the API port — the acceptance criterion) plus the
+  `/healthz`/`/readyz` the kubelet probes use; the probes, the Service's `admin` port, the
+  ServiceMonitor (`port: admin`) and the NetworkPolicy (3001 admitted to
+  `openshift-user-workload-monitoring` only; 3000 to proxy+BFF) moved together. A port collision
+  fails at boot.
+- **#241** — Redis-loss recovery: every leader tick re-derives runtime state from the Postgres
+  ledger (`services/state-recovery.ts`, verdicts `adopt_ready`/`adopt_sleeping`/`runner_absent`/
+  `worker_unreachable`/`ambiguous`/`deferred_catalog`, `SET NX` rehydrate, protocol resolved
+  strictly from `models.runner_type` with catalog-defer), row pruning and runner reaping are
+  **permanently evidence-based** (a row is deleted only when its worker is reachable and lists the
+  instance absent; the reaper's claimed set is Redis records ∪ ledger rows; `handleDeadWorkers`
+  no longer deletes rows), and a worker that never returns keeps its rows, fires the
+  `RECOVERY_STALLED` cluster event and the `sardeenz_control_plane_recovery_stalled` gauge — no
+  automatic retirement, by design (D1); the operator remedy is the ordinary model delete,
+  documented in the runbook. Fix round 1 repaired a real bug: rows skipped by the adoption budget
+  (50/tick) had their stall counters wiped, suppressing the stall gauge.
+- **#342** — end-to-end `x-request-id`: adopted-or-generated at the proxy (one validation rule —
+  1–128 chars of `[A-Za-z0-9._:-]`, over-long **replaced** not truncated, repeated headers
+  first-wins), echoed on **every** response including errors (a proxy `map_response` layer over
+  both routers; Fastify `onSend` hooks on the CP and BFF), carried on every hop (CP→worker,
+  CP→runner, proxy→runner, BFF→CP on every method) into both shims' logs, with the first parked
+  request's id as the wake correlation id plus one bounded piggyback log line. The header contract
+  is documented in `docs/usage/request-ids.md`. Fix round 1 removed dead `sleepModel` logger
+  wiring and restored the dropped hop-11 integration tests.
+- **#329** — two Ready control-plane replicas (`RollingUpdate` `maxSurge: 1`/`maxUnavailable: 0`,
+  PDB `minAvailable: 1`); readiness is dependency reachability with leadership informational;
+  leader-gated routes keep answering `503 NOT_LEADER` before doing work, and **both** internal
+  clients (proxy `WakeTriggerClient`, BFF `ControlPlaneClient`) retry `NOT_LEADER`/transport/502/
+  504 on a fresh connection with the 0/2/5/10/20 s schedule, clamped to the caller's budget.
+  [ADR-037](../architecture/adrs/adr-037-standby-mutation-routing.md) records the decision.
+  Round 1 found a CI-invisible HIGH: an immediate `NOT_LEADER` burned the attempt budget in one
+  round trip — the schedule is now expressed in time, never attempts. The real two-pod kill with
+  its time-to-recover is a documented cluster-gated procedure
+  (`deployment/control-plane/README.md`).
+- **#250** — the operator runbook [`docs/usage/operations.md`](../usage/operations.md): upgrade and
+  migration order (control plane first, the enum exception, the parking-floor invariant), readiness
+  triage, leader loss, Redis loss and recovery, stalled recovery and its remedy, the instance
+  ledger guard, the admin listener, proxy saturation, memory pool pressure, routing map health and
+  the request-id query recipes. `deployment/README.md` points at it and its upgrade-order section
+  moved there. Eleven stable H2 anchors are the alert links' contract.
+- **#341** — 24 alerts in `deployment/monitoring/prometheusrule.yaml` (`sardeenz.proxy` +
+  `sardeenz.control-plane` groups) plus the seven metrics they needed: proxy rejection reasons
+  (`sardeenz_proxy_request_rejections_total{reason}`), proxy Redis-connected and routing-map
+  sync-age gauges, configured parking limits, CP kvcached pool bytes, oldest-instance-state age,
+  and the #241 refusal-counter split; the stale `models_total` help text was fixed (it counts
+  instances). Leader-only gauges are gated on `sardeenz_control_plane_leader_is_leader` (a
+  follower exports no series for them). A `monitoring` CI job runs a pinned, checksum-verified
+  `promtool check rules` on the extracted groups, behind `tests/deployment/verify-prometheus-rules.mjs`
+  (every alert's metrics resolve to real emission sites; runbook anchors must exist; the
+  leader-gate rule is checked) with a fixture harness proving the test-source exclusion cannot rot.
+
+Cumulative verification at the tip (per issue, latest at #341): `make lint typecheck test` green
+(root vitest 121 files / 2,114 passed + 1 pre-existing skip), `make test-integration` executed with
+services up (57/57: the failure-scenarios suite grew from 44 to 57 tests with the standby-failover,
+Redis-loss, late-worker and request-id scenarios), `cargo test` in `proxy/` (85 lib + 87 + 100
+integration, including the four `test_wake_leader_retry` cases; `--features redis-integration`
+last exercised in the M21-era gate), `make test-python` for both shims (228 passed, 1 skipped),
+`kubectl kustomize deployment/` rendering the two ServiceMonitors on `port: admin` plus the
+PrometheusRule, and the strict docs build. Full per-issue reports in `.omp/reports/` (agent
+scratchpad, not committed).
+
 
 Next, in execution order (as of 2026-11-28):
 
 | Order | Milestone                            | Issues                             | Notes                                                                                                                                                                             |
 | ----- | ------------------------------------ | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1     | M23: High Availability & Operability | #135, #241, #329, #342, #250, #341 | Ordered in the milestone description: admin listener first, then Redis-loss recovery, the standby replica with failover, request-id propagation, operator docs, alert rules. Not yet planned (no specs). |
-| —     | M19 (remainder)                      | #315                               | Cluster-only; also the vLLM SIF `rc2` republish and the platform-image rollout proof                                                                                              |
+| 1     | M23 merge                            | #135, #241, #329, #342, #250, #341 | Implemented and accepted on `milestone/m23-high-availability-operability` @ `11fadd9`; the owner opens the PR to `dev` and closes the milestone. Nothing further is in progress in-tree. |
+| 2     | M23 follow-ups                       | see [Open follow-ups](#open-follow-ups) | The review seats' flagged residuals: shim 500s carry no request id, Fastify's `FSTDEP024` startup warning, the metric-stripper latent gap, the request-ids hop-table nit |
+| —     | M19 (remainder)                      | #315                               | Cluster-only; also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof                                                                                              |
 | —     | Backlog                              | #334, #138, #284, #351, #352       | Each needs a design decision before it can be scheduled; #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues) |
 | —     | CVE re-triage (no milestone)         | #356                               | Quarterly revisit of the two accepted-risk CRITICAL CVEs; removes them from the threat model when the vendors ship fixes                                                           |
 | —     | Parking Lot                          | #10, #171, #186                    | Deferred by decision                                                                                                                                                              |
 
 Earlier milestones:
 
+- **M23** (High Availability & Operability) — implemented on
+  `milestone/m23-high-availability-operability` (`11fadd9`); see the M23 section above. Not yet
+  merged: the owner opens the PR to `dev`.
 - ~~**M21** (Failure-Mode Resilience)~~ — **merged to `dev` via #345** (`a5cee3f`); its twelve issues
   were closed by the PR and the milestone was closed 2026-11-28. See the M21 section above.
 - ~~**M22** (Security Posture & Supply Chain)~~ — **merged to `dev` via #344** (`270ade4`), with the
@@ -369,6 +442,39 @@ revision except where #278 changed the follow-through:
   2026-11-17**: pre-existing `models` rows survived the upgrade with `allow_co_location`
   defaulting to false, and the flag round-tripped through stop → config-edit → start cycles.
 
+M23's own boundaries (implemented on the milestone branch):
+
+- **Cluster-gated two-pod kill / TTR** — #329's live failover measurement (hard kill of the leader
+  with one parked request, recording the elapsed time and the retry lines) needs a cluster; the
+  behaviour itself is proved in-process by the integration suite. Procedure:
+  `deployment/control-plane/README.md` § Verifying failover.
+- **Cluster-gated UWM load test** — #341's user-workload-monitoring exercise (apply
+  `deployment/monitoring/`, drive `SardeenzProxyScrapeFailing` to `pending` by scaling the proxy to
+  zero) is documented with exact commands and is the operator's to run; the rules themselves are
+  `promtool`-checked and metric-resolved in CI.
+- **Untracked-overlay render** — `deployment/overlays/` is deliberately gitignored (owner decision,
+  commit `4de4c77`); the README's snippet is the reference shape and cannot be rendered by CI.
+  `kubectl kustomize deployment/` (the tracked root) is the render gate.
+- **No automatic retirement of stalled rows, by design** (D1) — a worker that never returns leaves
+  its ledger rows in place until an operator deletes the model; `recovery_stalled` alerts and the
+  runbook documents the remedy. A time-based auto-retire was rejected: it would destroy the record
+  of live runners after a long partition.
+- **Shim 500s carry no request id** — both runner shims' unhandled-exception `_error` responses are
+  built before the correlation middleware can attach the id (a #342 security LOW, deliberately
+  unassigned: fixing it changes the shims' error surface). Cosmetic correlation gap; see
+  [Open follow-ups](#open-follow-ups).
+- **Fastify `FSTDEP024`** — the BFF logs Fastify's `requestIdLogLabel` deprecation warning on every
+  startup; accepted by two review seats with a reasoned Fastify-6 follow-up (the deprecated option
+  is load-bearing for the per-request `requestId` field until Fastify 6 lands).
+- **Sequential per-worker probes** — the recovery step probes workers sequentially with the client
+  default timeout (60 s) and up to 50 sleep-status probes at 30 s, so hung endpoints can stretch a
+  leader tick past the 30 s interval (boundary LOW, identical to the pre-existing reverse-sweep
+  posture; bounded by the budget constants). `SardeenzControlPlaneReconciliationStalled` fires if
+  ticks stop.
+- **Blank-worker rows after a flush** — a worker that re-registers blank (all rows `runner_absent`)
+  with zero Redis records hits the #328 row guard; those rows persist with only the guard's
+  mass-divergence signal and never count toward a stall (designed conservative direction, D1).
+
 M18's own boundaries (merged to `dev`):
 
 - ~~**#251/#322** — the integration job cannot be flipped to blocking until the pre-existing
@@ -391,6 +497,20 @@ admission and enforcement (#232), SCC/`readOnlyRootFilesystem`/`runAsNonRoot` ru
 previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpad, not committed).
 
 ## Open follow-ups
+
+From M23 (review-seat residuals, none blocking the merge):
+
+- **Shim 500s carry no request id** — the runner shims' unhandled-exception error responses have
+  no `x-request-id` (the middleware cannot attach to a response built outside the request flow);
+  fixing it changes the shims' error surface and was deliberately left out of #342. Candidate
+  Backlog issue.
+- **Fastify `FSTDEP024` deprecation warning** — `requestIdLogLabel` warns on every BFF startup; the
+  option is load-bearing until the Fastify 6 bump. Worth an issue/ADR note at that bump.
+- **Metric-stripper latent gap** — `verify-prometheus-rules.mjs`'s test-source exclusion does not
+  cover `cfg(all(test, …))` attributes or bare `#[test]` functions in `proxy/src` (no current
+  bypass exists; a round-2 LOW). A line for a future hardening pass.
+- **`request-ids.md` hop-table nit** — the proxy→runner inference row says "the engine's own
+  request log", understating that the shim middleware also logs the id (boundary LOW, left as-is).
 
 From the 2026-11-28 image triage (M22 follow-ups):
 
@@ -466,6 +586,25 @@ From M17 (reviewer-recorded, non-blocking):
   (start swallows it, real children exit async). Worth an issue.
 
 ## Notable changes
+
+M23 — High Availability & Operability (2026-11-28, milestone branch `11fadd9`):
+
+- The control plane runs **two Ready replicas** with a Lease-elected leader; a follower answers
+  leader-gated mutations `503 NOT_LEADER` before doing any work, and both internal clients retry
+  that (plus transport errors, 502, 504) on a fresh connection with a time-based 0/2/5/10/20 s
+  schedule clamped to the caller's budget ([ADR-037](../architecture/adrs/adr-037-standby-mutation-routing.md)).
+  Inference never goes through the control plane, so it rides out a handover untouched.
+- Redis loss is a **recovery episode, not an outage**: the Postgres instance ledger is re-adopted
+  per leader tick (`SET NX` rehydrate, strict protocol lookup), destructive decisions are
+  permanently evidence-based, and a worker that never returns surfaces as `RECOVERY_STALLED`
+  (event + gauge + alert) instead of being silently retired.
+- One **`x-request-id`** now spans client → proxy → control plane → worker → runner, echoed on
+  every response including errors, with a documented per-hop carrier/field contract
+  ([`request-ids.md`](../usage/request-ids.md)) and one bounded wake-correlation log line per herd.
+- `/metrics` left the control plane's API listener for a dedicated admin listener
+  (`:3001`, monitoring-namespace-only by NetworkPolicy), and the operator-facing platform gained
+  the runbook ([`operations.md`](../usage/operations.md)), 24 alerting rules and a `promtool` CI
+  gate.
 
 Post-M22 image hygiene and scan signal (2026-11-28):
 

@@ -114,7 +114,7 @@ resources:
   - ../../dashboard
   - ../../sif-runner
   - ../../librarian
-  - ../../monitoring # ServiceMonitors; see deployment/dashboard/README.md
+  - ../../monitoring # ServiceMonitors + PrometheusRule alerts; see "Monitoring and alerts" below
 ```
 
 Applying this overlay also creates the control-plane and proxy ServiceMonitors; the control

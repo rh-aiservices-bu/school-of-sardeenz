@@ -167,6 +167,12 @@ the proxy's model-wake trigger (which has no user behind it). A token holder may
 literal, and an authenticated user may be named `service`, so the value alone does not prove
 automation — use `actorRoles`, `action` and `target` to tell those cases apart.
 
+The `requestId` field is the request's `x-request-id` — forwarded when the caller sent a valid one,
+else generated. The id is untrusted input at every adoption edge (proxy, control plane, BFF, worker,
+both shims): it is validated as 1–128 characters of `[A-Za-z0-9._:-]` and an over-long or invalid id
+is **replaced**, not truncated, so it can neither inject log content nor inflate a log line. See
+[`request-ids.md`](request-ids.md) for the full correlation contract.
+
 ### Collecting and retaining the lines
 
 - Select on `audit=true` in the cluster logging stack (Loki `| json | audit = true`, Elasticsearch

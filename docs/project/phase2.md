@@ -614,7 +614,7 @@ Health endpoints and Prometheus metrics.
 
 | Metric                                                    | Type      | Description                                                |
 | --------------------------------------------------------- | --------- | ---------------------------------------------------------- |
-| `sardeenz_control_plane_models_total`                     | Gauge     | Number of models by state (`ACTIVE`, `SLEEPING`, etc.)     |
+| `sardeenz_control_plane_models_total`                     | Gauge     | Number of model instances by state (`ACTIVE`, `SLEEPING`, etc.; per-instance since the instance split) |
 | `sardeenz_control_plane_workers_total`                    | Gauge     | Number of registered workers by status                     |
 | `sardeenz_control_plane_device_memory_bytes`              | Gauge     | Device memory by worker and state (total, used, available) |
 | `sardeenz_control_plane_placement_duration_seconds`       | Histogram | Time to complete placement pipeline                        |

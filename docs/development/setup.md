@@ -188,6 +188,20 @@ fix (#325), and that one line was deleted. Since M21 the suite also carries scri
 guard, control-plane loss mid-wake, worker/runner loss mid-launch, concurrent wake triggers),
 taking it to 44 tests.
 
+## Prometheus rules check in CI
+
+Every PR and direct push also runs the `monitoring` job of `.github/workflows/ci.yml` (since #341,
+M23): it downloads a pinned, checksum-verified `promtool`, extracts `spec.groups` from
+`deployment/monitoring/prometheusrule.yaml` into a plain rules file (promtool does not read
+CustomResources), and runs `promtool check rules` on it — proving PromQL syntax and duplicate alert
+names. Ahead of it, `node tests/deployment/verify-prometheus-rules.mjs` verifies that every metric
+name used by an alert resolves to an emission site in `proxy/src` or `control-plane/src` (test
+sources excluded, cluster-provided series like `up` allowlisted), that every leader-only gauge is
+gated on `sardeenz_control_plane_leader_is_leader`, and that every alert's `runbook_url` points at
+a real heading anchor of `docs/usage/operations.md`. Run it locally with the same command; the
+fixture harness `tests/deployment/verify-prometheus-rules.cases.mjs` proves the gate rejects
+test-only metric literals.
+
 ## Common Commands
 
 | Command                           | Description                                                                                                                                                                                                                                  |

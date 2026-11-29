@@ -209,6 +209,8 @@ All parked tasks for the same model share the same `watch::Receiver` subscriptio
 
 If the wake trigger call fails, the first parker removes the `pending_wakes` entry (so the next arrival retries) **and** publishes `WakeState::Failed` on it; every piggybacked parker holding that entry's receiver returns `503 model_unavailable` ("wake trigger failed for <model>") immediately instead of waiting out the parking deadline, and increments `sardeenz_proxy_wake_herd_fastfail_total{model}`. Once the entry is removed no new request can join that wake, so the failure signal is never missed by a subscriber that already observed `InFlight`.
 
+The wake trigger itself retries a leaderless or dying control plane (ADR-037, #329): `503 NOT_LEADER`, transport failures and 502/504 are retried on a **fresh connection** (`pool_max_idle_per_host(0)`, so an attempt can never reuse a socket the Service balanced to a dead leader) with the schedule 0/2/5/10/20 s, each attempt capped at 5 s and the whole loop clamped to the caller's parking budget. The herd stays parked across the attempts — the `Failed` fan-out fires only after the last attempt fails. The dashboard BFF's control-plane client mirrors the same schedule in TypeScript for its mutations.
+
 ### `Starting` State
 
 When the resolver returns `Resolution::Starting`, the model's wake is already in progress (the control plane has set state to `STARTING` in the routing map). The proxy calls `park(..., fire_wake: false)`. No wake trigger is sent — the task simply parks and waits for `ACTIVE`.
@@ -456,7 +458,7 @@ Metrics are exposed in Prometheus text format on `GET /metrics` (admin port). Al
 
 | Metric                                           | Type      | Labels                             | Description                                                                                            |
 | ------------------------------------------------ | --------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `sardeenz_proxy_requests_total`                  | Counter   | `model`, `endpoint`, `status_code` | Total inference requests, by outcome                                                                   |
+| `sardeenz_proxy_requests_total`                  | Counter   | `model`, `endpoint`, `status` | Total inference requests, by outcome                                                                        |
 | `sardeenz_proxy_request_duration_seconds`        | Histogram | —                                  | End-to-end request latency, excluding parking wait time                                                |
 | `sardeenz_proxy_active_connections`              | Gauge     | —                                  | Currently active forwarded connections                                                                 |
 | `sardeenz_proxy_buffered_body_bytes`             | Gauge     | —                                  | Bytes currently held in buffered inference request bodies (per replica)                                |
@@ -467,6 +469,11 @@ Metrics are exposed in Prometheus text format on `GET /metrics` (admin port). Al
 | `sardeenz_proxy_circuit_breaker_state`           | Gauge     | `endpoint`                         | Circuit breaker state: 0=closed, 1=open, 2=half-open                                                   |
 | `sardeenz_proxy_routing_parse_errors_total`      | Counter   | `model`                            | Routing entries that failed to deserialize during Redis sync, per model                                |
 | `sardeenz_proxy_inference_auth_rejections_total` | Counter   | —                                  | Inference requests rejected by the optional static API key (no labels; the key is never a label value) |
+| `sardeenz_proxy_request_rejections_total`      | Counter   | `reason`                           | Admission rejections before forwarding, by reason (`parking_limit_reached`, `parking_timeout`, `overloaded`, `model_unavailable`, `all_endpoints_unhealthy`, `body_budget`); inference-handler answers only, router-level 404/405 are not counted |
+| `sardeenz_proxy_redis_connected`               | Gauge     | —                                  | 1 while the Redis sync loop is connected and the process admits traffic, 0 otherwise                        |
+| `sardeenz_proxy_routing_map_sync_age_seconds`  | Gauge     | —                                  | Seconds since the routing map was last successfully refreshed                                               |
+| `sardeenz_proxy_parking_limit`                 | Gauge     | `scope` (`per_model`, `global`)    | Configured parking admission limits (so saturation alerts do not hard-code a tunable)                        |
+| `sardeenz_proxy_parking_max_bytes`             | Gauge     | —                                  | Configured aggregate parked-body byte budget                                                                |
 
 Both histograms are registered with explicit bucket boundaries (seconds) so they render as
 Prometheus histograms (`_bucket` series) rather than summaries — required for the dashboard's

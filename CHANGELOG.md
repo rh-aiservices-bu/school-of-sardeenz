@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Documentation synchronized with the M23 code (M23 wrap-up).** The architecture overview,
+  component docs and the visualizer now describe the two-replica control plane (ADR-037), the
+  Redis-loss recovery model, the end-to-end `x-request-id` and the new proxy metrics; the threat
+  model gains the admin-listener boundary row; `setup.md` documents the `monitoring` CI job; and
+  `docs/project/status.md` records M23 as implemented and awaiting merge.
+
 - **The control plane's `/metrics` moved off the API listener onto a dedicated admin listener
   (#135).** `SARDEENZ_CONTROL_PLANE_ADMIN_ADDR` (default `0.0.0.0:3001`, an address knob like the
   proxy's `SARDEENZ_ADMIN_ADDR`) binds a second Fastify app that serves `/metrics` — now 404 on

@@ -435,7 +435,7 @@ The proxy has the same shape elsewhere: `SARDEENZ_ADMIN_ADDR` (default `0.0.0.0:
 
 | Metric                                                                     | Reads as                                                                                |
 | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `sardeenz_control_plane_models_total{state}`                               | **Per instance**, not per logical model, despite the help text                          |
+| `sardeenz_control_plane_models_total{state}`                               | **Per instance**, not per logical model (the help text says so since #341)               |
 | `sardeenz_control_plane_workers_total{status}`                             | `ONLINE` / `DEGRADED` / `OFFLINE` workers                                               |
 | `sardeenz_control_plane_device_memory_bytes{worker_id,device_index,state}` | NVML-measured device memory. `requiredMemory` is a placement input, never a reservation |
 | `sardeenz_control_plane_recovery_verdicts_total{verdict}`                  | The recovery verdict mix (§ [Redis loss and recovery](#redis-loss-and-recovery))        |
