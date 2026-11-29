@@ -194,8 +194,11 @@ Every PR and direct push also runs the `monitoring` job of `.github/workflows/ci
 M23): it downloads a pinned, checksum-verified `promtool`, extracts `spec.groups` from
 `deployment/monitoring/prometheusrule.yaml` into a plain rules file (promtool does not read
 CustomResources), and runs `promtool check rules` on it — proving PromQL syntax and duplicate alert
-names. Ahead of it, `node tests/deployment/verify-prometheus-rules.mjs` verifies that every metric
-name used by an alert resolves to an emission site in `proxy/src` or `control-plane/src` (test
+names. The two steps agree on the extracted file through the job-level `RULES_OUT`
+(`${{ runner.temp }}/sardeenz-prometheus-rules.yaml`); locally the script defaults to
+`/tmp/sardeenz-prometheus-rules.yaml`, and an explicit `--out` always wins. Ahead of it,
+`node tests/deployment/verify-prometheus-rules.mjs` verifies that every metric name used by an
+alert resolves to an emission site in `proxy/src` or `control-plane/src` (test
 sources excluded, cluster-provided series like `up` allowlisted), that every leader-only gauge is
 gated on `sardeenz_control_plane_leader_is_leader`, and that every alert's `runbook_url` points at
 a real heading anchor of `docs/usage/operations.md`. Run it locally with the same command; the

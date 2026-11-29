@@ -202,6 +202,11 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    # The extractor writes its `{ groups: [...] }` document here and `promtool check rules` reads
+    # the same file back in a later step. os.tmpdir() is /tmp on a runner, NOT $RUNNER_TEMP, so the
+    # path has to be passed explicitly or the two steps disagree (run 46215056923).
+    env:
+      RULES_OUT: ${{ runner.temp }}/sardeenz-prometheus-rules.yaml
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -233,8 +238,8 @@ jobs:
       # test-only metric could green-light an alert that can never fire.
       - name: Verify the gate rejects test-only metric literals
         run: node tests/deployment/verify-prometheus-rules.cases.mjs
-      # promtool proves what the script cannot: PromQL syntax and duplicate alert names. The
-      # script's default --out is os.tmpdir(), which is $RUNNER_TEMP on GitHub runners.
+      # promtool proves what the script cannot: PromQL syntax and duplicate alert names. Both sides
+      # of the path come from the job-level RULES_OUT, so the read cannot drift from the write.
       - name: promtool check rules
         run: '"$RUNNER_TEMP/promtool" check rules "$RUNNER_TEMP/sardeenz-prometheus-rules.yaml"'
 

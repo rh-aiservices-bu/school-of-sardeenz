@@ -8,7 +8,8 @@
 //   * a runbook link to an anchor that does not exist (a dead end at 3 a.m.).
 //
 // The script parses `deployment/monitoring/prometheusrule.yaml`, writes the plain
-// `{ groups: [...] }` document promtool expects to `--out`, and checks every rule structurally.
+// `{ groups: [...] }` document promtool expects to `--out` (`$RULES_OUT` when that is set), and
+// checks every rule structurally.
 // Every metric name an expression selects must be a quoted literal in `proxy/src/**` or
 // `control-plane/src/**`, after normalising a prom-client histogram's `_bucket`/`_sum`/`_count`
 // suffix to its base name, or be cluster-provided (`up`, `kube_*` from kube-state-metrics).
@@ -24,14 +25,18 @@
 
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
 import { error, log } from 'node:console';
-import { argv, exit } from 'node:process';
+import { argv, env, exit } from 'node:process';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
 const repositoryRoot = resolve(import.meta.dirname, '../..');
 const defaultRulesPath = join(repositoryRoot, 'deployment/monitoring/prometheusrule.yaml');
-const defaultOutPath = join(tmpdir(), 'sardeenz-prometheus-rules.yaml');
+const defaultOutPath = '/tmp/sardeenz-prometheus-rules.yaml';
+/** Overrides the default extraction target. CI sets it to `$RUNNER_TEMP/...` so the write here and
+ * the `promtool check rules` read in the next step name the same file: `os.tmpdir()` is `/tmp` on a
+ * GitHub runner, which is not where that step looks. An explicit `--out` still wins.
+ * (`RULES_OUT` — same name the CI job sets.) */
+const outPathEnvironmentVariable = 'RULES_OUT';
 const defaultSourceRoot = repositoryRoot;
 const runbookBase = 'https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/';
 const operationsPagePath = join(repositoryRoot, 'docs/usage/operations.md');
@@ -114,7 +119,8 @@ excluded), and the leader gate on leader-only gauges. Writes the plain rules doc
 
 Options:
   --rules <path>        PrometheusRule manifest to verify (default: deployment/monitoring/prometheusrule.yaml)
-  --out <path>          Where to write the extracted rules file (default: $TMPDIR/sardeenz-prometheus-rules.yaml)
+  --out <path>          Where to write the extracted rules file. $RULES_OUT when set, else
+                        /tmp/sardeenz-prometheus-rules.yaml
   --source-root <dir>   Tree holding proxy/src and control-plane/src (default: this repository).
                         Exists so verify-prometheus-rules.cases.mjs can run the gate against a
                         synthetic tree without touching the real sources.
@@ -122,10 +128,18 @@ Options:
 
 Exit code 0 when every check passes, 1 otherwise.`;
 
+/** The extraction target when no `--out` was passed: `RULES_OUT` when set (CI points it at
+ * `$RUNNER_TEMP`, where the next job step reads the file), the default path otherwise. */
+function outPathFromEnvironment() {
+  const fromEnvironment = env[outPathEnvironmentVariable];
+  if (fromEnvironment === undefined || fromEnvironment.trim() === '') return defaultOutPath;
+  return resolve(fromEnvironment);
+}
+
 function parseArguments(args) {
   const options = {
     rules: defaultRulesPath,
-    out: defaultOutPath,
+    out: outPathFromEnvironment(),
     sourceRoot: defaultSourceRoot,
     help: false,
   };
