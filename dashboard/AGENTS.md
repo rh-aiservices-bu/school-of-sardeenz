@@ -55,6 +55,14 @@ Redis fallback when the control plane is down).
 - **Buffered upstream calls take a composed signal (#256):** pass `composeUpstreamSignal(...)`'s
   signal through the client call (timeout + client disconnect, `reply.raw`-based), classify
   rejections with `rethrowUpstreamAbort`, and never apply the timeout to a streaming/SSE route.
+- **Mutations retry a leaderless control plane (ADR-037, #329):** the control-plane client retries
+  `503 NOT_LEADER`, transport failures, 502 and 504 — nothing else — each attempt on a fresh
+  undici `Agent` (closed after the body is read), on the shared 0/2/5/10/20 s schedule clamped to
+  the caller's budget. The schedule is mirrored by hand in the proxy's `wake.rs`; change both
+  together.
+- **The request id is untrusted input (#342):** normalise `request.id`/`x-request-id` at adoption
+  (valid = 1–128 chars of `[A-Za-z0-9._:-]`, over-long **replaced** not truncated), echo it via the
+  `onSend` hook, and forward `request.id` — never the raw header — on upstream calls.
 - **Dual-React caveat (#148, recipe proven in #176):** the root lockfile still hoists React 19.3.1
   beside the app's nested React 18.3.1 (a peer fill for the hoisted PatternFly/victory stack —
   Redocly stopped depending on React when it went to v2, so it is no longer the cause).
