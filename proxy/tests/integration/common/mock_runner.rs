@@ -52,6 +52,8 @@ pub struct RunnerState {
     /// Lets a test assert the proxy never forwards the client's header while
     /// the optional inference API key is enabled (#332).
     pub last_authorization_header: Arc<Mutex<Option<String>>>,
+    /// `x-request-id` of the last inference request received, if any (#342).
+    pub last_request_id: Arc<Mutex<Option<String>>>,
 }
 
 impl RunnerState {
@@ -64,6 +66,7 @@ impl RunnerState {
             gate: Arc::new(tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS)),
             last_v2_infer_path: Arc::new(Mutex::new(None)),
             last_authorization_header: Arc::new(Mutex::new(None)),
+            last_request_id: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -136,6 +139,12 @@ impl MockRunner {
     pub fn last_authorization_header(&self) -> Option<String> {
         self.state.last_authorization_header.lock().unwrap().clone()
     }
+
+    /// `x-request-id` of the last inference request received, if any (#342).
+    #[allow(dead_code)]
+    pub fn last_request_id(&self) -> Option<String> {
+        self.state.last_request_id.lock().unwrap().clone()
+    }
 }
 
 async fn handle_inference(
@@ -148,6 +157,8 @@ async fn handle_inference(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    *state.last_request_id.lock().unwrap() =
+        req.headers().get("x-request-id").and_then(|v| v.to_str().ok()).map(str::to_string);
     state.received.notify_waiters();
 
     // Held while `gate` has no permits — lets tests keep a "forwarded"
@@ -193,6 +204,8 @@ async fn handle_v2_infer(
         .map(str::to_string);
     *state.last_v2_infer_path.lock().unwrap() =
         Some(req.uri().path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_default());
+    *state.last_request_id.lock().unwrap() =
+        req.headers().get("x-request-id").and_then(|v| v.to_str().ok()).map(str::to_string);
 
     let _permit = state.gate.acquire().await.unwrap();
 

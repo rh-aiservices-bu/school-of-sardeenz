@@ -26,7 +26,7 @@ catalog, [ADR-013](../docs/architecture/adrs/adr-013-secrets-management.md) secr
 | `deployment/proxy/`, `deployment/dashboard/`         | Deployable application workloads, Services, and NetworkPolicies         |
 | `deployment/sif-runner/`                             | Worker SCC, RBAC, PVCs, NetworkPolicy, Deployment, PVC write-protection |
 | `deployment/librarian/`                              | Parameterized OpenShift OCI + SIF + ORAS publishing Job                 |
-| `deployment/monitoring/`                             | ServiceMonitors for OpenShift user-workload monitoring                  |
+| `deployment/monitoring/`                             | ServiceMonitors + PrometheusRule alerts for user-workload monitoring    |
 | `scripts/build-sif.sh`                               | OCI image → optional signed SIF conversion/publish                      |
 | `runners.yaml` (repo root)                           | Official runner catalog consumed by `SARDEENZ_RUNNER_CATALOG_URL`       |
 

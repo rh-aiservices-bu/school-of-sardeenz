@@ -423,6 +423,49 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /**
+             * @description Not emitted by the control plane itself: a dead endpoint or an intermediary
+             *     produces it. Clients treat it as retryable exactly like a transport failure —
+             *     the wake was not observed to be claimed, so a retry on a fresh connection is safe.
+             */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description This replica is not the leader: `code` is `NOT_LEADER`. Thrown **before any
+             *     work** — nothing is claimed, launched or woken — so it is safe to retry, and the
+             *     proxy retries it on a fresh connection after the shared schedule's next delay
+             *     (0/2/5/10/20 s; ADR-037) so the Service can balance the request to the replica
+             *     that holds the Lease. A zero-delay retry would only burn the attempt budget,
+             *     because a leaderless pair keeps answering `NOT_LEADER` until the survivor
+             *     acquires the Lease. A `503` with any other `code` is not retryable and must be
+             *     surfaced.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description Not emitted by the control plane itself: a dead endpoint or an intermediary
+             *     produces it. Retried exactly like `502`.
+             */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     getRoutingMap: {

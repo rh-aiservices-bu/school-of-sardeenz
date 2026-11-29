@@ -772,10 +772,19 @@ export type components = {
          *       - `unclaimed` — one leaked runner stopped: singular `runnerId`,
          *         `instanceId`, `modelName`.
          *       - `mass-divergence` — refusal, because the control plane held no
-         *         instance records at all: plural `runnerIds` and `modelNames`
-         *         arrays covering every affected runner on the event's `workerId`
-         *         (runner sweep), or plural `instanceIds` and `modelNames` arrays
-         *         with no `workerId` (instance-table guard — cluster-wide).
+         *         runtime state to compare against: neither instance records nor
+         *         ledger rows (runner sweep), or no instance records at all while
+         *         ledger rows exist (instance-table guard). Plural `runnerIds` and
+         *         `modelNames` arrays covering every affected runner on the event's
+         *         `workerId` (runner sweep), or plural `instanceIds` and `modelNames`
+         *         arrays with no `workerId` (instance-table guard — cluster-wide).
+         *
+         *     - `RECOVERY_STALLED` — a ledger row whose worker has not returned for
+         *       `stalledAfterTicks` reconciliation ticks: `data.reason` is
+         *       `recovery-stalled` with `instanceIds` / `modelNames` arrays carrying
+         *       exactly one entry each (one event per instance per stall episode)
+         *       and `stalledTicks`. The operator remedy is deleting the model
+         *       through the leader-gated API.
          * @enum {string}
          */
         ClusterEventType: ClusterEventType;
@@ -1738,7 +1747,14 @@ export type components = {
         ErrorResponse: {
             /** @description Human-readable error message. */
             error: string;
-            /** @description Machine-readable error code for programmatic handling. */
+            /**
+             * @description Machine-readable error code for programmatic handling. The closed value set is
+             *     `ErrorCode` in the control plane (`control-plane/src/errors.ts`). One value carries
+             *     retry semantics: `NOT_LEADER`, which appears on a `503` when the serving replica
+             *     does not hold the leader Lease. It is thrown before any work, so the request
+             *     claimed nothing and is safe to retry; the dashboard BFF retries it on a fresh
+             *     connection after a delay (ADR-037). Every other code is terminal for the client.
+             */
             code?: string;
             /** @description Additional structured error details. */
             details?: {
@@ -1925,8 +1941,11 @@ export interface operations {
                 };
             };
             /**
-             * @description Control plane cannot accept deployments (not leader, or
-             *     required services unavailable)
+             * @description The serving replica is not the leader (`code: NOT_LEADER`, thrown before any work,
+             *     so nothing was created and the request is safe to retry) or placement failed
+             *     (`code: PLACEMENT_FAILED`, no worker has capacity even after eviction). The
+             *     dashboard BFF retries `NOT_LEADER` on a fresh connection after the shared
+             *     schedule's next delay (ADR-037); every other `503` code is returned to the caller.
              */
             503: {
                 headers: {
@@ -2063,7 +2082,12 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The control plane cannot accept the request (not leader) */
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2139,7 +2163,12 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The control plane cannot accept the request (not leader) */
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2336,6 +2365,20 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     wakeModel: {
@@ -2393,6 +2436,20 @@ export interface operations {
             };
             /** @description Internal control plane error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2468,8 +2525,11 @@ export interface operations {
                 };
             };
             /**
-             * @description No worker has sufficient capacity even after eviction, or the
-             *     control plane cannot accept the request (not leader)
+             * @description No worker has sufficient capacity even after eviction (`code: PLACEMENT_FAILED`),
+             *     or the serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry). The dashboard BFF
+             *     retries `NOT_LEADER` on a fresh connection after the shared schedule's next delay
+             *     (ADR-037); every other `503` code is returned to the caller.
              */
             503: {
                 headers: {
@@ -2553,8 +2613,11 @@ export interface operations {
                 };
             };
             /**
-             * @description No worker has sufficient capacity even after eviction, or the
-             *     control plane cannot accept the request (not leader)
+             * @description No worker has sufficient capacity even after eviction (`code: PLACEMENT_FAILED`),
+             *     or the serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry). The dashboard BFF
+             *     retries `NOT_LEADER` on a fresh connection after the shared schedule's next delay
+             *     (ADR-037); every other `503` code is returned to the caller.
              */
             503: {
                 headers: {
@@ -2629,8 +2692,11 @@ export interface operations {
                 };
             };
             /**
-             * @description No worker has sufficient capacity even after eviction, or the
-             *     control plane cannot accept the request (not leader)
+             * @description No worker has sufficient capacity even after eviction (`code: PLACEMENT_FAILED`),
+             *     or the serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry). The dashboard BFF
+             *     retries `NOT_LEADER` on a fresh connection after the shared schedule's next delay
+             *     (ADR-037); every other `503` code is returned to the caller.
              */
             503: {
                 headers: {
@@ -2706,7 +2772,12 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The control plane cannot accept the request (not leader) */
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2792,7 +2863,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Not leader or target cannot satisfy the fixed placement without eviction. */
+            /**
+             * @description The serving replica is not the leader (`code: NOT_LEADER`, thrown before any work,
+             *     so nothing moved and the request is safe to retry) or the target cannot satisfy
+             *     the fixed placement without eviction (`code: PLACEMENT_FAILED`). The dashboard BFF
+             *     retries `NOT_LEADER` on a fresh connection after the shared schedule's next delay
+             *     (ADR-037); every other `503` code is returned to the caller.
+             */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2867,6 +2944,20 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     wakeModelInstance: {
@@ -2926,6 +3017,20 @@ export interface operations {
             };
             /** @description Internal control plane error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3280,6 +3385,20 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     uninstallRunner: {
@@ -3335,6 +3454,20 @@ export interface operations {
             };
             /** @description Internal control plane error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3693,7 +3826,8 @@ export enum ClusterEventType {
     CATALOG_IMPORT_COMPLETED = "CATALOG_IMPORT_COMPLETED",
     CATALOG_IMPORT_FAILED = "CATALOG_IMPORT_FAILED",
     CATALOG_MODULE_REMOVED = "CATALOG_MODULE_REMOVED",
-    RUNNER_ORPHANED = "RUNNER_ORPHANED"
+    RUNNER_ORPHANED = "RUNNER_ORPHANED",
+    RECOVERY_STALLED = "RECOVERY_STALLED"
 }
 export enum NotificationVariant {
     success = "success",

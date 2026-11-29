@@ -7,7 +7,10 @@ collectDefaultMetrics({ register: registry });
 
 export const modelsTotal = new Gauge({
   name: 'sardeenz_control_plane_models_total',
-  help: 'Number of models by state',
+  // Per-instance, not per logical model (#120): a model with two ACTIVE replicas contributes 2.
+  // The help text said "models" until #341; the count was already per instance, so only the
+  // wording changes (a help-text change is not a rename or relabel).
+  help: 'Number of model instances by state (per-instance, not per logical model)',
   labelNames: ['state'] as const,
   registers: [registry],
 });
@@ -23,6 +26,30 @@ export const deviceMemoryBytes = new Gauge({
   name: 'sardeenz_control_plane_device_memory_bytes',
   help: 'Device memory by worker, device, and state',
   labelNames: ['worker_id', 'device_index', 'state'] as const,
+  registers: [registry],
+});
+
+/**
+ * kvcached pool bytes per worker/device/state (#341). Emitted only for devices that report a
+ * `kvCache` block — absent means absent, not zero (`DeviceBudget.kvCache`'s contract in
+ * `memory-budget.ts`), so the pool-pressure alert stays silent when the feature is off instead of
+ * firing on a fabricated 0/0.
+ */
+export const poolBytes = new Gauge({
+  name: 'sardeenz_control_plane_pool_bytes',
+  help: 'kvcached pool bytes by worker, device and state; absent when the device reports no pool (absent means absent, not zero)',
+  labelNames: ['worker_id', 'device_index', 'state'] as const,
+  registers: [registry],
+});
+
+/**
+ * Age of the oldest instance in each lifecycle state (#341). `models_total{state}` already counts
+ * instances; this is the time dimension a "stuck in STARTING for 15 minutes" alert needs.
+ */
+export const instanceStateAge = new Gauge({
+  name: 'sardeenz_control_plane_instance_state_age_seconds',
+  help: 'Age of the oldest instance currently in each lifecycle state',
+  labelNames: ['state'] as const,
   registers: [registry],
 });
 
@@ -147,10 +174,32 @@ export const reconciliationUnclaimedRunnersTotal = new Counter({
   name: 'sardeenz_control_plane_reconciliation_unclaimed_runners_total',
   help:
     'Unclaimed runner sightings by action: "reaped" counts runners stopped by reconciliation; ' +
-    '"refused" counts mass-divergence guard refusals — worker-ticks refused by the runner sweep ' +
-    '(one per worker per tick) plus reconciliation ticks that refused wholesale instance-row ' +
-    'pruning (one per tick)',
+    '"refused_row_guard" counts reconciliation ticks that refused wholesale instance-row pruning ' +
+    '(one per tick); "refused_runner_sweep" counts worker-ticks refused by the runner sweep ' +
+    '(one per worker per tick)',
   labelNames: ['action'] as const,
+  registers: [registry],
+});
+
+/**
+ * State recovery after a Redis loss (#241), one count per ledger row that reached a verdict in a
+ * leader tick. Closed label set: the six `RecoveryVerdict` values.
+ */
+export const recoveryVerdictsTotal = new Counter({
+  name: 'sardeenz_control_plane_recovery_verdicts_total',
+  help: 'Ledger rows classified by state recovery, by verdict',
+  labelNames: ['verdict'] as const,
+  registers: [registry],
+});
+
+/**
+ * 1 while at least one ledger row has been stalled for `stalledAfterTicks` consecutive recovery
+ * ticks (its worker has not returned), 0 otherwise. Leader-only in practice — set inside the
+ * leader-gated tick.
+ */
+export const recoveryStalled = new Gauge({
+  name: 'sardeenz_control_plane_recovery_stalled',
+  help: '1 while any instance row is stalled in state recovery, 0 otherwise',
   registers: [registry],
 });
 

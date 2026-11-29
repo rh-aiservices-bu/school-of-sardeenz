@@ -90,6 +90,8 @@ nav:
       - MLServer Models: usage/mlserver-models.md
       - OpenShift RBAC: usage/openshift-rbac.md
       - Deployment Security: usage/deployment-security.md
+      - Request IDs: usage/request-ids.md
+      - Operations: usage/operations.md
   - Development:
       - development/README.md
       - Setup: development/setup.md

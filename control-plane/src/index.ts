@@ -7,7 +7,7 @@ import { createRedisClient } from './clients/redis.js';
 import { createDatabasePool } from './clients/database.js';
 import { runMigrations } from './clients/migrations.js';
 import { RunnerClient } from './clients/runner.js';
-import { buildServer } from './server.js';
+import { buildServer, buildAdminServer } from './server.js';
 import { ModelRepository } from './services/model-repository.js';
 import { InstanceRepository } from './services/instance-repository.js';
 import { ModelLifecycleService } from './services/model-lifecycle.js';
@@ -20,6 +20,7 @@ import { SleepWakeService } from './services/sleep-wake.js';
 import { DeployOrchestrationService } from './services/deploy-orchestration.js';
 import { LeaderElectionService } from './services/leader-election.js';
 import { ReconciliationService } from './services/reconciliation.js';
+import { StateRecoveryService } from './services/state-recovery.js';
 import { NotificationService } from './services/notification.js';
 import { CatalogService } from './services/catalog-service.js';
 import { ModuleStoreService } from './services/module-store.js';
@@ -127,8 +128,12 @@ async function main(): Promise<void> {
   );
   const weightsBrowser = new WeightsBrowserService(config.weightsDir, notificationLogger);
   const weightsPolicy = new WeightsPolicyService(notificationLogger);
-  const createWorkerClient = (baseUrl: string) =>
-    new WorkerClient({ baseUrl, token: config.workerToken });
+  const createWorkerClient = (baseUrl: string, requestId?: string) =>
+    new WorkerClient({
+      baseUrl,
+      token: config.workerToken,
+      ...(requestId ? { requestId } : {}),
+    });
   const startupLogCapture = new StartupLogCaptureService(
     startupLogRepository,
     workerPool,
@@ -142,13 +147,15 @@ async function main(): Promise<void> {
     // startRunner blocks on the worker until the runner is healthy (a large model can take many
     // minutes to load), so give it a start timeout matching the deploy budget plus a margin — the
     // worker's own health timeout should fire first with a clean error, not this abort.
-    (baseUrl) =>
+    (baseUrl, requestId) =>
       new WorkerClient({
         baseUrl,
         startTimeoutMs: config.deployTimeoutSecs * 1000 + 60_000,
         token: config.workerToken,
+        ...(requestId ? { requestId } : {}),
       }),
-    (host, port) => new RunnerClient({ host, port }),
+    (host, port, requestId) =>
+      new RunnerClient({ host, port, ...(requestId ? { requestId } : {}) }),
     config.deployTimeoutSecs * 1000,
     config.healthCheckIntervalSecs * 1000,
     notifications,
@@ -201,11 +208,33 @@ async function main(): Promise<void> {
       weightsBrowser,
       weightsPolicy,
       proxyProtocols,
-      createRunnerClient: (host, port) => new RunnerClient({ host, port }),
+      createRunnerClient: (host, port, requestId) =>
+        new RunnerClient({ host, port, ...(requestId ? { requestId } : {}) }),
       createWorkerClient,
       startupLogRepository,
       clusterEvents,
     },
+  });
+
+  // Same leaderElection object as the API app so both listeners' /readyz verdicts agree (#135).
+  const adminApp = await buildAdminServer({ config, redis, db, leaderElection });
+
+  // #241: rebuild runtime state from the durable ledger after a Redis loss. Built here (rather
+  // than beside the catalog) because it is only consumed by the reconciliation tick below; its
+  // snapshot is the tick's single evidence source for row pruning and runner reaping.
+  const stateRecovery = new StateRecoveryService({
+    instanceRepository,
+    modelRepository,
+    lifecycle,
+    workerPool,
+    routingMap,
+    memoryBudget,
+    resolveProtocol: (runnerType) => catalogService.resolveProtocolStrict(runnerType),
+    createWorkerClient,
+    createRunnerClient: (host, port) => new RunnerClient({ host, port }),
+    events: clusterEvents,
+    logger: notificationLogger,
+    stalledAfterTicks: config.recoveryStalledAfterTicks,
   });
 
   const reconciliation = new ReconciliationService(
@@ -244,6 +273,7 @@ async function main(): Promise<void> {
     // never a second engine; sleepWake gives the stop action its proven teardown path.
     eviction,
     sleepWake,
+    stateRecovery,
   );
 
   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects
@@ -273,7 +303,7 @@ async function main(): Promise<void> {
     for (const res of app.hijackedResponses) {
       res.end();
     }
-    await app.close();
+    await Promise.all([app.close(), adminApp.close()]);
     // Belt-and-braces: if something still keeps the event loop alive (a connection app.close()
     // couldn't reach), don't hang the process indefinitely.
     setTimeout(() => {
@@ -293,9 +323,11 @@ async function main(): Promise<void> {
   });
 
   await app.listen({ host: config.listenAddr, port: config.listenPort });
+  await adminApp.listen({ host: config.adminListenAddr, port: config.adminListenPort });
   app.log.info(
     {
       address: `${config.listenAddr}:${config.listenPort}`,
+      adminAddress: `${config.adminListenAddr}:${config.adminListenPort}`,
       redisUrl: redactUrl(config.redisUrl),
       databaseUrl: redactUrl(config.databaseUrl),
       isLeader: leaderElection.isLeader,

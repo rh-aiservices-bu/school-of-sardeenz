@@ -177,7 +177,7 @@ export function registerModelLogRoutes(app: FastifyInstance, deps: RouteDeps): v
         const worker = deps.workerPool.getWorker(workerId);
         if (!worker) return false;
 
-        const workerClient = deps.createWorkerClient(worker.managementUrl);
+        const workerClient = deps.createWorkerClient(worker.managementUrl, request.id);
 
         let upstream: Response;
         try {

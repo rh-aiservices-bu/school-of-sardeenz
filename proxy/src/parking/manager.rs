@@ -23,6 +23,48 @@ enum WakeState {
     Failed,
 }
 
+/// Cap on the piggybacked request ids carried in the one correlation line per wake episode.
+const PIGGYBACK_IDS_LOGGED: usize = 8;
+
+/// One pending wake trigger for a model, plus the correlation ids that piggyback on it (#342).
+///
+/// The first parker's id becomes the wake's correlation id (the id sent to the control plane);
+/// the others are listed — bounded — in the single summary line, so a herd of a thousand
+/// requests cannot blow up a log line.
+struct PendingWake {
+    sender: watch::Sender<WakeState>,
+    first_request_id: String,
+    other_request_ids: Vec<String>,
+    /// Counts every piggybacked parker, including those past [`PIGGYBACK_IDS_LOGGED`].
+    piggyback_total: usize,
+}
+
+impl PendingWake {
+    fn record_piggyback(&mut self, request_id: &str) {
+        if self.other_request_ids.len() < PIGGYBACK_IDS_LOGGED {
+            self.other_request_ids.push(request_id.to_string());
+        }
+        self.piggyback_total += 1;
+    }
+}
+
+/// Caps and shape of the one correlation line emitted per wake episode.
+struct WakeCorrelation {
+    first: String,
+    others: Vec<String>,
+    total: usize,
+}
+
+impl From<&PendingWake> for WakeCorrelation {
+    fn from(pending: &PendingWake) -> Self {
+        Self {
+            first: pending.first_request_id.clone(),
+            others: pending.other_request_ids.clone(),
+            total: pending.piggyback_total,
+        }
+    }
+}
+
 /// Manages connection parking for sleeping models.
 ///
 /// Uses a `watch::Receiver` from the routing map cache to detect state
@@ -35,7 +77,7 @@ pub struct ParkingManager {
     config: ParkingConfig,
     routing_cache: RoutingMapCache,
     wake_client: WakeTriggerClient,
-    pending_wakes: Arc<std::sync::Mutex<HashMap<String, watch::Sender<WakeState>>>>,
+    pending_wakes: Arc<std::sync::Mutex<HashMap<String, PendingWake>>>,
     parked_count: Arc<ParkedCount>,
 }
 
@@ -53,7 +95,7 @@ struct ParkedCount {
 /// cancelled mid-park.
 struct ParkingSlotGuard {
     parked_count: Arc<ParkedCount>,
-    pending_wakes: Arc<std::sync::Mutex<HashMap<String, watch::Sender<WakeState>>>>,
+    pending_wakes: Arc<std::sync::Mutex<HashMap<String, PendingWake>>>,
     model_name: String,
     park_start: std::time::Instant,
     body_len: usize,
@@ -63,7 +105,7 @@ impl ParkingSlotGuard {
     /// Call ONLY after the slot has been reserved (counters incremented).
     fn new(
         parked_count: Arc<ParkedCount>,
-        pending_wakes: Arc<std::sync::Mutex<HashMap<String, watch::Sender<WakeState>>>>,
+        pending_wakes: Arc<std::sync::Mutex<HashMap<String, PendingWake>>>,
         model_name: String,
         body_len: usize,
     ) -> Self {
@@ -109,7 +151,7 @@ impl Drop for ParkingSlotGuard {
         // per_model is released above before pending_wakes is acquired, and
         // no other path nests these two, so there is no deadlock.
         if was_last {
-            self.pending_wakes.lock().unwrap().remove(&self.model_name);
+            take_pending(&self.pending_wakes, &self.model_name, "last-parker-departed");
         }
         gauge!("sardeenz_proxy_parked_connections", "model" => self.model_name.clone())
             .decrement(1);
@@ -126,6 +168,29 @@ fn piggyback_wake_failure(model_name: &str) -> ProxyError {
     counter!("sardeenz_proxy_wake_herd_fastfail_total", "model" => model_name.to_string())
         .increment(1);
     ProxyError::ModelUnavailable(format!("wake trigger failed for {model_name}"))
+}
+
+/// Remove the pending entry (if any) and emit the single correlation line for this wake episode.
+///
+/// Free function over the shared map because the guard's `Drop` — one of the seven removal
+/// points — holds the `Arc` rather than `&self` (#342). Exactly one line per episode: the first
+/// parker's id as `request_id`, at most [`PIGGYBACK_IDS_LOGGED`] of the others, and the total
+/// piggyback count (which keeps counting past the cap).
+fn take_pending(
+    pending: &std::sync::Mutex<HashMap<String, PendingWake>>,
+    model_name: &str,
+    outcome: &'static str,
+) -> Option<PendingWake> {
+    let entry = pending.lock().unwrap().remove(model_name)?;
+    let correlation = WakeCorrelation::from(&entry);
+    tracing::info!(
+        request_id = %correlation.first,
+        piggyback_requests = ?correlation.others,
+        piggyback_total = correlation.total,
+        outcome,
+        "wake correlation"
+    );
+    Some(entry)
 }
 
 /// Resolve only when the shared wake signal reaches `WakeState::Failed`.
@@ -180,12 +245,26 @@ impl ParkingManager {
         model_name: &str,
         fire_wake: bool,
         body_len: usize,
+        request_id: &str,
     ) -> Result<(), ProxyError> {
         let _guard = self.reserve_slot(model_name, body_len)?;
-        self.do_park(model_name, fire_wake).await
+        self.do_park(model_name, fire_wake, request_id).await
     }
 
-    async fn do_park(&self, model_name: &str, fire_wake: bool) -> Result<(), ProxyError> {
+    /// `request_id` is the caller's correlation id: the wake trigger carries the FIRST parker's
+    /// id, every later parker is recorded (bounded) on the same entry (#342).
+    async fn do_park(
+        &self,
+        model_name: &str,
+        fire_wake: bool,
+        request_id: &str,
+    ) -> Result<(), ProxyError> {
+        // The parking deadline is computed BEFORE the wake trigger so the trigger's retry budget
+        // and this request's wait share one budget (#329): budget spent retrying is only spent
+        // while no replica can accept the trigger, and a first-attempt success returns in
+        // milliseconds, leaving the whole wait intact.
+        let deadline = tokio::time::Instant::now() + self.config.timeout;
+
         // Thundering herd prevention: the pending_wakes entry is inserted
         // under the lock BEFORE the wake trigger HTTP call, and the lock is
         // dropped BEFORE the await — so concurrent arrivals see the entry
@@ -202,23 +281,36 @@ impl ParkingManager {
         // per-model state kept alive indefinitely.
         let (is_first, mut wake_rx) = {
             let mut pending = self.pending_wakes.lock().unwrap();
-            match pending.get(model_name) {
-                Some(sender) => (false, Some(sender.subscribe())),
-                None if fire_wake => {
-                    let (sender, receiver) = watch::channel(WakeState::InFlight);
-                    pending.insert(model_name.to_string(), sender);
-                    (true, Some(receiver))
-                }
-                None => (false, None),
+            if let Some(entry) = pending.get_mut(model_name) {
+                let receiver = entry.sender.subscribe();
+                entry.record_piggyback(request_id);
+                (false, Some(receiver))
+            } else if fire_wake {
+                let (sender, receiver) = watch::channel(WakeState::InFlight);
+                pending.insert(
+                    model_name.to_string(),
+                    PendingWake {
+                        sender,
+                        first_request_id: request_id.to_string(),
+                        other_request_ids: Vec::new(),
+                        piggyback_total: 0,
+                    },
+                );
+                (true, Some(receiver))
+            } else {
+                (false, None)
             }
         };
         if is_first {
-            match self.wake_client.trigger_wake(model_name).await {
+            // The retry loop lives inside trigger_wake: the entry stays `InFlight` across every
+            // attempt, so piggybacked parkers keep waiting instead of receiving `Failed` from a
+            // follower's 503 — the fan-out below fires only after the last attempt fails.
+            match self.wake_client.trigger_wake(model_name, request_id, deadline).await {
                 Ok(()) => {
                     counter!("sardeenz_proxy_wake_triggers_total", "result" => "accepted")
                         .increment(1);
-                    if let Some(sender) = self.pending_wakes.lock().unwrap().get(model_name) {
-                        sender.send_replace(WakeState::Triggered);
+                    if let Some(entry) = self.pending_wakes.lock().unwrap().get(model_name) {
+                        entry.sender.send_replace(WakeState::Triggered);
                     }
                 }
                 Err(e) => {
@@ -229,17 +321,16 @@ impl ParkingManager {
                     // before), but the removed sender publishes `Failed` so
                     // every piggybacked parker aborts immediately instead of
                     // waiting out `SARDEENZ_PARKING_TIMEOUT_SECS`.
-                    if let Some(sender) = self.pending_wakes.lock().unwrap().remove(model_name) {
-                        sender.send_replace(WakeState::Failed);
+                    if let Some(entry) = take_pending(&self.pending_wakes, model_name, "failed") {
+                        entry.sender.send_replace(WakeState::Failed);
                     }
                     return Err(ProxyError::ModelUnavailable(format!("wake trigger failed: {e}")));
                 }
             }
         }
 
-        // Wait for the model to become active
+        // Wait for the model to become active, on the budget the trigger already spent from.
         let mut receiver = self.routing_cache.subscribe();
-        let deadline = tokio::time::Instant::now() + self.config.timeout;
         // A return to SLEEPING counts as a rollback only once we have observed
         // the model leave SLEEPING (STARTING/Active). On the ordinary wake path
         // the cache still reads SLEEPING for the first iterations after the
@@ -261,25 +352,25 @@ impl ParkingManager {
         loop {
             match self.routing_cache.get(model_name).await {
                 Some(entry) if entry.state == ModelState::Active => {
-                    self.pending_wakes.lock().unwrap().remove(model_name);
+                    take_pending(&self.pending_wakes, model_name, "active");
                     return Ok(());
                 }
                 Some(entry) if entry.state == ModelState::Error => {
-                    self.pending_wakes.lock().unwrap().remove(model_name);
+                    take_pending(&self.pending_wakes, model_name, "error");
                     return Err(ProxyError::ModelUnavailable(format!(
                         "{model_name} entered error state during wake"
                     )));
                 }
                 None => {
-                    self.pending_wakes.lock().unwrap().remove(model_name);
+                    take_pending(&self.pending_wakes, model_name, "vanished");
                     return Err(ProxyError::ModelNotFound(model_name.to_string()));
                 }
                 Some(entry) if entry.state == ModelState::Draining => {
-                    self.pending_wakes.lock().unwrap().remove(model_name);
+                    take_pending(&self.pending_wakes, model_name, "draining");
                     return Err(ProxyError::ModelUnavailable(format!("{model_name} is draining")));
                 }
                 Some(entry) if entry.state == ModelState::Sleeping && left_sleeping => {
-                    self.pending_wakes.lock().unwrap().remove(model_name);
+                    take_pending(&self.pending_wakes, model_name, "sleeping-rollback");
                     return Err(ProxyError::ModelUnavailable(format!(
                         "{model_name} rolled back to sleeping during wake"
                     )));
@@ -438,10 +529,20 @@ mod tests {
             .await;
 
         let (sender, _rx) = watch::channel(WakeState::InFlight);
-        manager.pending_wakes.lock().unwrap().insert("model-f".to_string(), sender.clone());
+        manager.pending_wakes.lock().unwrap().insert(
+            "model-f".to_string(),
+            PendingWake {
+                sender: sender.clone(),
+                first_request_id: "rid-first".to_string(),
+                other_request_ids: Vec::new(),
+                piggyback_total: 0,
+            },
+        );
 
         let manager_for_park = manager.clone();
-        let park = tokio::spawn(async move { manager_for_park.park("model-f", false, 0).await });
+        let park = tokio::spawn(async move {
+            manager_for_park.park("model-f", false, 0, "rid-piggyback").await
+        });
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         sender.send_replace(WakeState::Failed);
@@ -455,5 +556,28 @@ mod tests {
             "unexpected: {result:?}"
         );
         assert!(!manager.pending_wakes.lock().unwrap().contains_key("model-f"));
+    }
+
+    // #342: the one correlation line per wake episode is bounded — nine piggybackers keep the
+    // first eight ids and still count all nine.
+    #[test]
+    fn wake_correlation_caps_other_ids() {
+        let (sender, _rx) = watch::channel(WakeState::InFlight);
+        let mut pending = PendingWake {
+            sender,
+            first_request_id: "rid-first".to_string(),
+            other_request_ids: Vec::new(),
+            piggyback_total: 0,
+        };
+        for i in 1..=9 {
+            pending.record_piggyback(&format!("rid-{i}"));
+        }
+
+        let correlation = WakeCorrelation::from(&pending);
+        assert_eq!(correlation.first, "rid-first");
+        assert_eq!(correlation.others.len(), PIGGYBACK_IDS_LOGGED);
+        assert_eq!(correlation.others.first().map(String::as_str), Some("rid-1"));
+        assert_eq!(correlation.others.last().map(String::as_str), Some("rid-8"));
+        assert_eq!(correlation.total, 9);
     }
 }

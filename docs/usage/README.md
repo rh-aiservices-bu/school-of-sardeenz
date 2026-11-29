@@ -7,3 +7,6 @@
 - [`openshift-rbac.md`](openshift-rbac.md) — Configure OpenShift OAuth and namespace-scoped
   Sardeenz admin/read-only access
 - [`deployment-security.md`](deployment-security.md) — Deployment security requirements and hardening guide
+- [`request-ids.md`](request-ids.md) — Follow one request through every hop's logs with `x-request-id`
+- [`operations.md`](operations.md) — Operator runbook: upgrade order, migrations, and recovery
+  from every stuck state (stalled recovery, leader loss, Redis loss, parking saturation)

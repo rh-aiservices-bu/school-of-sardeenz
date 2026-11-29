@@ -163,6 +163,12 @@ export interface WorkerClientOptions {
   startTimeoutMs?: number;
   /** Shared-secret bearer token for the worker agent's `SARDEENZ_WORKER_TOKEN` auth hook. */
   token?: string;
+  /**
+   * Correlation id of the client request this client works for (#342). Sent as `x-request-id`
+   * on every call so the worker's log line joins the same trace. Omitted for background work
+   * with no client request — a fabricated id would join two unrelated traces.
+   */
+  requestId?: string;
 }
 
 export class WorkerClient {
@@ -170,16 +176,26 @@ export class WorkerClient {
   private readonly timeoutMs: number;
   private readonly startTimeoutMs: number;
   private readonly token: string;
+  private readonly requestId: string | undefined;
 
   constructor(options: WorkerClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.startTimeoutMs = options.startTimeoutMs ?? this.timeoutMs;
     this.token = options.token ?? '';
+    this.requestId = options.requestId;
   }
 
-  private authHeaders(): Record<string, string> {
-    return this.token ? { Authorization: `Bearer ${this.token}` } : {};
+  /**
+   * Headers every call carries. The correlation id is spread first so it is present exactly
+   * when the caller supplied one — with no id the shape stays `{ Authorization }`, which the
+   * existing tests assert byte-for-byte.
+   */
+  private baseHeaders(): Record<string, string> {
+    return {
+      ...(this.requestId ? { 'x-request-id': this.requestId } : {}),
+      ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+    };
   }
 
   async startRunner(request: StartRunnerRequest): Promise<StartRunnerResponse> {
@@ -195,7 +211,7 @@ export class WorkerClient {
    */
   async streamRunnerLogs(runnerId: string, signal?: AbortSignal): Promise<Response> {
     const response = await fetch(`${this.baseUrl}/runners/${encodeURIComponent(runnerId)}/logs`, {
-      headers: { Accept: 'text/event-stream', ...this.authHeaders() },
+      headers: { Accept: 'text/event-stream', ...this.baseHeaders() },
       signal,
       redirect: 'error',
     });
@@ -215,7 +231,7 @@ export class WorkerClient {
    */
   async streamRunnerLogsByModel(modelName: string, signal?: AbortSignal): Promise<Response> {
     return fetch(`${this.baseUrl}/runners/by-model/${encodeURIComponent(modelName)}/logs`, {
-      headers: { Accept: 'text/event-stream', ...this.authHeaders() },
+      headers: { Accept: 'text/event-stream', ...this.baseHeaders() },
       signal,
       redirect: 'error',
     });
@@ -229,7 +245,7 @@ export class WorkerClient {
    */
   async streamRunnerLogsByInstance(instanceId: string, signal?: AbortSignal): Promise<Response> {
     return fetch(`${this.baseUrl}/runners/by-instance/${encodeURIComponent(instanceId)}/logs`, {
-      headers: { Accept: 'text/event-stream', ...this.authHeaders() },
+      headers: { Accept: 'text/event-stream', ...this.baseHeaders() },
       signal,
       redirect: 'error',
     });
@@ -244,7 +260,7 @@ export class WorkerClient {
    */
   async getRunner(runnerId: string): Promise<boolean> {
     const response = await fetch(`${this.baseUrl}/runners/${encodeURIComponent(runnerId)}`, {
-      headers: { ...this.authHeaders() },
+      headers: { ...this.baseHeaders() },
       signal: AbortSignal.timeout(this.timeoutMs),
       redirect: 'error',
     });
@@ -272,7 +288,7 @@ export class WorkerClient {
    */
   async listRunners(): Promise<RunnerSummary[]> {
     const response = await fetch(`${this.baseUrl}/runners`, {
-      headers: { ...this.authHeaders() },
+      headers: { ...this.baseHeaders() },
       signal: AbortSignal.timeout(this.timeoutMs),
       redirect: 'error',
     });
@@ -296,7 +312,7 @@ export class WorkerClient {
     const response = await fetch(
       `${this.baseUrl}/runners/by-instance/${encodeURIComponent(instanceId)}/status`,
       {
-        headers: { ...this.authHeaders() },
+        headers: { ...this.baseHeaders() },
         signal: AbortSignal.timeout(this.timeoutMs),
         redirect: 'error',
       },
@@ -334,7 +350,7 @@ export class WorkerClient {
   async stopRunner(runnerId: string): Promise<void> {
     const response = await fetch(`${this.baseUrl}/runners/${encodeURIComponent(runnerId)}`, {
       method: 'DELETE',
-      headers: { ...this.authHeaders() },
+      headers: { ...this.baseHeaders() },
       signal: AbortSignal.timeout(this.timeoutMs),
       redirect: 'error',
     });
@@ -354,7 +370,7 @@ export class WorkerClient {
   ): Promise<T> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...this.authHeaders() },
+      headers: { 'Content-Type': 'application/json', ...this.baseHeaders() },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
       redirect: 'error',

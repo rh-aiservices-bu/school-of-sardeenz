@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted _(implemented for the control plane by ADR-037)_
 
 ## Context
 

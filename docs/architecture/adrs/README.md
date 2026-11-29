@@ -36,3 +36,4 @@
 - [ADR-034](adr-034-codeowners-for-gate-config.md) — CI Configuration Is Code-Owned, and a Self-Referential Gate States Its Ceiling
 - [ADR-035](adr-035-audit-asserted-actor.md) — The Audit Line Records an Asserted Actor, Never an Authenticated One _(extends ADR-022)_
 - [ADR-036](adr-036-fixable-only-code-scanning.md) — Code Scanning Reports Only Findings With an Upstream Fix _(amends ADR-030)_
+- [ADR-037](adr-037-standby-mutation-routing.md) — Standby Mutations Route by Retry, Not by a Leader-Only Service _(implements ADR-007)_

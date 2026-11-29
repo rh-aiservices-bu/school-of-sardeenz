@@ -103,11 +103,11 @@ Key capabilities:
 
 ### Control Plane
 
-|              |                                                 |
-| ------------ | ----------------------------------------------- |
-| **Language** | TypeScript (Fastify)                            |
-| **Role**     | Orchestration, scheduling, lifecycle management |
-| **Scaling**  | Single leader with standby failover (K8s Lease) |
+|              |                                                                                                    |
+| ------------ | -------------------------------------------------------------------------------------------------- |
+| **Language** | TypeScript (Fastify)                                                                               |
+| **Role**     | Orchestration, scheduling, lifecycle management                                                    |
+| **Scaling**  | Two Ready replicas; one leader via K8s Lease ([ADR-037](adrs/adr-037-standby-mutation-routing.md)) |
 
 The control plane is the brain of the system. It does not serve inference traffic — it makes decisions about where workloads run and how device memory is allocated.
 
@@ -120,7 +120,7 @@ Key responsibilities:
 - **Workload placement.** Matches model requirements → compatible runner type → capable worker → best candidate (see [Worker and Runner Model](#worker-and-runner-model)). Operators can also move one active instance to an explicit compatible worker and device set. A durable transaction creates a healthy replacement, atomically sets the old endpoint's weight to zero, waits for every serving proxy to apply and quiesce the old routing generation, then drains and stops the source; leader reconciliation resumes any interrupted phase.
 - **Routing map management.** Writes the routing map to Redis/Valkey, which the proxy consumes.
 - **Worker pool management.** Detects workers joining or leaving the pool dynamically without requiring a restart. A worker's `info`, `heartbeat` and `memory` keys all carry a TTL of four heartbeat intervals (default 20 s), so a worker that dies without deregistering stops being discoverable, and the leader deletes all three keys when it reaps a dead worker. A worker whose `info` key has vanished — reaped, or expired while its `/healthz` probe was failing — re-registers on its next successful heartbeat tick, so a transiently unreachable worker rejoins as a new pool member instead of staying invisible. That TTL is derived, never configured: keep `SARDEENZ_HEARTBEAT_INTERVAL_MS` at or below a quarter of `SARDEENZ_WORKER_HEARTBEAT_TIMEOUT_SECS` (defaults 5 s and 30 s) so a worker's keys never outlive the control plane's own liveness horizon. A worker image that predates this behaviour cannot re-register and needs a process restart after being reaped.
-- **Reconciliation.** The leader runs a periodic tick that heals divergence between Redis/Valkey state, workers and runners. Reconciliation also runs the opposite direction: each tick the leader lists every reachable worker's registry (`GET /runners`) and stops runners whose `instanceId` has no control-plane record — after a second consecutive observation — publishing `RUNNER_ORPHANED`; if the control plane holds no instance records at all it refuses (mass divergence, #241). The same mass-divergence refusal guards the instance table itself: when Redis holds no instance records while the Postgres ledger still has rows, every row looks orphaned at once and the prune step deletes nothing, retaining the only durable record of which runners exist (and holding the VRAM their live processes still occupy) until Redis state returns (#328; recovery is #241, M23).
+- **Reconciliation.** The leader runs a periodic tick that heals divergence between Redis/Valkey state, workers and runners. Reconciliation also runs the opposite direction: each tick the leader lists every reachable worker's registry (`GET /runners`) and stops runners whose `instanceId` has no control-plane record — after a second consecutive observation — publishing `RUNNER_ORPHANED`; if the control plane holds neither instance records nor Postgres ledger rows it refuses (mass divergence, #241). The same mass-divergence refusal guards the instance table itself: when Redis holds no instance records while the Postgres ledger still has rows, every row looks orphaned at once and the prune step deletes nothing, retaining the only durable record of which runners exist (and holding the VRAM their live processes still occupy) until Redis state returns (#328). Since #241 (M23) the ledger is also the recovery source: every leader tick re-derives runtime state for rows with no Redis record — re-adopting runners their worker confirms (via a `SET NX` rehydrate, with protocol resolved strictly from `models.runner_type` and deferred while the catalog cannot resolve it) and pruning a row only on positive evidence (worker reachable and the instance absent from its registry). A worker that never returns keeps its rows and eventually raises `recovery_stalled`; nothing retires them automatically, by design — the operator remedy is in [`operations.md`](../usage/operations.md#stalled-recovery).
 - **Runner catalog + SIF import.** Loads a catalog of available runner SIFs and imports them on demand by pulling signed SIFs from an OCI registry (ORAS) onto the shared module store — see [ADR-018](adrs/adr-018-runner-catalog-oras-distribution.md).
 - **Audit line.** Every mutating `/api/v1` request emits one structured JSON log line recording the asserted actor, action, target and outcome — attribution for investigation, not authorization (see [Audit Log](../usage/deployment-security.md#audit-log)).
 
@@ -400,7 +400,7 @@ sequenceDiagram
     Proxy-->>Client: SSE stream
 ```
 
-The proxy parks the client connection while the model wakes. If multiple clients request the same sleeping model, the thundering herd mechanism ensures only one wake trigger reaches the control plane.
+The proxy parks the client connection while the model wakes. If multiple clients request the same sleeping model, the thundering herd mechanism ensures only one wake trigger reaches the control plane. Every request carries one `x-request-id` end to end — adopted or generated at the proxy, echoed on every response including errors, and logged by every hop (see [`request-ids.md`](../usage/request-ids.md)) — so one slow wake can be followed through the proxy, control plane, worker and runner logs without a tracing backend.
 
 ### Model Deployment
 
@@ -551,12 +551,12 @@ graph TB
 
 Each component scales according to its workload profile:
 
-| Component           | Strategy                                           | Rationale                                                                                                              |
-| ------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| **Routing Proxy**   | Multiple stateless replicas behind a load balancer | On the critical path of every request. Horizontally scalable.                                                          |
-| **Control Plane**   | Single leader with standby failover (K8s Lease)    | Coordination workload is moderate. Leader/standby avoids multi-writer complexity. Inference continues during failover. |
-| **Admin Dashboard** | Single replica by default, stateless and scalable  | Doesn't affect inference. Scales to multiple replicas without code changes if needed.                                  |
-| **Workers**         | Dynamic pool, manual provisioning initially        | Workers join/leave without control plane restart. Extensible to autoscaling later.                                     |
+| Component           | Strategy                                                                                           | Rationale                                                                                                                                                                                                         |
+| ------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Routing Proxy**   | Multiple stateless replicas behind a load balancer                                                 | On the critical path of every request. Horizontally scalable.                                                                                                                                                     |
+| **Control Plane**   | Two Ready replicas, one leader via K8s Lease ([ADR-037](adrs/adr-037-standby-mutation-routing.md)) | Coordination workload is moderate. Leader/standby avoids multi-writer complexity. A follower answers leader-gated mutations `503 NOT_LEADER`, which the proxy and BFF retry. Inference continues during failover. |
+| **Admin Dashboard** | Single replica by default, stateless and scalable                                                  | Doesn't affect inference. Scales to multiple replicas without code changes if needed.                                                                                                                             |
+| **Workers**         | Dynamic pool, manual provisioning initially                                                        | Workers join/leave without control plane restart. Extensible to autoscaling later.                                                                                                                                |
 
 > See [ADR-007](adrs/adr-007-redundancy-and-scaling.md) for the full scaling rationale.
 
@@ -585,30 +585,36 @@ The workflow: edit the OpenAPI spec → run code generation → TypeScript types
 
 ## ADR Index
 
-| ADR                                                          | Decision                                                                                 |
-| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
-| [ADR-001](adrs/adr-001-l7-vram-scheduling.md)                | Software-defined device memory scheduling at Layer 7                                     |
-| [ADR-002](adrs/adr-002-four-component-split.md)              | Four-component architecture split                                                        |
-| [ADR-003](adrs/adr-003-rust-proxy.md)                        | Rust for the routing proxy                                                               |
-| [ADR-004](adrs/adr-004-highlander-runtime.md)                | Highlander runtime integration with self-contained easyconfigs _(superseded by ADR-015)_ |
-| [ADR-005](adrs/adr-005-openapi-contracts.md)                 | OpenAPI as cross-language contract                                                       |
-| [ADR-006](adrs/adr-006-new-platform.md)                      | New platform vs. v1 refactor                                                             |
-| [ADR-007](adrs/adr-007-redundancy-and-scaling.md)            | Redundancy and scaling strategy                                                          |
-| [ADR-008](adrs/adr-008-monorepo.md)                          | Monorepo structure                                                                       |
-| [ADR-009](adrs/adr-009-state-and-persistence.md)             | Shared state and persistence strategy                                                    |
-| [ADR-010](adrs/adr-010-engine-runners.md)                    | Engine runners                                                                           |
-| [ADR-011](adrs/adr-011-worker-capabilities-and-placement.md) | Worker capabilities and workload placement                                               |
-| [ADR-012](adrs/adr-012-typescript-stack.md)                  | TypeScript stack for control plane and dashboard                                         |
-| [ADR-013](adrs/adr-013-secrets-management.md)                | Secrets management policy                                                                |
-| [ADR-014](adrs/adr-014-inference-recency-tracking.md)        | Inference recency tracking for LRU eviction                                              |
-| [ADR-015](adrs/adr-015-sif-runtime-packaging.md)             | Engine runtime delivery via Apptainer SIF on shared RWX storage                          |
-| [ADR-016](adrs/adr-016-sif-worker-security-posture.md)       | Worker security posture for SIF execution                                                |
-| [ADR-017](adrs/adr-017-runner-image-pipeline.md)             | Runner image build and supply chain _(amended by ADR-018)_                               |
-| [ADR-018](adrs/adr-018-runner-catalog-oras-distribution.md)  | Runner catalog and ORAS distribution _(amends ADR-017)_                                  |
-| [ADR-019](adrs/adr-019-logical-model-vs-instance-split.md)   | Logical model vs. instance split _(refines ADR-014)_                                     |
-| [ADR-020](adrs/adr-020-config-name-vs-served-model-name.md)  | Configuration name vs. served model name _(refines ADR-019; amended by ADR-021)_         |
-| [ADR-021](adrs/adr-021-protocol-family-path-prefixes.md)     | Protocol-family path prefixes for multi-protocol runners _(amends ADR-020)_              |
-| [ADR-031](adrs/adr-031-in-namespace-plaintext-traffic.md)    | In-namespace traffic is plaintext by design at this stage _(extends ADR-022/ADR-025)_    |
+| ADR                                                          | Decision                                                                                        |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| [ADR-001](adrs/adr-001-l7-vram-scheduling.md)                | Software-defined device memory scheduling at Layer 7                                            |
+| [ADR-002](adrs/adr-002-four-component-split.md)              | Four-component architecture split                                                               |
+| [ADR-003](adrs/adr-003-rust-proxy.md)                        | Rust for the routing proxy                                                                      |
+| [ADR-004](adrs/adr-004-highlander-runtime.md)                | Highlander runtime integration with self-contained easyconfigs _(superseded by ADR-015)_        |
+| [ADR-005](adrs/adr-005-openapi-contracts.md)                 | OpenAPI as cross-language contract                                                              |
+| [ADR-006](adrs/adr-006-new-platform.md)                      | New platform vs. v1 refactor                                                                    |
+| [ADR-007](adrs/adr-007-redundancy-and-scaling.md)            | Redundancy and scaling strategy                                                                 |
+| [ADR-008](adrs/adr-008-monorepo.md)                          | Monorepo structure                                                                              |
+| [ADR-009](adrs/adr-009-state-and-persistence.md)             | Shared state and persistence strategy                                                           |
+| [ADR-010](adrs/adr-010-engine-runners.md)                    | Engine runners                                                                                  |
+| [ADR-011](adrs/adr-011-worker-capabilities-and-placement.md) | Worker capabilities and workload placement                                                      |
+| [ADR-012](adrs/adr-012-typescript-stack.md)                  | TypeScript stack for control plane and dashboard                                                |
+| [ADR-013](adrs/adr-013-secrets-management.md)                | Secrets management policy                                                                       |
+| [ADR-014](adrs/adr-014-inference-recency-tracking.md)        | Inference recency tracking for LRU eviction                                                     |
+| [ADR-015](adrs/adr-015-sif-runtime-packaging.md)             | Engine runtime delivery via Apptainer SIF on shared RWX storage                                 |
+| [ADR-016](adrs/adr-016-sif-worker-security-posture.md)       | Worker security posture for SIF execution                                                       |
+| [ADR-017](adrs/adr-017-runner-image-pipeline.md)             | Runner image build and supply chain _(amended by ADR-018)_                                      |
+| [ADR-018](adrs/adr-018-runner-catalog-oras-distribution.md)  | Runner catalog and ORAS distribution _(amends ADR-017)_                                         |
+| [ADR-019](adrs/adr-019-logical-model-vs-instance-split.md)   | Logical model vs. instance split _(refines ADR-014)_                                            |
+| [ADR-020](adrs/adr-020-config-name-vs-served-model-name.md)  | Configuration name vs. served model name _(refines ADR-019; amended by ADR-021)_                |
+| [ADR-021](adrs/adr-021-protocol-family-path-prefixes.md)     | Protocol-family path prefixes for multi-protocol runners _(amends ADR-020)_                     |
+| [ADR-031](adrs/adr-031-in-namespace-plaintext-traffic.md)    | In-namespace traffic is plaintext by design at this stage _(extends ADR-022/ADR-025)_           |
+| [ADR-032](adrs/adr-032-pickle-weights-refusal.md)            | Pickle-based weights are refused at runner startup, with a per-model opt-in _(extends ADR-016)_ |
+| [ADR-033](adrs/adr-033-sanitise-not-escape.md)               | Untrusted text rendered into a rendered surface is sanitised by whitelist, never escaped        |
+| [ADR-034](adrs/adr-034-codeowners-for-gate-config.md)        | CI configuration is code-owned, and a self-referential gate states its ceiling                  |
+| [ADR-035](adrs/adr-035-audit-asserted-actor.md)              | The audit line records an asserted actor, never an authenticated one _(extends ADR-022)_        |
+| [ADR-036](adrs/adr-036-fixable-only-code-scanning.md)        | Code scanning reports only findings with an upstream fix _(amends ADR-030)_                     |
+| [ADR-037](adrs/adr-037-standby-mutation-routing.md)          | Standby mutations route by retry, not by a leader-only Service _(implements ADR-007)_           |
 
 ---
 

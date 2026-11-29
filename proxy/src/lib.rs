@@ -9,6 +9,7 @@ pub mod health;
 pub mod inference_tracker;
 pub mod parking;
 pub mod protocol;
+pub mod request_id;
 pub mod routes;
 pub mod routing;
 pub mod shutdown;

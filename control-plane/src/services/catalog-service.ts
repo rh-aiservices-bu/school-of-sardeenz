@@ -118,6 +118,26 @@ export class CatalogService {
     };
   }
 
+  /**
+   * #241: strict protocol resolution for state recovery. Null = defer adoption of this model for
+   * this tick — never a default. Post-flush there is no persisted routing tag to fall back on, so
+   * guessing `openai` would re-adopt every OIP model broken (the proxy's resolver rejects the
+   * mismatched surface). Deployment keeps the fail-open `resolveRunnerMetadata` above.
+   */
+  async resolveProtocolStrict(runnerType: string): Promise<Protocol | null> {
+    let snapshot = this.getCached();
+    if (!snapshot) {
+      try {
+        snapshot = await this.load();
+      } catch {
+        return null;
+      }
+    }
+    const entry = snapshot?.entries.find((e) => e.runnerType === runnerType);
+    if (!entry) return null;
+    return (entry.protocol as string) === 'oip' ? Protocol.oip : Protocol.openai;
+  }
+
   private async fetchRaw(): Promise<string> {
     if (/^https?:\/\//i.test(this.source)) {
       // Plaintext http:// lets a network attacker rewrite the catalog in transit (spoofed images,

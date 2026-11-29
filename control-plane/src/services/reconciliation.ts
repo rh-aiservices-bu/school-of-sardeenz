@@ -14,6 +14,11 @@ import type { InstanceRepository } from './instance-repository.js';
 import type { ModelRepository } from './model-repository.js';
 import type { StartupLogCaptureService } from './startup-log-capture.js';
 import { refreshModelRoutingState } from './sleep-wake.js';
+import type {
+  RecoverySnapshot,
+  RecoveryWorkerSnapshot,
+  StateRecoveryService,
+} from './state-recovery.js';
 import type { WorkerClient } from '../clients/worker.js';
 import type { MoveOrchestrationService } from './move-orchestration.js';
 import { WorkerHttpError, type RunnerSummary } from '../clients/worker.js';
@@ -28,6 +33,8 @@ import {
   modelsTotal,
   workersTotal,
   deviceMemoryBytes,
+  poolBytes,
+  instanceStateAge,
 } from '../health/metrics.js';
 
 export interface ReconciliationLogger {
@@ -99,6 +106,28 @@ const INSTANCE_TABLE_EPISODE_KEY = 'instance-table';
 /** The three series emitted per device by refreshMetrics (#254). */
 const DEVICE_MEMORY_STATES = ['total', 'used', 'available'] as const;
 
+/** The four pool series emitted per device that reports a `kvCache` block (#341). */
+const POOL_BYTES_STATES = ['total', 'used', 'prealloc', 'free'] as const;
+
+/** `kvCache` field backing each `sardeenz_control_plane_pool_bytes{state}` value. */
+const POOL_BYTES_FIELDS = {
+  total: 'totalBytes',
+  used: 'usedBytes',
+  prealloc: 'preallocBytes',
+  free: 'freeBytes',
+} as const;
+
+/**
+ * Why a ledger row was kept instead of pruned (#241) — the `reason` of the prune step's warning
+ * line, so an operator can tell "we never asked" from "we asked and the runner is still there".
+ */
+function keepReason(workerId: string | null, evidence?: RecoveryWorkerSnapshot): string {
+  if (workerId === null) return 'worker-unknown';
+  if (!evidence) return 'worker-not-probed';
+  if (!evidence.reachable || evidence.runners === null) return 'worker-unreachable';
+  return 'runner-still-listed';
+}
+
 const TRANSITIONAL_STATES: ReadonlyMap<ModelLifecycleState, 'deploy' | 'sleep'> = new Map([
   [ModelLifecycleState.STARTING, 'deploy'],
   [ModelLifecycleState.DRAINING, 'sleep'],
@@ -130,6 +159,13 @@ export class ReconciliationService {
    * workerId → device indexes as strings. Replaced wholesale at the end of a pass, so a throw
    * leaves it stale for one tick and the next pass still computes the complete removal set. */
   private emittedDeviceSeries = new Map<string, Set<string>>();
+  /** Pool-bytes label series emitted by the previous pass (#341), same shape and swap discipline
+   * as `emittedDeviceSeries`: a device that stops reporting `kvCache` gets all four states
+   * removed, because "absent means absent, not zero". */
+  private emittedPoolSeries = new Map<string, Set<string>>();
+  /** Lifecycle states that had at least one instance in the previous pass (#341). A state whose
+   * last instance leaves gets its age series removed — otherwise a drained state keeps aging. */
+  private emittedInstanceStateAge = new Set<string>();
 
   constructor(
     private readonly lifecycle: ModelLifecycleService,
@@ -157,6 +193,11 @@ export class ReconciliationService {
     // the circuit breaker and maxPerCycle budget are shared, never bypassed.
     private readonly eviction?: EvictionEngine,
     private readonly sleepWake?: SleepWakeService,
+    // #241: state recovery after a Redis loss — re-derives runtime state from the durable ledger and
+    // returns the tick's evidence snapshot, which the instance-table prune and the runner sweep
+    // consume. Optional (like the params above) so harnesses that don't wire it are unaffected;
+    // unwired, the prune has no evidence and deletes nothing.
+    private readonly stateRecovery?: StateRecoveryService,
   ) {
     this.clusterEventsChannel = redisKey(keyPrefix, CLUSTER_EVENTS_CHANNEL);
   }
@@ -259,9 +300,17 @@ export class ReconciliationService {
       await this.safeStep('recoverStuckInstances', () => this.recoverStuckInstances());
       await this.safeStep('recoverAmbiguousStarts', () => this.recoverAmbiguousStarts());
       await this.safeStep('reconcileMissingRunners', () => this.reconcileMissingRunners());
-      await this.safeStep('reconcileInstanceTable', () => this.reconcileInstanceTable());
+      // #241: recovery runs after the missing-runner probe (which may already drop records) and
+      // before the instance-table prune, so the prune acts on this tick's evidence snapshot and
+      // adoptions upstream are what let the #328 guard clear itself.
+      const snapshot = await this.safeStep('recoverStateFromLedger', () =>
+        this.stateRecovery ? this.stateRecovery.run() : Promise.resolve(undefined),
+      );
+      await this.safeStep('reconcileInstanceTable', () => this.reconcileInstanceTable(snapshot));
       await this.safeStep('reapOrphanedInstances', () => this.reapOrphanedInstances());
-      await this.safeStep('reconcileUnclaimedRunners', () => this.reconcileUnclaimedRunners());
+      await this.safeStep('reconcileUnclaimedRunners', () =>
+        this.reconcileUnclaimedRunners(snapshot),
+      );
       await this.safeStep('refreshMetrics', () => this.refreshMetrics());
 
       reconciliationTickDuration.observe((Date.now() - startedAt) / 1000);
@@ -270,15 +319,21 @@ export class ReconciliationService {
     }
   }
 
-  private async safeStep(name: string, fn: () => Promise<void>): Promise<void> {
+  /**
+   * Run one tick step, isolating its failure. Returns the step's value (undefined when it threw),
+   * which is how the tick hands `recoverStateFromLedger`'s snapshot to the steps that consume it:
+   * a failed recovery step therefore yields "no evidence" and the prune deletes nothing.
+   */
+  private async safeStep<T>(name: string, fn: () => Promise<T>): Promise<T | undefined> {
     try {
-      await fn();
+      return await fn();
     } catch (err) {
       reconciliationErrors.inc({ step: name });
       this.logger.error(
         { step: name, err: err instanceof Error ? err.message : String(err) },
         'Reconciliation step failed',
       );
+      return undefined;
     }
   }
 
@@ -649,6 +704,15 @@ export class ReconciliationService {
     }
   }
 
+  /**
+   * A worker whose heartbeat is gone is presumed dead: its instances' Redis records are removed
+   * (ERROR transition first, so the audit says why) and their endpoints and reservations are
+   * released. The Postgres ledger row is deliberately **not** deleted (#241): a missing heartbeat
+   * has no grace, and a flush empties every heartbeat key at once, so deleting rows here would
+   * destroy the only durable record of runners still holding VRAM. Row lifetime has one owner —
+   * the evidence-based prune in `reconcileInstanceTable` — and a merely late worker loses its
+   * Redis record for a tick and is re-adopted from its surviving row by `StateRecoveryService`.
+   */
   private async handleDeadWorkers(): Promise<void> {
     const deadWorkers = this.workerPool.getDeadWorkers();
     if (deadWorkers.length === 0) return;
@@ -691,7 +755,8 @@ export class ReconciliationService {
             instance.instanceId,
             'worker-unreachable',
           );
-          await this.instanceRepository?.delete(instance.instanceId);
+          // No `instanceRepository.delete` here (#241): the ledger row survives so the instance can
+          // be re-adopted when the worker comes back; the evidence-based prune retires it otherwise.
           this.memoryBudget.releaseInstanceReservations(instance.instanceId);
           reconciliationDeadWorkersTotal.inc();
           this.logger.info(
@@ -842,21 +907,25 @@ export class ReconciliationService {
   /**
    * Heal divergence between the Postgres `instances` ledger and Redis runtime state. Synchronous
    * create/delete (routes/models.ts) are the primary writers of the Postgres table, so this only
-   * needs to catch leaks: a Postgres row whose Redis lifecycle key no longer exists (the instance
-   * was removed from Redis — by a stop, an eviction, or dead-worker/stuck-instance recovery above
-   * — but its Postgres row survived, e.g. a crash between the two deletes). No-ops when the
+   * needs to catch leaks: a Postgres row whose instance is genuinely gone (its runner was stopped,
+   * its worker restarted blank, or a teardown crashed between the two deletes). No-ops when the
    * repository isn't wired (older test harnesses that don't need Postgres coverage).
    *
-   * #328 guard: the predicate above is per-row, but its data source is whole-store — so when Redis
-   * returns *no* instance records at all while the ledger has rows, every row looks orphaned at
-   * once. That is not leakage but divergence: Redis state itself is gone (the #241 signature — a
-   * flush, a restart without persistence, a failover to an empty replica), and deleting the rows
-   * would destroy the only durable record of which runners exist while the runner processes keep
-   * holding VRAM. The step therefore refuses to prune anything in that case, reusing #286's
-   * mass-divergence notion (D1) — same counter, same event reason, same episode set — so the
-   * row-side guard and the runner-side sweep cannot disagree. It clears by itself as soon as
-   * instance records reappear (a legitimately empty cluster, zero rows, never trips at all);
-   * rediscovering, re-adopting or reaping the live runners afterwards is #241 (M23).
+   * #241: a row is deleted **only on positive evidence** — its worker is reachable in this tick's
+   * recovery snapshot and that worker's `GET /runners` answer does not list the row's `instanceId`.
+   * An unreachable worker, a failed enumeration, or no snapshot at all is inconclusive and keeps
+   * the row (logged with a `reason`); such a row was already counted by the recovery verdict pass.
+   * Before #241 the predicate was "no Redis record", which destroyed the only durable record of
+   * every runner on the cluster during a Redis flush.
+   *
+   * #328 guard (kept as belt-and-braces): when Redis returns *no* instance records at all while
+   * the ledger has rows, every row would look orphaned at once. That is not leakage but divergence:
+   * Redis state itself is gone (the #241 signature — a flush, a restart without persistence, a
+   * failover to an empty replica), so the step refuses to prune anything and publishes the refusal
+   * once per episode, reusing #286's mass-divergence notion (D1) — same counter family, same event
+   * reason, same episode set — so the row-side guard and the runner-side sweep cannot disagree. It
+   * clears by itself as soon as instance records reappear; with recovery wired, the adoptions
+   * upstream are what make them reappear.
    *
    * Interaction with `handleDeadWorkers` (documented, not special-cased): a Redis flush erases the
    * worker heartbeats too, so `discoverWorkers()` rescans nothing, `checkHeartbeats()` marks the
@@ -864,7 +933,7 @@ export class ReconciliationService {
    * instance rows through that path, because `getAllInstances()` is empty. A *partial* outage
    * (heartbeats expire while instance keys survive) is a different scenario, not this one.
    */
-  private async reconcileInstanceTable(): Promise<void> {
+  private async reconcileInstanceTable(snapshot?: RecoverySnapshot): Promise<void> {
     if (!this.instanceRepository) return;
 
     const [pgInstances, redisInstances] = await Promise.all([
@@ -881,8 +950,8 @@ export class ReconciliationService {
     // leakage; prune nothing. Same notion, counter and episode semantics as the runner sweep's
     // refusal (`reconcileUnclaimedRunners`): the two cannot disagree.
     if (redisInstances.length === 0) {
-      // Per tick (a per-tick fact), same counter and label as the sweep's refusal.
-      reconciliationUnclaimedRunnersTotal.inc({ action: 'refused' });
+      // Per tick (a per-tick fact), same counter as the sweep's refusal, distinct label.
+      reconciliationUnclaimedRunnersTotal.inc({ action: 'refused_row_guard' });
       this.logger.error(
         {
           instanceCount: pgInstances.length,
@@ -913,10 +982,40 @@ export class ReconciliationService {
     // sweep's "past the guard" clear is the precedent).
     this.massDivergenceReported.delete(INSTANCE_TABLE_EPISODE_KEY);
 
+    // #241: no snapshot means no evidence — the recovery step was not wired, or it failed this
+    // tick. Deleting on "Redis has no record" is exactly the destructive behaviour this issue
+    // removes, so every row is retained and the reason is logged once.
+    if (!snapshot) {
+      this.logger.warn(
+        { instanceCount: pgInstances.length },
+        'Instance-row prune skipped: no recovery snapshot this tick (recovery not wired or its step failed) — rows retained',
+      );
+      return;
+    }
+
     const redisIds = new Set(redisInstances.map((i) => i.instanceId));
 
     for (const row of pgInstances) {
       if (redisIds.has(row.instanceId)) continue;
+      const evidence = row.workerId === null ? undefined : snapshot.get(row.workerId);
+      const provenAbsent =
+        evidence !== undefined &&
+        evidence.reachable &&
+        evidence.runners !== null &&
+        !evidence.runners.some((runner) => runner.instanceId === row.instanceId);
+      if (!provenAbsent) {
+        // Inconclusive is never evidence (the #286 rule): keep the row and say why.
+        this.logger.warn(
+          {
+            instanceId: row.instanceId,
+            modelName: row.modelName,
+            workerId: row.workerId,
+            reason: keepReason(row.workerId, evidence),
+          },
+          'Kept instance row: no positive evidence that its runner is gone',
+        );
+        continue;
+      }
       try {
         await this.instanceRepository.delete(row.instanceId);
         this.logger.info(
@@ -1083,12 +1182,13 @@ export class ReconciliationService {
    * - only workers that are not OFFLINE are probed — same reachability rule as
    *   reconcileMissingRunners (see its docblock); a worker that cannot answer is inconclusive,
    *   never evidence;
-   * - a runner whose `instanceId` matches ANY record is claimed and never touched — a retained
-   *   STOPPED/ERROR record still means the control plane knows the process exists;
-   * - mass-divergence refusal: with zero instance records in Redis, Redis state itself is evidently
-   *   gone (the #241 signature) and reaping would stop every serving model. Refuse, publish one
-   *   event per affected worker per episode (not per tick — the refusal is recounted every cycle,
-   *   the red row is not repeated), and leave adopt-vs-reap to #241;
+   * - a runner whose `instanceId` matches ANY record or Postgres ledger row is claimed and never
+   *   touched — a retained STOPPED/ERROR record still means the control plane knows the process
+   *   exists, and a surviving ledger row means #241 is recovering it;
+   * - mass-divergence refusal: with nothing claimed at all (no Redis records *and* no ledger rows),
+   *   Redis state itself is evidently gone (the #241 signature) and reaping would stop every
+   *   serving model. Refuse, publish one event per affected worker per episode (not per tick — the
+   *   refusal is recounted every cycle, the red row is not repeated);
    * - two-tick confirmation: a transient delete racing a dispatch is a seconds-scale phenomenon,
    *   a leak is permanent. Reaping on the second consecutive observation costs one interval and
    *   removes the whole class of race-kill;
@@ -1098,7 +1198,7 @@ export class ReconciliationService {
    * - the Postgres ledger is never touched: an unclaimed runner has no record to delete by
    *   construction, and reconcileInstanceTable owns Redis→Postgres pruning.
    */
-  private async reconcileUnclaimedRunners(): Promise<void> {
+  private async reconcileUnclaimedRunners(snapshot?: RecoverySnapshot): Promise<void> {
     if (!this.createWorkerClient) return;
     const createWorkerClient = this.createWorkerClient;
 
@@ -1115,7 +1215,13 @@ export class ReconciliationService {
     // decides what gets killed. A per-key read failure rejects, so the tick's safeStep aborts with
     // no reap instead of acting on a set it could not fully read (#286 review).
     const live = await this.lifecycle.getAllInstances({ strict: true });
-    const claimed = new Set(live.map((i) => i.instanceId));
+    // #241 (D1 item 3): the claimed set is Redis records ∪ Postgres ledger rows. A live runner whose
+    // durable row survived is being recovered — never leaked — even while its adoption is deferred.
+    const rows = (await this.instanceRepository?.findAll()) ?? [];
+    const claimed = new Set([
+      ...live.map((i) => i.instanceId),
+      ...rows.map((row) => row.instanceId),
+    ]);
     const observed = new Set<string>();
     const perWorker: Array<{
       workerId: string;
@@ -1124,20 +1230,35 @@ export class ReconciliationService {
     }> = [];
 
     for (const worker of workers) {
+      const probed = snapshot?.get(worker.workerId);
       let runners: RunnerSummary[];
-      try {
-        runners = await createWorkerClient(worker.managementUrl).listRunners();
-      } catch (err) {
-        // Inconclusive: the worker is not OFFLINE but could not answer. Never reap on a failed
-        // probe (reapOrphanedInstances / reconcileMissingRunners share this rule).
+      if (probed && !probed.reachable) {
+        // The recovery pass already probed this worker and it could not answer. Re-asking would
+        // only add a second failing request per tick to an unreachable worker.
         this.logger.warn(
-          {
-            workerId: worker.workerId,
-            err: err instanceof Error ? err.message : String(err),
-          },
+          { workerId: worker.workerId, reason: 'probe-failed' },
           'Runner enumeration failed — skipping unclaimed-runner sweep for this worker',
         );
         continue;
+      }
+      if (probed?.runners != null) {
+        // Reuse the tick's single enumeration instead of a second `GET /runners`.
+        runners = probed.runners;
+      } else {
+        try {
+          runners = await createWorkerClient(worker.managementUrl).listRunners();
+        } catch (err) {
+          // Inconclusive: the worker is not OFFLINE but could not answer. Never reap on a failed
+          // probe (reapOrphanedInstances / reconcileMissingRunners share this rule).
+          this.logger.warn(
+            {
+              workerId: worker.workerId,
+              err: err instanceof Error ? err.message : String(err),
+            },
+            'Runner enumeration failed — skipping unclaimed-runner sweep for this worker',
+          );
+          continue;
+        }
       }
       const unclaimed = runners.filter((r) => !claimed.has(r.instanceId));
       for (const runner of unclaimed) observed.add(`${worker.workerId}:${runner.instanceId}`);
@@ -1162,22 +1283,23 @@ export class ReconciliationService {
       return;
     }
 
-    if (live.length === 0) {
-      // Mass divergence: nothing to account for anything. Clear the confirmation counters so a
-      // post-recovery reap still needs two fresh observations.
+    if (claimed.size === 0) {
+      // Mass divergence: the control plane holds neither records nor ledger rows, so nothing can
+      // account for anything (with rows present, nothing is unclaimed by construction). Clear the
+      // confirmation counters so a post-recovery reap still needs two fresh observations.
       this.unclaimedRunnerTicks.clear();
       for (const { workerId, unclaimed } of perWorker) {
         // The refusal is counted per tick (it is a per-tick fact), but the event is published once
         // per worker per divergence episode: a long-lived #241 state must not add one red row per
         // worker on every interval.
-        reconciliationUnclaimedRunnersTotal.inc({ action: 'refused' });
+        reconciliationUnclaimedRunnersTotal.inc({ action: 'refused_runner_sweep' });
         this.logger.error(
           {
             workerId,
             runnerIds: unclaimed.map((r) => r.runnerId),
             instanceIds: unclaimed.map((r) => r.instanceId),
           },
-          'Refusing to reap unclaimed runners: the control plane holds no instance records at all (mass divergence — see #241)',
+          'Refusing to reap unclaimed runners: the control plane holds neither instance records nor ledger rows (mass divergence — see #241)',
         );
         if (this.massDivergenceReported.has(workerId)) continue;
         this.massDivergenceReported.add(workerId);
@@ -1186,7 +1308,7 @@ export class ReconciliationService {
           workerId,
           timestamp: new Date().toISOString(),
           message:
-            'Unclaimed runners detected while the control plane holds no instance records — refusing to reap (mass-divergence guard, #241)',
+            'Unclaimed runners detected while the control plane holds no instance records or ledger rows — refusing to reap (mass-divergence guard, #241)',
           data: {
             reason: 'mass-divergence',
             runnerIds: unclaimed.map((r) => r.runnerId),
@@ -1541,6 +1663,21 @@ export class ReconciliationService {
       modelsTotal.set({ state }, count);
     }
 
+    // Oldest instance per state (#341). `models_total` is the count; this is the time dimension a
+    // "stuck in STARTING for 15 minutes" alert needs. An unparseable `stateChangedAt` contributes
+    // no age (nothing honest to report) rather than pretending the instance is brand new.
+    const now = Date.now();
+    const stateAges = new Map<string, number>();
+    for (const instance of allInstances) {
+      const changedAt = Date.parse(instance.stateChangedAt);
+      if (Number.isNaN(changedAt)) continue;
+      const ageSeconds = Math.max(0, (now - changedAt) / 1000);
+      stateAges.set(instance.state, Math.max(stateAges.get(instance.state) ?? 0, ageSeconds));
+    }
+    for (const [state, ageSeconds] of stateAges) {
+      instanceStateAge.set({ state }, ageSeconds);
+    }
+
     const allWorkers = this.workerPool.getAllWorkers();
     const statusCounts = new Map<string, number>();
     for (const status of Object.values(WorkerStatus)) {
@@ -1560,6 +1697,8 @@ export class ReconciliationService {
     // phantom VRAM in /metrics and in the Prometheus-scraped /api/metrics/memory and
     // /api/metrics/memory-history views (a removed series stops being scraped).
     const desired = new Map<string, Set<string>>();
+    // Devices that reported a `kvCache` block this pass (#341), same diff-then-remove discipline.
+    const desiredPool = new Map<string, Set<string>>();
     for (const budget of allBudgets) {
       // A stale budget is absent telemetry (same treatment as the pool-pressure evaluator): its
       // figures may be minutes old, so its series are dropped rather than frozen.
@@ -1584,6 +1723,22 @@ export class ReconciliationService {
           desired.set(budget.workerId, deviceIndexes);
         }
         deviceIndexes.add(deviceIndex);
+
+        // Only a device that reports a pool gets pool series: `kvCache` absent means absent, not
+        // zero, so a feature-off cluster exports nothing and the pool-pressure alert stays silent.
+        if (device.kvCache === undefined) continue;
+        for (const state of POOL_BYTES_STATES) {
+          poolBytes.set(
+            { worker_id: budget.workerId, device_index: deviceIndex, state },
+            device.kvCache[POOL_BYTES_FIELDS[state]],
+          );
+        }
+        let poolDeviceIndexes = desiredPool.get(budget.workerId);
+        if (!poolDeviceIndexes) {
+          poolDeviceIndexes = new Set();
+          desiredPool.set(budget.workerId, poolDeviceIndexes);
+        }
+        poolDeviceIndexes.add(deviceIndex);
       }
     }
     for (const [workerId, deviceIndexes] of this.emittedDeviceSeries) {
@@ -1594,9 +1749,26 @@ export class ReconciliationService {
         }
       }
     }
-    // Swapped last: a throw above leaves the previous map, so the next pass re-diffs from it and
+    for (const [workerId, deviceIndexes] of this.emittedPoolSeries) {
+      const stillDesired = desiredPool.get(workerId);
+      for (const deviceIndex of deviceIndexes) {
+        if (!stillDesired?.has(deviceIndex)) {
+          this.clearPoolSeries(workerId, deviceIndex);
+        }
+      }
+    }
+    // A state whose last instance left drops its age series; otherwise a drained state keeps
+    // aging forever and the stuck-state alert fires on a state nobody is in.
+    for (const state of this.emittedInstanceStateAge) {
+      if (!stateAges.has(state)) {
+        instanceStateAge.remove({ state });
+      }
+    }
+    // Swapped last: a throw above leaves the previous maps, so the next pass re-diffs from them and
     // the removals it missed still happen (removing an absent series is a no-op).
     this.emittedDeviceSeries = desired;
+    this.emittedPoolSeries = desiredPool;
+    this.emittedInstanceStateAge = new Set(stateAges.keys());
   }
 
   /** Drop every series this gauge emitted for one worker/device (#254). Removing an already
@@ -1604,6 +1776,13 @@ export class ReconciliationService {
   private clearDeviceSeries(workerId: string, deviceIndex: string): void {
     for (const state of DEVICE_MEMORY_STATES) {
       deviceMemoryBytes.remove({ worker_id: workerId, device_index: deviceIndex, state });
+    }
+  }
+
+  /** Drop every pool series this gauge emitted for one worker/device (#341). */
+  private clearPoolSeries(workerId: string, deviceIndex: string): void {
+    for (const state of POOL_BYTES_STATES) {
+      poolBytes.remove({ worker_id: workerId, device_index: deviceIndex, state });
     }
   }
 

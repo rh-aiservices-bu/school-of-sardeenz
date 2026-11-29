@@ -6,6 +6,7 @@ describe('loadConfig', () => {
   const savedEnv: Record<string, string | undefined> = {};
   const envKeys = [
     'SARDEENZ_CONTROL_PLANE_LISTEN_ADDR',
+    'SARDEENZ_CONTROL_PLANE_ADMIN_ADDR',
     'SARDEENZ_LISTEN_ADDR',
     'SARDEENZ_LOG_LEVEL',
     'SARDEENZ_REDIS_URL',
@@ -48,6 +49,8 @@ describe('loadConfig', () => {
     const config = loadConfig();
     expect(config.listenAddr).toBe('0.0.0.0');
     expect(config.listenPort).toBe(3000);
+    expect(config.adminListenAddr).toBe('0.0.0.0');
+    expect(config.adminListenPort).toBe(3001);
     expect(config.logLevel).toBe('info');
     expect(config.redisKeyPrefix).toBe('sardeenz');
     expect(config.evictionMaxPerCycle).toBe(3);
@@ -86,6 +89,35 @@ describe('loadConfig', () => {
     const config = loadConfig();
     expect(config.listenAddr).toBe('[::1]');
     expect(config.listenPort).toBe(3100);
+  });
+
+  it('reads SARDEENZ_CONTROL_PLANE_ADMIN_ADDR from env (#135)', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_ADMIN_ADDR'] = '127.0.0.1:3999';
+    const config = loadConfig();
+    expect(config.adminListenAddr).toBe('127.0.0.1');
+    expect(config.adminListenPort).toBe(3999);
+  });
+
+  it('defaults the admin port to 3001 for a colon-less address (#135)', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_ADMIN_ADDR'] = '127.0.0.1';
+    const config = loadConfig();
+    expect(config.adminListenAddr).toBe('127.0.0.1');
+    expect(config.adminListenPort).toBe(3001);
+  });
+
+  it('rejects an invalid admin port (#135)', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_ADMIN_ADDR'] = '0.0.0.0:abc';
+    expect(() => loadConfig()).toThrow(
+      'SARDEENZ_CONTROL_PLANE_ADMIN_ADDR must have an integer port between 1 and 65535',
+    );
+  });
+
+  it('rejects an admin port colliding with the API port (#135)', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_LISTEN_ADDR'] = '0.0.0.0:3000';
+    process.env['SARDEENZ_CONTROL_PLANE_ADMIN_ADDR'] = '0.0.0.0:3000';
+    expect(() => loadConfig()).toThrow(
+      'SARDEENZ_CONTROL_PLANE_ADMIN_ADDR must not bind the same port as SARDEENZ_CONTROL_PLANE_LISTEN_ADDR (both resolved to 3000)',
+    );
   });
 
   it.each(['0.0.0.0:abc', '0.0.0.0:', ':0', ':65536', '0.0.0.0:-1', '0.0.0.0:3100.5'])(

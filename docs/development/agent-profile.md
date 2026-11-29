@@ -22,23 +22,24 @@ belongs in a decision record; put the pointer here.
 
 - **Orchestrator (session):** any capable session model; skills are
   model-agnostic. If the session model is silently downgraded
-  mid-run (see *Known fallback behavior*), a fresh acceptance agent
+  mid-run (see _Known fallback behavior_), a fresh acceptance agent
   still catches the drift.
 - **Role agents** (spawned through their `.omp/agents/*.md` definitions;
   the definitions carry model, tools and preloaded rules):
 
-  | Role | Agent definition | Model alias | Tools |
-  |---|---|---|---|
-  | Builder (Light) | `blueprint-implementer` | `plan` | read, edit, write, glob, grep, bash, task, wait |
-  | Implementer / fixer | `implementer` | `slow` | read, edit, write, glob, grep, bash, task, wait |
-  | Reviewer | `reviewer` | `plan` | read, glob, grep, bash, write |
-  | Boundary reviewer | `boundary-reviewer` | `plan` | read, glob, grep, bash, write |
-  | Verifier | `verifier` | `plan` | read, glob, grep, bash, write |
-  | Acceptance | `acceptance` | `slow` | read, glob, grep, bash, write |
+  | Role                | Agent definition        | Model alias | Tools                                           |
+  | ------------------- | ----------------------- | ----------- | ----------------------------------------------- |
+  | Builder (Light)     | `blueprint-implementer` | `plan`      | read, edit, write, glob, grep, bash, task, wait |
+  | Implementer / fixer | `implementer`           | `slow`      | read, edit, write, glob, grep, bash, task, wait |
+  | Reviewer            | `reviewer`              | `plan`      | read, glob, grep, bash, write                   |
+  | Boundary reviewer   | `boundary-reviewer`     | `plan`      | read, glob, grep, bash, write                   |
+  | Verifier            | `verifier`              | `plan`      | read, glob, grep, bash, write                   |
+  | Acceptance          | `acceptance`            | `slow`      | read, glob, grep, bash, write                   |
 
   Model aliases resolve through `modelRoles` in the omp config
   (`default`/`plan`/`vision`/`slow`). Never pass explicit model IDs on a
   task item.
+
 - **Bare-model roles** (planner, plan reviewer, grouper, item author,
   Full blueprint, spike, sync, drift check): pass `model: plan` on the
   task item (the planning role alias). For the spike role on a
@@ -136,15 +137,15 @@ belongs in a decision record; put the pointer here.
   `tsc --noEmit -p tsconfig.app.json`; BFF has its own tsconfig),
   `npm test -w @sardeenz/<ws>`. One suite at a time; never `CI=true`.
 - **Full gate** (Full): root `make lint typecheck test` (+ `make
-  test-python` when the Python shims changed and a venv exists; `cargo
-  check`/`cargo test` in `proxy/` when Rust changed and cargo is
+test-python` when the Python shims changed and a venv exists; `cargo
+check`/`cargo test` in `proxy/` when Rust changed and cargo is
   available; `make test-integration` when the control-plane data-store
   paths changed — needs `make services` up, or a reachable Postgres/Redis
   via `SARDEENZ_TEST_DATABASE_URL`/`SARDEENZ_TEST_REDIS_URL`, and the
   vitest summary must show the suite executed: it exits 0 with every test
   skipped when its services are unreachable).
 - **Infra completeness:** Kustomize manifests render
-  (`kustomize build deployment/overlays/school-of-sardeenz`), prereq
+  (`kubectl kustomize deployment/`; local overlays under `deployment/overlays/` are untracked), prereq
   manifests updated together with the component overlay, and
   `deployment/AGENTS.md`-relevant docs touched.
 - Completeness layers (from root `AGENTS.md` + `.omp/` convention):
@@ -156,10 +157,10 @@ belongs in a decision record; put the pointer here.
 ## Runtime verification
 
 - `npm run dev` at the repo root starts proxy + control-plane + dashboard
-  + BFF via concurrently; logs land in `logs/*.log`
-  (`logs:proxy`, `logs:cp`, `logs:dashboard`, `logs:bff` targets tail
-  them). Restart needed for control-plane/BFF config changes; Vite hot-
-  reloads the dashboard.
+  - BFF via concurrently; logs land in `logs/*.log`
+    (`logs:proxy`, `logs:cp`, `logs:dashboard`, `logs:bff` targets tail
+    them). Restart needed for control-plane/BFF config changes; Vite hot-
+    reloads the dashboard.
 - Dashboard URL: `http://localhost:5173` (override with
   `SARDEENZ_DASHBOARD_PORT`). Drive it with the Eval `browser` facade;
   interactive scenarios go through the `test-ui` skill
@@ -231,7 +232,7 @@ Force Full regardless of diff size, mapped to the generic list:
 
 - Model fallbacks: inspect spawned agents' `agent://<id>` output for the
   model field after a run; match against the `plan`/`slow` aliases in
-  *Models*.
+  _Models_.
 - Orchestration cost: not defined; add a command here if the user asks
   for cost capture.
 

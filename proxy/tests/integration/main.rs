@@ -24,6 +24,7 @@ mod test_parking_leak;
 mod test_parking_limits;
 mod test_parking_timeout;
 mod test_protocol_family_admission;
+mod test_request_id;
 mod test_schema_tolerance;
 mod test_sleeping_model;
 mod test_streaming;
@@ -31,6 +32,7 @@ mod test_thundering_herd;
 mod test_two_replicas;
 mod test_unknown_model;
 mod test_wake_failure;
+mod test_wake_leader_retry;
 mod test_wake_response;
 mod test_weighted_round_robin;
 

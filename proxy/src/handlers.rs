@@ -147,7 +147,7 @@ fn log_budget_exceeded(
 /// the advisory pre-read check and the mid-read classification so the two paths
 /// return byte-identical envelopes.
 fn buffered_body_exceeded() -> ProxyError {
-    ProxyError::Overloaded(
+    ProxyError::BufferedBodyBudgetExceeded(
         "buffered body budget exceeded (SARDEENZ_PROXY_MAX_BUFFERED_BYTES); retry later"
             .to_string(),
     )
@@ -197,7 +197,15 @@ fn finalize(result: Result<InferenceOutcome, ProxyError>) -> Response {
                 elapsed,
             )
         }
-        Err(err) => (err.into_response(), String::new(), String::new(), 0.0),
+        Err(err) => {
+            // Read the reason before `into_response()` consumes the error (#341). Only
+            // admission rejections carry one; client errors and upstream failures do not.
+            if let Some(reason) = err.rejection_reason() {
+                counter!("sardeenz_proxy_request_rejections_total", "reason" => reason)
+                    .increment(1);
+            }
+            (err.into_response(), String::new(), String::new(), 0.0)
+        }
     };
 
     let status = response.status().as_u16().to_string();
@@ -251,7 +259,14 @@ async fn handle_inference_inner(
         .ok_or_else(|| ProxyError::BadRequest("missing or invalid 'model' field".to_string()))?;
     drop(body_json);
 
-    run_inference(state, model_name, parts, body_bytes, Protocol::Openai).await
+    // Inserted by the correlation layer, which runs outermost on every route (#342).
+    let request_id = parts
+        .extensions
+        .get::<crate::request_id::RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
+
+    run_inference(state, model_name, parts, body_bytes, Protocol::Openai, request_id).await
 }
 
 /// V2 (OIP) inference: `POST /oip/v2/models/{model}/infer`. The model name
@@ -302,7 +317,13 @@ async fn handle_oip_infer_inner(
         )
     })?;
 
-    run_inference(state, model_name, parts, body_bytes, Protocol::Oip).await
+    let request_id = parts
+        .extensions
+        .get::<crate::request_id::RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
+
+    run_inference(state, model_name, parts, body_bytes, Protocol::Oip, request_id).await
 }
 
 /// 503 for a request declined by an admission check. Status and error `type`
@@ -326,6 +347,7 @@ async fn run_inference(
     parts: axum::http::request::Parts,
     body_bytes: bytes::Bytes,
     protocol: Protocol,
+    request_id: String,
 ) -> Result<InferenceOutcome, ProxyError> {
     // A disconnected proxy intentionally stops admitting inference. Serving from a stale cache
     // would let a move's cutover barrier miss this process while it continues selecting the old
@@ -338,10 +360,10 @@ async fn run_inference(
 
     match &resolution {
         Resolution::Sleeping(_) => {
-            state.parking.park(&model_name, true, body_bytes.len()).await?;
+            state.parking.park(&model_name, true, body_bytes.len(), &request_id).await?;
         }
         Resolution::Starting(_) => {
-            state.parking.park(&model_name, false, body_bytes.len()).await?;
+            state.parking.park(&model_name, false, body_bytes.len(), &request_id).await?;
         }
         Resolution::Active(_) => {}
     }
@@ -431,7 +453,7 @@ async fn run_inference(
 
     match state
         .forwarding_client
-        .forward(&endpoint, path, parts.method, &parts.headers, body_bytes)
+        .forward(&endpoint, path, parts.method, &parts.headers, body_bytes, &request_id)
         .await
     {
         Ok(response) => {
@@ -539,10 +561,22 @@ async fn handle_oip_ready_inner(
 
     let (parts, _body) = request.into_parts();
     let path = parts.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(parts.uri.path());
+    let request_id = parts
+        .extensions
+        .get::<crate::request_id::RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
 
     let response = state
         .forwarding_client
-        .forward(&endpoint, path, parts.method, &parts.headers, bytes::Bytes::new())
+        .forward(
+            &endpoint,
+            path,
+            parts.method,
+            &parts.headers,
+            bytes::Bytes::new(),
+            &request_id,
+        )
         .await
         .map_err(|e| {
             // A readiness probe must not perturb circuit-breaker state — no
@@ -647,5 +681,41 @@ mod tests {
 
         drop(response);
         replacing.await.unwrap();
+    }
+
+    /// The rejection counter is a dedicated series (#341): every admission
+    /// rejection increments it under its fixed reason label, and a non-rejection
+    /// error (4xx family, upstream failure) never does.
+    #[test]
+    fn finalize_counts_admission_rejections_by_reason() {
+        let recorder = crate::health::metrics::prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            let response = finalize(Err(ProxyError::ParkingLimitReached("m".to_string())));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let response = finalize(Err(ProxyError::BufferedBodyBudgetExceeded("budget".into())));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            // Not a rejection: must not create a series.
+            let _ = finalize(Err(ProxyError::ModelNotFound("m".to_string())));
+            let _ = finalize(Err(ProxyError::BadRequest("bad".to_string())));
+        });
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                r#"sardeenz_proxy_request_rejections_total{reason="parking_limit_reached"} 1"#
+            ),
+            "expected the parking rejection under its reason label: {rendered}"
+        );
+        assert!(
+            rendered.contains(r#"sardeenz_proxy_request_rejections_total{reason="body_budget"} 1"#),
+            "expected the budget rejection under its own reason label: {rendered}"
+        );
+        assert!(
+            !rendered.contains(r#"reason="model_unavailable""#)
+                && !rendered.contains(r#"reason="model_not_found""#),
+            "4xx responses must not be counted as rejections: {rendered}"
+        );
     }
 }

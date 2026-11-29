@@ -44,7 +44,10 @@ impl ForwardingClient {
 
     /// Forward an inference request to the given runner endpoint.
     ///
-    /// Accepts pre-buffered body bytes to avoid redundant re-buffering.
+    /// Accepts pre-buffered body bytes to avoid redundant re-buffering. `request_id` is the
+    /// proxy's correlation id for this request (#342): the inbound `x-request-id` is dropped from
+    /// the copied headers and replaced with it, so the runner sees exactly one value — the one the
+    /// client will see echoed back.
     pub async fn forward(
         &self,
         endpoint: &RunnerEndpoint,
@@ -52,6 +55,7 @@ impl ForwardingClient {
         method: Method,
         headers: &HeaderMap,
         body: Bytes,
+        request_id: &str,
     ) -> Result<Response<Body>, anyhow::Error> {
         let url = format!("http://{}:{}{}", endpoint.host, endpoint.port, path);
 
@@ -61,11 +65,17 @@ impl ForwardingClient {
             if key == "host" {
                 continue;
             }
+            // Skipped for the same reason as `host`: a second `.header()` call would append a
+            // second value rather than replace it. Set once, below.
+            if key.as_str().eq_ignore_ascii_case(crate::request_id::REQUEST_ID_HEADER) {
+                continue;
+            }
             if HOP_BY_HOP_HEADERS.iter().any(|h| key.as_str().eq_ignore_ascii_case(h)) {
                 continue;
             }
             req_builder = req_builder.header(key, value);
         }
+        req_builder = req_builder.header(crate::request_id::REQUEST_ID_HEADER, request_id);
 
         let response = req_builder.send().await?;
 

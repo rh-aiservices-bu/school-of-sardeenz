@@ -6,10 +6,12 @@ runner PVCs must exist before the Pod becomes ready; the complete installation o
 in [`../README.md`](../README.md).
 
 The control plane applies its SQL migrations at startup. It uses a Kubernetes Lease in its own
-namespace, even when deployed with one replica, so `SARDEENZ_LEASE_NAMESPACE` comes from the Pod's
-namespace and the ServiceAccount has narrowly scoped Lease permissions. `NODE_EXTRA_CA_CERTS`
-points Node.js at the mounted service-account CA so its direct Kubernetes API requests validate
-the API server certificate.
+namespace; with two replicas the Lease elects the leader while both stay Ready (readiness is
+dependency reachability; a follower answers the leader-gated routes `503 NOT_LEADER` and the proxy
+and dashboard BFF retry it on a fresh connection — ADR-037). `SARDEENZ_LEASE_NAMESPACE` comes from
+the Pod's namespace and the ServiceAccount has narrowly scoped Lease permissions — shared by both
+replicas. `NODE_EXTRA_CA_CERTS` points Node.js at the mounted service-account CA so its direct
+Kubernetes API requests validate the API server certificate.
 
 ## Apply
 
@@ -95,3 +97,40 @@ it into the image); with `SARDEENZ_VERIFY_SIF=true` an unsigned/untrusted SIF is
 The snippet shows the base image reference; to pin a release tag or digest in an environment overlay
 and roll the workloads out, see
 [Platform image publishing and rollout](../README.md#platform-image-publishing-and-rollout).
+
+## Verifying failover (cluster-gated)
+
+This procedure needs a cluster and is **not** locally verifiable: it is the acceptance measurement
+for #329, not a CI gate. The same behaviour is proved in-process by the control-plane integration
+suite (`Standby failover (#329)` in `failure-scenarios.integration.test.ts`).
+
+```bash
+# The Lease names the leader: holderIdentity is the pod's HOSTNAME.
+oc get lease sardeenz-control-plane -n sardeenz -o jsonpath='{.spec.holderIdentity}{"\n"}'
+
+# /readyz on each pod. Both replicas answer 200; checks.leader is informational after #329.
+for p in $(oc get pods -l app.kubernetes.io/name=sardeenz-control-plane -o name); do
+  echo "$p $(oc exec $p -- wget -qO- localhost:3001/readyz)"; done
+
+# Park one request against a SLEEPING model through the proxy in another terminal, then kill the
+# leader hard (SIGKILL: no Lease release, so the window is the full lease duration).
+oc delete pod <leader-pod> --grace-period=0 --force
+
+time curl -sS -o /dev/null -w '%{http_code}\n' <proxy>/openai/v1/chat/completions \
+  -d '{"model":"<sleeping-model>","messages":[]}'
+
+oc get lease sardeenz-control-plane -n sardeenz -o jsonpath='{.spec.holderIdentity}{"\n"}'   # new holder
+```
+
+Use the admin port `3001` for the probe: both listeners serve `/readyz`, but the admin port is the
+kubelet-facing one.
+
+Record exactly: the pod name and the kill instant; the parked request's terminal status and elapsed
+time; the surviving replica's `checks.leader`; the `sardeenz_control_plane_leader_is_leader` and
+`sardeenz_proxy_wake_herd_fastfail_total` deltas; and the `NOT_LEADER` / transport retry lines from
+the proxy log.
+
+Expected window: `0–30 s` lease expiry + `0–10 s` renew-tick acquisition + the client's retry
+(attempts at 0, 2, 7, 17 and 37 s, the last one still in flight past 42 s), so a parked request is
+either served after the handover or fast-fails `model_unavailable` and succeeds on the client's
+next attempt. The measured number goes to the operator runbook (#250).

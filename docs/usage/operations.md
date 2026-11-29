@@ -1,0 +1,618 @@
+# Operations
+
+This page covers the two jobs an operator does against a live Sardeenz stack: **upgrade it** and
+**get it unstuck**. Installation, image publishing, tag or digest pinning and the rollout commands
+live in [`deployment/README.md`](../../deployment/README.md); the service tokens and the
+network-policy boundary in [`deployment-security.md`](deployment-security.md); the runner-image
+republish procedure in
+[`runner-catalog.md`](runner-catalog.md#republishing-a-runner-and-recording-its-shim-source); and
+the correlation contract behind the last section in [`request-ids.md`](request-ids.md).
+
+PostgreSQL and Valkey are expected to be managed or operator-managed. The checked-in
+single-replica prerequisites have no automated backup, failover or upgrade orchestration
+([`deployment/prereq/README.md`](../../deployment/prereq/README.md)); backup and restore guidance
+is deferred (2026-11-27 decision on the reduced scope of this page) and nothing below substitutes
+for it.
+
+## Upgrade and migration order
+
+Schema changes are forward-only SQL files that the control plane applies to Postgres itself at
+startup. `runMigrations`
+([`control-plane/src/clients/migrations.ts`](../../control-plane/src/clients/migrations.ts)) runs
+before the server listens, with `control-plane/migrations` as its directory. There is no separate
+migration job, no version-pinning of the schema, and no down migration: a schema change that needs
+to be undone is a new forward file.
+
+Concurrent starters are serialised by a Postgres session advisory lock
+(`SELECT pg_advisory_lock(8675309)`), which is why a two-replica control plane may start both pods
+against the same database by design: one waits on the lock, then finds `schema_migrations` current
+and applies nothing. Each file runs in its own transaction; a failing file rolls back and the
+process exits instead of serving on a half-migrated schema.
+
+The evidence that a pod started on a current schema. Both replicas run the migration step, so read
+all of them — a label selector with `--prefix`, never `deploy/…`, which resolves to one pod per
+call:
+
+```bash
+SARDEENZ_NAMESPACE=school-of-sardeenz
+oc logs -l app.kubernetes.io/name=sardeenz-control-plane -n "$SARDEENZ_NAMESPACE" --prefix \
+  | grep 'Applied'
+```
+
+`--prefix` names the pod each line came from. `Applied N database migration(s)` is logged only when
+N is greater than zero, so a startup with no `Applied` line on any replica means "no pending files"
+— the success signal for an already-current schema, not a missing step.
+
+The nine files and what each adds:
+
+| File                               | Adds                                                                          |
+| ---------------------------------- | ----------------------------------------------------------------------------- |
+| `001-initial-schema.sql`           | `models`, the configuration catalog                                           |
+| `002-add-runtime-module.sql`       | `runtime_module`: the runner SIF a worker execs                               |
+| `003-instances.sql`                | `instances`, the per-instance ledger and its `ON DELETE CASCADE` on the model |
+| `004-add-engine-args.sql`          | `engine_args`: verbatim CLI tokens after the shim's `--` separator            |
+| `005-add-served-model-name.sql`    | `served_model_name`, distinct from the configuration name (ADR-020)           |
+| `006-add-display-name.sql`         | `display_name`: the dashboard's presentation label                            |
+| `007-startup-logs.sql`             | `startup_log_sessions`: durable, instance-scoped startup output               |
+| `008-add-allow-co-location.sql`    | `allow_co_location`: opt-in elastic co-location (Phase 5)                     |
+| `009-add-allow-unsafe-weights.sql` | `allow_unsafe_weights`: opt-in pickle-format loading                          |
+
+None of them contains a `DROP`, an `ALTER COLUMN` or a `TRUNCATE`, so an old pod keeps working
+against a migrated schema for the length of a mixed-version window. That property is what makes
+the rollout order below safe.
+
+### What a version bump requires
+
+1. Publish or pull the release images, then pin the tag or digest in the environment overlay — see
+   "Publish a release" and "Pin a tag or digest" in
+   [`deployment/README.md`](../../deployment/README.md#platform-image-publishing-and-rollout).
+2. Apply the overlay **wholesale**, never individual resources. The admin listener, its Service
+   port, the NetworkPolicy rule on `3001`, the ServiceMonitor and the overlay's `monitoring/`
+   inclusion are one change and must land in one apply:
+
+   ```bash
+   SARDEENZ_NAMESPACE=school-of-sardeenz
+   oc apply -k deployment/overlays/<env>/
+   ```
+
+3. Roll the control plane and wait for it. Its startup applies the pending migration files:
+
+   ```bash
+   oc rollout status deployment/sardeenz-control-plane -n "$SARDEENZ_NAMESPACE" --timeout=5m
+   oc logs -l app.kubernetes.io/name=sardeenz-control-plane -n "$SARDEENZ_NAMESPACE" --prefix \
+     | grep 'Applied'
+   ```
+
+4. Verify readiness per pod (§ [Readiness](#readiness)) before touching the proxy or the workers.
+
+### The supported order
+
+Roll the **control plane first, then the proxy.** The Redis-transported payloads the control plane
+writes and the proxy reads are additive-only
+([`docs/development/contracts.md`](../development/contracts.md#redis-transported-schemas)): a
+still-running old proxy ignores any new optional field. An entry it cannot parse is carried forward
+as that model's last-known-good route and counted in `sardeenz_proxy_routing_parse_errors_total`,
+never a crash. A rollout of the control plane is an unattended `RollingUpdate`
+(`maxSurge: 1`, `maxUnavailable: 0`, PodDisruptionBudget `minAvailable: 1`): the surge pod becomes
+Ready when its probes pass and takes the Lease when the old pod exits. Both replicas may run the
+migration step concurrently — the advisory lock makes that a wait, not a race.
+
+### Enum values are a coordinated release
+
+The additive rule has one sharp exception. `Protocol` and `ModelState` are closed on the proxy — an
+unknown value fails the whole entry parse — so a new protocol or state value is not a
+rolling-upgrade-safe addition. The proxy release that can parse a new value must complete **before**
+the control plane writes it, and "complete" means the rollout finished, not "one new pod is up".
+
+The catalog-import guard is why. A proxy advertises the protocol families it supports at
+`{prefix}:proxy:protocols` when it connects, and the control plane refuses an import whose protocol
+the advertised set does not contain
+([`control-plane/src/routes/catalog.ts`](../../control-plane/src/routes/catalog.ts)). One new proxy
+therefore clears the guard while an old replica is still serving — and that replica drops the new
+model's routing entry. Wait for the proxy rollout to complete before importing or deploying a model
+that uses the new value.
+
+### Worker and proxy rollouts
+
+A worker rollout terminates **every runner on that worker**. The 60 s
+`terminationGracePeriodSeconds` drains in-flight runners, but it does not preserve the models: stop
+them through the control plane first, or restart the worker when model disruption is acceptable.
+
+The proxy has a grace invariant to keep whenever you raise its parking budget:
+`terminationGracePeriodSeconds` (180 s) must stay ≥ the preStop hold (5 s) +
+`SARDEENZ_PARKING_TIMEOUT_SECS` (120) + `SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS` (45) plus process-exit
+slack. The in-process deadline is derived from the last two, so raise the three numbers together
+([`deployment/proxy/deployment.yaml`](../../deployment/proxy/deployment.yaml)). The dashboard keeps
+the default one-replica `RollingUpdate`: the replacement pod starts alongside the old one, passes
+readiness, then the old pod goes.
+
+## Readiness
+
+A replica is Ready when its **dependencies are reachable** — Redis answers `PING` and Postgres
+answers `SELECT 1` ([`control-plane/src/health/probes.ts`](../../control-plane/src/health/probes.ts)).
+Leadership is informational, not a readiness condition: `/readyz` carries `checks.leader`
+(`leader` or `follower`) and `checks.lease_failures`, and Prometheus carries
+`sardeenz_control_plane_leader_is_leader` and
+`sardeenz_control_plane_leader_lease_failures_total{reason}`.
+
+A follower is Ready and inert. It serves every non-leader-gated route; a leader-gated route answers
+`503` with `code: "NOT_LEADER"` before doing any work, and the proxy's wake trigger and the
+dashboard BFF retry that on a fresh connection (§ [Leader loss](#leader-loss)). `/healthz` is
+liveness only — `{ "status": "ok" }` — and the `/readyz` body keeps the same `checks` map shape it
+always had, so existing scripts keep parsing it.
+
+The kubelet probes point at the **admin** listener: startup `/healthz`, readiness `/readyz`,
+liveness `/healthz`, all on `port: admin`. Both listeners serve the probes; the admin port is the
+kubelet-facing one. Read each pod's verdict when triaging:
+
+```bash
+SARDEENZ_NAMESPACE=school-of-sardeenz
+for p in $(oc get pods -l app.kubernetes.io/name=sardeenz-control-plane -o name); do
+  echo "$p $(oc exec "$p" -n "$SARDEENZ_NAMESPACE" -- wget -qO- localhost:3001/readyz)"; done
+```
+
+A pod that is not Ready is failing on a named dependency: `checks.redis` or `checks.postgres` says
+which one. Neither is a Sardeenz bug — it is the store being unreachable from that pod. The
+standby/replication design and the routing rules behind a follower's `NOT_LEADER` answer are in
+[ADR-037](../architecture/adrs/adr-037-standby-mutation-routing.md).
+
+## Leader loss
+
+A mutation sent to a follower answers `503` with `{ "code": "NOT_LEADER" }`
+([`control-plane/src/errors.ts`](../../control-plane/src/errors.ts)), thrown before any work by
+every leader-gated route — which is exactly what makes retrying it safe. Both internal clients
+retry it on a fresh connection over a closed predicate: `503 NOT_LEADER`, a transport failure, a
+`502` and a `504`. The proxy does it in
+[`proxy/src/parking/wake.rs`](../../proxy/src/parking/wake.rs), the dashboard BFF in
+[`dashboard/server/clients/control-plane.ts`](../../dashboard/server/clients/control-plane.ts), with
+the schedule written once per language.
+
+The schedule: five attempts in total, the first immediate, then 2 s, 5 s, 10 s and 20 s later — so
+attempts at **0, 2, 7, 17 and 37 s**, each capped at 5 s. A wake is retried for up to ≈62 s in the
+worst case, inside the 120 s default parking budget. The same schedule is a code constant in both
+clients; each caller's own budget clamps it, so the dashboard BFF rides out a shorter window than
+the proxy — `upstreamTimeoutMs` (20 s by default) versus the parking timeout.
+
+The residual window after a **hard** kill (SIGKILL: no Lease release) is up to 30 s of lease expiry
+plus up to one 10 s renew tick before the survivor acquires the Lease. The last retry attempt starts
+at 37 s and is still in flight past 42 s, which is why it exists. Inference to an `ACTIVE` model
+does not go through the control plane and is unaffected. If the leaderless gap exceeds the retry
+window, the parked herd fast-fails with `model_unavailable` and the caller's next request retries.
+
+**The parking floor.** `SARDEENZ_PARKING_TIMEOUT_SECS` (default 120,
+[`proxy/src/config.rs`](../../proxy/src/config.rs)) must stay at or above ≈42 s for the last attempt
+to start. A retry only starts when its delay still fits the caller's remaining budget, so a smaller
+budget stops the loop early and a leader loss during a wake surfaces to the caller instead of being
+ridden out. Do not lower the parking timeout below ~42 s.
+
+Where to look:
+
+- `/readyz` per pod: `checks.leader` names the follower (§ [Readiness](#readiness)).
+- `sardeenz_control_plane_leader_is_leader` — every replica exports it, `1` on the leader and `0`
+  on a follower, so `sum(sardeenz_control_plane_leader_is_leader) == 0` across the pods is the
+  leaderless signal. Alert on the aggregate, never on a per-pod value.
+- `sardeenz_control_plane_leader_lease_failures_total{reason}` — acquisition and renewal failures.
+- `sardeenz_proxy_wake_herd_fastfail_total{model}` — piggybacked requests failed fast because the
+  shared wake trigger failed; one per aborted request, not per wake.
+
+The cluster-gated pod-kill procedure that measures time-to-recover, with the exact fields to record
+and the expected window, is in
+[`deployment/control-plane/README.md`](../../deployment/control-plane/README.md#verifying-failover-cluster-gated).
+It is an acceptance measurement that needs a cluster, not a CI gate; the same behaviour is proved
+in-process by the control-plane integration suite.
+
+## Redis loss and recovery
+
+The episode this section is about: Redis state is gone — a flush, a restart without persistence, or
+a failover to an empty replica. Instance records, worker heartbeats and routing entries are gone.
+The runner processes keep holding VRAM, and the Postgres ledger is intact. Workers self-heal their
+own registration within one heartbeat interval (5 s by default): the heartbeat's `PEXPIRE` on the
+info key answers `0`, so the worker re-registers
+([`runners/dev-worker/src/registration.ts`](../../runners/dev-worker/src/registration.ts)).
+
+Every leader tick then re-derives runtime state from the durable ledger. Only rows with **no**
+Redis record are considered candidates; a row whose record exists is not recovery's business.
+Verdicts are a closed set ([`control-plane/src/services/state-recovery.ts`](../../control-plane/src/services/state-recovery.ts)):
+
+| Verdict              | Meaning                                                         | What happens                            |
+| -------------------- | --------------------------------------------------------------- | --------------------------------------- |
+| `adopt_ready`        | Worker reachable, `GET /runners` lists the instance READY       | Record, holds and endpoint rewritten    |
+| `adopt_sleeping`     | Worker reachable, the instance is asleep                        | Record and holds rewritten, no endpoint |
+| `runner_absent`      | Worker reachable, its registry does not list the instance       | Row becomes prune-eligible              |
+| `worker_unreachable` | Worker unknown, OFFLINE or failed to answer                     | Row kept, re-evaluated next tick        |
+| `ambiguous`          | Worker answered, the runner is in a state recovery cannot adopt | Row kept, re-evaluated next tick        |
+| `deferred_catalog`   | `models.runner_type` does not resolve in the catalog            | Row kept, re-evaluated next tick        |
+
+Adoption writes the whole record through a `SET NX` primitive — idempotent, and the only way in,
+because the lifecycle transition map has no `PENDING` → `ACTIVE`/`SLEEPING` edge — re-reserves the
+instance's memory holds, and rebuilds the model's routing entry. The protocol comes from the durable
+`models.runner_type` through a **strict** catalog lookup: an unresolvable catalog defers the model
+rather than defaulting to `/oai`, which is why an OIP model is not re-adopted as broken after a
+flush. The adoption budget is 50 rows per tick; rows past it carry no verdict that tick and are
+re-derived next tick, never dropped.
+
+### What the operator sees
+
+- The ledger row is deleted **only on positive evidence**: the row's worker is reachable in this
+  tick's snapshot and its `GET /runners` answer does not list the instance id. A merely late or
+  unreachable worker keeps its rows.
+- `handleDeadWorkers` no longer deletes ledger rows: a dead worker's instances get the `ERROR`
+  transition, the endpoint and reservation release, and the audited `worker-unreachable` record
+  drop, but the Postgres row survives for re-adoption.
+- The runner-reaping sweep's claimed set is Redis records **∪** ledger rows, so a live runner whose
+  durable row survived is treated as being recovered, never as a leak.
+- The tick's step order, so a log read makes sense:
+  `reconcileMissingRunners` → `recoverStateFromLedger` → `reconcileInstanceTable` →
+  `reapOrphanedInstances` → `reconcileUnclaimedRunners`.
+- Idempotent: a second flush mid-recovery re-derives the same verdicts, and a control-plane restart
+  mid-recovery only resets the stall counters — the conservative direction, which can delay a stall
+  alert but never skip it.
+
+### What to do
+
+**Wait.** Do not delete rows, do not force-delete models, and do not restart Redis while recovery is
+progressing. Recovery is automatic and converges as workers re-register and ticks classify the
+ledger.
+
+"Is it recovering?" is answered by the verdict mix on
+`sardeenz_control_plane_recovery_verdicts_total{verdict}`. `deferred_catalog` explains a model that
+stays absent while the catalog is unreachable; `worker_unreachable` explains one whose worker has
+not returned yet. The progress signals around it are
+`sardeenz_control_plane_reconciliation_ticks_total` and
+`sardeenz_control_plane_reconciliation_errors_total{step}` — a failing step names itself in the
+`step` label. When the gauge in the next section starts reading `1`, recovery is no longer moving on
+its own and the operator remedy applies.
+
+## Stalled recovery
+
+This is the terminal state of the previous section, by design, and the reason this page documents a
+remedy: a worker that never returns leaves its ledger rows in place. The gauge
+`sardeenz_control_plane_recovery_stalled` (no labels) reads `1` while any ledger row has gone
+without a Redis record for N consecutive leader ticks, and `0` otherwise. N is
+`SARDEENZ_RECOVERY_STALLED_TICKS` (default 10, range 1–120) — about five minutes at the default 30 s
+reconciliation interval.
+
+Once per instance per stall episode the cluster event `RECOVERY_STALLED` fires with
+`data = { reason: "recovery-stalled", instanceIds: [<one>], modelNames: [<one>], stalledTicks }`,
+and its message already names the remedy. One event per instance, not a batch: several stalled
+instances mean several events.
+
+Nothing retires a stalled row automatically. The only safe signal — "this worker is confirmed gone"
+— is not available to the control plane, whose Kubernetes permissions cover the Lease only, and a
+time-based retirement would destroy the record of live runners after a long partition. The leak is
+deliberate; the exit is an operator action.
+
+### The remedy
+
+A stalled row has **no** Redis record — that is the stall condition — so the ordinary model delete
+takes its ledger-only branch: it deletes the `models` row and the `ON DELETE CASCADE` on
+`instances` removes the instance rows. No force flag is involved, and no runner is contacted.
+
+```bash
+SARDEENZ_NAMESPACE=school-of-sardeenz
+oc port-forward svc/sardeenz-control-plane 3000:3000 -n "$SARDEENZ_NAMESPACE" &
+CP=http://localhost:3000
+MODEL=<model-name>
+
+# Whole model gone: its worker never came back.
+curl -sS -X DELETE "$CP/api/v1/models/$MODEL" \
+  -H "Authorization: Bearer $SARDEENZ_API_TOKEN"     # -> 202 "Model record removed"
+
+# Confirm: the list is { "models": [...] } — select under `.models`, on `modelName`.
+# Before the delete this prints the model's row; after it prints [].
+curl -sS "$CP/api/v1/models" -H "Authorization: Bearer $SARDEENZ_API_TOKEN" \
+  | jq --arg m "$MODEL" '.models | map(select(.modelName == $m))'
+```
+
+`sardeenz_control_plane_recovery_stalled` then falls back to `0` on the next leader tick, once no
+stalled ledger row remains.
+
+A port-forward to the Service can land on the follower, which answers `503 NOT_LEADER` and does not
+retry. If that happens, drop that forward and address the pod that holds the Lease: its
+`holderIdentity` is the pod's `HOSTNAME`, which is the pod name
+([`leader-election.ts`](../../control-plane/src/services/leader-election.ts)):
+
+```bash
+oc get lease sardeenz-control-plane -n "$SARDEENZ_NAMESPACE" \
+  -o jsonpath='{.spec.holderIdentity}{"\n"}'
+# then, with the Service forward stopped:
+oc port-forward pod/<holderIdentity> 3000:3000 -n "$SARDEENZ_NAMESPACE" &
+```
+
+One bad instance only — the worker is reachable and the runner is simply absent — is the instance
+delete: `DELETE /api/v1/models/$MODEL/instances/$INSTANCE_ID`, `202 "Instance removal initiated"`,
+with the teardown running in the background. The missing-runner step already owns the
+reachable-worker case, so reach for this only when that step keeps failing.
+
+### Force delete
+
+`?force=true` is the fallback when the model **still has** live records and a wedged state blocks
+the ordinary path. It removes each instance with the `operator-forced` disposition — audited as a
+`RUNNER_ORPHANED` cluster event with `data.reason: "record-dropped"` — releases the reservations,
+drops the routing entry, deletes the model row and its cascade, and logs
+`Model force-deleted without runner teardown`. It does not stop any runner.
+
+Either path writes exactly one audit line
+([`deployment-security.md`](deployment-security.md#audit-log)). `action: "deleteModel"` always
+carries `params.force`, `false` on the ordinary path and `true` when `?force=true` was used;
+`action: "deleteModelInstance"` carries `params: {}`. The delete is leader-gated, so read the
+replica that held the Lease rather than one pod the deployment happens to pick:
+
+```bash
+POD=$(oc get lease sardeenz-control-plane -n "$SARDEENZ_NAMESPACE" \
+  -o jsonpath='{.spec.holderIdentity}')
+oc logs "pod/$POD" -n "$SARDEENZ_NAMESPACE" \
+  | jq 'select(.audit == true and .action == "deleteModel")'
+```
+
+State the residue honestly: a delete does not stop a runner it cannot reach. If that worker comes
+back still hosting the process, the control plane no longer claims it — the next check is the
+worker's own `GET /runners` (worker agent port `9100`) and, if it is a ghost, the runner's stop
+through the worker API.
+
+Stuck shapes that are **not** a stall, and repair themselves:
+
+- An instance left in `STARTING`, `DRAINING` or `STOPPING` past its timeout is transitioned to
+  `ERROR` by reconciliation; the timeouts are `SARDEENZ_DEPLOY_TIMEOUT_SECS` (default 900) and
+  `SARDEENZ_SLEEP_TIMEOUT_SECS` (default 300), and each recovery counts in
+  `sardeenz_control_plane_reconciliation_stuck_models_total`.
+- An ambiguous start — the worker may or may not have launched the runner — is resolved by the
+  ambiguous-start recovery step rather than guessed.
+- `PENDING`, `DRAINING` and `STOPPING` instances refuse a delete with an invalid-state error until
+  they settle, because each has background work in flight that a synchronous teardown cannot
+  cancel.
+- `ERROR` is the repair edge: `ERROR` → `STOPPED` and `ERROR` → `STARTING` are the only valid
+  transitions out of it, which is what every recovery path above writes.
+
+## Instance ledger guard
+
+Symptom: the control plane refuses to prune Postgres instance rows while Redis holds **zero**
+instance records. The log line, from the instance-table step, is:
+
+```text
+Refusing to prune instance rows: the control plane holds no instance records at all (mass divergence — see #241)
+```
+
+It is counted once per tick in
+`sardeenz_control_plane_reconciliation_unclaimed_runners_total{action="refused_row_guard"}`, and the
+cluster event is `RUNNER_ORPHANED` with `data.reason: "mass-divergence"` carrying plural
+`instanceIds` and `modelNames` arrays and no `workerId` (it is cluster-wide), published once per
+episode.
+
+This is **the guard working, not a fault.** Rows are preserved precisely so recovery can re-adopt
+them; the guard is what stops a flush from looking like "every instance is orphaned" and deleting
+the only durable record of runners that still hold VRAM. Correct action: none while it fires. If it
+persists after Redis is restored, escalate to § [Redis loss and recovery](#redis-loss-and-recovery)
+and § [Stalled recovery](#stalled-recovery).
+
+The same `RUNNER_ORPHANED` event carries the runner-side refusals, so one event type is explained
+once. With nothing claimed at all — neither records nor ledger rows — the reaping sweep refuses with
+`Refusing to reap unclaimed runners: the control plane holds neither instance records nor ledger
+rows (mass divergence — see #241)`, counted in the same counter as `refused_runner_sweep` (one per
+worker per tick). Per runner, `data.reason` is `record-dropped` (one record deleted while its
+runner's fate was unconfirmed, singular `instanceId`/`runnerId`/`disposition`) or `unclaimed` (one
+leaked runner stopped, after two consecutive observations).
+
+## Admin listener and metrics
+
+The control plane listens twice. `SARDEENZ_CONTROL_PLANE_ADMIN_ADDR` (default `0.0.0.0:3001`)
+serves `/metrics` plus the `/healthz` and `/readyz` the kubelet probes; the API listener
+(port 3000) does not serve `/metrics` at all — a request there returns **404**, which is the
+acceptance criterion for the split, not a bug. Binding the admin address to the same port as the API
+listener fails at boot. The admin listener carries no auth hook and no API routes; its access
+control is the NetworkPolicy rule admitting only the `openshift-user-workload-monitoring` namespace
+on `3001` ([`deployment/control-plane/networkpolicy.yaml`](../../deployment/control-plane/networkpolicy.yaml)).
+
+### Reaching the admin listener
+
+The control-plane image is `node:22-slim` plus Apptainer and its `wget` survives into the runtime
+layer, so read the metrics from inside the pod — or port-forward, which is node-originated and not
+subject to the NetworkPolicy:
+
+```bash
+SARDEENZ_NAMESPACE=school-of-sardeenz
+
+oc exec deploy/sardeenz-control-plane -n "$SARDEENZ_NAMESPACE" -- \
+  wget -qO- localhost:3001/metrics | head
+
+oc port-forward svc/sardeenz-control-plane 3001:3001 -n "$SARDEENZ_NAMESPACE"
+curl -s localhost:3001/metrics
+```
+
+The scrape path is
+[`deployment/monitoring/servicemonitor-control-plane.yaml`](../../deployment/monitoring/servicemonitor-control-plane.yaml):
+`port: admin`, `path: /metrics`, `interval: 15s`, admitted by the NetworkPolicy rule above. Both the
+root kustomization and the overlay snippet in
+[`deployment/README.md`](../../deployment/README.md) include `monitoring/` — if the control-plane
+target is missing from your Prometheus, check the overlay first.
+
+The proxy has the same shape elsewhere: `SARDEENZ_ADMIN_ADDR` (default `0.0.0.0:9099`) serves
+`/healthz`, `/readyz`, `/metrics` and `/drain` on its own Service
+([`deployment/proxy/admin-service.yaml`](../../deployment/proxy/admin-service.yaml)). The proxy image
+**is** distroless, so there is no `wget` in it — port-forward or scrape it.
+
+### Metrics worth reading
+
+| Metric                                                                     | Reads as                                                                                |
+| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `sardeenz_control_plane_models_total{state}`                               | **Per instance**, not per logical model (the help text says so since #341)              |
+| `sardeenz_control_plane_workers_total{status}`                             | `ONLINE` / `DEGRADED` / `OFFLINE` workers                                               |
+| `sardeenz_control_plane_device_memory_bytes{worker_id,device_index,state}` | NVML-measured device memory. `requiredMemory` is a placement input, never a reservation |
+| `sardeenz_control_plane_recovery_verdicts_total{verdict}`                  | The recovery verdict mix (§ [Redis loss and recovery](#redis-loss-and-recovery))        |
+| `sardeenz_control_plane_recovery_stalled`                                  | `1` while a ledger row is stalled (§ [Stalled recovery](#stalled-recovery))             |
+
+A worker is `OFFLINE` once its heartbeat is older than
+`SARDEENZ_WORKER_HEARTBEAT_TIMEOUT_SECS` (default 30) and `DEGRADED` at half that, so a single late
+heartbeat shows up as `DEGRADED` before it becomes `OFFLINE`. Everything else on this page — the
+reconciliation counters, the leader gauges, the eviction counters — is exported on the same
+listener.
+
+## Proxy saturation and parking rejections
+
+When a request targets a sleeping model the proxy parks it and triggers a wake. The parking budget
+and its limits are knobs in
+[`proxy/src/config.rs`](../../proxy/src/config.rs):
+
+| Variable                         | Default      | Bounds                                |
+| -------------------------------- | ------------ | ------------------------------------- |
+| `SARDEENZ_PARKING_TIMEOUT_SECS`  | `120`        | How long one request waits            |
+| `SARDEENZ_PARKING_MAX_PER_MODEL` | `1000`       | Parked requests per model             |
+| `SARDEENZ_PARKING_MAX_GLOBAL`    | `10000`      | Parked requests per proxy             |
+| `SARDEENZ_PARKING_MAX_BYTES`     | `1073741824` | Parked request bodies, summed (1 GiB) |
+
+The byte row counts only the bodies of requests currently **parked**. It is not
+`SARDEENZ_PROXY_MAX_BUFFERED_BYTES` (256 MiB, further down), which counts every in-flight body,
+parked or forwarding — a parked body counts against both budgets, and they are additive.
+
+When a limit is hit, or the wake cannot be made to work, the proxy answers `503` with a JSON body
+whose `error.type` is one of `parking_timeout`, `parking_limit_reached`, `overloaded`,
+`model_unavailable` or `all_endpoints_unhealthy`. The wire `error.type` alone cannot separate the
+aggregate byte budget from the forwarding concurrency limits (both answer `overloaded`), so the
+proxy also counts every admission rejection on
+`sardeenz_proxy_request_rejections_total{reason}`: `reason` is one of those five values plus
+`body_budget` (`SARDEENZ_PROXY_MAX_BUFFERED_BYTES`), a fixed set — never a model or endpoint name.
+Every rejection is still counted as `status="503"` on `sardeenz_proxy_requests_total`; alert on the
+`reason` series.
+
+Where to look:
+
+- `sardeenz_proxy_parked_connections{model}` — how much sits in the queue right now.
+- `sardeenz_proxy_parking_duration_seconds` — how long parked requests actually wait.
+- `sardeenz_proxy_wake_triggers_total` — wakes sent to the control plane.
+- `sardeenz_proxy_wake_herd_fastfail_total{model}` — piggybacked requests failed fast because the
+  shared wake trigger failed.
+- The rejection's own message names the exact limit, and it is in the response body, not in the
+  logs: the `503`'s `error.message` reads
+  `parking limit reached for model: parking byte budget exceeded` or
+  `parking limit reached for model: global parking limit reached`, and a per-model refusal carries
+  the model name in that same slot. The logs carry no reason — only the per-request `response` line
+  with `status: 503`, correlated by the span's `request_id`
+  (§ [Following a request id](#following-a-request-id)).
+
+The remedy is capacity or limits, not a restart. Raise the relevant `SARDEENZ_PARKING_*` variable in
+the overlay and roll the proxy — a proxy restart drops the parked requests, it does not relieve the
+pressure that caused them. The other `503` source is the buffered-body budget
+(`SARDEENZ_PROXY_MAX_BUFFERED_BYTES`, default 256 MiB), which answers `overloaded`: lower the
+concurrency or raise the budget.
+
+A proxy rollout drains rather than cuts: the preStop hook calls `/drain` on the admin port, which
+holds for 5 s and answers `200 drained`, then in-flight streams and parked requests continue up to
+the derived shutdown deadline (§ [Worker and proxy rollouts](#worker-and-proxy-rollouts)).
+
+## Memory pool pressure
+
+The shared-pool pressure evaluator is **off by default**. Its knobs, all on the control plane
+([`deployment/control-plane/deployment.yaml`](../../deployment/control-plane/deployment.yaml)):
+
+| Variable                                        | Default | Meaning                                       |
+| ----------------------------------------------- | ------- | --------------------------------------------- |
+| `SARDEENZ_POOL_PRESSURE_ENABLED`                | `false` | Master switch                                 |
+| `SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT`      | `90`    | Trigger at `usedBytes/totalBytes` ≥ this      |
+| `SARDEENZ_POOL_PRESSURE_RELEASE_TARGET_PERCENT` | `75`    | Pressure must fall to this for a wave to stop |
+| `SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS`         | `3`     | Consecutive triggering ticks before a wave    |
+
+The release target must stay below the threshold; boot fails if it is not. When enabled, a device
+whose KV-pool `usedBytes/totalBytes` stays at or above the threshold for the debounce count fires an
+eviction wave. Stale worker reports never trigger — absent or stale pool telemetry is treated as
+absent, never as zero.
+
+Evidence: `sardeenz_control_plane_evictions_total{reason}`,
+`sardeenz_control_plane_eviction_duration_seconds`, and the `EVICTION_TRIGGERED` cluster event. The
+ratio itself is not a metric. It is worker telemetry, and the value the evaluator acted on is
+readable two ways today:
+
+- `GET /api/v1/cluster/memory` returns each device's pool block verbatim as
+  `workers[].devices[].kvCache` with `usedBytes` and `totalBytes`
+  ([`control-plane/src/routes/cluster.ts`](../../control-plane/src/routes/cluster.ts)); the block is
+  absent when the device reports no pool, so absent means absent, not zero.
+  `.workers[] | {workerId, devices: [.devices[] | {deviceIndex, kvCache}]}` reduces the response to
+  the ratio inputs.
+- The control-plane log line
+  `Shared-pool pressure threshold sustained — evicting co-location group victims` carries the wave's
+  `workerId`, `deviceIndex`, `usedBytes`, `totalBytes`, `thresholdPercent`, `releaseTargetPercent`
+  and the victims it selected.
+
+`sardeenz_control_plane_device_memory_bytes` is **not** that ratio: it exports NVML device memory,
+the physical device's total/used/available, which moves independently of the kvcached pool — a
+device can sit near full on NVML with a half-empty pool, or the reverse. Waves are capped by
+`SARDEENZ_EVICTION_MAX_PER_CYCLE` (default 3) per tick.
+
+Two distinctions that trip people up. Device memory is **NVML-measured** — that is the truth —
+while a model's `requiredMemory` is an input to placement, never a reserved figure. And
+`SARDEENZ_COLOCATION_MAX_POOL_HEADROOM_PERCENT` (default 50) governs how far elastic co-location may
+oversubscribe a device's KV pool; it does not affect eviction.
+
+## Routing map health
+
+The proxy rebuilds its routing table from Redis (`{prefix}:routing-map`). An entry it cannot parse
+is carried forward as that model's last-known-good route and counted in
+`sardeenz_proxy_routing_parse_errors_total{model}` — logged as
+`failed to parse routing entry, carrying forward previous entry` (or `dropping from routing map` when
+there is no previous entry). A parse failure is scoped to one model; it is never a crash.
+
+A protocol disagreement between two writers is counted on the control-plane side:
+`sardeenz_control_plane_routing_protocol_conflicts_total{kind}` with `kind` one of
+`entry-vs-caller` or `instance-vs-instance`. It means one writer tried to tag a model with a
+different protocol family than the entry, or than another instance, already carries; the entry keeps
+its persisted tag.
+
+Two gauges cover the proxy's own connection to that map: `sardeenz_proxy_redis_connected` (`1`
+while the sync loop is attached, `0` once the task has exited — the process keeps serving the
+last-known-good map across a Redis outage, and `/readyz` reports whether it has any usable map at
+all) and `sardeenz_proxy_routing_map_sync_age_seconds` (seconds since the last successful refresh,
+bounded by the 60 s resync on an idle cluster). The age is published by the same loop it measures,
+so a loop blocked inside a refresh freezes it instead of growing it; that case is caught as
+`redis_connected` dropping to 0 when the task gives up, not as a rising age. The parse-error
+counter is the other routing signal.
+
+A tripped circuit breaker is only re-probed when a request selects its endpoint. An endpoint that
+stops receiving traffic therefore keeps `sardeenz_proxy_circuit_breaker_state` at `1` (Open) long
+after its failures stopped; send one request at the model that owns the endpoint — or restart the
+proxy — to force the `HalfOpen` probe.
+
+**Never edit `{prefix}:routing-map` keys by hand.** A hand-written entry loses the protocol tag and
+breaks `/oip`, because the proxy resolves a model by protocol family. The repair path is a model
+sleep/wake or a re-deploy: both recompute the model's routing entry from its instances through the
+same code path, so the entry is rebuilt rather than patched.
+
+A failed catalog import is not a routing problem and stays documented on its own page: see
+[`runner-catalog.md`](runner-catalog.md). The event is `CATALOG_IMPORT_FAILED`, and the republish
+procedure for a bad runner image is
+[there too](runner-catalog.md#republishing-a-runner-and-recording-its-shim-source).
+
+## Following a request id
+
+Every Sardeenz request carries one `x-request-id` from the client to the runner, echoed on every
+response including errors. The header contract, the per-hop carrier and the exact log field of each
+component are in [`request-ids.md`](request-ids.md); this section is the operational short form.
+
+Get the id from the response header (`curl -sS -D-`) or from the browser's network tab, then run one
+query per component:
+
+```bash
+SARDEENZ_NAMESPACE=school-of-sardeenz
+ID=<request-id>
+
+# Control plane (two replicas — read both): the mutation's audit line and the request's ordinary
+# lines. `oc logs` on a Deployment picks one pod per call, so iterate the pods.
+for p in $(oc get pods -l app.kubernetes.io/name=sardeenz-control-plane -o name); do
+  oc logs "$p" -n "$SARDEENZ_NAMESPACE" | jq -c --arg id "$ID" 'select(.requestId == $id)'; done
+
+# Proxy (two replicas — the selector covers both and --prefix names the pod on each line).
+oc logs -l app.kubernetes.io/name=sardeenz-proxy -n "$SARDEENZ_NAMESPACE" --prefix | grep "$ID"
+
+# Worker agent (one replica).
+oc logs deploy/sardeenz-worker -n "$SARDEENZ_NAMESPACE" | grep "requestId=$ID"
+```
+
+The field names differ per component and are fixed: proxy `request_id`, control plane `requestId`,
+worker agent `requestId=` inside its `[worker] …` line, runner shims `request_id=` inside their
+message text. The runner shims' own logs carry the same id when the control plane called them.
+
+For a wake triggered by a herd, exactly one `wake correlation` line is emitted per episode on the
+proxy: `request_id` is the first parked request's id, `piggyback_requests` (at most 8) and
+`piggyback_total` bound the herd, and `outcome` says how it ended. Read that line when several
+client ids point at one wake.
+
+If a hop's logs do not carry the id, open an issue against that hop. Do not infer the correlation
+from timestamps — the id exists exactly so it does not have to be guessed.

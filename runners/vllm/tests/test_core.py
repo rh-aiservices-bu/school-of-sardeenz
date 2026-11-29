@@ -11,6 +11,7 @@ and skip where it is absent.
 
 from __future__ import annotations
 
+import logging
 import struct
 import sys
 import types
@@ -704,3 +705,41 @@ def test_app_lifespan_refuses_pickle_weights_before_engine_construction(
     with TestClient(allowed_app):
         pass
     assert len(constructed) == 1
+
+
+# ---------------------------------------------------------------------------
+# x-request-id correlation (#342)
+# ---------------------------------------------------------------------------
+
+
+def test_request_id_is_echoed_and_logged(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture):
+    client, _engine = _test_app(monkeypatch, scrape_value=0)
+    caplog.set_level(logging.INFO)
+    with client:
+        resp = client.post("/wake", headers={"x-request-id": "m23-342-check"})
+
+    assert resp.headers["x-request-id"] == "m23-342-check"
+    assert any("request_id=m23-342-check" in record.getMessage() for record in caplog.records)
+
+
+def test_invalid_request_id_is_replaced(monkeypatch: pytest.MonkeyPatch):
+    client, _engine = _test_app(monkeypatch, scrape_value=0)
+    with client:
+        resp = client.post("/wake", headers={"x-request-id": "a" * 129})
+
+    echoed = resp.headers["x-request-id"]
+    assert echoed != "a" * 129
+    assert len(echoed) <= 128
+    assert echoed.isascii()
+
+
+def test_uncorrelated_request_gets_an_id_but_logs_nothing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    client, _engine = _test_app(monkeypatch, scrape_value=0)
+    caplog.set_level(logging.INFO)
+    with client:
+        resp = client.get("/health")
+
+    assert resp.headers["x-request-id"]
+    assert not any("request_id=" in record.getMessage() for record in caplog.records)

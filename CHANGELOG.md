@@ -8,6 +8,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Documentation synchronized with the M23 code (M23 wrap-up).** The architecture overview,
+  component docs and the visualizer now describe the two-replica control plane (ADR-037), the
+  Redis-loss recovery model, the end-to-end `x-request-id` and the new proxy metrics; the threat
+  model gains the admin-listener boundary row; `setup.md` documents the `monitoring` CI job; and
+  `docs/project/status.md` records M23 as implemented and awaiting merge.
+
+- **The control plane's `/metrics` moved off the API listener onto a dedicated admin listener
+  (#135).** `SARDEENZ_CONTROL_PLANE_ADMIN_ADDR` (default `0.0.0.0:3001`, an address knob like the
+  proxy's `SARDEENZ_ADMIN_ADDR`) binds a second Fastify app that serves `/metrics` — now 404 on
+  port 3000 — plus the `/healthz` and `/readyz` the kubelet probes use; those two stay on the API
+  listener as well, with the same leader-election verdict, because the dashboard BFF reads them
+  there. A port collision between the listeners fails at boot. The Deployment gains the `admin`
+  container port and moves all three probes onto it, the Service gains the `admin` port, and the
+  control-plane ServiceMonitor scrapes `port: admin`; the NetworkPolicy now admits the
+  `openshift-user-workload-monitoring` namespace on 3001 only, so a client admitted to the API
+  port can no longer scrape operational detail. The documented install path (root
+  `deployment/kustomization.yaml` and the README's overlay snippet, both already listing
+  `monitoring/`) applies the ServiceMonitor on the admin port.
 - **Dashboard render and bundle cost cut on three axes (#255).** The EventStream context is split
   into a stable status context (a `ConnectionStatus` primitive) and a separate events context, so
   the polling data hooks, the degraded banner and the metrics page no longer re-render on every SSE
@@ -192,9 +210,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   weights refusal and the audit line; ADR-023's URL-fragment residual is marked closed by #136 and
   ADR-016's consequences point at the weights trust boundary; `setup.md`'s command table regains
   its `make verify-image-pins` row.
+- **The control plane runs two Ready replicas and survives a leader loss (#329).** Readiness is now
+  "Redis + Postgres reachable" — leadership is informational (`checks.leader`,
+  `sardeenz_control_plane_leader_is_leader`) instead of a 503, so a follower stays in the Service's
+  Endpoints. The Deployment ships `replicas: 2` with `RollingUpdate` (`maxSurge: 1`,
+  `maxUnavailable: 0`) plus a PodDisruptionBudget (`minAvailable: 1`); a rollout no longer needs an
+  operator, and a node drain costs a leader handover rather than a request. Leader-gated routes keep
+  answering `503 NOT_LEADER` before doing any work, and both clients that mutate through the Service
+  now retry that refusal, a transport failure, 502 and 504 on a fresh connection with a per-attempt
+  timeout inside the budget they already had (proxy: parking budget; BFF: `upstreamTimeoutMs`) —
+  schedule `0/2/5/10/20 s`, five attempts, applied to every retryable class so a leaderless pair
+  (up to 30 s lease expiry + 10 s renew tick) is retried through instead of failed. Failover is
+  proved in-process in CI (two control-plane graphs over the same stores plus
+  `LeaderElectionService` handover tests) and the real two-pod kill is a documented cluster-gated
+  procedure with the time-to-recover measured. ADR-037 records why a leader-only Service and a
+  redirect were rejected.
 
 ### Added
 
+- **End-to-end `x-request-id` (#342)** — one correlation id per request, adopted from
+  `x-request-id` when the caller sends a valid one (1–128 chars of `[A-Za-z0-9._:-]`) and
+  generated otherwise, echoed on every response including error replies. It rides the proxy →
+  control-plane wake trigger (header and the contract's `requestId`), the background wake's child
+  logger, control-plane → worker and → runner calls, proxy → runner inference, and the dashboard
+  BFF → control plane / playground hops; the worker agent and both runner shims log it. See
+  `docs/usage/request-ids.md`.
+- **Operator runbook and upgrade path (#250).** `docs/usage/operations.md` is the single
+  operator page for upgrading the stack — forward-only migrations applied at control-plane
+  startup under a Postgres advisory lock, control plane rolled before the proxy, with the
+  enum exception — and for the stuck states: the #241 Redis-loss recovery episode and its
+  `sardeenz_control_plane_recovery_stalled` gauge with the operator remedy (retire the model
+  or instance through the leader-gated delete API), the #328 mass-divergence guard, the #135
+  admin listener that now serves `/metrics`, the post-#329 readiness meaning and leader-loss
+  window, proxy parking saturation, pool pressure, routing-map health, and following a request
+  id. `deployment/README.md`'s upgrade-order section became a pointer to the page, whose
+  eleven headings are the stable anchors #341's alerts link.
 - **Parallel agent sessions have a committed coordination contract.** Two sessions share one
   checkout, one test database and one CPU, so the rules now live in the repository instead of in a
   prompt: `docs/development/parallel-sessions.md` (CPU lock around every heavy command with an
@@ -383,8 +433,63 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stranding it), the mock worker the `GET /runners/:runnerId` liveness probe (without it
   reconciliation reaps a live sibling on a harness gap), and `TestProxy` readiness toggles plus a
   replica-drop `shutdown()`.
+- **Alert rules, the metrics they needed, and a `promtool` gate (#341).** `deployment/monitoring/`
+  gains `prometheusrule.yaml` — 24 alerts in a `sardeenz.proxy` and a `sardeenz.control-plane`
+  group (scrape failure, Redis loss, stale routing map, open circuit breakers, wake failures and
+  fast-fails, parking saturation and every rejection reason, leader loss, reconciliation stalls and
+  step errors, stalled Redis-loss recovery, the ledger guard's refusals, offline workers, stuck
+  transitional states, kvcached pool pressure, slow wakes) — with every description linking one of
+  the operator runbook's fixed anchors, and every leader-only gauge read gated on
+  `sardeenz_control_plane_leader_is_leader`. The metrics those rules needed: the proxy's
+  `sardeenz_proxy_request_rejections_total{reason}` (a dedicated counter, so each 503 cause is
+  attributable without relabelling `sardeenz_proxy_requests_total`; the buffered-body budget gets
+  its own `ProxyError` variant with a byte-identical response), `sardeenz_proxy_redis_connected`,
+  `sardeenz_proxy_routing_map_sync_age_seconds` and the configured parking limits — the routing map
+  now also resyncs in full every 60 s off the presence heartbeat, so an idle cluster's age stays
+  bounded and a dropped pub/sub update heals; and the control plane's
+  `sardeenz_control_plane_pool_bytes{worker_id,device_index,state}` and
+  `sardeenz_control_plane_instance_state_age_seconds{state}`, with the same emit-and-remove
+  discipline as the device-memory series (`models_total`'s help text now says what it always
+  measured: instances, not logical models). A new `monitoring` CI job installs a pinned,
+  checksum-verified `promtool` (the gitleaks pattern) and runs `promtool check rules` over the
+  groups extracted by `tests/deployment/verify-prometheus-rules.mjs`, which resolves every metric an
+  expression names against `proxy/src`/`control-plane/src` (cluster-provided `up`/`kube_*` only on
+  an explicit allowlist), checks anchors against the runbook page and enforces the leader gate.
+  `deployment/README.md` documents the set, the add-an-alert recipe and the cluster-gated
+  user-workload-monitoring load test.
 
 ### Fixed
+
+- **The `monitoring` CI job's `promtool check rules` step now reads the file the extractor wrote
+  (#341).** `tests/deployment/verify-prometheus-rules.mjs` honours `RULES_OUT` — an explicit
+  `--out` still wins — instead of relying on `os.tmpdir()`, which is `/tmp` on a GitHub runner and
+  not the `$RUNNER_TEMP` the verify step reads, so the job died with
+  `path '.../sardeenz-prometheus-rules.yaml' does not exist`. The extractor step sets
+  `RULES_OUT: ${{ runner.temp }}/sardeenz-prometheus-rules.yaml`, so both steps name one file —
+  on the step, because the `runner` context is not available in a job-level `env:` and using it
+  there fails the workflow at validation time with zero jobs. The local default stays
+  `/tmp/sardeenz-prometheus-rules.yaml`.
+
+- **A Redis loss no longer destroys the durable record of live runners: the leader re-adopts them
+  from the Postgres ledger (#241).** A new `StateRecoveryService` runs on every leader tick after
+  the missing-runner probe and before the instance-table step, unions the ledger's `worker_id`s
+  with the worker pool, takes one `GET /runners` snapshot per reachable worker and classifies every
+  row Redis no longer holds a record for: a READY runner is re-adopted through a new `SET NX`
+  lifecycle primitive (the CAS map has no `PENDING → ACTIVE/SLEEPING` edge) with its memory holds
+  and, when awake, its routing endpoint rebuilt via `refreshModelRoutingState`; a worker that
+  cannot be reached or a runner that is not READY is inconclusive and the row is kept. Row pruning
+  and runner reaping are now permanently evidence-based: `reconcileInstanceTable` deletes a row
+  only when its worker is reachable and does not list the instance, `handleDeadWorkers` no longer
+  deletes ledger rows at all, and the reverse sweep's claimed set is Redis records ∪ ledger rows
+  (with the mass-divergence refusal now keyed on "nothing claimed"). Protocol comes from
+  `models.runner_type` through a strict catalog lookup that defers adoption instead of defaulting
+  to `openai`. A worker that never returns leaves its rows in place with a new
+  `RECOVERY_STALLED` cluster event after `SARDEENZ_RECOVERY_STALLED_TICKS` consecutive ticks
+  (default 10) plus `sardeenz_control_plane_recovery_stalled` and
+  `sardeenz_control_plane_recovery_verdicts_total{verdict}`; the operator remedy is the existing
+  leader-gated model delete. A row the per-tick adoption budget leaves unclassified keeps its
+  stall episode untouched rather than being cleared. The unclaimed-runner counter's `refused` label
+  is split into `refused_row_guard` and `refused_runner_sweep`.
 
 - **The BFF ends every hijacked stream on shutdown, so `app.close()` no longer waits for a client
   that never hangs up (#256 follow-up).** The three routes that take over the raw socket —

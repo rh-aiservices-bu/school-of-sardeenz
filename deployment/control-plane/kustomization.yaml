@@ -8,6 +8,7 @@ resources:
   - rbac.yaml
   - service.yaml
   - deployment.yaml
+  - poddisruptionbudget.yaml
   - networkpolicy.yaml
 
 labels:

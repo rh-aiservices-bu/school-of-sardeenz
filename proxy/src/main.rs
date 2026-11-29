@@ -9,17 +9,15 @@ mod health;
 mod inference_tracker;
 mod parking;
 mod protocol;
+mod request_id;
 mod routes;
 mod routing;
 mod shutdown;
 mod state;
 
-use axum::routing::get;
-use axum::Router;
 use tokio::net::TcpListener;
 use tokio::signal;
 use tokio::sync::watch;
-use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -115,47 +113,12 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // Proxy routes (inference traffic)
-    let proxy_app = crate::routes::build_proxy_router(state.clone()).layer(
-        TraceLayer::new_for_http()
-            .make_span_with(|request: &axum::http::Request<_>| {
-                let request_id = request
-                    .headers()
-                    .get("x-request-id")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-                tracing::info_span!(
-                    "request",
-                    method = %request.method(),
-                    path = %request.uri().path(),
-                    request_id = %request_id,
-                )
-            })
-            .on_response(
-                |response: &axum::http::Response<_>,
-                 latency: std::time::Duration,
-                 _span: &tracing::Span| {
-                    tracing::info!(
-                        status = response.status().as_u16(),
-                        latency_ms = latency.as_millis(),
-                        "response"
-                    );
-                },
-            ),
-    );
+    // Proxy routes (inference traffic): shared builders so prod and the integration
+    // harness exercise the same routers, tracing span and x-request-id layer (#125, #342).
+    let proxy_app = crate::routes::build_inference_app(state.clone());
 
     // Admin routes (health + metrics, separate port)
-    let admin_app = Router::new()
-        .route("/healthz", get(health::healthz))
-        .route("/readyz", get(health::readyz))
-        .route("/metrics", get(handlers::handle_metrics))
-        // preStop hook target (#330): distroless has no shell/sleep, so the
-        // endpoint-propagation delay is served by holding this response. It
-        // stays on the internal admin listener — no new exposure.
-        .route("/drain", get(|| async { shutdown::prestop_drain(shutdown::PRESTOP_DELAY).await }))
-        .with_state(state.clone());
+    let admin_app = crate::routes::build_admin_router(state.clone());
 
     // Bind listeners
     let proxy_listener = TcpListener::bind(config.listen_addr).await?;

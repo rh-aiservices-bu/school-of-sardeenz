@@ -285,6 +285,20 @@ export class ModelLifecycleService {
     return state;
   }
 
+  /**
+   * #241: write a fully-populated recovered record with `SET NX`. The CAS map has no
+   * `PENDING → ACTIVE/SLEEPING` edge, so a recovered instance cannot be driven through
+   * `transition()` — the state recovery service (the only caller, and it passes only ACTIVE or
+   * SLEEPING states) writes the whole record instead. Returns false when a record already exists
+   * (a retry, a race with another leader tick, or a route beat us): the existing record wins and
+   * the caller must not touch routing or budget reservations.
+   */
+  async rehydrateInstance(state: InstanceState): Promise<boolean> {
+    const key = instanceStateKey(this.keyPrefix, state.modelName, state.instanceId);
+    const written = await this.redis.set(key, JSON.stringify(state), 'NX');
+    return written !== null;
+  }
+
   async transition(
     modelName: string,
     instanceId: string,

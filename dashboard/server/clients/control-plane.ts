@@ -1,3 +1,5 @@
+import { Agent } from 'undici';
+
 import type { Config } from '../config.js';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 import { BffError, rethrowUpstreamAbort } from '../errors.js';
@@ -8,15 +10,93 @@ export interface ProxyResult {
   data: unknown;
 }
 
+/**
+ * Delays applied after every retryable failure — the same schedule for a `503 NOT_LEADER`, a
+ * `502`/`504` and a transport error. A follower answers before doing any work, but a leaderless
+ * pair keeps refusing until the survivor acquires the Lease, so a zero-delay retry would only
+ * burn the attempt budget inside a leaderless window.
+ *
+ * This schedule is written once per language and mirrored in the proxy's wake trigger (ADR-037):
+ * five attempts, the first immediate, then these delays (attempts at 0, 2, 7, 17 and 37 s). It is
+ * a code constant on purpose — no environment variable, and no shared module across the two
+ * components. The caller's budget (`upstreamTimeoutMs`, 20 s by default) clamps it: a delay that
+ * does not fit stops the loop.
+ */
+export const CONTROL_PLANE_RETRY_DELAYS_MS: readonly number[] = [2000, 5000, 10000, 20000];
+
+/** Ceiling for one attempt; shortened to the caller's remaining budget. */
+export const CONTROL_PLANE_RETRY_PER_ATTEMPT_MS = 5000;
+
+/** A retry only starts when at least this much of the caller's budget remains after its delay. */
+const RETRY_BUDGET_MARGIN_MS = 1000;
+
+/** Floor for one attempt, so an already-spent budget still issues a real request. */
+const MIN_ATTEMPT_MS = 50;
+
+/**
+ * Per-attempt timeout: the ceiling, clamped to the caller's remaining budget **minus** the retry
+ * margin. The margin keeps this client's per-attempt timer from firing at the same instant as the
+ * caller's own `upstreamTimeoutMs` signal, which would make a hung upstream race between the two
+ * classifications; the attempt always times out first, so the retry loop owns the decision (and a
+ * spent budget still ends in `504 UPSTREAM_TIMEOUT`). Mirrors the proxy's `per_attempt_timeout`.
+ */
+export function perAttemptTimeoutMs(remainingMs: number, ceilingMs: number): number {
+  return Math.max(MIN_ATTEMPT_MS, Math.min(ceilingMs, remainingMs - RETRY_BUDGET_MARGIN_MS));
+}
+
+/** Test seam: the production schedule is 2–37 s long, so tests inject faster delays. */
+export interface ControlPlaneRetryPolicy {
+  delaysMs?: readonly number[] | undefined;
+  perAttemptMs?: number | undefined;
+}
+
+/** Abort reason for a timeout this client applied to one attempt (not the caller's budget). */
+class UpstreamAttemptTimeoutError extends Error {
+  constructor() {
+    super('control plane attempt timed out');
+    this.name = 'UpstreamAttemptTimeoutError';
+  }
+}
+
+/** True for the control plane's retryable refusal: `503 { code: "NOT_LEADER" }`. */
+function isNotLeaderBody(data: unknown): boolean {
+  if (typeof data !== 'object' || data === null) return false;
+  return 'code' in data && data.code === 'NOT_LEADER';
+}
+
+/** What one attempt produced: an answer to return, or a retryable failure. */
+type AttemptOutcome =
+  { kind: 'response'; result: ProxyResult } | { kind: 'retry'; retry: Retryable };
+
+/**
+ * A retryable failure, and what the caller gets if the budget runs out: either the last upstream
+ * answer (handed back unchanged, so a residual `NOT_LEADER` still reaches the browser
+ * machine-readable) or, when no answer was ever produced, a terminal `BffError` — the union makes
+ * "retry with neither" impossible.
+ */
+type Retryable =
+  | { readonly lastResponse: ProxyResult; readonly error: null }
+  | { readonly lastResponse: null; readonly error: BffError };
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 export class ControlPlaneClient {
   private readonly baseUrl: string;
   private readonly token: string;
   private readonly upstreamTimeoutMs: number;
+  private readonly retryDelaysMs: readonly number[];
+  private readonly retryPerAttemptMs: number;
 
-  constructor(config: Config) {
+  constructor(config: Config, retry: ControlPlaneRetryPolicy = {}) {
     this.baseUrl = config.controlPlaneUrl;
     this.token = config.controlPlaneApiToken;
     this.upstreamTimeoutMs = config.upstreamTimeoutMs;
+    this.retryDelaysMs = retry.delaysMs ?? CONTROL_PLANE_RETRY_DELAYS_MS;
+    this.retryPerAttemptMs = retry.perAttemptMs ?? CONTROL_PLANE_RETRY_PER_ATTEMPT_MS;
   }
 
   async proxyRequest(
@@ -24,6 +104,7 @@ export class ControlPlaneClient {
     path: string,
     body?: unknown,
     signal?: AbortSignal,
+    dispatcher?: Agent,
   ): Promise<Response> {
     const url = `${this.baseUrl}${path}`;
     const init: RequestInit = { method };
@@ -40,67 +121,165 @@ export class ControlPlaneClient {
       init.headers = headers;
     }
     // Forward the identity the BFF verified so the control plane can attribute the action
-    // (#335), and the request id for BFF↔control-plane correlation. Only non-GET requests: read
-    // paths (including the SSE log stream) are untouched. The two headers are independent — with
-    // `AUTH_MODE=none`, or on any unauthenticated path, there is no actor but correlation must
-    // still work — so `x-request-id` is sent whenever the context has one; the control plane then
-    // records `actor: "service"`.
-    if (method !== 'GET') {
-      const actor = getActor();
-      const requestId = getRequestId();
-      if (actor !== undefined || requestId !== undefined) {
-        const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
-        if (actor !== undefined) {
-          headers['X-Sardeenz-Actor'] = actor;
-          const roles = getActorRoles();
-          if (roles) headers['X-Sardeenz-Actor-Roles'] = roles.join(',');
-        }
-        if (requestId) headers['x-request-id'] = requestId;
-        init.headers = headers;
+    // (#335), and the request id for BFF↔control-plane correlation (#342). The two are
+    // independent: the actor headers stay non-GET only — a read has no acting user — while the
+    // request id goes on every method, so read paths, the SSE log stream and error responses
+    // correlate too. With `AUTH_MODE=none`, or on any unauthenticated path, there is no actor but
+    // correlation still works; the control plane then records `actor: "service"`.
+    const requestId = getRequestId();
+    const actor = method !== 'GET' ? getActor() : undefined;
+    if (actor !== undefined || requestId !== undefined) {
+      const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
+      if (actor !== undefined) {
+        headers['X-Sardeenz-Actor'] = actor;
+        const roles = getActorRoles();
+        if (roles) headers['X-Sardeenz-Actor-Roles'] = roles.join(',');
       }
+      if (requestId !== undefined) headers['x-request-id'] = requestId;
+      init.headers = headers;
     }
     // No timeout here on purpose: the model-logs route streams through this method and must
     // stay untimed. Buffered callers pass a composed signal from `request()`'s call sites.
     if (signal) {
       init.signal = signal;
     }
-    return fetch(url, init);
+    // undici's `dispatcher` is not part of the DOM RequestInit type; spreading it into an
+    // `object`-typed value sidesteps TypeScript's excess-property check without a cast (same
+    // pattern as clients/prometheus.ts).
+    const initWithDispatcher: object = dispatcher ? { ...init, dispatcher } : init;
+    return fetch(url, initWithDispatcher);
   }
 
+  /**
+   * Buffered control-plane call with the leader-aware retry (ADR-037): a `503 NOT_LEADER`, a
+   * transport failure, `502` and `504` are all retried after the shared schedule's next delay,
+   * and every attempt goes out on its own dispatcher so no keep-alive socket to a dead leader can
+   * be reused. Every retry is clamped to the caller's `upstreamTimeoutMs` budget; a delay that
+   * does not fit stops the loop, which then returns the last upstream answer unchanged (so a
+   * residual `NOT_LEADER` still reaches the browser machine-readable) or throws the terminal
+   * `504 UPSTREAM_TIMEOUT` / `502 UPSTREAM_ERROR` for a failure that produced no answer.
+   *
+   * `signal` keeps its meaning: a browser disconnect is rethrown untouched and the caller's own
+   * timeout still maps to `504 UPSTREAM_TIMEOUT`; only a timeout this method applied to a single
+   * attempt counts as a retryable transport failure.
+   */
   async request(
     method: string,
     path: string,
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<ProxyResult> {
-    let res: Response;
+    const deadline = Date.now() + this.upstreamTimeoutMs;
+    for (let attempt = 1; ; attempt++) {
+      if (signal?.aborted) {
+        // The caller gave up between attempts: keep today's classification instead of issuing a
+        // request that is already dead.
+        rethrowUpstreamAbort(signal.reason, 'control-plane');
+        throw BffError.upstreamError('Control plane unreachable', { path });
+      }
+
+      const outcome = await this.attemptOnce(method, path, body, signal, deadline - Date.now());
+      if (outcome.kind === 'response') return outcome.result;
+
+      // The schedule doubles as the attempt counter: one delay per retry, so `len + 1` attempts.
+      const delay = this.retryDelaysMs[attempt - 1];
+      if (delay === undefined) return this.exhaust(outcome.retry);
+      if (deadline - Date.now() < delay + RETRY_BUDGET_MARGIN_MS) {
+        return this.exhaust(outcome.retry);
+      }
+      await delayMs(delay);
+    }
+  }
+
+  /** One buffered attempt on a fresh dispatcher, classified for the retry loop. */
+  private async attemptOnce(
+    method: string,
+    path: string,
+    body: unknown,
+    signal: AbortSignal | undefined,
+    remainingMs: number,
+  ): Promise<AttemptOutcome> {
+    const perAttemptMs = perAttemptTimeoutMs(remainingMs, this.retryPerAttemptMs);
+    const attemptController = new AbortController();
+    const attemptTimer = setTimeout(() => {
+      attemptController.abort(new UpstreamAttemptTimeoutError());
+    }, perAttemptMs);
+    const composed = signal
+      ? AbortSignal.any([signal, attemptController.signal])
+      : attemptController.signal;
+    // A fresh dispatcher per attempt: its connection pool is empty, so the request opens a new
+    // TCP connection and the Service can balance it to a different replica.
+    const agent = new Agent();
     try {
-      res = await this.proxyRequest(method, path, body, signal);
-    } catch (cause) {
-      rethrowUpstreamAbort(cause, 'control-plane');
-      throw BffError.upstreamError('Control plane unreachable', {
-        path,
-        cause: cause instanceof Error ? cause.message : String(cause),
-      });
+      let res: Response;
+      try {
+        res = await this.proxyRequest(method, path, body, composed, agent);
+      } catch (cause) {
+        if (cause instanceof UpstreamAttemptTimeoutError) {
+          // No answer at all. The pre-#329 outcome for an upstream that never replies is a
+          // gateway timeout, so a spent budget must end there, not in a bogus non-JSON error.
+          return this.retryWithoutAnswer(BffError.upstreamTimeout('control-plane'));
+        }
+        rethrowUpstreamAbort(cause, 'control-plane');
+        return this.retryWithoutAnswer(
+          BffError.upstreamError('Control plane unreachable', {
+            path,
+            cause: cause instanceof Error ? cause.message : String(cause),
+          }),
+        );
+      }
+
+      // 204 and 205 responses are intentionally bodyless. Trying to decode them as JSON turns a
+      // successful mutation into a spurious 502 at the BFF boundary.
+      if (res.status === 204 || res.status === 205) {
+        return { kind: 'response', result: { status: res.status, data: undefined } };
+      }
+
+      let data: unknown;
+      try {
+        data = await res.json();
+      } catch (cause) {
+        // The composed signal covers the body read too: a timeout or client disconnect that
+        // lands mid-body must keep its timeout/502-vs-disconnect classification.
+        if (cause instanceof UpstreamAttemptTimeoutError) {
+          return this.retryWithoutAnswer(BffError.upstreamTimeout('control-plane'));
+        }
+        rethrowUpstreamAbort(cause, 'control-plane');
+        if (res.status === 502 || res.status === 504) {
+          // A gateway's HTML error page is the same class of reply: retry it like the status.
+          return this.retryWithoutAnswer(
+            BffError.upstreamError('Control plane unreachable', { path, status: res.status }),
+          );
+        }
+        throw BffError.upstreamError('Control plane returned non-JSON response', {
+          path,
+          status: res.status,
+        });
+      }
+
+      const result: ProxyResult = { status: res.status, data };
+      if (res.status === 503 && isNotLeaderBody(data)) {
+        return { kind: 'retry', retry: { lastResponse: result, error: null } };
+      }
+      if (res.status === 502 || res.status === 504) {
+        return { kind: 'retry', retry: { lastResponse: result, error: null } };
+      }
+      return { kind: 'response', result };
+    } finally {
+      clearTimeout(attemptTimer);
+      await agent.close();
     }
-    // 204 and 205 responses are intentionally bodyless. Trying to decode them as JSON turns a
-    // successful mutation into a spurious 502 at the BFF boundary.
-    if (res.status === 204 || res.status === 205) {
-      return { status: res.status, data: undefined };
-    }
-    let data: unknown;
-    try {
-      data = await res.json();
-    } catch (cause) {
-      // The composed signal covers the body read too: a timeout or client disconnect that
-      // lands mid-body must keep its timeout/502-vs-disconnect classification.
-      rethrowUpstreamAbort(cause, 'control-plane');
-      throw BffError.upstreamError('Control plane returned non-JSON response', {
-        path,
-        status: res.status,
-      });
-    }
-    return { status: res.status, data };
+  }
+
+  /** A retryable failure with no upstream answer: `error` is terminal if the budget runs out. */
+  private retryWithoutAnswer(error: BffError): AttemptOutcome {
+    return { kind: 'retry', retry: { lastResponse: null, error } };
+  }
+
+  /** The budget is spent: hand back the last upstream answer, or throw its terminal error. */
+  private exhaust(retry: Retryable): ProxyResult {
+    if (retry.lastResponse) return retry.lastResponse;
+    throw retry.error;
   }
 
   async listModels(state?: string, signal?: AbortSignal): Promise<ProxyResult> {

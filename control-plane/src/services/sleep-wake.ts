@@ -96,6 +96,12 @@ export interface RunnerHealthResult {
  */
 export interface WakeModelOptions {
   claimed?: boolean;
+  /**
+   * Per-request child logger (#342). When supplied, the wake's routing-map refreshes and the
+   * unclaimed-wake warning go through it, so every log line of work that outlives the proxy's
+   * 202 carries the correlation id. Omitted by background callers, which use the service logger.
+   */
+  logger?: RoutingMapLogger;
 }
 
 export class SleepWakeService {
@@ -115,13 +121,19 @@ export class SleepWakeService {
    *
    * Updates the routing map (per-instance endpoint removal, then a model-level aggregate
    * refresh) at each stage. Records duration in sleepDuration histogram.
+   *
+   * `logger` is the initiating request's correlated logger (#342): route handlers pass
+   * `request.log`, so the drain's routing-map lines carry the request id even though the work
+   * outlives the 202. Omitted by background callers, which fall back to the service logger.
    */
   async sleepModel(
     modelName: string,
     instanceId: string,
     runnerClient: RunnerClient,
+    logger?: RoutingMapLogger,
   ): Promise<void> {
     const startedAt = Date.now();
+    const log = logger ?? this.logger;
 
     // Fetch current instance state for endpoint details.
     const instanceState = await this.lifecycle.getInstance(modelName, instanceId);
@@ -135,7 +147,7 @@ export class SleepWakeService {
       if (instanceState.state === ModelLifecycleState.ACTIVE) {
         await this.lifecycle.transition(modelName, instanceId, ModelLifecycleState.DRAINING);
       }
-      await refreshModelRoutingState(this.lifecycle, this.routingMap, modelName, this.logger);
+      await refreshModelRoutingState(this.lifecycle, this.routingMap, modelName, log);
 
       // Wait for in-flight requests to drain.
       await this.waitForDrain(modelName, instanceId, runnerClient);
@@ -156,7 +168,7 @@ export class SleepWakeService {
 
       // DRAINING → SLEEPING
       await this.lifecycle.transition(modelName, instanceId, ModelLifecycleState.SLEEPING);
-      await refreshModelRoutingState(this.lifecycle, this.routingMap, modelName, this.logger);
+      await refreshModelRoutingState(this.lifecycle, this.routingMap, modelName, log);
 
       sleepDuration.observe((Date.now() - startedAt) / 1000);
     } catch (err) {
@@ -192,6 +204,7 @@ export class SleepWakeService {
     opts?: WakeModelOptions,
   ): Promise<void> {
     const startedAt = Date.now();
+    const log = opts?.logger ?? this.logger;
 
     const instanceState = await this.lifecycle.getInstance(modelName, instanceId);
     if (!instanceState) {
@@ -208,7 +221,7 @@ export class SleepWakeService {
         : instanceState.state === ModelLifecycleState.SLEEPING;
     if (!eligible) {
       wakeUnclaimedTotal.inc({ state: instanceState.state });
-      this.logger?.warn(
+      log?.warn(
         { modelName, instanceId, state: instanceState.state, claimed: opts?.claimed ?? false },
         'Skipped unclaimed wake: instance not in a wake-eligible state',
       );
@@ -223,7 +236,7 @@ export class SleepWakeService {
       if (instanceState.state === ModelLifecycleState.SLEEPING) {
         await this.lifecycle.transition(modelName, instanceId, ModelLifecycleState.STARTING);
       }
-      await refreshModelRoutingState(this.lifecycle, this.routingMap, modelName, this.logger);
+      await refreshModelRoutingState(this.lifecycle, this.routingMap, modelName, log);
 
       // Send wake command. Unlike sleep, /wake on the runner completes quickly —
       // the runner begins reloading weights but does not wait for READY itself.
@@ -247,7 +260,7 @@ export class SleepWakeService {
 
       // STARTING → ACTIVE
       await this.lifecycle.transition(modelName, instanceId, ModelLifecycleState.ACTIVE);
-      await refreshModelRoutingState(this.lifecycle, this.routingMap, modelName, this.logger);
+      await refreshModelRoutingState(this.lifecycle, this.routingMap, modelName, log);
 
       wakeDuration.observe((Date.now() - startedAt) / 1000);
     } catch (err) {

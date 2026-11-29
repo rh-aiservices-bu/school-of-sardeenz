@@ -32,7 +32,7 @@ deployment/
 ├── proxy/                  # routing proxy Deployment and inference/admin Services
 ├── sif-runner/             # worker security posture + worker Deployment (Task 8)
 ├── librarian/              # SIF build/sign/convert Job + signing keys (Task 7)
-└── monitoring/             # ServiceMonitors for OpenShift user-workload monitoring
+└── monitoring/             # ServiceMonitors + PrometheusRule alerts for user-workload monitoring
 ```
 
 Each directory is independently deployable. The root Kustomization composes the full PoC stack;
@@ -114,8 +114,14 @@ resources:
   - ../../dashboard
   - ../../sif-runner
   - ../../librarian
-  - ../../monitoring # ServiceMonitors; see deployment/dashboard/README.md
+  - ../../monitoring # ServiceMonitors + PrometheusRule alerts; see "Monitoring and alerts" below
 ```
+
+Applying this overlay also creates the control-plane and proxy ServiceMonitors; the control
+plane's scrape target is its admin listener (`SARDEENZ_CONTROL_PLANE_ADMIN_ADDR`, default
+`0.0.0.0:3001`, which serves `/metrics` plus the `/healthz`/`/readyz` the kubelet probes use).
+The `librarian/` base contributes only the ServiceAccount and its SCC-`use` Role/RoleBinding — its
+publishing Job still runs out of band (see [`librarian/README.md`](librarian/README.md)).
 
 Apply the full stack:
 
@@ -142,6 +148,94 @@ your overlay patches. The next `oc apply -k` then records the namespace cleanly.
 The worker requests one GPU and will remain Pending until a suitable node is available. Patch
 image tags/digests, PVC StorageClasses, capacities, replicas, and resources in the local overlay
 for the target cluster.
+
+## Monitoring and alerts
+
+The `monitoring/` base ships the control-plane and proxy ServiceMonitors (scrape interval 15 s) and
+`sardeenz-alerts`, a `PrometheusRule` with 24 alerts split into the `sardeenz.proxy` and
+`sardeenz.control-plane` groups. OpenShift user-workload monitoring picks up the ServiceMonitors and
+the namespace-local rules; no extra selector label is needed (the kustomization adds
+`app.kubernetes.io/part-of: sardeenz`). Every rule links to one of the fixed anchors of the operator
+runbook, [`docs/usage/operations.md`](../docs/usage/operations.md).
+
+Leader-only gauges (`models_total`, `workers_total`, `device_memory_bytes`,
+`instance_state_age_seconds`, `recovery_stalled`, `pool_bytes`) are written only inside the
+leader-gated reconciliation tick, so a follower exports no series for them and a demoted leader
+keeps its last value. Every rule reading one of them gates on
+`sardeenz_control_plane_leader_is_leader`; counters need no gate (a follower's counters contribute
+0 to `rate()`/`increase()`).
+
+| Alert                                            | Condition                                                        | Severity | Runbook anchor                             |
+| ------------------------------------------------ | ---------------------------------------------------------------- | -------- | ------------------------------------------ |
+| `SardeenzProxyScrapeFailing`                     | `up` is 0 (or absent) for a proxy pod                            | critical | `#admin-listener-and-metrics`              |
+| `SardeenzProxyRedisDisconnected`                 | `sardeenz_proxy_redis_connected` is 0 for 2 m                    | critical | `#routing-map-health`                      |
+| `SardeenzProxyRoutingMapStale`                   | routing-map sync age > 120 s                                     | warning  | `#routing-map-health`                      |
+| `SardeenzProxyCircuitBreakerOpen`                | a runner endpoint's breaker open for 5 m                         | warning  | `#routing-map-health`                      |
+| `SardeenzProxyWakesFailing`                      | wake triggers with `result="failed"` > 0.01/s                    | warning  | `#readiness`                               |
+| `SardeenzProxyWakeHerdFastFail`                  | any parked herd fast-failed in 10 m                              | warning  | `#readiness`                               |
+| `SardeenzProxyParkingSaturation`                 | parked / per-model limit > 0.8                                   | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyParkingLimitRejections`            | > 5 `parking_limit_reached` 503s in 10 m                         | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyParkingTimeouts`                   | > 5 `parking_timeout` 503s in 10 m                               | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyOverloaded`                        | `overloaded` 503s > 0.01/s                                       | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyBodyBudgetExhausted`               | > 5 `body_budget` 503s in 10 m                                   | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyNotReady`                          | > 5 `model_unavailable` 503s in 10 m                             | warning  | `#readiness`                               |
+| `SardeenzProxyAllEndpointsUnhealthy`             | any `all_endpoints_unhealthy` 503 in 10 m                        | warning  | `#routing-map-health`                      |
+| `SardeenzControlPlaneScrapeFailing`              | `up` is 0 (or absent) for a control-plane pod                    | critical | `#admin-listener-and-metrics`              |
+| `SardeenzControlPlaneNoLeader`                   | every replica reports follower for 2 m                           | critical | `#leader-loss`                             |
+| `SardeenzControlPlaneLeaseFailures`              | > 3 lease failures in 15 m                                       | warning  | `#leader-loss`                             |
+| `SardeenzControlPlaneReconciliationStalled`      | a leader exists but no tick in 5 m                               | critical | `#leader-loss`                             |
+| `SardeenzControlPlaneReconciliationErrors`       | a reconciliation step errors on the leader                       | warning  | `#redis-loss-and-recovery`                 |
+| `SardeenzControlPlaneRecoveryStalled`            | an unadopted ledger row is stalled                               | warning  | `#stalled-recovery`                        |
+| `SardeenzControlPlaneInstanceLedgerGuardRefused` | row guard or runner sweep refused to act                         | warning  | `#instance-ledger-guard`                   |
+| `SardeenzControlPlaneWorkersOffline`             | a worker OFFLINE for 10 m                                        | warning  | `#readiness`                               |
+| `SardeenzControlPlaneInstanceStateStuck`         | oldest PENDING/STARTING/DRAINING/STOPPING instance > 900 s       | warning  | `#stalled-recovery`                        |
+| `SardeenzControlPlanePoolPressure`               | kvcached used/total > 0.9 (silent when no device reports a pool) | warning  | `#memory-pool-pressure`                    |
+| `SardeenzControlPlaneWakeSlow`                   | p95 wake duration > 120 s                                        | warning  | `#readiness`                               |
+
+`tests/deployment/verify-prometheus-rules.mjs` is the local and CI gate (the `monitoring` job of
+`ci.yml` runs it, then `promtool check rules` on the extracted groups with a pinned,
+checksum-verified `promtool`):
+
+```bash
+node tests/deployment/verify-prometheus-rules.mjs
+# verified 24 alerts, 19 metrics
+node tests/deployment/verify-prometheus-rules.cases.mjs
+# Verified the rule gate rejects test-only metric literals (3/3 fixture cases).
+```
+
+`verify-prometheus-rules.cases.mjs` runs the gate against a throwaway copy of the two source trees
+with fixture metric literals planted in test and production positions; it exists so the
+test-source exclusion below cannot rot into "ignore everything" without failing.
+
+### Add or change an alert
+
+- **New metric first.** A gauge or counter must be declared where the component declares its other
+  metrics (`proxy/src/health/metrics.rs` `describe_metrics()`, `control-plane/src/health/metrics.ts`)
+  and emitted at a real site; the verify script resolves every name in an expression against a
+  quoted literal in `proxy/src/**` or `control-plane/src/**` and fails on a name nothing defines.
+  Test sources are not emission sites: `__tests__/`, `*.test.ts`/`*.spec.ts` files and Rust items
+  behind `#[cfg(test)]` are excluded, so a literal that only exists in a test does not count.
+  Only cluster-provided series are exempt (`up`, `kube_*`); extend that allowlist deliberately, never
+  to paper over a missing metric.
+- **Then the rule.** Add it to the right group, with `labels.severity`, `labels.component`,
+  `annotations.summary`, `annotations.description` and a `runbook_url` pointing at one of the
+  operator page's fixed anchors (an anchor that is not a heading there fails the gate). If the
+  expression reads a leader-only gauge, gate it on `sardeenz_control_plane_leader_is_leader` — the
+  script checks that too. Add the table row above and bump `expectedAlerts` in the script when the
+  set size changes.
+
+### Cluster-gated load test
+
+This step needs a cluster and is recorded in the issue report, not reproduced in CI (no kustomize
+step in CI):
+
+```bash
+oc apply -k deployment/monitoring/
+oc get prometheusrule sardeenz-alerts -n "$SARDEENZ_NAMESPACE" -o name
+# Observe -> Alerting -> Rules shows the two groups. Drive one rule to `pending`:
+oc scale deployment/sardeenz-proxy -n "$SARDEENZ_NAMESPACE" --replicas=0
+# SardeenzProxyScrapeFailing becomes `pending` once its `for: 5m` starts (target gone => absent).
+```
 
 ## Platform image publishing and rollout
 
@@ -279,9 +373,15 @@ oc set image deployment/sardeenz-proxy proxy=quay.io/rh-aiservices-bu/sardeenz-p
   -n "$SARDEENZ_NAMESPACE"
 ```
 
-Plan for disruption: `sardeenz-control-plane` and `sardeenz-worker` are `strategy: Recreate`
-(control plane: `/readyz` gates on the leader Lease and a single replica means a surge pod could
-never become Ready; worker: it holds an exclusive GPU). A worker rollout terminates **every runner
+Plan for disruption: `sardeenz-control-plane` runs **two replicas** with `RollingUpdate`
+(`maxSurge: 1`, `maxUnavailable: 0`) and a PodDisruptionBudget (`minAvailable: 1`). Readiness is
+"Redis + Postgres reachable", not "holds the leader Lease": a follower is Ready and answers the
+leader-gated routes with `503 NOT_LEADER` before doing any work, which the proxy's wake trigger and
+the dashboard BFF retry on a fresh connection (ADR-037). So a rollout surges a second pod, waits for
+its readiness, and the Lease moves to it when the old pod exits (its SIGTERM handler releases it), or
+within one lease duration after a hard kill — no operator intervention. A node drain evicts one pod
+and costs that same leader handover, not a request loss. `sardeenz-worker` is still `strategy:
+Recreate` (it holds an exclusive GPU). A worker rollout terminates **every runner
 on that worker**; the 60 s `terminationGracePeriodSeconds` drains in-flight runners (the agent
 SIGTERMs each runner, which drains vLLM). Restart the worker when model disruption is acceptable, or
 stop models first through the control plane. The proxy runs **two replicas** with a
@@ -301,29 +401,10 @@ succeeding.
 
 ### Upgrade order: control plane before proxy
 
-The Redis-transported schemas the control plane writes and the proxy reads are additive-only
-(`docs/development/contracts.md`, § Redis-Transported Schemas), which fixes the supported order
-for a mixed-version window:
-
-1. Roll `sardeenz-control-plane` first (`strategy: Recreate`, single replica — the old pod must
-   exit before the new one starts), and wait for readiness.
-2. Then roll `sardeenz-proxy`.
-
-Rationale: the still-running old proxies ignore any new optional field the new control plane
-writes, and the proxy's parse-failure carry-forward bounds the blast radius of an unparseable
-entry to that model's last-known-good route (`proxy/src/state/redis_sync.rs` — counted in
-`sardeenz_proxy_routing_parse_errors_total`, never a crash).
-
-**Exception — enum values are not additive.** `Protocol` and `ModelState` are closed on the
-proxy; an old proxy fails the whole entry parse on an unknown value. The proxy release that can
-parse a new enum value must roll **before** the control plane starts writing it — a coordinated
-release, not a rolling-upgrade-safe addition. Wait for that proxy rollout to complete before
-importing or deploying a model that uses the new value: a proxy rollout is the readiness-gated
-RollingUpdate described above, so old and new replicas overlap until the last old pod is gone,
-and the new proxy advertises its protocol set at `{prefix}:proxy:protocols` as soon as it
-connects (`proxy/src/state/redis_sync.rs:72-79`). The catalog-import guard reads that key
-(`control-plane/src/routes/catalog.ts:53-56`), so one new proxy is enough to clear the guard
-while an old replica is still serving — and that replica drops the new model's routing entry.
+The supported mixed-version rollout order, the forward-only migration model behind it, and the
+enum exception (protocol values are a coordinated release, not a rolling-upgrade-safe addition)
+moved to the operator runbook:
+[`docs/usage/operations.md`](../docs/usage/operations.md#upgrade-and-migration-order).
 
 ### Prerequisites and failure modes
 

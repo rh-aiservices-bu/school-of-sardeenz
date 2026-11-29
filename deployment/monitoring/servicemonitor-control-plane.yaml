@@ -1,6 +1,7 @@
-# Scraped by OpenShift user-workload monitoring (see deployment/dashboard/README.md). The control
-# plane's /metrics endpoint is unauthenticated (see docs/usage/deployment-security.md), so this
-# NetworkPolicy-restricted scrape is the intended access path, not a public one.
+# Scraped by OpenShift user-workload monitoring (see deployment/dashboard/README.md). Targets the
+# control plane's admin port — `/metrics` is served only there, off the API listener (#135). The
+# endpoint is unauthenticated (see docs/usage/deployment-security.md), so this NetworkPolicy-
+# restricted scrape is the intended access path, not a public one.
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -12,6 +13,6 @@ spec:
     matchLabels:
       app.kubernetes.io/name: sardeenz-control-plane
   endpoints:
-    - port: http
+    - port: admin
       path: /metrics
       interval: 15s

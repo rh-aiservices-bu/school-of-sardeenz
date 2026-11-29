@@ -3,13 +3,20 @@ kind: Deployment
 metadata:
   name: sardeenz-control-plane
 spec:
-  replicas: 1
-  # Recreate, not RollingUpdate: /readyz gates on leader election (health/probes.ts — a follower
-  # intentionally reports 503), so with a single replica a surge pod can never become Ready while
-  # the old pod holds the Lease and the rollout wedges until an operator kills the old pod.
-  # Recreate releases the Lease first; the new pod acquires it and turns Ready.
+  replicas: 2
+  # RollingUpdate, maxUnavailable: 0: readiness is "Redis + Postgres reachable"
+  # (health/probes.ts) — a follower is Ready, so the surge pod joins the Service
+  # immediately, serves leader-gated routes with 503 NOT_LEADER, and the clients
+  # retry it on a fresh connection (ADR-037). The old pod keeps the Lease until it
+  # exits; the surge pod acquires it within one renew interval (10 s) of a release,
+  # or one lease duration (30 s) plus the survivor's next renew tick (10 s) — up to
+  # 40 s — after a hard kill. Termination needs no preStop: the SIGTERM handler
+  # releases the Lease, which is what bounds a graceful handover.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: sardeenz-control-plane
@@ -31,6 +38,10 @@ spec:
           env:
             - name: SARDEENZ_CONTROL_PLANE_LISTEN_ADDR
               value: 0.0.0.0:3000
+            # Scrape/probe listener: /metrics (plus the /healthz + /readyz the probes below use).
+            # Separate from the API listener so an API-port client cannot scrape metrics.
+            - name: SARDEENZ_CONTROL_PLANE_ADMIN_ADDR
+              value: 0.0.0.0:3001
             - name: SARDEENZ_REDIS_URL
               valueFrom:
                 secretKeyRef:
@@ -92,22 +103,25 @@ spec:
             - name: http
               containerPort: 3000
               protocol: TCP
+            - name: admin
+              containerPort: 3001
+              protocol: TCP
           startupProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: admin
             periodSeconds: 5
             failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /readyz
-              port: http
+              port: admin
             periodSeconds: 10
             timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: admin
             periodSeconds: 20
             timeoutSeconds: 5
           resources:

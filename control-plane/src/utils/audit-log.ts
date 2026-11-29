@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { ControlPlaneError } from '../errors.js';
+import { MAX_REQUEST_ID_LENGTH } from './request-id.js';
 
 /**
  * Structured audit line for every mutating control-plane request (#335).
@@ -70,7 +71,6 @@ const ACTOR_ROLES_HEADER = 'x-sardeenz-actor-roles';
 const MAX_ACTOR_LENGTH = 256;
 const MAX_FIELD_LENGTH = 256;
 const MAX_TARGET_DEVICE_INDICES = 64;
-const MAX_REQUEST_ID_LENGTH = 128;
 const MAX_ROLES_HEADER_LENGTH = 512;
 const MAX_ROLES = 32;
 /** Fixed target key set, read from the path (plus the deploy/wake body) only. */

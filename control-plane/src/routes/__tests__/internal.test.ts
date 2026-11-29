@@ -7,6 +7,7 @@ import { registerInternalRoutes } from '../internal.js';
 import { ControlPlaneError, StateConflictError } from '../../errors.js';
 import type { RouteDeps } from '../deps.js';
 import type { InstanceState } from '../../services/model-lifecycle.js';
+import type { WakeModelOptions } from '../../services/sleep-wake.js';
 
 const INSTANCE_ID = 'inst-000000000001';
 
@@ -202,8 +203,12 @@ describe('POST /api/v1/wake — internal wake route', () => {
       'test-model',
       INSTANCE_ID,
       expect.anything(),
-      { claimed: true },
+      expect.objectContaining({ claimed: true }),
     );
+    // #342: the background wake also gets a child logger labelled with the correlation id.
+    const wakeOptions = mocks.sleepWake.wakeModel.mock.calls[0]?.[3] as
+      WakeModelOptions | undefined;
+    expect(wakeOptions?.logger).toBeDefined();
   });
 
   it('returns the benign already-waking 202 when the CAS transition loses the race', async () => {
@@ -327,13 +332,18 @@ describe('POST /api/v1/wake — internal wake route', () => {
       payload: { modelName: 'test-model' },
     });
 
-    expect(mocks.createRunnerClient).toHaveBeenCalledWith('10.0.0.1', 5001);
+    // The route's correlation id rides along so the runner's /wake log line joins the trace.
+    expect(mocks.createRunnerClient).toHaveBeenCalledWith('10.0.0.1', 5001, expect.any(String));
     expect(mocks.sleepWake.wakeModel).toHaveBeenCalledWith(
       'test-model',
       INSTANCE_ID,
       mockRunnerClient,
-      { claimed: true },
+      expect.objectContaining({ claimed: true }),
     );
+    // The child logger carries the request correlation id into the background wake (#342).
+    const wakeOptions = mocks.sleepWake.wakeModel.mock.calls[0]?.[3] as
+      WakeModelOptions | undefined;
+    expect(wakeOptions?.logger).toBeDefined();
   });
 
   it('wakes the most-recently-active SLEEPING instance when several exist', async () => {

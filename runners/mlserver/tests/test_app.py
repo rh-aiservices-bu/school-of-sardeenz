@@ -16,6 +16,7 @@ an ``async`` double would make the handler index a coroutine object instead of t
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 import types
@@ -279,3 +280,45 @@ def test_poller_marks_error_when_engine_dies_while_sleeping(monkeypatch: pytest.
         "message": "MLServer engine process exited",
     }
     assert status.sleep_status()["isSleeping"] is False
+
+
+# ---------------------------------------------------------------------------
+# x-request-id correlation (#342)
+# ---------------------------------------------------------------------------
+
+
+def test_request_id_is_echoed_and_logged(
+    conformance_app: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+
+    async def scenario(_app: Any, client: httpx.AsyncClient) -> None:
+        resp = await client.post("/wake", headers={"x-request-id": "m23-342-check"})
+        assert resp.headers["x-request-id"] == "m23-342-check"
+
+    _drive(conformance_app, scenario)
+    assert any("request_id=m23-342-check" in record.getMessage() for record in caplog.records)
+
+
+def test_invalid_request_id_is_replaced(conformance_app: Any) -> None:
+    async def scenario(_app: Any, client: httpx.AsyncClient) -> None:
+        resp = await client.post("/wake", headers={"x-request-id": "a" * 129})
+        echoed = resp.headers["x-request-id"]
+        assert echoed != "a" * 129
+        assert len(echoed) <= 128
+        assert echoed.isascii()
+
+    _drive(conformance_app, scenario)
+
+
+def test_uncorrelated_request_gets_an_id_but_logs_nothing(
+    conformance_app: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+
+    async def scenario(_app: Any, client: httpx.AsyncClient) -> None:
+        resp = await client.get("/sleep-status")
+        assert resp.headers["x-request-id"]
+
+    _drive(conformance_app, scenario)
+    assert not any("request_id=" in record.getMessage() for record in caplog.records)

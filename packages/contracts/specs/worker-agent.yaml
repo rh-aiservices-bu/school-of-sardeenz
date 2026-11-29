@@ -42,6 +42,8 @@ paths:
         callers must tolerate that race.
       tags:
         - Runners
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: The runner registry at the moment of the call
@@ -89,6 +91,8 @@ paths:
         Returns `503` if the worker has no capacity to start another runner.
       tags:
         - Runners
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       requestBody:
         required: true
         content:
@@ -157,6 +161,7 @@ paths:
       tags:
         - Runners
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: runnerId
           in: path
           required: true
@@ -184,6 +189,7 @@ paths:
       tags:
         - Runners
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: runnerId
           in: path
           required: true
@@ -222,6 +228,7 @@ paths:
       tags:
         - Runners
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: instanceId
           in: path
           required: true
@@ -281,6 +288,7 @@ paths:
       tags:
         - Logs
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: runnerId
           in: path
           required: true
@@ -332,6 +340,7 @@ paths:
       tags:
         - Logs
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: modelName
           in: path
           required: true
@@ -379,6 +388,7 @@ paths:
       tags:
         - Logs
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: instanceId
           in: path
           required: true
@@ -406,6 +416,18 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
 
 components:
+  parameters:
+    RequestIdHeader:
+      name: x-request-id
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 128
+        pattern: '^[A-Za-z0-9._:-]+$'
+      description: >-
+        Correlation id of the originating client request. Optional; a caller that
+        omits it still gets a response. See docs/usage/request-ids.md.
   schemas:
     # -------------------------------------------------------------------------
     # Runner management
