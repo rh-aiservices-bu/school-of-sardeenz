@@ -615,6 +615,8 @@ The workflow: edit the OpenAPI spec → run code generation → TypeScript types
 | [ADR-035](adrs/adr-035-audit-asserted-actor.md)              | The audit line records an asserted actor, never an authenticated one _(extends ADR-022)_        |
 | [ADR-036](adrs/adr-036-fixable-only-code-scanning.md)        | Code scanning reports only findings with an upstream fix _(amends ADR-030)_                     |
 | [ADR-037](adrs/adr-037-standby-mutation-routing.md)          | Standby mutations route by retry, not by a leader-only Service _(implements ADR-007)_           |
+| [ADR-038](adrs/adr-038-evidence-based-ledger-pruning.md)     | The instance ledger is pruned and reaped only on positive evidence _(refines ADR-009)_          |
+| [ADR-039](adrs/adr-039-one-request-id-rule.md)               | One request-ID rule, echoed by a response layer at every hop _(applies ADR-005)_                |
 
 ---
 

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted _(how the instance ledger is pruned and reaped is refined by ADR-038)_
 
 ## Context
 

@@ -228,6 +228,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Two decision records for M23 (#241, #342).** [ADR-038](docs/architecture/adrs/adr-038-evidence-based-ledger-pruning.md) records that the instance ledger is pruned and reaped only on positive evidence — no episode-scoped state, no time-based retirement — and names the operator's leader-gated delete as the exit for a permanently gone worker. [ADR-039](docs/architecture/adrs/adr-039-one-request-id-rule.md) records the single request-id validation rule, its seven adoption edges and the response-layer echo that makes a new route unable to forget the id.
 - **End-to-end `x-request-id` (#342)** — one correlation id per request, adopted from
   `x-request-id` when the caller sends a valid one (1–128 chars of `[A-Za-z0-9._:-]`) and
   generated otherwise, echoed on every response including error replies. It rides the proxy →
