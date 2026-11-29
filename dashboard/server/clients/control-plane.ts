@@ -66,8 +66,7 @@ function isNotLeaderBody(data: unknown): boolean {
 
 /** What one attempt produced: an answer to return, or a retryable failure. */
 type AttemptOutcome =
-  | { kind: 'response'; result: ProxyResult }
-  | { kind: 'retry'; retry: Retryable };
+  { kind: 'response'; result: ProxyResult } | { kind: 'retry'; retry: Retryable };
 
 /**
  * A retryable failure, and what the caller gets if the budget runs out: either the last upstream
@@ -179,13 +178,7 @@ export class ControlPlaneClient {
         throw BffError.upstreamError('Control plane unreachable', { path });
       }
 
-      const outcome = await this.attemptOnce(
-        method,
-        path,
-        body,
-        signal,
-        deadline - Date.now(),
-      );
+      const outcome = await this.attemptOnce(method, path, body, signal, deadline - Date.now());
       if (outcome.kind === 'response') return outcome.result;
 
       // The schedule doubles as the attempt counter: one delay per retry, so `len + 1` attempts.

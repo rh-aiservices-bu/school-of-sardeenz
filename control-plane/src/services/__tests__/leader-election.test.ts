@@ -352,7 +352,7 @@ describe('LeaderElectionService — two instances, one fake Lease store', () => 
     }
   });
 
-  it("(b) a leader whose renewals fail steps down and the standby takes the lease", async () => {
+  it('(b) a leader whose renewals fail steps down and the standby takes the lease', async () => {
     process.env['KUBERNETES_SERVICE_HOST'] = '10.0.0.1';
     const store = createFakeLeaseStore();
     const a = makeInstance(store, 'pod-a', makeLogger());

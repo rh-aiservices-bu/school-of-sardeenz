@@ -103,10 +103,10 @@ Key capabilities:
 
 ### Control Plane
 
-|              |                                                 |
-| ------------ | ----------------------------------------------- |
-| **Language** | TypeScript (Fastify)                            |
-| **Role**     | Orchestration, scheduling, lifecycle management |
+|              |                                                                                                    |
+| ------------ | -------------------------------------------------------------------------------------------------- |
+| **Language** | TypeScript (Fastify)                                                                               |
+| **Role**     | Orchestration, scheduling, lifecycle management                                                    |
 | **Scaling**  | Two Ready replicas; one leader via K8s Lease ([ADR-037](adrs/adr-037-standby-mutation-routing.md)) |
 
 The control plane is the brain of the system. It does not serve inference traffic — it makes decisions about where workloads run and how device memory is allocated.
@@ -551,12 +551,12 @@ graph TB
 
 Each component scales according to its workload profile:
 
-| Component           | Strategy                                           | Rationale                                                                                                              |
-| ------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| **Routing Proxy**   | Multiple stateless replicas behind a load balancer | On the critical path of every request. Horizontally scalable.                                                          |
+| Component           | Strategy                                                                                           | Rationale                                                                                                                                                                                                         |
+| ------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Routing Proxy**   | Multiple stateless replicas behind a load balancer                                                 | On the critical path of every request. Horizontally scalable.                                                                                                                                                     |
 | **Control Plane**   | Two Ready replicas, one leader via K8s Lease ([ADR-037](adrs/adr-037-standby-mutation-routing.md)) | Coordination workload is moderate. Leader/standby avoids multi-writer complexity. A follower answers leader-gated mutations `503 NOT_LEADER`, which the proxy and BFF retry. Inference continues during failover. |
-| **Admin Dashboard** | Single replica by default, stateless and scalable  | Doesn't affect inference. Scales to multiple replicas without code changes if needed.                                  |
-| **Workers**         | Dynamic pool, manual provisioning initially        | Workers join/leave without control plane restart. Extensible to autoscaling later.                                     |
+| **Admin Dashboard** | Single replica by default, stateless and scalable                                                  | Doesn't affect inference. Scales to multiple replicas without code changes if needed.                                                                                                                             |
+| **Workers**         | Dynamic pool, manual provisioning initially                                                        | Workers join/leave without control plane restart. Extensible to autoscaling later.                                                                                                                                |
 
 > See [ADR-007](adrs/adr-007-redundancy-and-scaling.md) for the full scaling rationale.
 
