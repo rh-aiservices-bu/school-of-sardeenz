@@ -427,6 +427,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stranding it), the mock worker the `GET /runners/:runnerId` liveness probe (without it
   reconciliation reaps a live sibling on a harness gap), and `TestProxy` readiness toggles plus a
   replica-drop `shutdown()`.
+- **Alert rules, the metrics they needed, and a `promtool` gate (#341).** `deployment/monitoring/`
+  gains `prometheusrule.yaml` — 24 alerts in a `sardeenz.proxy` and a `sardeenz.control-plane`
+  group (scrape failure, Redis loss, stale routing map, open circuit breakers, wake failures and
+  fast-fails, parking saturation and every rejection reason, leader loss, reconciliation stalls and
+  step errors, stalled Redis-loss recovery, the ledger guard's refusals, offline workers, stuck
+  transitional states, kvcached pool pressure, slow wakes) — with every description linking one of
+  the operator runbook's fixed anchors, and every leader-only gauge read gated on
+  `sardeenz_control_plane_leader_is_leader`. The metrics those rules needed: the proxy's
+  `sardeenz_proxy_request_rejections_total{reason}` (a dedicated counter, so each 503 cause is
+  attributable without relabelling `sardeenz_proxy_requests_total`; the buffered-body budget gets
+  its own `ProxyError` variant with a byte-identical response), `sardeenz_proxy_redis_connected`,
+  `sardeenz_proxy_routing_map_sync_age_seconds` and the configured parking limits — the routing map
+  now also resyncs in full every 60 s off the presence heartbeat, so an idle cluster's age stays
+  bounded and a dropped pub/sub update heals; and the control plane's
+  `sardeenz_control_plane_pool_bytes{worker_id,device_index,state}` and
+  `sardeenz_control_plane_instance_state_age_seconds{state}`, with the same emit-and-remove
+  discipline as the device-memory series (`models_total`'s help text now says what it always
+  measured: instances, not logical models). A new `monitoring` CI job installs a pinned,
+  checksum-verified `promtool` (the gitleaks pattern) and runs `promtool check rules` over the
+  groups extracted by `tests/deployment/verify-prometheus-rules.mjs`, which resolves every metric an
+  expression names against `proxy/src`/`control-plane/src` (cluster-provided `up`/`kube_*` only on
+  an explicit allowlist), checks anchors against the runbook page and enforces the leader gate.
+  `deployment/README.md` documents the set, the add-an-alert recipe and the cluster-gated
+  user-workload-monitoring load test.
 
 ### Fixed
 

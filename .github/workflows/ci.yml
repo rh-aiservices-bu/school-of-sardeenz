@@ -194,6 +194,50 @@ jobs:
           "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml \
             --log-opts="$log_opts" --redact --no-banner --verbose --exit-code 1
 
+  monitoring:
+    name: prometheus rules (promtool)
+    needs: triage
+    if: always() && (needs.triage.result == 'skipped' || needs.triage.outputs.tested != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # Same supply-chain shape as the gitleaks install above: the version AND the checksum are
+      # hard-coded here, copied from the official v3.6.0 sha256sums.txt at implementation time.
+      # Nothing is fetched to resolve "latest", and a corrupted download cannot run.
+      - name: Install promtool (pinned release, checksum verified)
+        env:
+          # prometheus-3.6.0.linux-amd64.tar.gz — entry copied from the release's sha256sums.txt
+          PROMETHEUS_VERSION: '3.6.0'
+          PROMETHEUS_SHA256: '2002ef4a55a64161affccd2786c7081d4e3b3a8d08786a98b3bb110971414916'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/prometheus.tar.gz"
+          curl -sSfL -o "$archive" \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          echo "${PROMETHEUS_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" --strip-components=1 \
+            "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+      - name: Verify metric names, anchors and leader gates; extract rules
+        run: node tests/deployment/verify-prometheus-rules.mjs
+      # Proves the gate still rejects a metric literal that exists only in test code: without it a
+      # test-only metric could green-light an alert that can never fire.
+      - name: Verify the gate rejects test-only metric literals
+        run: node tests/deployment/verify-prometheus-rules.cases.mjs
+      # promtool proves what the script cannot: PromQL syntax and duplicate alert names. The
+      # script's default --out is os.tmpdir(), which is $RUNNER_TEMP on GitHub runners.
+      - name: promtool check rules
+        run: '"$RUNNER_TEMP/promtool" check rules "$RUNNER_TEMP/sardeenz-prometheus-rules.yaml"'
+
   # Container image builds are NOT part of PR CI: the publish workflow
   # (publish-images.yml) builds and pushes only the images impacted by a merge
   # to dev, tagged with the merge commit's short sha.

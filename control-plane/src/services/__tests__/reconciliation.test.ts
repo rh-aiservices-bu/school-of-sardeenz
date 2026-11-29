@@ -20,7 +20,7 @@ import type { SleepWakeService } from '../sleep-wake.js';
 import type { InstanceRepository, InstanceRecord } from '../instance-repository.js';
 import type { NotificationService } from '../notification.js';
 import { ControlPlaneError } from '../../errors.js';
-import { deviceMemoryBytes, registry } from '../../health/metrics.js';
+import { deviceMemoryBytes, instanceStateAge, poolBytes, registry } from '../../health/metrics.js';
 import { WorkerHttpError, type WorkerClient, type RunnerSummary } from '../../clients/worker.js';
 import type { Redis } from '../../clients/redis.js';
 
@@ -1801,6 +1801,194 @@ describe('ReconciliationService', () => {
 
         expect((await series()).filter((value) => value.worker_id === 'w254b')).toEqual([]);
       });
+    });
+  });
+
+  describe('tick — refreshMetrics pool bytes and instance-state age (#341)', () => {
+    /** A measured worker report whose devices optionally carry a kvcached pool block. */
+    function poolBudget(
+      workerId: string,
+      devices: Array<{
+        deviceIndex: number;
+        kvCache?: {
+          totalBytes: number;
+          usedBytes: number;
+          preallocBytes: number;
+          freeBytes: number;
+        };
+      }>,
+    ): WorkerBudget {
+      return {
+        workerId,
+        lastReportAt: new Date().toISOString(),
+        stale: false,
+        devices: devices.map((device) => ({
+          deviceIndex: device.deviceIndex,
+          deviceType: 'gpu',
+          totalBytes: 16e9,
+          usedBytes: 1e9,
+          availableBytes: 15e9,
+          ...(device.kvCache ? { kvCache: device.kvCache } : {}),
+        })),
+      };
+    }
+
+    const POOL = { totalBytes: 1000, usedBytes: 600, preallocBytes: 300, freeBytes: 100 };
+
+    /** The real pool gauge's current series (registry-backed). */
+    async function poolSeries(): Promise<
+      Array<{ worker_id: string; device_index: string; state: string; value: number }>
+    > {
+      const { values } = await poolBytes.get();
+      return values.map((metric) => {
+        const labels = metric.labels as Record<string, string | number>;
+        return {
+          worker_id: String(labels.worker_id),
+          device_index: String(labels.device_index),
+          state: String(labels.state),
+          value: metric.value,
+        };
+      });
+    }
+
+    /** The real instance-state age gauge's current series. */
+    async function ageSeries(): Promise<Array<{ state: string; value: number }>> {
+      const { values } = await instanceStateAge.get();
+      return values.map((metric) => {
+        const labels = metric.labels as Record<string, string | number>;
+        return { state: String(labels.state), value: metric.value };
+      });
+    }
+
+    beforeEach(() => {
+      poolBytes.reset();
+      instanceStateAge.reset();
+    });
+
+    afterEach(() => {
+      poolBytes.reset();
+      instanceStateAge.reset();
+    });
+
+    it('sets all four pool states for a device that reports kvCache', async () => {
+      mocks.memoryBudget.getAllBudgets.mockReturnValue([
+        poolBudget('w341', [{ deviceIndex: 0, kvCache: POOL }]),
+      ]);
+      const setSpy = vi.spyOn(poolBytes, 'set');
+
+      await service.tick();
+
+      expect(setSpy).toHaveBeenCalledWith(
+        { worker_id: 'w341', device_index: '0', state: 'total' },
+        1000,
+      );
+      expect(setSpy).toHaveBeenCalledWith(
+        { worker_id: 'w341', device_index: '0', state: 'used' },
+        600,
+      );
+      expect(setSpy).toHaveBeenCalledWith(
+        { worker_id: 'w341', device_index: '0', state: 'prealloc' },
+        300,
+      );
+      expect(setSpy).toHaveBeenCalledWith(
+        { worker_id: 'w341', device_index: '0', state: 'free' },
+        100,
+      );
+      expect(await poolSeries()).toHaveLength(4);
+
+      setSpy.mockRestore();
+    });
+
+    it('emits no pool series for a device that reports no kvCache', async () => {
+      mocks.memoryBudget.getAllBudgets.mockReturnValue([poolBudget('w341', [{ deviceIndex: 0 }])]);
+      const setSpy = vi.spyOn(poolBytes, 'set');
+
+      await service.tick();
+
+      expect(setSpy).not.toHaveBeenCalled();
+      expect(await poolSeries()).toEqual([]);
+
+      setSpy.mockRestore();
+    });
+
+    it('removes all four pool states when a device stops reporting kvCache', async () => {
+      mocks.memoryBudget.getAllBudgets.mockReturnValue([
+        poolBudget('w341', [{ deviceIndex: 0, kvCache: POOL }]),
+      ]);
+      await service.tick();
+      expect(await poolSeries()).toHaveLength(4);
+
+      mocks.memoryBudget.getAllBudgets.mockReturnValue([poolBudget('w341', [{ deviceIndex: 0 }])]);
+      const removeSpy = vi.spyOn(poolBytes, 'remove');
+      await service.tick();
+
+      for (const state of ['total', 'used', 'prealloc', 'free']) {
+        expect(removeSpy).toHaveBeenCalledWith({
+          worker_id: 'w341',
+          device_index: '0',
+          state,
+        });
+      }
+      expect(await poolSeries()).toEqual([]);
+
+      removeSpy.mockRestore();
+    });
+
+    it('sets the age of the oldest instance in each state', async () => {
+      const now = Date.now();
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({
+          modelName: 'm1',
+          instanceId: 'i1',
+          state: ModelLifecycleState.STARTING,
+          stateChangedAt: new Date(now - 900_000).toISOString(),
+        }),
+        makeModelState({
+          modelName: 'm1',
+          instanceId: 'i2',
+          state: ModelLifecycleState.STARTING,
+          stateChangedAt: new Date(now - 100_000).toISOString(),
+        }),
+        makeModelState({
+          modelName: 'm2',
+          instanceId: 'i3',
+          state: ModelLifecycleState.ACTIVE,
+          stateChangedAt: new Date(now - 5_000).toISOString(),
+        }),
+      ]);
+
+      await service.tick();
+
+      const ages = await ageSeries();
+      // One series per occupied state, not one per instance.
+      expect(ages.map((entry) => entry.state).sort()).toEqual(['ACTIVE', 'STARTING']);
+      const starting = ages.find((entry) => entry.state === 'STARTING');
+      expect(starting?.value).toBeGreaterThanOrEqual(900);
+      expect(starting?.value).toBeLessThan(905);
+      const active = ages.find((entry) => entry.state === 'ACTIVE');
+      expect(active?.value).toBeGreaterThanOrEqual(5);
+      expect(active?.value).toBeLessThan(10);
+    });
+
+    it('removes the age series of a state whose last instance leaves', async () => {
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({
+          modelName: 'm1',
+          state: ModelLifecycleState.STARTING,
+          stateChangedAt: new Date(Date.now() - 1_000).toISOString(),
+        }),
+      ]);
+      await service.tick();
+      expect((await ageSeries()).map((entry) => entry.state)).toEqual(['STARTING']);
+
+      mocks.lifecycle.getAllInstances.mockResolvedValue([]);
+      const removeSpy = vi.spyOn(instanceStateAge, 'remove');
+      await service.tick();
+
+      expect(removeSpy).toHaveBeenCalledWith({ state: 'STARTING' });
+      expect(await ageSeries()).toEqual([]);
+
+      removeSpy.mockRestore();
     });
   });
 

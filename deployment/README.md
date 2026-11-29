@@ -32,7 +32,7 @@ deployment/
 ├── proxy/                  # routing proxy Deployment and inference/admin Services
 ├── sif-runner/             # worker security posture + worker Deployment (Task 8)
 ├── librarian/              # SIF build/sign/convert Job + signing keys (Task 7)
-└── monitoring/             # ServiceMonitors for OpenShift user-workload monitoring
+└── monitoring/             # ServiceMonitors + PrometheusRule alerts for user-workload monitoring
 ```
 
 Each directory is independently deployable. The root Kustomization composes the full PoC stack;
@@ -148,6 +148,94 @@ your overlay patches. The next `oc apply -k` then records the namespace cleanly.
 The worker requests one GPU and will remain Pending until a suitable node is available. Patch
 image tags/digests, PVC StorageClasses, capacities, replicas, and resources in the local overlay
 for the target cluster.
+
+## Monitoring and alerts
+
+The `monitoring/` base ships the control-plane and proxy ServiceMonitors (scrape interval 15 s) and
+`sardeenz-alerts`, a `PrometheusRule` with 24 alerts split into the `sardeenz.proxy` and
+`sardeenz.control-plane` groups. OpenShift user-workload monitoring picks up the ServiceMonitors and
+the namespace-local rules; no extra selector label is needed (the kustomization adds
+`app.kubernetes.io/part-of: sardeenz`). Every rule links to one of the fixed anchors of the operator
+runbook, [`docs/usage/operations.md`](../docs/usage/operations.md).
+
+Leader-only gauges (`models_total`, `workers_total`, `device_memory_bytes`,
+`instance_state_age_seconds`, `recovery_stalled`, `pool_bytes`) are written only inside the
+leader-gated reconciliation tick, so a follower exports no series for them and a demoted leader
+keeps its last value. Every rule reading one of them gates on
+`sardeenz_control_plane_leader_is_leader`; counters need no gate (a follower's counters contribute
+0 to `rate()`/`increase()`).
+
+| Alert                                            | Condition                                                        | Severity | Runbook anchor                             |
+| ------------------------------------------------ | ---------------------------------------------------------------- | -------- | ------------------------------------------ |
+| `SardeenzProxyScrapeFailing`                     | `up` is 0 (or absent) for a proxy pod                            | critical | `#admin-listener-and-metrics`              |
+| `SardeenzProxyRedisDisconnected`                 | `sardeenz_proxy_redis_connected` is 0 for 2 m                    | critical | `#routing-map-health`                      |
+| `SardeenzProxyRoutingMapStale`                   | routing-map sync age > 120 s                                     | warning  | `#routing-map-health`                      |
+| `SardeenzProxyCircuitBreakerOpen`                | a runner endpoint's breaker open for 5 m                         | warning  | `#routing-map-health`                      |
+| `SardeenzProxyWakesFailing`                      | wake triggers with `result="failed"` > 0.01/s                    | warning  | `#readiness`                               |
+| `SardeenzProxyWakeHerdFastFail`                  | any parked herd fast-failed in 10 m                              | warning  | `#readiness`                               |
+| `SardeenzProxyParkingSaturation`                 | parked / per-model limit > 0.8                                   | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyParkingLimitRejections`            | > 5 `parking_limit_reached` 503s in 10 m                         | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyParkingTimeouts`                   | > 5 `parking_timeout` 503s in 10 m                               | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyOverloaded`                        | `overloaded` 503s > 0.01/s                                       | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyBodyBudgetExhausted`               | > 5 `body_budget` 503s in 10 m                                   | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyNotReady`                          | > 5 `model_unavailable` 503s in 10 m                             | warning  | `#readiness`                               |
+| `SardeenzProxyAllEndpointsUnhealthy`             | any `all_endpoints_unhealthy` 503 in 10 m                        | warning  | `#routing-map-health`                      |
+| `SardeenzControlPlaneScrapeFailing`              | `up` is 0 (or absent) for a control-plane pod                    | critical | `#admin-listener-and-metrics`              |
+| `SardeenzControlPlaneNoLeader`                   | every replica reports follower for 2 m                           | critical | `#leader-loss`                             |
+| `SardeenzControlPlaneLeaseFailures`              | > 3 lease failures in 15 m                                       | warning  | `#leader-loss`                             |
+| `SardeenzControlPlaneReconciliationStalled`      | a leader exists but no tick in 5 m                               | critical | `#leader-loss`                             |
+| `SardeenzControlPlaneReconciliationErrors`       | a reconciliation step errors on the leader                       | warning  | `#redis-loss-and-recovery`                 |
+| `SardeenzControlPlaneRecoveryStalled`            | an unadopted ledger row is stalled                               | warning  | `#stalled-recovery`                        |
+| `SardeenzControlPlaneInstanceLedgerGuardRefused` | row guard or runner sweep refused to act                         | warning  | `#instance-ledger-guard`                   |
+| `SardeenzControlPlaneWorkersOffline`             | a worker OFFLINE for 10 m                                        | warning  | `#readiness`                               |
+| `SardeenzControlPlaneInstanceStateStuck`         | oldest PENDING/STARTING/DRAINING/STOPPING instance > 900 s       | warning  | `#stalled-recovery`                        |
+| `SardeenzControlPlanePoolPressure`               | kvcached used/total > 0.9 (silent when no device reports a pool) | warning  | `#memory-pool-pressure`                    |
+| `SardeenzControlPlaneWakeSlow`                   | p95 wake duration > 120 s                                        | warning  | `#readiness`                               |
+
+`tests/deployment/verify-prometheus-rules.mjs` is the local and CI gate (the `monitoring` job of
+`ci.yml` runs it, then `promtool check rules` on the extracted groups with a pinned,
+checksum-verified `promtool`):
+
+```bash
+node tests/deployment/verify-prometheus-rules.mjs
+# verified 24 alerts, 19 metrics
+node tests/deployment/verify-prometheus-rules.cases.mjs
+# Verified the rule gate rejects test-only metric literals (3/3 fixture cases).
+```
+
+`verify-prometheus-rules.cases.mjs` runs the gate against a throwaway copy of the two source trees
+with fixture metric literals planted in test and production positions; it exists so the
+test-source exclusion below cannot rot into "ignore everything" without failing.
+
+### Add or change an alert
+
+- **New metric first.** A gauge or counter must be declared where the component declares its other
+  metrics (`proxy/src/health/metrics.rs` `describe_metrics()`, `control-plane/src/health/metrics.ts`)
+  and emitted at a real site; the verify script resolves every name in an expression against a
+  quoted literal in `proxy/src/**` or `control-plane/src/**` and fails on a name nothing defines.
+  Test sources are not emission sites: `__tests__/`, `*.test.ts`/`*.spec.ts` files and Rust items
+  behind `#[cfg(test)]` are excluded, so a literal that only exists in a test does not count.
+  Only cluster-provided series are exempt (`up`, `kube_*`); extend that allowlist deliberately, never
+  to paper over a missing metric.
+- **Then the rule.** Add it to the right group, with `labels.severity`, `labels.component`,
+  `annotations.summary`, `annotations.description` and a `runbook_url` pointing at one of the
+  operator page's fixed anchors (an anchor that is not a heading there fails the gate). If the
+  expression reads a leader-only gauge, gate it on `sardeenz_control_plane_leader_is_leader` — the
+  script checks that too. Add the table row above and bump `expectedAlerts` in the script when the
+  set size changes.
+
+### Cluster-gated load test
+
+This step needs a cluster and is recorded in the issue report, not reproduced in CI (no kustomize
+step in CI):
+
+```bash
+oc apply -k deployment/monitoring/
+oc get prometheusrule sardeenz-alerts -n "$SARDEENZ_NAMESPACE" -o name
+# Observe -> Alerting -> Rules shows the two groups. Drive one rule to `pending`:
+oc scale deployment/sardeenz-proxy -n "$SARDEENZ_NAMESPACE" --replicas=0
+# SardeenzProxyScrapeFailing becomes `pending` once its `for: 5m` starts (target gone => absent).
+```
 
 ## Platform image publishing and rollout
 

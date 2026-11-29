@@ -7,7 +7,10 @@ collectDefaultMetrics({ register: registry });
 
 export const modelsTotal = new Gauge({
   name: 'sardeenz_control_plane_models_total',
-  help: 'Number of models by state',
+  // Per-instance, not per logical model (#120): a model with two ACTIVE replicas contributes 2.
+  // The help text said "models" until #341; the count was already per instance, so only the
+  // wording changes (a help-text change is not a rename or relabel).
+  help: 'Number of model instances by state (per-instance, not per logical model)',
   labelNames: ['state'] as const,
   registers: [registry],
 });
@@ -23,6 +26,30 @@ export const deviceMemoryBytes = new Gauge({
   name: 'sardeenz_control_plane_device_memory_bytes',
   help: 'Device memory by worker, device, and state',
   labelNames: ['worker_id', 'device_index', 'state'] as const,
+  registers: [registry],
+});
+
+/**
+ * kvcached pool bytes per worker/device/state (#341). Emitted only for devices that report a
+ * `kvCache` block — absent means absent, not zero (`DeviceBudget.kvCache`'s contract in
+ * `memory-budget.ts`), so the pool-pressure alert stays silent when the feature is off instead of
+ * firing on a fabricated 0/0.
+ */
+export const poolBytes = new Gauge({
+  name: 'sardeenz_control_plane_pool_bytes',
+  help: 'kvcached pool bytes by worker, device and state; absent when the device reports no pool (absent means absent, not zero)',
+  labelNames: ['worker_id', 'device_index', 'state'] as const,
+  registers: [registry],
+});
+
+/**
+ * Age of the oldest instance in each lifecycle state (#341). `models_total{state}` already counts
+ * instances; this is the time dimension a "stuck in STARTING for 15 minutes" alert needs.
+ */
+export const instanceStateAge = new Gauge({
+  name: 'sardeenz_control_plane_instance_state_age_seconds',
+  help: 'Age of the oldest instance currently in each lifecycle state',
+  labelNames: ['state'] as const,
   registers: [registry],
 });
 

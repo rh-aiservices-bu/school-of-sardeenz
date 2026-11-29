@@ -147,7 +147,7 @@ fn log_budget_exceeded(
 /// the advisory pre-read check and the mid-read classification so the two paths
 /// return byte-identical envelopes.
 fn buffered_body_exceeded() -> ProxyError {
-    ProxyError::Overloaded(
+    ProxyError::BufferedBodyBudgetExceeded(
         "buffered body budget exceeded (SARDEENZ_PROXY_MAX_BUFFERED_BYTES); retry later"
             .to_string(),
     )
@@ -197,7 +197,15 @@ fn finalize(result: Result<InferenceOutcome, ProxyError>) -> Response {
                 elapsed,
             )
         }
-        Err(err) => (err.into_response(), String::new(), String::new(), 0.0),
+        Err(err) => {
+            // Read the reason before `into_response()` consumes the error (#341). Only
+            // admission rejections carry one; client errors and upstream failures do not.
+            if let Some(reason) = err.rejection_reason() {
+                counter!("sardeenz_proxy_request_rejections_total", "reason" => reason)
+                    .increment(1);
+            }
+            (err.into_response(), String::new(), String::new(), 0.0)
+        }
     };
 
     let status = response.status().as_u16().to_string();
@@ -673,5 +681,41 @@ mod tests {
 
         drop(response);
         replacing.await.unwrap();
+    }
+
+    /// The rejection counter is a dedicated series (#341): every admission
+    /// rejection increments it under its fixed reason label, and a non-rejection
+    /// error (4xx family, upstream failure) never does.
+    #[test]
+    fn finalize_counts_admission_rejections_by_reason() {
+        let recorder = crate::health::metrics::prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            let response = finalize(Err(ProxyError::ParkingLimitReached("m".to_string())));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let response = finalize(Err(ProxyError::BufferedBodyBudgetExceeded("budget".into())));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            // Not a rejection: must not create a series.
+            let _ = finalize(Err(ProxyError::ModelNotFound("m".to_string())));
+            let _ = finalize(Err(ProxyError::BadRequest("bad".to_string())));
+        });
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                r#"sardeenz_proxy_request_rejections_total{reason="parking_limit_reached"} 1"#
+            ),
+            "expected the parking rejection under its reason label: {rendered}"
+        );
+        assert!(
+            rendered.contains(r#"sardeenz_proxy_request_rejections_total{reason="body_budget"} 1"#),
+            "expected the budget rejection under its own reason label: {rendered}"
+        );
+        assert!(
+            !rendered.contains(r#"reason="model_unavailable""#)
+                && !rendered.contains(r#"reason="model_not_found""#),
+            "4xx responses must not be counted as rejections: {rendered}"
+        );
     }
 }

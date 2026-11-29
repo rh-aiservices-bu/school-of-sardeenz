@@ -466,9 +466,13 @@ parked or forwarding — a parked body counts against both budgets, and they are
 
 When a limit is hit, or the wake cannot be made to work, the proxy answers `503` with a JSON body
 whose `error.type` is one of `parking_timeout`, `parking_limit_reached`, `overloaded`,
-`model_unavailable` or `all_endpoints_unhealthy`. **`error.type` is the only discriminator**: every
-rejection is counted as `status="503"` on `sardeenz_proxy_requests_total`, and there is no
-rejection-reason counter or label today. Do not alert on a per-reason series that does not exist.
+`model_unavailable` or `all_endpoints_unhealthy`. The wire `error.type` alone cannot separate the
+aggregate byte budget from the forwarding concurrency limits (both answer `overloaded`), so the
+proxy also counts every admission rejection on
+`sardeenz_proxy_request_rejections_total{reason}`: `reason` is one of those five values plus
+`body_budget` (`SARDEENZ_PROXY_MAX_BUFFERED_BYTES`), a fixed set — never a model or endpoint name.
+Every rejection is still counted as `status="503"` on `sardeenz_proxy_requests_total`; alert on the
+`reason` series.
 
 Where to look:
 
@@ -552,8 +556,19 @@ A protocol disagreement between two writers is counted on the control-plane side
 different protocol family than the entry, or than another instance, already carries; the entry keeps
 its persisted tag.
 
-There is no proxy Redis-connected gauge or routing-sync-age metric today. The routing state is
-covered by the proxy's `/readyz`, and the parse-error counter is the other routing signal.
+Two gauges cover the proxy's own connection to that map: `sardeenz_proxy_redis_connected` (`1`
+while the sync loop is attached, `0` once the task has exited — the process keeps serving the
+last-known-good map across a Redis outage, and `/readyz` reports whether it has any usable map at
+all) and `sardeenz_proxy_routing_map_sync_age_seconds` (seconds since the last successful refresh,
+bounded by the 60 s resync on an idle cluster). The age is published by the same loop it measures,
+so a loop blocked inside a refresh freezes it instead of growing it; that case is caught as
+`redis_connected` dropping to 0 when the task gives up, not as a rising age. The parse-error
+counter is the other routing signal.
+
+A tripped circuit breaker is only re-probed when a request selects its endpoint. An endpoint that
+stops receiving traffic therefore keeps `sardeenz_proxy_circuit_breaker_state` at `1` (Open) long
+after its failures stopped; send one request at the model that owns the endpoint — or restart the
+proxy — to force the `HalfOpen` probe.
 
 **Never edit `{prefix}:routing-map` keys by hand.** A hand-written entry loses the protocol tag and
 breaks `/oip`, because the proxy resolves a model by protocol family. The repair path is a model

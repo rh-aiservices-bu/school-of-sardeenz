@@ -6,6 +6,7 @@ namespace: sardeenz
 resources:
   - servicemonitor-proxy.yaml
   - servicemonitor-control-plane.yaml
+  - prometheusrule.yaml
 
 labels:
   - pairs:

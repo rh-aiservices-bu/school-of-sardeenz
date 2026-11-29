@@ -33,6 +33,8 @@ import {
   modelsTotal,
   workersTotal,
   deviceMemoryBytes,
+  poolBytes,
+  instanceStateAge,
 } from '../health/metrics.js';
 
 export interface ReconciliationLogger {
@@ -104,6 +106,17 @@ const INSTANCE_TABLE_EPISODE_KEY = 'instance-table';
 /** The three series emitted per device by refreshMetrics (#254). */
 const DEVICE_MEMORY_STATES = ['total', 'used', 'available'] as const;
 
+/** The four pool series emitted per device that reports a `kvCache` block (#341). */
+const POOL_BYTES_STATES = ['total', 'used', 'prealloc', 'free'] as const;
+
+/** `kvCache` field backing each `sardeenz_control_plane_pool_bytes{state}` value. */
+const POOL_BYTES_FIELDS = {
+  total: 'totalBytes',
+  used: 'usedBytes',
+  prealloc: 'preallocBytes',
+  free: 'freeBytes',
+} as const;
+
 /**
  * Why a ledger row was kept instead of pruned (#241) — the `reason` of the prune step's warning
  * line, so an operator can tell "we never asked" from "we asked and the runner is still there".
@@ -146,6 +159,13 @@ export class ReconciliationService {
    * workerId → device indexes as strings. Replaced wholesale at the end of a pass, so a throw
    * leaves it stale for one tick and the next pass still computes the complete removal set. */
   private emittedDeviceSeries = new Map<string, Set<string>>();
+  /** Pool-bytes label series emitted by the previous pass (#341), same shape and swap discipline
+   * as `emittedDeviceSeries`: a device that stops reporting `kvCache` gets all four states
+   * removed, because "absent means absent, not zero". */
+  private emittedPoolSeries = new Map<string, Set<string>>();
+  /** Lifecycle states that had at least one instance in the previous pass (#341). A state whose
+   * last instance leaves gets its age series removed — otherwise a drained state keeps aging. */
+  private emittedInstanceStateAge = new Set<string>();
 
   constructor(
     private readonly lifecycle: ModelLifecycleService,
@@ -1643,6 +1663,21 @@ export class ReconciliationService {
       modelsTotal.set({ state }, count);
     }
 
+    // Oldest instance per state (#341). `models_total` is the count; this is the time dimension a
+    // "stuck in STARTING for 15 minutes" alert needs. An unparseable `stateChangedAt` contributes
+    // no age (nothing honest to report) rather than pretending the instance is brand new.
+    const now = Date.now();
+    const stateAges = new Map<string, number>();
+    for (const instance of allInstances) {
+      const changedAt = Date.parse(instance.stateChangedAt);
+      if (Number.isNaN(changedAt)) continue;
+      const ageSeconds = Math.max(0, (now - changedAt) / 1000);
+      stateAges.set(instance.state, Math.max(stateAges.get(instance.state) ?? 0, ageSeconds));
+    }
+    for (const [state, ageSeconds] of stateAges) {
+      instanceStateAge.set({ state }, ageSeconds);
+    }
+
     const allWorkers = this.workerPool.getAllWorkers();
     const statusCounts = new Map<string, number>();
     for (const status of Object.values(WorkerStatus)) {
@@ -1662,6 +1697,8 @@ export class ReconciliationService {
     // phantom VRAM in /metrics and in the Prometheus-scraped /api/metrics/memory and
     // /api/metrics/memory-history views (a removed series stops being scraped).
     const desired = new Map<string, Set<string>>();
+    // Devices that reported a `kvCache` block this pass (#341), same diff-then-remove discipline.
+    const desiredPool = new Map<string, Set<string>>();
     for (const budget of allBudgets) {
       // A stale budget is absent telemetry (same treatment as the pool-pressure evaluator): its
       // figures may be minutes old, so its series are dropped rather than frozen.
@@ -1686,6 +1723,22 @@ export class ReconciliationService {
           desired.set(budget.workerId, deviceIndexes);
         }
         deviceIndexes.add(deviceIndex);
+
+        // Only a device that reports a pool gets pool series: `kvCache` absent means absent, not
+        // zero, so a feature-off cluster exports nothing and the pool-pressure alert stays silent.
+        if (device.kvCache === undefined) continue;
+        for (const state of POOL_BYTES_STATES) {
+          poolBytes.set(
+            { worker_id: budget.workerId, device_index: deviceIndex, state },
+            device.kvCache[POOL_BYTES_FIELDS[state]],
+          );
+        }
+        let poolDeviceIndexes = desiredPool.get(budget.workerId);
+        if (!poolDeviceIndexes) {
+          poolDeviceIndexes = new Set();
+          desiredPool.set(budget.workerId, poolDeviceIndexes);
+        }
+        poolDeviceIndexes.add(deviceIndex);
       }
     }
     for (const [workerId, deviceIndexes] of this.emittedDeviceSeries) {
@@ -1696,9 +1749,26 @@ export class ReconciliationService {
         }
       }
     }
-    // Swapped last: a throw above leaves the previous map, so the next pass re-diffs from it and
+    for (const [workerId, deviceIndexes] of this.emittedPoolSeries) {
+      const stillDesired = desiredPool.get(workerId);
+      for (const deviceIndex of deviceIndexes) {
+        if (!stillDesired?.has(deviceIndex)) {
+          this.clearPoolSeries(workerId, deviceIndex);
+        }
+      }
+    }
+    // A state whose last instance left drops its age series; otherwise a drained state keeps
+    // aging forever and the stuck-state alert fires on a state nobody is in.
+    for (const state of this.emittedInstanceStateAge) {
+      if (!stateAges.has(state)) {
+        instanceStateAge.remove({ state });
+      }
+    }
+    // Swapped last: a throw above leaves the previous maps, so the next pass re-diffs from them and
     // the removals it missed still happen (removing an absent series is a no-op).
     this.emittedDeviceSeries = desired;
+    this.emittedPoolSeries = desiredPool;
+    this.emittedInstanceStateAge = new Set(stateAges.keys());
   }
 
   /** Drop every series this gauge emitted for one worker/device (#254). Removing an already
@@ -1706,6 +1776,13 @@ export class ReconciliationService {
   private clearDeviceSeries(workerId: string, deviceIndex: string): void {
     for (const state of DEVICE_MEMORY_STATES) {
       deviceMemoryBytes.remove({ worker_id: workerId, device_index: deviceIndex, state });
+    }
+  }
+
+  /** Drop every pool series this gauge emitted for one worker/device (#341). */
+  private clearPoolSeries(workerId: string, deviceIndex: string): void {
+    for (const state of POOL_BYTES_STATES) {
+      poolBytes.remove({ worker_id: workerId, device_index: deviceIndex, state });
     }
   }
 
