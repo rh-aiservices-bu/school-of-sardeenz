@@ -202,11 +202,11 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-    # The extractor writes its `{ groups: [...] }` document here and `promtool check rules` reads
-    # the same file back in a later step. os.tmpdir() is /tmp on a runner, NOT $RUNNER_TEMP, so the
-    # path has to be passed explicitly or the two steps disagree (run 46215056923).
-    env:
-      RULES_OUT: ${{ runner.temp }}/sardeenz-prometheus-rules.yaml
+    # The extractor writes its `{ groups: [...] }` document under $RUNNER_TEMP and `promtool check
+    # rules` reads the same path back in a later step. os.tmpdir() is /tmp on a runner, NOT
+    # $RUNNER_TEMP, so the path is passed explicitly or the two steps disagree (run 46215056923).
+    # RULES_OUT lives on the extractor STEP, not here: the `runner` context is not available in a
+    # job-level `env:` and its presence there fails the whole workflow at validation time (0 jobs).
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -233,13 +233,15 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" --strip-components=1 \
             "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
       - name: Verify metric names, anchors and leader gates; extract rules
+        env:
+          RULES_OUT: ${{ runner.temp }}/sardeenz-prometheus-rules.yaml
         run: node tests/deployment/verify-prometheus-rules.mjs
       # Proves the gate still rejects a metric literal that exists only in test code: without it a
       # test-only metric could green-light an alert that can never fire.
       - name: Verify the gate rejects test-only metric literals
         run: node tests/deployment/verify-prometheus-rules.cases.mjs
-      # promtool proves what the script cannot: PromQL syntax and duplicate alert names. Both sides
-      # of the path come from the job-level RULES_OUT, so the read cannot drift from the write.
+      # promtool proves what the script cannot: PromQL syntax and duplicate alert names. The write
+      # (RULES_OUT on the extractor step) and this read share $RUNNER_TEMP, so they cannot drift.
       - name: promtool check rules
         run: '"$RUNNER_TEMP/promtool" check rules "$RUNNER_TEMP/sardeenz-prometheus-rules.yaml"'
 

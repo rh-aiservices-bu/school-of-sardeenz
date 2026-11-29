@@ -464,9 +464,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (#341).** `tests/deployment/verify-prometheus-rules.mjs` honours `RULES_OUT` — an explicit
   `--out` still wins — instead of relying on `os.tmpdir()`, which is `/tmp` on a GitHub runner and
   not the `$RUNNER_TEMP` the verify step reads, so the job died with
-  `path '.../sardeenz-prometheus-rules.yaml' does not exist`. The job sets
-  `RULES_OUT: ${{ runner.temp }}/sardeenz-prometheus-rules.yaml` once, so both steps name one
-  file; the local default stays `/tmp/sardeenz-prometheus-rules.yaml`.
+  `path '.../sardeenz-prometheus-rules.yaml' does not exist`. The extractor step sets
+  `RULES_OUT: ${{ runner.temp }}/sardeenz-prometheus-rules.yaml`, so both steps name one file —
+  on the step, because the `runner` context is not available in a job-level `env:` and using it
+  there fails the workflow at validation time with zero jobs. The local default stays
+  `/tmp/sardeenz-prometheus-rules.yaml`.
 
 - **A Redis loss no longer destroys the durable record of live runners: the leader re-adopts them
   from the Postgres ledger (#241).** A new `StateRecoveryService` runs on every leader tick after
