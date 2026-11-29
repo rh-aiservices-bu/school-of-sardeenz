@@ -186,7 +186,7 @@ now **blocking** — its first green run (32/32 tests, 2026-11-25) followed the 
 fix (#325), and that one line was deleted. Since M21 the suite also carries scripted
 **failure scenarios** (`failure-scenarios.integration.test.ts`: Redis loss vs the mass-divergence
 guard, control-plane loss mid-wake, worker/runner loss mid-launch, concurrent wake triggers),
-taking it to 44 tests.
+taking it to 57 tests.
 
 ## Prometheus rules check in CI
 
