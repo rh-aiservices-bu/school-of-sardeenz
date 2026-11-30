@@ -1,11 +1,12 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-11-28 (M23 — High Availability & Operability — is implemented on
-`milestone/m23-high-availability-operability` at `11fadd9` (base `dev@aea58b4`), all six issues
-through review → verify → acceptance; awaiting the owner's PR and merge. M21 and M22 are merged,
-closed and recorded below. Next: the M23 follow-ups and cluster-gated proofs, M19's #315 and the
-vLLM/MLServer SIF republishes — see [Next](#next).)
+Last update: 2026-11-30 (M23 merged via #360 (`2b7ab65`), its decisions recorded as ADR-038/ADR-039
+via #361 (`e849cfd`); the parking, delete-race, cargo-advisory and proxy-benchmark items landed the
+same day (#364/#365/#366); the supply-chain follow-up closed #138 with ADR-040 via #367 (`9204681`)
+and re-triaged the accepted image CVEs (#356). M21 and M22 are merged, closed and recorded below.
+Next: the M23 cluster-gated proofs, M19's #315 and the vLLM/MLServer SIF republishes — see
+[Next](#next).)
 
 ## Phases (complete)
 
@@ -72,7 +73,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M20       | Dashboard Performance & Resilience (merged via #326 → `5fc0332`) — SSE re-render scope, route code splitting, one charting stack (#255); BFF timeout/abort propagation + hijacked-stream shutdown + ErrorBoundary route coverage (#256)                                                                                                                                                                                                                                                                                                                                                                 |
 | M21       | Failure-Mode Resilience (merged via #345 → `a5cee3f`) — lint honesty for `logs/` (#306), bounded catalog fetch (#296), no defaulted routing protocol tag (#309), typed wake-claim failures (#303), optional inference API key (#332), mass-divergence instance-row guard (#328), additive-only Redis-schema rule with version-skew tests (#331), `/wake` idempotency (#323), buffered-body budget (#300), two-replica proxy HA with PDB and a derived shutdown deadline (#330), ADR-031 plaintext posture (#333), scripted failure scenarios in both harnesses (#340) — milestone closed 2026-11-28     |
 | M22       | Security Posture & Supply Chain (merged via #344 → `270ade4`; decisions ADR-032…035 via #346 → `bebe3e8`) — OAuth exchange code instead of a URL-fragment JWT (#136), pinned Python test constraints (#182), pickle-weights refusal with `allowUnsafeWeights` (#336, ADR-032), gitleaks PR gate + nightly advisories + CODEOWNERS (#338, ADR-034), digest-pinned prereq images with a Dependabot coverage check (#339); #337 (SECURITY.md + threat model) via #348, then the Trivy triage follow-ups #350/#353 via #355 and ADR-036 (fixable-only code scanning) via #358 — milestone closed 2026-11-28 |
-| M23       | High Availability & Operability (implemented on `milestone/m23-high-availability-operability` @ `11fadd9`, awaiting merge) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                 |
+| M23       | High Availability & Operability (merged via #360 → `2b7ab65`; decisions ADR-038/ADR-039 via #361 → `e849cfd`) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                 |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -268,13 +269,14 @@ artifact and the publish gate unchanged. The full `Publish platform images` run 
 board from 2,354 open alerts to 10 — all fixable HIGH — and left the vendor-owned inventory in five
 `trivy-<role>-full-sarif` artifacts. Two of those ten need a base-digest bump that is blocked
 upstream (#351: libpam and libzstd1; #352: proxy tzdata/ca-certificates), and #356 re-triages the two
-accepted-risk CRITICAL CVEs.
+accepted-risk CRITICAL CVEs (one of the two was retired on 2026-11-30 — see [Landed on
+2026-11-30](#landed-on-2026-11-30)).
 
 Deploy-only remainder: the MLServer `1.7.1-rc4` → `rc5` republish (then the `runners.yaml` digest and
 `shimSource` bump) and the vLLM `rc2` republish, both on cluster; a real OpenShift OAuth round trip;
 and the new PR gate's first real runs.
 
-## M23 — High Availability & Operability (implemented, awaiting merge)
+## M23 — High Availability & Operability (merged via #360 → `2b7ab65`)
 
 Implemented on `milestone/m23-high-availability-operability` (tip `11fadd9`, base `dev@aea58b4`,
 114 files +10,685/−659) from the approved plan (`D1–D8`, decision comments on all six issues).
@@ -344,22 +346,52 @@ last exercised in the M21-era gate), `make test-python` for both shims (228 pass
 PrometheusRule, and the strict docs build. Full per-issue reports in `.omp/reports/` (agent
 scratchpad, not committed).
 
-Next, in execution order (as of 2026-11-28):
+Next, in execution order (as of 2026-11-30):
 
 | Order | Milestone                    | Issues                                  | Notes                                                                                                                                                                                |
 | ----- | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1     | M23 merge                    | #135, #241, #329, #342, #250, #341      | Implemented, accepted and opened as **PR #360** against `dev` (branch `milestone/m23-high-availability-operability`). Nothing further is in progress in-tree.                        |
-| 2     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The review seats' flagged residuals: shim 500s carry no request id, Fastify's `FSTDEP024` startup warning, the metric-stripper latent gap, the request-ids hop-table nit             |
+| —     | M23 merge                    | #135, #241, #329, #342, #250, #341      | **Merged via #360 → `2b7ab65`**; ADR-038/ADR-039 via #361 (`e849cfd`). The cluster-gated proofs (pod-kill TTR, alert load test, a live stalled-ledger remedy) are still owner-run. |
+| 1     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The review seats' flagged residuals: shim 500s carry no request id, Fastify's `FSTDEP024` startup warning, the metric-stripper latent gap, the request-ids hop-table nit             |
 | —     | M19 (remainder)              | #315                                    | Cluster-only; also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof                                                                  |
-| —     | Backlog                      | #334, #138, #284, #351, #352            | Each needs a design decision before it can be scheduled; #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues) |
-| —     | CVE re-triage (no milestone) | #356                                    | Quarterly revisit of the two accepted-risk CRITICAL CVEs; removes them from the threat model when the vendors ship fixes                                                             |
-| —     | Parking Lot                  | #10, #171, #186                         | Deferred by decision                                                                                                                                                                 |
+| —     | Backlog                      | #334, #284, #351, #352                  | Each needs a design decision before it can be scheduled; #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-11-30, still blocked) |
+| —     | CVE re-triage (no milestone) | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 — evidence in the threat model's re-triage log |
+| —     | Parking Lot                  | —                                       | Emptied 2026-11-30: #10 via #364 (`27f89f8`), #171 via #365 (`3a44e6d`), #186 via #366 (`3e0a6a2`).                                                                                 |
+
+### Landed on 2026-11-30
+
+- **Parking, delete-race, advisories, proxy benchmark** — #10 via #364 (`27f89f8`): routing-map
+  updates advance only the generations of models that actually changed, so a parked request no
+  longer re-reads its entry per unrelated update; #171 via #365 (`3a44e6d`): model DELETE refuses
+  while its deploy has no instance yet (record-only `409 operation-in-progress`); #347's remaining
+  advisory warnings via #362/#363 (five RustSEC vulns, then `anyhow`/`tokio`); #186 via #366
+  (`3e0a6a2`): the proxy's forwarding overhead is now measured — p99 added latency 354 µs (OpenAI)
+  and 357 µs (OIP) on loopback, inside the Phase 1 "< 1 ms p99" criterion.
+- **#138 closed — the librarian verifies a source image before it signs the SIF** (via #367 →
+  `9204681`, [ADR-040](../architecture/adrs/adr-040-librarian-source-image-verification.md)).
+  `build-sif.sh` gained keyless (`--cosign-identity-regexp`/`--cosign-oidc-issuer`) and key-based
+  (`--cosign-key`) verification that runs **before** `apptainer build` and fails closed;
+  `worker-base` ships cosign 3.1.5 (version + SHA-256 pinned) because the conversion stage runs
+  that image; the librarian Job gained `COSIGN_VERIFY`/`COSIGN_IDENTITY_REGEXP`/
+  `COSIGN_OIDC_ISSUER`/`COSIGN_KEY` defaulting to this repository's keyless CI identity. Residual,
+  recorded in the ADR: an image the Job built itself carries no Sigstore identity, so verification
+  is opt-in for that path. Merging republished `worker-base` and `worker` (publish green).
+- **#356 re-triage — one accepted risk retired, one kept.** From the unfiltered all-severity
+  inventory SARIF of the last full publish (not the code-scanning board, which ADR-036 filters to
+  fixable findings): the `cyrus-sasl-lib`/CVE-2026-129483 row is gone (the scan no longer reports
+  it, and RHEL marks RHEL 9 `cyrus-sasl` `Not affected` — the flaw is in the SRP server mechanism),
+  while `zlib1g`/CVE-2023-45853 stays (Debian still marks bookworm `zlib` `<ignored>` with no fixed
+  version, and the scans still report it CRITICAL in the service images). #356 was rewritten to that
+  single row and left open; [`threat-model.md`](../architecture/threat-model.md#accepted-risks) now
+  carries a dated **re-triage log**.
+- **#351/#352 re-checked, unchanged** — both upstream tag digests (`node:22-slim`,
+  `distroless/static-debian12:nonroot`) still equal the pins, so no Dockerfile change; the dated
+  checks are on the issues.
 
 Earlier milestones:
 
-- **M23** (High Availability & Operability) — implemented on
-  `milestone/m23-high-availability-operability` (`11fadd9`); see the M23 section above. Not yet
-  merged: the owner opens the PR to `dev`.
+- ~~**M23** (High Availability & Operability)~~ — **merged to `dev` via #360** (`2b7ab65`), with
+  ADR-038/ADR-039 recorded via #361 (`e849cfd`). See the M23 section above; the cluster-gated
+  proofs and the accepted-CVE re-triage remain owner-run.
 - ~~**M21** (Failure-Mode Resilience)~~ — **merged to `dev` via #345** (`a5cee3f`); its twelve issues
   were closed by the PR and the milestone was closed 2026-11-28. See the M21 section above.
 - ~~**M22** (Security Posture & Supply Chain)~~ — **merged to `dev` via #344** (`270ade4`), with the
@@ -513,14 +545,18 @@ From M23 (review-seat residuals, none blocking the merge):
 
 From the 2026-11-28 image triage (M22 follow-ups):
 
-- **#351** — `node:22-slim` still resolves to the pinned digest, so no published base carries
-  `libpam 1.5.2-6+deb12u3`; the same bump also clears `CVE-2026-124851` in `libzstd1`. These are the
-  ten remaining code-scanning alerts, all fixable HIGH. Re-entry condition on the issue.
-- **#352** — the distroless `:nonroot` tag still resolves to the pinned digest (tzdata `2026b`,
-  ca-certificates `20250419~deb12u1`). Four note-severity alerts, artifact-only until a rebuild.
-- **#356** — quarterly re-triage of the two accepted-risk CRITICAL CVEs (`CVE-2026-129483`
-  cyrus-sasl in the worker images, `CVE-2023-45853` zlib1g in the service images); removes them from
-  [`threat-model.md`](../architecture/threat-model.md#accepted-risks) when the vendors ship fixes.
+- **#351** — `node:22-slim` still resolves to the pinned digest (re-checked 2026-11-30), so no
+  published base carries `libpam 1.5.2-6+deb12u3`; the same bump also clears `CVE-2026-124851` in
+  `libzstd1`. These are the remaining code-scanning alerts, all fixable HIGH. Re-entry condition on
+  the issue.
+- **#352** — the distroless `:nonroot` tag still resolves to the pinned digest (re-checked
+  2026-11-30; tzdata `2026b`, ca-certificates `20250419~deb12u1`). Four note-severity alerts,
+  artifact-only until a rebuild.
+- **#356** — quarterly re-triage of the remaining accepted-risk CRITICAL CVE: `CVE-2023-45853`
+  zlib1g in the service images. The `cyrus-sasl-lib`/`CVE-2026-129483` row was retired on 2026-11-30
+  (the scan stopped reporting it and RHEL marks RHEL 9 `cyrus-sasl` `Not affected`); both outcomes
+  and their evidence are recorded in the
+  [`threat-model.md`](../architecture/threat-model.md#accepted-risks) re-triage log.
 
 From the Phase 5 Gate 9b run (2026-11-17, see [`phase5-gate9b-run.md`](phase5-gate9b-run.md)):
 
