@@ -113,7 +113,7 @@ Lifecycle management (drain, stop) is a worker-level concern — the control pla
 
 #### Definition of Done
 
-- [ ] Proxy routes requests to active models with < 1ms overhead (p99, excluding network transit)
+- [x] Proxy routes requests to active models with < 1ms overhead (p99, excluding network transit) — [measured on loopback](../architecture/components/proxy.md#measured-overhead)
 - [x] Connection parking works end-to-end: client sends request → proxy parks → model wakes → client receives response, with no client-side retry needed
 - [x] Thundering herd: 100 concurrent requests to the same sleeping model produce exactly 1 wake trigger
 - [x] Circuit breaker trips after configurable failure threshold and recovers after backoff
