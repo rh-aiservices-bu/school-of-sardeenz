@@ -627,7 +627,7 @@ export type paths = {
          *     `fileCount` (nested walk capped at 4 directory levels, 5000 regular files per
          *     entry and 20000 regular files per listing response across all entries, at most
          *     4 entries scanned concurrently, symlinks not followed, `sizeCapped` when a cap
-         *     was hit) and filename-only
+         *     or an unreadable directory stopped the measurement) and filename-only
          *     `manifestHints` — no file is opened. Directories that directly contain a
          *     documented weights marker (a framework config file, a `*.index.json` manifest
          *     or an allowed weight format) are flagged with `isModelDir` and are directly

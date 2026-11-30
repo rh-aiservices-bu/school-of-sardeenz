@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type * as fsPromises from 'node:fs/promises';
-import { mkdtemp, mkdir, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WeightsManifestHintsFormat } from '@sardeenz/types';
@@ -406,6 +406,39 @@ describe('WeightsBrowserService', () => {
       expect.objectContaining({ dir: fsCalls.failReaddirFor }),
       'Failed to scan weights directory entry',
     );
+  });
+
+  it('flags a nested unreadable directory as capped while keeping the files it measured', async () => {
+    const entryDir = join(root, 'org-a', 'nested-hole');
+    const blocked = join(entryDir, 'blocked');
+    await mkdir(blocked, { recursive: true });
+    await mkdir(join(entryDir, 'readable'));
+    await writeFile(join(entryDir, 'a.safetensors'), 'aa');
+    await writeFile(join(entryDir, 'readable', 'b.safetensors'), 'bbb');
+    await writeFile(join(blocked, 'c.safetensors'), 'cccc');
+
+    // The entry's own readdir succeeds, so only the nested walk can fail. As root (CI containers)
+    // chmod cannot make the directory unreadable; fall back to the recording readdir mock, which
+    // rejects for exactly this path. Locally (non-root) the kernel refuses the readdir itself.
+    const realBlocked = join(await realpath(root), 'org-a', 'nested-hole', 'blocked');
+    const asRoot = process.getuid?.() === 0;
+    if (asRoot) fsCalls.failReaddirFor = realBlocked;
+    else await chmod(blocked, 0o000);
+
+    try {
+      const entry = (await svc.list('org-a')).entries.find((e) => e.name === 'nested-hole');
+
+      // The readable subtree is measured exactly; the blocked one is silently omitted, so the
+      // totals are a lower bound and the entry is flagged instead of presented as exact.
+      expect(entry).toMatchObject({ sizeBytes: 5, fileCount: 2, sizeCapped: true });
+      expect(fsCalls.lstat.some((path) => path.endsWith('c.safetensors'))).toBe(false);
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ dir: realBlocked }),
+        'Failed to read weights directory while sizing',
+      );
+    } finally {
+      if (!asRoot) await chmod(blocked, 0o700);
+    }
   });
 
   it('refuses a symlink that resolves outside the weights root', async () => {

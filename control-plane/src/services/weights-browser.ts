@@ -142,6 +142,8 @@ export async function scanEntrySize(
           { dir: current, err: err instanceof Error ? err.message : String(err) },
           'Failed to read weights directory while sizing',
         );
+        // Unreadable is unmeasured: the omitted subtree makes the entry's totals lower bounds.
+        acc.sizeCapped = true;
         return false;
       }
     }
@@ -199,9 +201,10 @@ export async function scanEntrySize(
 // regular files per entry and MAX_LISTING_SCAN_FILES regular files per request across all entries,
 // one lstat() per counted file, symlinks never followed, no file contents read, no recursive du,
 // entry scans running ENTRY_SCAN_CONCURRENCY at a time, and a per-request memo keyed by real path
-// so the same absolute path is scanned once. When a cap stops the walk the totals are lower bounds
-// and sizeCapped is true (an entry never measured — its directory unreadable, or its turn after
-// the budget was spent — reports zeroes and sizeCapped: true).
+// so the same absolute path is scanned once. When a cap stops the walk, or a nested directory
+// cannot be read, the totals are lower bounds and sizeCapped is true (an entry never measured — its
+// directory unreadable, or its turn after the budget was spent — reports zeroes and sizeCapped:
+// true).
 export class WeightsBrowserService {
   private readonly root: string;
 
