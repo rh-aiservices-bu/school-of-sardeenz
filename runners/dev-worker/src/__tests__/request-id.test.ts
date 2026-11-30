@@ -52,6 +52,7 @@ function makeConfig(): DevWorkerConfig {
     },
     workerToken: '',
     catalogUrl: '',
+    serviceCaPath: '',
     allowInsecureCatalog: false,
   };
 }

@@ -23,6 +23,9 @@ describe('loadConfig', () => {
     'SARDEENZ_API_TOKEN',
     'SARDEENZ_WORKER_TOKEN',
     'SARDEENZ_ALLOW_UNAUTHENTICATED_API',
+    'SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH',
+    'SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH',
+    'SARDEENZ_SERVICE_CA_PATH',
   ];
 
   beforeEach(() => {
@@ -344,6 +347,39 @@ describe('loadConfig', () => {
     delete process.env['SARDEENZ_WORKER_TOKEN'];
     process.env['SARDEENZ_ALLOW_UNAUTHENTICATED_API'] = 'false';
     expect(() => loadConfig()).toThrow(/SARDEENZ_ALLOW_UNAUTHENTICATED_API/);
+  });
+
+  // API-listener TLS (ADR-041): paths are stored, never read here; the pair is all-or-nothing.
+  it('defaults the TLS cert/key paths and the service CA to empty (plaintext dev)', () => {
+    const config = loadConfig();
+    expect(config.tlsCertPath).toBe('');
+    expect(config.tlsKeyPath).toBe('');
+    expect(config.serviceCaPath).toBe('');
+  });
+
+  it('stores both TLS paths when both are set (ADR-041)', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH'] = '/etc/sardeenz/tls/tls.crt';
+    process.env['SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH'] = '/etc/sardeenz/tls/tls.key';
+    const config = loadConfig();
+    expect(config.tlsCertPath).toBe('/etc/sardeenz/tls/tls.crt');
+    expect(config.tlsKeyPath).toBe('/etc/sardeenz/tls/tls.key');
+  });
+
+  it('rejects a cert without a key (ADR-041)', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH'] = '/etc/sardeenz/tls/tls.crt';
+    expect(() => loadConfig()).toThrow(/must be set together/);
+    expect(() => loadConfig()).toThrow(/SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH/);
+  });
+
+  it('rejects a key without a cert (ADR-041)', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH'] = '/etc/sardeenz/tls/tls.key';
+    expect(() => loadConfig()).toThrow(/must be set together/);
+    expect(() => loadConfig()).toThrow(/SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH/);
+  });
+
+  it('reads SARDEENZ_SERVICE_CA_PATH when set (dead wiring until #371)', () => {
+    process.env['SARDEENZ_SERVICE_CA_PATH'] = '/etc/sardeenz/service-ca/service-ca.crt';
+    expect(loadConfig().serviceCaPath).toBe('/etc/sardeenz/service-ca/service-ca.crt');
   });
 });
 

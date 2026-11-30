@@ -1,12 +1,19 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use anyhow::Context as _;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen_addr: SocketAddr,
     pub admin_addr: SocketAddr,
     pub redis_url: String,
     pub control_plane_url: String,
+    /// `SARDEENZ_SERVICE_CA_PATH` as configured (`""` = unset). The parsed bundle lives in
+    /// `control_plane_tls`; the path is kept for #371 (data-store clients) and the startup log.
+    pub service_ca_path: String,
+    /// Trust material for the control-plane hop; `Some` iff the URL is `https://` (ADR-041).
+    pub control_plane_tls: Option<TlsTrust>,
     pub log_level: String,
     pub upstream_timeout: Duration,
     pub redis_key_prefix: String,
@@ -39,6 +46,46 @@ pub struct Config {
     /// `SARDEENZ_PARKING_TIMEOUT_SECS` cannot silently invalidate the
     /// Deployment's `terminationGracePeriodSeconds`.
     pub shutdown_drain_secs: u64,
+}
+
+/// Client trust material for one Service hop: every certificate in the injected bundle.
+#[derive(Debug, Clone)]
+pub struct TlsTrust {
+    /// The bundle exactly as read; re-parsed when the client is built.
+    pub ca_pem: Vec<u8>,
+}
+
+/// Bound for a fresh install's service-ca injection (ADR-041).
+const TLS_MATERIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const TLS_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+const TLS_WAIT_WARN: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl TlsTrust {
+    /// Reads and validates a PEM bundle. `reqwest::Certificate` is not `Debug`, so `Config`
+    /// (which derives it) carries the bytes; parsing twice at startup is the price of that.
+    pub fn from_path(path: &str) -> anyhow::Result<Self> {
+        let ca_pem = std::fs::read(path)
+            .with_context(|| format!("failed to read SARDEENZ_SERVICE_CA_PATH ({path})"))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&ca_pem)
+            .with_context(|| format!("SARDEENZ_SERVICE_CA_PATH ({path}) is not a PEM bundle"))?;
+        if certs.is_empty() {
+            anyhow::bail!("SARDEENZ_SERVICE_CA_PATH ({path}) contains no certificates");
+        }
+        Ok(Self { ca_pem })
+    }
+
+    /// Adds every certificate in the bundle to `builder`; WebPKI roots stay enabled.
+    pub(crate) fn apply(
+        &self,
+        mut builder: reqwest::ClientBuilder,
+    ) -> anyhow::Result<reqwest::ClientBuilder> {
+        for cert in reqwest::Certificate::from_pem_bundle(&self.ca_pem)
+            .context("SARDEENZ_SERVICE_CA_PATH is not a PEM bundle")?
+        {
+            builder = builder.add_root_certificate(cert);
+        }
+        Ok(builder)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +123,19 @@ impl Config {
         // either — see CircuitBreakerConfig::probe_timeout doc comment.
         let probe_timeout = std::cmp::max(cb_recovery_timeout, upstream_timeout);
 
+        // ADR-041: the scheme chooses TLS, and there is no silent downgrade — an https URL with
+        // no trust bundle would verify against WebPKI roots and fail at the first wake. No file
+        // IO here: `with_tls_material` runs the bounded injection wait, then reads the bundle.
+        let control_plane_url = std::env::var("SARDEENZ_CONTROL_PLANE_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:3000".to_string());
+        let service_ca_path = std::env::var("SARDEENZ_SERVICE_CA_PATH").unwrap_or_default();
+        if control_plane_url.starts_with("https://") && service_ca_path.trim().is_empty() {
+            anyhow::bail!(
+                "SARDEENZ_CONTROL_PLANE_URL is https:// but SARDEENZ_SERVICE_CA_PATH is not set: \
+                 refusing to start without a CA bundle (no plaintext or system-root fallback; ADR-041)"
+            );
+        }
+
         Ok(Self {
             // Renamed from SARDEENZ_LISTEN_ADDR (which the control plane also reads) so a single
             // shared .env can set both ports independently; legacy name still honored as fallback.
@@ -87,8 +147,9 @@ impl Config {
             admin_addr: parse_env("SARDEENZ_ADMIN_ADDR", "0.0.0.0:9099")?,
             redis_url: std::env::var("SARDEENZ_REDIS_URL")
                 .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string()),
-            control_plane_url: std::env::var("SARDEENZ_CONTROL_PLANE_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:3000".to_string()),
+            control_plane_url,
+            service_ca_path,
+            control_plane_tls: None,
             log_level: std::env::var("SARDEENZ_LOG_LEVEL").unwrap_or_else(|_| "info".to_string()),
             upstream_timeout,
             redis_key_prefix: std::env::var("SARDEENZ_REDIS_KEY_PREFIX")
@@ -130,6 +191,36 @@ impl Config {
     /// ≥ preStop (5 s) + this deadline).
     pub fn shutdown_deadline(&self) -> Duration {
         self.parking.timeout + Duration::from_secs(self.shutdown_drain_secs)
+    }
+
+    /// Completes the TLS half of the configuration: waits (bounded) for the injected bundle, then
+    /// reads and validates it. Plaintext mode returns `self` untouched — the knob is ignored.
+    /// Call after the tracing subscriber is initialised so the wait's warnings are visible.
+    pub async fn with_tls_material(mut self) -> anyhow::Result<Self> {
+        if !self.control_plane_url.starts_with("https://") {
+            return Ok(self);
+        }
+        let path = self.service_ca_path.clone();
+        let deadline = tokio::time::Instant::now() + TLS_MATERIAL_TIMEOUT;
+        let mut last_warn: Option<tokio::time::Instant> = None;
+        loop {
+            if std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                anyhow::bail!(
+                    "Timed out after 120000 ms waiting for {path} (service-CA injection)"
+                );
+            }
+            if last_warn.is_none_or(|t| now.duration_since(t) >= TLS_WAIT_WARN) {
+                last_warn = Some(now);
+                tracing::warn!(path, "waiting for the service-CA bundle (SARDEENZ_SERVICE_CA_PATH)");
+            }
+            tokio::time::sleep(TLS_WAIT_POLL).await;
+        }
+        self.control_plane_tls = Some(TlsTrust::from_path(&path)?);
+        Ok(self)
     }
 }
 
@@ -212,6 +303,7 @@ mod tests {
             "SARDEENZ_ADMIN_ADDR",
             "SARDEENZ_REDIS_URL",
             "SARDEENZ_CONTROL_PLANE_URL",
+            "SARDEENZ_SERVICE_CA_PATH",
             "SARDEENZ_API_TOKEN",
             "SARDEENZ_PROXY_INFERENCE_API_KEY",
             "SARDEENZ_PROXY_MAX_BODY_BYTES",
@@ -240,6 +332,11 @@ mod tests {
         assert_eq!(
             config.shutdown_drain_secs, 45,
             "default shutdown drain margin mirrors the Deployment's 45 s env value (#330)"
+        );
+        assert_eq!(config.service_ca_path, "", "the CA knob is unset in the dev default");
+        assert!(
+            config.control_plane_tls.is_none(),
+            "plaintext config carries no trust material (ADR-041)"
         );
     }
 
@@ -346,5 +443,142 @@ mod tests {
                 "blank segment in {blank:?} must be a startup error"
             );
         }
+    }
+
+    // ---- ADR-041: the control-plane hop's trust material -------------------------------
+
+    const FIXTURE_CA: &[u8] = include_bytes!("../../tests/fixtures/tls/ca.crt");
+
+    /// Writes `contents` to a unique temp path and hands back that path.
+    fn temp_file(tag: &str, contents: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "sardeenz-proxy-tls-{}-{tag}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).expect("write temp file");
+        path
+    }
+
+    /// Restores the two TLS env vars after a case, so a panic cannot leak state into the next.
+    struct TlsEnvGuard;
+
+    impl Drop for TlsEnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("SARDEENZ_CONTROL_PLANE_URL");
+            std::env::remove_var("SARDEENZ_SERVICE_CA_PATH");
+        }
+    }
+
+    #[test]
+    fn https_without_a_ca_bundle_fails_closed_at_load() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+        std::env::set_var("SARDEENZ_CONTROL_PLANE_URL", "https://cp.test:3000");
+        std::env::remove_var("SARDEENZ_SERVICE_CA_PATH");
+
+        let error = Config::from_env().expect_err("https without a bundle must not load");
+        assert!(
+            format!("{error:#}").contains("SARDEENZ_SERVICE_CA_PATH"),
+            "the error must name the variable: {error:#}"
+        );
+    }
+
+    #[test]
+    fn https_with_a_whitespace_only_ca_bundle_fails_closed_at_load() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+        std::env::set_var("SARDEENZ_CONTROL_PLANE_URL", "https://cp.test:3000");
+        std::env::set_var("SARDEENZ_SERVICE_CA_PATH", "   ");
+
+        assert!(Config::from_env().is_err(), "a blank path counts as unset (fail closed)");
+    }
+
+    #[test]
+    fn plaintext_ignores_the_ca_knob_entirely() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+        std::env::set_var("SARDEENZ_CONTROL_PLANE_URL", "http://cp.test:3000");
+        // Nonexistent on purpose: a plaintext config must never read the path.
+        std::env::set_var("SARDEENZ_SERVICE_CA_PATH", "/nonexistent/sardeenz/service-ca.crt");
+
+        let config = Config::from_env().expect("plaintext loads");
+        let config = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(config.with_tls_material())
+            .expect("the plaintext path must not touch the bundle");
+
+        assert!(config.control_plane_tls.is_none());
+        assert_eq!(config.service_ca_path, "/nonexistent/sardeenz/service-ca.crt");
+    }
+
+    #[test]
+    fn https_with_a_bundle_builds_trust_material() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+        let ca_path = temp_file("good", FIXTURE_CA);
+        std::env::set_var("SARDEENZ_CONTROL_PLANE_URL", "https://cp.test:3000");
+        std::env::set_var("SARDEENZ_SERVICE_CA_PATH", &ca_path);
+
+        let config = Config::from_env().expect("https with a bundle loads");
+        let config = tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(config.with_tls_material())
+            .expect("the fixture bundle is valid");
+
+        std::fs::remove_file(&ca_path).ok();
+        let trust = config.control_plane_tls.expect("trust material must be present");
+        assert_eq!(trust.ca_pem, FIXTURE_CA, "the bundle is kept byte-exact");
+    }
+
+    #[test]
+    fn an_unreadable_bundle_names_the_path() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+        std::env::set_var("SARDEENZ_CONTROL_PLANE_URL", "https://cp.test:3000");
+        std::env::set_var("SARDEENZ_SERVICE_CA_PATH", "/nonexistent/sardeenz/service-ca.crt");
+
+        // `TlsTrust::from_path` is what `with_tls_material` reaches after its wait; calling it
+        // directly keeps this case off the 120 s wait.
+        let error = TlsTrust::from_path("/nonexistent/sardeenz/service-ca.crt")
+            .expect_err("a missing bundle must fail");
+        assert!(
+            format!("{error:#}").contains("/nonexistent/sardeenz/service-ca.crt"),
+            "the error must name the path: {error:#}"
+        );
+    }
+
+    #[test]
+    fn a_garbage_bundle_is_rejected() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+        let bad_path = temp_file("garbage", b"not a pem bundle");
+
+        let error = TlsTrust::from_path(bad_path.to_str().expect("utf-8 path"))
+            .expect_err("a garbage bundle must fail");
+        std::fs::remove_file(&bad_path).ok();
+        // reqwest reports non-PEM input as either a parse error or an empty bundle; both are the
+        // same loud startup failure, and either message is acceptable.
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("not a PEM bundle") || message.contains("no certificates"),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[test]
+    fn an_empty_bundle_is_rejected() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+        let empty_path = temp_file("empty", b"");
+
+        let error = TlsTrust::from_path(empty_path.to_str().expect("utf-8 path"))
+            .expect_err("an empty file is not a bundle");
+        std::fs::remove_file(&empty_path).ok();
+        // reqwest may report the empty input as a parse failure before the explicit check.
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("not a PEM bundle") || message.contains("no certificates"),
+            "unexpected message: {message}"
+        );
     }
 }

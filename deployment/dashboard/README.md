@@ -62,7 +62,12 @@ With that enabled, this component's manifests configure everything else:
   admin Service and the control plane Service every 15s.
 - **`sardeenz-dashboard-service-ca` ConfigMap** is annotated for the service-ca operator to inject
   the cluster's internal CA bundle, mounted into the dashboard container so it can validate Thanos
-  Querier's TLS certificate.
+  Querier's TLS certificate — and, since [ADR-041](../../docs/architecture/adrs/adr-041-native-tls-service-hops.md),
+  also backs `SARDEENZ_SERVICE_CA_PATH` for the BFF's control-plane hop (the ConfigMap is rendered
+  by this component and mounted `optional: true` by the control-plane, proxy and worker pods). The
+  BFF dials `https://sardeenz-control-plane.sardeenz.svc:3000`; the URL host is the TLS
+  verification name, so an overlay that installs into another namespace patches
+  `SARDEENZ_CONTROL_PLANE_URL` in the same overlay.
 - **`sardeenz-dashboard-metrics-reader` Role/RoleBinding** (`rbac.yaml`) grants the dashboard's
   ServiceAccount `get` on `pods.metrics.k8s.io` in this namespace — the Thanos Querier tenancy
   port authorises the caller's token against that pod-metrics permission (not core Pods and not

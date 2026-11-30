@@ -30,7 +30,7 @@
 - [ADR-028](adr-028-drain-signal-semantics.md) — The Drain Signal Is Two-Valued: Unknown Never Means Drained _(extends ADR-010)_
 - [ADR-029](adr-029-colocation-hold-and-pressure-stop.md) — Co-location Keeps Sleep's Hold, and Pressure Evicts by Stopping _(extends ADR-011/ADR-014; amends ADR-011)_
 - [ADR-030](adr-030-platform-image-signing-and-scanning.md) — Platform Images Are Digest-Pinned, Trivy-Gated and Cosign-Signed in CI _(clarifies ADR-017; amended by ADR-036)_
-- [ADR-031](adr-031-in-namespace-plaintext-traffic.md) — In-Namespace Traffic Is Plaintext by Design at This Stage _(extends ADR-022/ADR-025)_
+- [ADR-031](adr-031-in-namespace-plaintext-traffic.md) — In-Namespace Traffic Is Plaintext by Design at This Stage _(extends ADR-022/ADR-025; amended by ADR-041)_
 - [ADR-032](adr-032-pickle-weights-refusal.md) — Pickle-Based Weights Are Refused at Runner Startup, With a Per-Model Opt-In _(extends ADR-016)_
 - [ADR-033](adr-033-sanitise-not-escape.md) — Untrusted Text Rendered Into a Rendered Surface Is Sanitised by Whitelist, Never Escaped
 - [ADR-034](adr-034-codeowners-for-gate-config.md) — CI Configuration Is Code-Owned, and a Self-Referential Gate States Its Ceiling
@@ -40,3 +40,4 @@
 - [ADR-038](adr-038-evidence-based-ledger-pruning.md) — The Instance Ledger Is Pruned and Reaped Only on Positive Evidence _(refines ADR-009)_
 - [ADR-039](adr-039-one-request-id-rule.md) — One Request-ID Rule, Echoed by a Response Layer at Every Hop _(applies ADR-005)_
 - [ADR-040](adr-040-librarian-source-image-verification.md) — The Librarian Verifies a Source Image's Signature Before It Signs the SIF _(extends ADR-017; reuses ADR-030 decision 5)_
+- [ADR-041](adr-041-native-tls-service-hops.md) — The Control Plane Serves a Service-Serving Certificate and Its Two Clients Trust the Service CA _(amends ADR-031; refines ADR-022)_

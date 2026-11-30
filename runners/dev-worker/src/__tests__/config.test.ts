@@ -10,6 +10,7 @@ describe('loadConfig', () => {
     'SARDEENZ_RUNNER_ENTRYPOINT',
     'SARDEENZ_RUNNER_CATALOG_URL',
     'SARDEENZ_ALLOW_INSECURE_CATALOG',
+    'SARDEENZ_SERVICE_CA_PATH',
   ];
 
   beforeEach(() => {
@@ -113,5 +114,17 @@ describe('loadConfig', () => {
     expect(loadConfig().allowInsecureCatalog).toBe(true);
     process.env['SARDEENZ_ALLOW_INSECURE_CATALOG'] = '0';
     expect(loadConfig().allowInsecureCatalog).toBe(false);
+  });
+
+  // Declared and plumbed for #371 (I3's Redis client); no consumer in I1 (ADR-041 decision 4).
+  it('defaults SARDEENZ_SERVICE_CA_PATH to empty', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    expect(loadConfig().serviceCaPath).toBe('');
+  });
+
+  it('reads SARDEENZ_SERVICE_CA_PATH when set', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_SERVICE_CA_PATH'] = '/etc/sardeenz/service-ca/service-ca.crt';
+    expect(loadConfig().serviceCaPath).toBe('/etc/sardeenz/service-ca/service-ca.crt');
   });
 });

@@ -13,6 +13,7 @@ const baseConfig: Config = {
   listenPort: 4000,
   logLevel: 'silent',
   controlPlaneUrl: 'http://cp.test',
+  serviceCaPath: '',
   redisUrl: 'redis://localhost:6379',
   redisKeyPrefix: 'sardeenz',
   prometheusUrl: 'http://prom.test',

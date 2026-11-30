@@ -122,6 +122,9 @@ spec:
             # weights volume and set SARDEENZ_RUNNER_CATALOG_URL=file:///weights/runners.yaml in
             # an overlay (plain http:// additionally needs SARDEENZ_ALLOW_INSECURE_CATALOG=true).
             - { name: SARDEENZ_VERIFY_SIF, value: 'true' }
+            # Generic platform-Service trust bundle. No consumer in I1; #371 (I3) wires the
+            # Redis client to it, which is why the mount lands now (ADR-041 decision 4).
+            - { name: SARDEENZ_SERVICE_CA_PATH, value: /etc/sardeenz/service-ca/service-ca.crt }
             - name: SARDEENZ_REDIS_URL
               valueFrom:
                 secretKeyRef:
@@ -157,6 +160,7 @@ spec:
             - { name: scratch, mountPath: /scratch }
             - { name: dshm, mountPath: /dev/shm }
             - { name: signing-key, mountPath: /etc/sardeenz/keys, readOnly: true }
+            - { name: service-ca, mountPath: /etc/sardeenz/service-ca, readOnly: true }
       volumes:
         - name: modules
           persistentVolumeClaim:
@@ -178,4 +182,10 @@ spec:
         - name: signing-key
           configMap:
             name: sardeenz-sif-signing-pubkey
+            optional: true
+        # Service-CA bundle for the data-store TLS of #371 (I3); optional for the same reason as
+        # the control-plane and proxy volumes (see ADR-041).
+        - name: service-ca
+          configMap:
+            name: sardeenz-dashboard-service-ca
             optional: true

@@ -63,10 +63,16 @@ async fn main() -> anyhow::Result<()> {
         .with_thread_ids(true)
         .init();
 
+    // Fresh install: the service-ca operator injects the bundle asynchronously, and the client
+    // reads it once here (ADR-041: rotation is a rollout restart). Plaintext mode skips the wait;
+    // a configured https URL ends in a loud error if the bundle never arrives, never plaintext.
+    let config = config.with_tls_material().await?;
+
     tracing::info!(
         listen_addr = %config.listen_addr,
         admin_addr = %config.admin_addr,
         redis_url = %redact_url(&config.redis_url),
+        tls = config.control_plane_tls.is_some(),
         "starting sardeenz-proxy"
     );
 

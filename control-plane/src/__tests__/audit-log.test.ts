@@ -46,6 +46,9 @@ function makeConfig(apiToken: string): Config {
     allowInsecureCatalog: false,
     apiToken,
     workerToken: '',
+    tlsCertPath: '',
+    tlsKeyPath: '',
+    serviceCaPath: '',
   };
 }
 

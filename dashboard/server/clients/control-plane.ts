@@ -1,6 +1,9 @@
+import { readFileSync } from 'node:fs';
+
 import { Agent } from 'undici';
 
 import type { Config } from '../config.js';
+import { controlPlaneUsesTls } from '../config.js';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 import { BffError, rethrowUpstreamAbort } from '../errors.js';
 import { getActor, getActorRoles, getRequestId } from '../request-context.js';
@@ -90,6 +93,11 @@ export class ControlPlaneClient {
   private readonly upstreamTimeoutMs: number;
   private readonly retryDelaysMs: readonly number[];
   private readonly retryPerAttemptMs: number;
+  /** undici connect options for the TLS hop; undefined in plaintext mode. */
+  private readonly connect?: { ca: string };
+  /** Long-lived TLS dispatcher for the paths that must not open a per-attempt pool
+   *  (`/healthz`, the model-log SSE stream). Absent in plaintext mode. */
+  private readonly tlsDispatcher?: Agent;
 
   constructor(config: Config, retry: ControlPlaneRetryPolicy = {}) {
     this.baseUrl = config.controlPlaneUrl;
@@ -97,6 +105,31 @@ export class ControlPlaneClient {
     this.upstreamTimeoutMs = config.upstreamTimeoutMs;
     this.retryDelaysMs = retry.delaysMs ?? CONTROL_PLANE_RETRY_DELAYS_MS;
     this.retryPerAttemptMs = retry.perAttemptMs ?? CONTROL_PLANE_RETRY_PER_ATTEMPT_MS;
+
+    // TLS material is read once, at construction (ADR-041: rotation is a rollout restart). The
+    // bundle is a trust input, so a missing one fails here rather than degrading to system roots.
+    if (controlPlaneUsesTls(config)) {
+      if (!config.serviceCaPath) {
+        throw new Error(
+          'SARDEENZ_CONTROL_PLANE_URL is https:// but SARDEENZ_SERVICE_CA_PATH is empty ' +
+            '(no system-root fallback)',
+        );
+      }
+      let ca: string;
+      try {
+        ca = readFileSync(config.serviceCaPath, 'utf8');
+      } catch (cause) {
+        throw new Error(
+          `Failed to read SARDEENZ_SERVICE_CA_PATH (${config.serviceCaPath}): ${
+            cause instanceof Error ? cause.message : String(cause)
+          }`,
+        );
+      }
+      // The URL host is the verification name: the shipped manifests dial the namespaced FQDN,
+      // which the service-serving certificate carries as a SAN (ADR-041, decision 3).
+      this.connect = { ca };
+      this.tlsDispatcher = new Agent({ connect: this.connect });
+    }
   }
 
   async proxyRequest(
@@ -106,6 +139,9 @@ export class ControlPlaneClient {
     signal?: AbortSignal,
     dispatcher?: Agent,
   ): Promise<Response> {
+    // Default to the long-lived TLS dispatcher: the model-log SSE stream calls this method
+    // directly, and a plaintext-only default would 502 every log stream under TLS (ADR-041).
+    const effectiveDispatcher = dispatcher ?? this.tlsDispatcher;
     const url = `${this.baseUrl}${path}`;
     const init: RequestInit = { method };
     // Only send a JSON content-type when there is actually a body. Setting it on
@@ -146,7 +182,9 @@ export class ControlPlaneClient {
     // undici's `dispatcher` is not part of the DOM RequestInit type; spreading it into an
     // `object`-typed value sidesteps TypeScript's excess-property check without a cast (same
     // pattern as clients/prometheus.ts).
-    const initWithDispatcher: object = dispatcher ? { ...init, dispatcher } : init;
+    const initWithDispatcher: object = effectiveDispatcher
+      ? { ...init, dispatcher: effectiveDispatcher }
+      : init;
     return fetch(url, initWithDispatcher);
   }
 
@@ -208,8 +246,9 @@ export class ControlPlaneClient {
       ? AbortSignal.any([signal, attemptController.signal])
       : attemptController.signal;
     // A fresh dispatcher per attempt: its connection pool is empty, so the request opens a new
-    // TCP connection and the Service can balance it to a different replica.
-    const agent = new Agent();
+    // TCP connection and the Service can balance it to a different replica. The TLS connect
+    // options ride along so a retry still trusts only the configured bundle (ADR-041).
+    const agent = new Agent(this.connect ? { connect: this.connect } : {});
     try {
       let res: Response;
       try {
@@ -431,9 +470,13 @@ export class ControlPlaneClient {
   // the timeout — a hung control plane must not stall /readyz for undici's ~300 s default.
   async isHealthy(): Promise<boolean> {
     try {
-      const res = await fetch(`${this.baseUrl}/healthz`, {
+      // The global fetch has no dispatcher of its own: without this the probe verifies against
+      // system roots and a TLS-enabled control plane makes /readyz permanently false (ADR-041).
+      const init: object = {
         signal: AbortSignal.timeout(this.upstreamTimeoutMs),
-      });
+        ...(this.tlsDispatcher ? { dispatcher: this.tlsDispatcher } : {}),
+      };
+      const res = await fetch(`${this.baseUrl}/healthz`, init);
       return res.ok;
     } catch {
       return false;

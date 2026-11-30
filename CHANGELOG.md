@@ -1556,6 +1556,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   vendor-owned inventory stays retrievable without becoming 2,300 alerts. The publish gate, the
   signing/promotion path and `.trivyignore.yaml`'s role are unchanged; ADR-030 decision 2 is amended
   by ADR-036, and `containers/README.md` and the workflow comments match.
+- **The two platform-token Service hops to the control plane are HTTPS (#369, ADR-041).** The
+  control plane's API listener (`:3000`) now serves OpenShift's service serving certificate —
+  `deployment/control-plane/service.yaml` carries `service.beta.openshift.io/serving-cert-secret-name:
+  sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mounts that required
+  Secret at `/etc/sardeenz/tls` — while the `:3001` admin listener stays plaintext and
+  NetworkPolicy-restricted. The dashboard BFF's control-plane client and the proxy's wake client
+  dial `https://sardeenz-control-plane.sardeenz.svc:3000` and trust one explicit bundle,
+  `SARDEENZ_SERVICE_CA_PATH` (mounted from `sardeenz-dashboard-service-ca`), read once at startup:
+  rotation is a rollout restart, and an `https://` URL without a bundle is a config-load error with
+  no plaintext or system-root fallback. The same CA knob is declared in all four configs (control
+  plane, BFF, worker agent, proxy) and the service-CA ConfigMap is mounted in the control-plane,
+  proxy and worker pods now, with no consumer in the control plane or worker until #371 — deliberate
+  groundwork so data-store TLS needs no manifest change. CP→worker, BFF→proxy inference,
+  proxy→runner and the data stores keep ADR-031's plaintext posture; ADR-031 is marked amended, and
+  the threat-model accepted-risk row plus the deployment-security posture text are narrowed
+  accordingly. `NODE_EXTRA_CA_CERTS` is deliberately not used for the service CA (it already
+  carries the Kubernetes API CA on both Node pods).
 
 ## [0.2.1] - 2026-10-29
 

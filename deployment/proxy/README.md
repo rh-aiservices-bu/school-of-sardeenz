@@ -10,6 +10,13 @@ The proxy reads the routing map from `sardeenz-redis` and sends wake requests to
 `sardeenz-control-plane`. It consumes `SARDEENZ_API_TOKEN` from the shared
 `sardeenz-service-tokens` Secret described in [`../README.md`](../README.md).
 
+**Wake calls are HTTPS** ([ADR-041](../../docs/architecture/adrs/adr-041-native-tls-service-hops.md)):
+`SARDEENZ_CONTROL_PLANE_URL` is `https://sardeenz-control-plane.sardeenz.svc:3000` and the proxy
+trusts `SARDEENZ_SERVICE_CA_PATH=/etc/sardeenz/service-ca/service-ca.crt`, mounted from the
+`sardeenz-dashboard-service-ca` ConfigMap. The URL host is the TLS verification name, so an overlay
+that installs into another namespace must patch `SARDEENZ_CONTROL_PLANE_URL` in the same overlay.
+An `https://` URL without a bundle is a startup error — there is no plaintext fallback.
+
 ## High availability and graceful shutdown
 
 The Deployment runs **two replicas** behind the inference Service, with a PodDisruptionBudget

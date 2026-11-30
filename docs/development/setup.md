@@ -62,6 +62,12 @@ connect to whatever host ports you configured.
 > respectively (each still falling back to the legacy `SARDEENZ_LISTEN_ADDR`), so a single
 > `.env` can set both independently.
 
+> **TLS is off in development and on in the shipped manifests.** Local dev runs plaintext: leave
+> `SARDEENZ_CONTROL_PLANE_TLS_{CERT,KEY}_PATH` unset and keep both control-plane URLs on `http://`.
+> Turning TLS on locally needs a client `https://` URL **and** `SARDEENZ_SERVICE_CA_PATH` pointing
+> at a bundle that trusts the listener, plus a cert/key pair for the control plane — a half-configured
+> pair, or `https://` without a bundle, is a startup error (ADR-041).
+
 > **Tokens fail closed.** The control plane requires both `SARDEENZ_API_TOKEN` and
 > `SARDEENZ_WORKER_TOKEN` at startup (the dev worker needs only `SARDEENZ_WORKER_TOKEN`);
 > missing, empty or whitespace-only values fail the start. Set

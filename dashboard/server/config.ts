@@ -5,6 +5,11 @@ export interface Config {
   readonly listenPort: number;
   readonly logLevel: string;
   readonly controlPlaneUrl: string;
+  /**
+   * PEM bundle trusted for the control-plane API's TLS certificate (ADR-041). Required when
+   * `controlPlaneUrl` is `https://`; ignored for `http://`.
+   */
+  readonly serviceCaPath: string;
   readonly redisUrl: string;
   readonly redisKeyPrefix: string;
   readonly prometheusUrl: string;
@@ -80,11 +85,24 @@ export function loadConfig(): Config {
     throw new Error(`Invalid AUTH_MODE: ${authMode}. Must be none, simple, or oauth.`);
   }
 
+  // TLS is chosen by the URL scheme, and there is no silent downgrade (ADR-041): an https URL
+  // without a CA bundle would otherwise verify against system roots and fail at the first
+  // request, so it is a boot error instead. A plaintext URL ignores the knob entirely.
+  const controlPlaneUrl = optionalEnv('SARDEENZ_CONTROL_PLANE_URL', 'http://localhost:3000');
+  const serviceCaPath = optionalEnv('SARDEENZ_SERVICE_CA_PATH', '');
+  if (controlPlaneUrl.startsWith('https://') && !serviceCaPath.trim()) {
+    throw new Error(
+      'SARDEENZ_CONTROL_PLANE_URL is https:// but SARDEENZ_SERVICE_CA_PATH is not set: refusing ' +
+        'to start without a CA bundle (there is no plaintext or system-root fallback; ADR-041)',
+    );
+  }
+
   return {
     listenAddr: host ?? '0.0.0.0',
     listenPort: parseInt(portStr ?? '4000', 10),
     logLevel: optionalEnv('SARDEENZ_LOG_LEVEL', 'info'),
-    controlPlaneUrl: optionalEnv('SARDEENZ_CONTROL_PLANE_URL', 'http://localhost:3000'),
+    controlPlaneUrl,
+    serviceCaPath,
     redisUrl: optionalEnv('SARDEENZ_REDIS_URL', 'redis://localhost:6379'),
     redisKeyPrefix: optionalEnv('SARDEENZ_REDIS_KEY_PREFIX', 'sardeenz'),
     prometheusUrl: optionalEnv('SARDEENZ_PROMETHEUS_URL', 'http://localhost:9090'),
@@ -120,6 +138,11 @@ export function loadConfig(): Config {
     inferenceApiKey: optionalEnv('SARDEENZ_INFERENCE_API_KEY', ''),
     publicUrl: optionalEnv('SARDEENZ_PUBLIC_URL', ''),
   };
+}
+
+/** TLS is chosen by the URL scheme, never by a flag (ADR-041). */
+export function controlPlaneUsesTls(config: Pick<Config, 'controlPlaneUrl'>): boolean {
+  return config.controlPlaneUrl.startsWith('https://');
 }
 
 export interface AuthConfigLogger {

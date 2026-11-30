@@ -59,6 +59,16 @@ store itself (no Kubernetes Job — so it works identically under Podman/VM). Th
 | `SARDEENZ_APPTAINER_BIN`      | apptainer binary                                                  | `apptainer`                               |
 | `SARDEENZ_VERIFY_SIF`         | `apptainer verify` pulled SIFs before publishing                  | `true`                                    |
 | `APPTAINER_AUTH_FILE`         | Docker-format credentials for private OCI registries              | unset (public registries only)            |
+| `SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH` | API-listener certificate (PEM); both-or-neither with the key | unset (plaintext)                         |
+| `SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH`  | API-listener private key (PEM); both-or-neither with the cert | unset (plaintext)                         |
+| `SARDEENZ_SERVICE_CA_PATH`    | PEM bundle trusted for platform Service TLS; no consumer until #371 | `/etc/sardeenz/service-ca/service-ca.crt` |
+
+The Deployment serves HTTPS on `:3000` ([ADR-041](../../docs/architecture/adrs/adr-041-native-tls-service-hops.md)):
+`service.yaml` carries `service.beta.openshift.io/serving-cert-secret-name:
+sardeenz-control-plane-serving-cert` and `appProtocol: https` on the API port, and the pod mounts
+that (required) Secret at `/etc/sardeenz/tls`. The admin listener on `:3001` stays plaintext. A
+cluster without the service-ca operator must supply the Secret itself or clear both TLS path vars
+and revert the clients' URLs — a missing Secret keeps the pod from starting on purpose.
 
 Real OCI download is the default and does not itself require Apptainer. Set
 `SARDEENZ_SIF_IMPORTER=stub` explicitly only for dev/CI checks that need a non-runnable placeholder

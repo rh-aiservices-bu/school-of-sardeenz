@@ -43,6 +43,12 @@ interface DeploymentManifest {
           image?: string;
           env?: Array<{ name: string; value?: string }>;
           ports?: Array<{ name?: string; containerPort: number; protocol?: string }>;
+          volumeMounts?: Array<{ name: string; mountPath: string; readOnly?: boolean }>;
+        }>;
+        volumes?: Array<{
+          name: string;
+          configMap?: { name: string; optional?: boolean };
+          secret?: { secretName: string; optional?: boolean };
         }>;
       };
     };
@@ -210,4 +216,100 @@ describe('vLLM kvcached runner compatibility', () => {
       expect(containerfile).toMatch(/VLLM_USE_V2_MODEL_RUNNER=0/);
     },
   );
+});
+
+describe('platform Service CA wiring (ADR-041)', () => {
+  const serviceCaMountPath = '/etc/sardeenz/service-ca';
+  const serviceCaFilePath = `${serviceCaMountPath}/service-ca.crt`;
+  const workerDeployment = readManifest<DeploymentManifest>(
+    'deployment/sif-runner/worker-deployment.yaml',
+  );
+
+  type Container = DeploymentManifest['spec']['template']['spec']['containers'][number];
+
+  function container(deployment: DeploymentManifest): Container {
+    const found = deployment.spec.template.spec.containers[0];
+    if (!found) throw new Error('deployment has no container');
+    return found;
+  }
+
+  function envValue(deployment: DeploymentManifest, name: string): string | undefined {
+    return container(deployment).env?.find((entry) => entry.name === name)?.value;
+  }
+
+  it('mounts service-ca read-only and sets SARDEENZ_SERVICE_CA_PATH in the worker pod', () => {
+    const worker = container(workerDeployment);
+    expect(
+      worker.volumeMounts?.find((mount) => mount.name === 'service-ca'),
+    ).toEqual({ name: 'service-ca', mountPath: serviceCaMountPath, readOnly: true });
+    expect(envValue(workerDeployment, 'SARDEENZ_SERVICE_CA_PATH')).toBe(serviceCaFilePath);
+    // The worker has no control-plane client, so it must not carry any control-plane knob.
+    expect(worker.env?.some((entry) => entry.name.startsWith('SARDEENZ_CONTROL_PLANE_'))).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    'deployment/control-plane/deployment.yaml',
+    'deployment/dashboard/deployment.yaml',
+    'deployment/proxy/deployment.yaml',
+  ])('mounts the same bundle in %s', (path) => {
+    const manifest = readManifest<DeploymentManifest>(path);
+    expect(
+      container(manifest).volumeMounts?.find((mount) => mount.name === 'service-ca'),
+    ).toEqual({ name: 'service-ca', mountPath: serviceCaMountPath, readOnly: true });
+    expect(envValue(manifest, 'SARDEENZ_SERVICE_CA_PATH')).toBe(serviceCaFilePath);
+  });
+
+  it('backs every service-ca mount with the injected sardeenz-dashboard-service-ca ConfigMap', () => {
+    // The dashboard renders the ConfigMap, so its own volume is required. The other three are
+    // optional: a per-component `oc apply -k deployment/<component>` must not block on a
+    // ConfigMap owned by the dashboard component, and a missing bundle fails those pods' bounded
+    // startup wait instead (ADR-041).
+    const cases: Array<{ path: string; optional: boolean | undefined }> = [
+      { path: 'deployment/control-plane/deployment.yaml', optional: true },
+      { path: 'deployment/dashboard/deployment.yaml', optional: undefined },
+      { path: 'deployment/proxy/deployment.yaml', optional: true },
+      { path: 'deployment/sif-runner/worker-deployment.yaml', optional: true },
+    ];
+
+    for (const { path, optional } of cases) {
+      const manifest = readManifest<DeploymentManifest>(path);
+      const volume = manifest.spec.template.spec.volumes?.find(
+        (candidate) => candidate.name === 'service-ca',
+      );
+      expect({ path, volume }).toEqual({
+        path,
+        volume: {
+          name: 'service-ca',
+          configMap: { name: 'sardeenz-dashboard-service-ca', optional },
+        },
+      });
+    }
+  });
+
+  it('mounts the control plane serving certificate as a required Secret', () => {
+    const controlPlane = readManifest<DeploymentManifest>(
+      'deployment/control-plane/deployment.yaml',
+    );
+    const volume = controlPlane.spec.template.spec.volumes?.find((entry) => entry.name === 'tls');
+    expect(volume).toEqual({
+      name: 'tls',
+      secret: { secretName: 'sardeenz-control-plane-serving-cert' },
+    });
+  });
+
+  it('never routes the platform Service CA through NODE_EXTRA_CA_CERTS', () => {
+    for (const path of [
+      'deployment/control-plane/deployment.yaml',
+      'deployment/dashboard/deployment.yaml',
+    ]) {
+      const manifest = readManifest<DeploymentManifest>(path);
+      // The variable already carries the Kubernetes API CA on both Node pods; adding the service
+      // CA there would be process-global and HOP-agnostic (ADR-041 decision 4).
+      expect(envValue(manifest, 'NODE_EXTRA_CA_CERTS')).toBe(
+        '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt',
+      );
+    }
+  });
 });

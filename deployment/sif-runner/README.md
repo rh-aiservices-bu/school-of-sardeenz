@@ -49,6 +49,14 @@ clusters: mount a catalog file on the weights PVC and point the variable at
 requires `SARDEENZ_ALLOW_INSECURE_CATALOG=true`). The catalog is read once — restart the worker
 after changing it.
 
+The Deployment also mounts `sardeenz-dashboard-service-ca` at `/etc/sardeenz/service-ca` (read-only)
+and sets `SARDEENZ_SERVICE_CA_PATH=/etc/sardeenz/service-ca/service-ca.crt`. The worker has **no
+consumer** for it yet: [#371](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/371)
+(I3) wires its Redis client to that bundle, which is why the mount ships now
+([ADR-041](../../docs/architecture/adrs/adr-041-native-tls-service-hops.md) decision 4). The volume
+is `optional: true`, so a per-component apply never blocks on a ConfigMap the dashboard component
+renders.
+
 ## Runner port policy
 
 The Deployment pins `SARDEENZ_WORKER_PORT=9100`, `SARDEENZ_RUNNER_PORT_START=9101`, and
