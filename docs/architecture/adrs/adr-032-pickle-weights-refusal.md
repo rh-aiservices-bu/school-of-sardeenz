@@ -8,6 +8,11 @@ weights it loads are not) and relates to
 [#284](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/284) (signing/checksumming
 weights — deliberately still open). Signing weights is out of scope here.
 
+Amended (2026-11-30, [#370](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/370) / M24):
+decision 2's courtesy check gains a filesystem probe, decision 6's one-list rule now also fixes what
+discovery calls a model directory, and the weights listing's size figure is defined as a bounded
+estimate. Decisions 1, 3, 4 and 5 are unchanged; the shim remains the enforcement point.
+
 ## Context
 
 Engine SIFs are signature-verified before they run ([ADR-017](adr-017-runner-image-pipeline.md)),
@@ -81,3 +86,55 @@ path. Three facts made that the platform's largest unstated trust assumption:
 - Refusing repository code execution (`runtimeModule`, `--trust-remote-code`).
 - Scanning inside the SIF at build time, or trusting the SIF for the weights check.
 - Version-pinning the shims' Python dependencies (they install atop the engine base images).
+
+## Amendment (2026-11-30)
+
+**1. Courtesy vs strictness.** The control plane's early answer is advisory in origin (decision 2)
+but its strictness is scoped by what it can see. Before a model row is written, `POST`/`PUT
+/api/v1/models` resolve the model path and check it; the check is strict only when the weights root
+is readable on the control plane (`realpath` of the root, then one `readdir` of it, both succeed)
+and degrades to today's advisory behaviour — one `warn` with `event: weights-validation-skipped`,
+deploy continues — when it is not. The runner shim is still the authority; a refusal here never
+replaces the engine's own error.
+
+**2. Real path rule.** The published containment check is syntactic (absolute, no `..`, under the
+root) and never touched the filesystem. A stored or submitted `modelPath` is now additionally
+resolved with `realpath(2)` — both sides — and re-checked for containment, refusing a symlink
+inside the root that points outside it. Absence is enforced at every call site, with one retry
+after 250 ms to absorb mount-attribute lag. The start path therefore re-checks real containment
+and existence at launch; only the marker check is authoring-time (deploy/PUT), so a directory whose
+marker files are not yet visible cannot block a wake — the engine's own error is the honest answer
+there. `allowUnsafeWeights` skips the marker check (decision 4's persisted "I accept this
+directory"), never absence and never containment.
+
+**3. The marker list is decision 6's list.** Discovery's `isModelDir` and the deploy-time check
+derive from the *Format policy* table in `docs/usage/deployment-security.md`: the allowed
+extensions plus the framework config names (`config.json`, `model-settings.json`,
+`tokenizer.json`, `tokenizer.model`) and `*.index.json`. Both are computed from a directory's own
+immediate listing — a marker inside a nested directory does not count. Pickle formats — `.bin`,
+`.pt`, `.pth` (the three the published contract previously called markers) and decision 1's other
+four, `.ckpt`, `.pkl`, `.pickle` and `.joblib` — are refused by decision 1 and are therefore not
+model markers, so a `.bin`-only directory is reported as not-a-model and refused earlier by the
+pickle scan, never as a valid model directory.
+
+**4. CephFS attribute-cache residual.** The control plane's view of `SARDEENZ_WEIGHTS_DIR` goes
+through the same RWX mount as the workers, and CephFS caches attributes (directory entries
+included) on the client. A directory placed moments ago can therefore resolve `ENOENT` on the
+control plane while it is already present for the worker, and a removed one can appear present.
+The existence check retries the resolution once after 250 ms before refusing, and the operator
+remedy for a spurious refusal is to retry the deploy (or the start); the error text names the
+path. This residual is accepted, not fixed: writes to the weights directory are already
+code-execution-equivalent (decision 3's premise), so a stale view cannot widen the boundary the
+format refusal protects.
+
+**5. Discovery is bounded.** The weights listing's `sizeBytes` and `fileCount` are produced by one
+bounded walk per entry: the entry's own `readdir` for markers and hints, then at most **4**
+directory levels below the entry and at most **5000** regular files, one `lstat` per counted file,
+symlinks never followed and no file contents read — never a recursive `du` over an RWX tree. When
+the depth cap or the file cap stops the walk, both figures are lower bounds and the entry carries
+`sizeCapped: true`; `sizeBytes` is an estimate for the operator, not an accounting figure.
+`.staging` and the `.sardeenz-weights.json` sidecar stay invisible because the listing filters
+dot-named entries (decision 7's placement rule relies on it). Across one listing response the walk
+measures at most **20000** regular files, a budget shared by every entry (an entry whose turn comes
+after it is spent reports zeroes and `sizeCapped: true`), and entry scans run at most **4** at a
+time.

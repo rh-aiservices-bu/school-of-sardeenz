@@ -9,6 +9,7 @@
  *   metrics    — Metrics dashboard
  *   auth       — Login and OAuth callback
  *   catalog    — Runner catalog page
+ *   weights    — Weights page
  *   playground — Chatbot Playground page
  */
 
@@ -23,6 +24,7 @@ import workersEn from './locales/en/workers.json';
 import metricsEn from './locales/en/metrics.json';
 import authEn from './locales/en/auth.json';
 import catalogEn from './locales/en/catalog.json';
+import weightsEn from './locales/en/weights.json';
 import playgroundEn from './locales/en/playground.json';
 
 void i18n
@@ -31,7 +33,17 @@ void i18n
   .init({
     fallbackLng: 'en',
     defaultNS: 'common',
-    ns: ['common', 'cluster', 'models', 'workers', 'metrics', 'auth', 'catalog', 'playground'],
+    ns: [
+      'common',
+      'cluster',
+      'models',
+      'workers',
+      'metrics',
+      'auth',
+      'catalog',
+      'weights',
+      'playground',
+    ],
     resources: {
       en: {
         common: commonEn,
@@ -41,6 +53,7 @@ void i18n
         metrics: metricsEn,
         auth: authEn,
         catalog: catalogEn,
+        weights: weightsEn,
         playground: playgroundEn,
       },
     },

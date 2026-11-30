@@ -8,7 +8,11 @@
 
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
-import { NotificationVariant, type ControlPlaneComponents } from '@sardeenz/types';
+import {
+  NotificationVariant,
+  WeightsManifestHintsFormat,
+  type ControlPlaneComponents,
+} from '@sardeenz/types';
 import { test, expect, bffUrl } from './fixtures.js';
 
 // ---------------------------------------------------------------------------
@@ -89,6 +93,43 @@ const MODELS = [
 ];
 
 const ACTIVE_MODEL = MODELS[0];
+const WEIGHTS_ROOT_LISTING = {
+  root: '/weights',
+  path: '/weights',
+  relativePath: '',
+  entries: [
+    {
+      name: 'model-x',
+      relativePath: 'model-x',
+      path: '/weights/model-x',
+      isModelDir: true,
+      sizeBytes: 3 * 1024 ** 3,
+      fileCount: 4,
+      sizeCapped: false,
+      manifestHints: {
+        format: WeightsManifestHintsFormat.safetensors,
+        sharded: true,
+        hasConfig: true,
+        hasTokenizer: true,
+      },
+    },
+    {
+      name: 'scratch',
+      relativePath: 'scratch',
+      path: '/weights/scratch',
+      isModelDir: false,
+      sizeBytes: 0,
+      fileCount: 0,
+      sizeCapped: false,
+      manifestHints: {
+        format: WeightsManifestHintsFormat.none,
+        sharded: false,
+        hasConfig: false,
+        hasTokenizer: false,
+      },
+    },
+  ],
+} satisfies ControlPlaneComponents['schemas']['WeightsListing'];
 const NOTIFICATIONS: ControlPlaneComponents['schemas']['Notification'][] = [
   {
     id: '00000000-0000-4000-8000-000000000001',
@@ -276,6 +317,20 @@ test.describe('Accessibility — WCAG 2.1 AA scanning', () => {
     await page.goto(bffUrl(bffPort, '/workers'));
 
     await expect(page.getByText('No workers registered')).toBeVisible();
+
+    await runA11yCheck(page);
+  });
+
+  test('Weights (/weights) has no accessibility violations', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setWeights({ '': WEIGHTS_ROOT_LISTING });
+
+    await page.goto(bffUrl(bffPort, '/weights'));
+
+    await expect(page.getByRole('grid', { name: 'Weights' })).toBeVisible();
 
     await runA11yCheck(page);
   });

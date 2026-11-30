@@ -1,9 +1,9 @@
 // @vitest-environment node
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Mock } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { ClusterEventType, ModelLifecycleState, Protocol } from '@sardeenz/types';
@@ -14,6 +14,7 @@ import { WorkerHttpError } from '../../clients/worker.js';
 import { StateConflictError } from '../../errors.js';
 import { registry } from '../../health/metrics.js';
 import { WeightsPolicyService } from '../../services/weights-policy.js';
+import { isContainedIn } from '../../utils/path-containment.js';
 
 const INSTANCE_ID = 'inst-000000000001';
 
@@ -66,6 +67,7 @@ interface Overrides {
   releaseInstanceReservations?: Mock;
   clusterEvents?: Mock;
   weightsPolicy?: Pick<RouteDeps['weightsPolicy'], 'findRefusedWeightFiles'>;
+  weightsDir?: string;
 }
 
 function buildApp(over: Overrides = {}): {
@@ -103,7 +105,7 @@ function buildApp(over: Overrides = {}): {
   const createWorkerClient = vi.fn(() => ({ stopRunner, getRunnerByInstance }));
 
   const deps = {
-    config: { weightsDir: '/weights' },
+    config: { weightsDir: over.weightsDir ?? '/weights' },
     leaderElection: { isLeader: true },
     lifecycle: {
       getInstance,
@@ -225,8 +227,10 @@ function buildDeployApp(over: DeployOverrides = {}): {
   app: FastifyInstance;
   deps: Record<string, unknown>;
   logError: Mock;
+  logWarn: Mock;
 } {
   const logError = vi.fn();
+  const logWarn = vi.fn();
   let currentMoveOperation: MoveOperation | null = null;
   const createMoveOperation = vi.fn((operation: MoveOperation) => {
     if (currentMoveOperation) return false;
@@ -354,6 +358,7 @@ function buildDeployApp(over: DeployOverrides = {}): {
 
   const app = Fastify({ logger: false });
   app.log.error = logError;
+  app.log.warn = logWarn;
   app.setErrorHandler(
     (
       error: Error & { statusCode?: number; code?: string; details?: Record<string, unknown> },
@@ -366,7 +371,7 @@ function buildDeployApp(over: DeployOverrides = {}): {
     },
   );
   registerModelRoutes(app, deps);
-  return { app, deps: deps as unknown as Record<string, unknown>, logError };
+  return { app, deps: deps as unknown as Record<string, unknown>, logError, logWarn };
 }
 
 const DEPLOY_BODY = {
@@ -999,6 +1004,333 @@ describe('POST /api/v1/models modelPath containment', () => {
 
     expect(res.statusCode).toBe(400);
     expect(res.json<{ code: string }>().code).toBe('INVALID_REQUEST');
+  });
+});
+
+describe('modelPath filesystem validation (#370)', () => {
+  const STOPPED_RECORD = {
+    name: 'm1',
+    runnerType: 'vllm',
+    modelPath: '/weights/m1',
+    requiredMemory: 8e9,
+    deviceType: 'CUDA',
+    tensorParallel: 1,
+    engineConfig: null,
+    engineArgs: null,
+    runtimeModule: 'vllm-0.21',
+    pinned: false,
+  };
+
+  const PLACEMENT = {
+    workerId: 'w1',
+    runnerType: 'vllm',
+    devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+  };
+
+  const tempDirs: string[] = [];
+  async function makeTempDir(prefix: string): Promise<string> {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  it('refuses an absent path under a readable root', async () => {
+    const weightsDir = await makeTempDir('sardeenz-deploy-weights-');
+    const createModelRecord = vi.fn();
+    const deployModel = vi.fn();
+    const { app } = buildDeployApp({ weightsDir, createModelRecord, deployModel });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: { ...DEPLOY_BODY, modelPath: join(weightsDir, 'm1') },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ code: string }>().code).toBe('INVALID_REQUEST');
+    expect(res.json<{ error: string }>().error).toContain('does not exist');
+    expect(createModelRecord).not.toHaveBeenCalled();
+    expect(deployModel).not.toHaveBeenCalled();
+  });
+
+  it('refuses a marker-less directory', async () => {
+    const weightsDir = await makeTempDir('sardeenz-deploy-weights-');
+    const modelPath = join(weightsDir, 'm1');
+    await mkdir(modelPath);
+    const { app } = buildDeployApp({ weightsDir });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: { ...DEPLOY_BODY, modelPath },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ error: string }>().error).toContain('does not contain model weights');
+  });
+
+  it('accepts a marker-less directory when allowUnsafeWeights is set', async () => {
+    const weightsDir = await makeTempDir('sardeenz-deploy-weights-');
+    const modelPath = join(weightsDir, 'm1');
+    await mkdir(modelPath);
+    const createModelRecord = vi.fn((params: Record<string, unknown>) =>
+      Promise.resolve({
+        id: 'rec-1',
+        name: params.name,
+        runnerType: params.runnerType,
+        modelPath: params.modelPath,
+        requiredMemory: params.requiredMemory,
+        tensorParallel: 1,
+        allowUnsafeWeights: true,
+      }),
+    );
+    const { app } = buildDeployApp({
+      weightsDir,
+      createModelRecord,
+      place: vi.fn(() => PLACEMENT),
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: { ...DEPLOY_BODY, modelPath, allowUnsafeWeights: true },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(createModelRecord).toHaveBeenCalled();
+  });
+
+  it('refuses a symlink escaping the root after realpath', async () => {
+    const weightsDir = await makeTempDir('sardeenz-deploy-weights-');
+    const outsideDir = await makeTempDir('sardeenz-outside-');
+    const modelPath = join(weightsDir, 'escape');
+    await symlink(outsideDir, modelPath);
+    // The syntactic check passes — only the real-path resolution catches the escape.
+    expect(isContainedIn(modelPath, weightsDir)).toBe(true);
+    const { app } = buildDeployApp({ weightsDir });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: { ...DEPLOY_BODY, modelPath },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ error: string }>().error).toContain('resolves outside');
+  });
+
+  it('fails open with one warn when the weights root is missing', async () => {
+    const root = await makeTempDir('sardeenz-deploy-weights-');
+    const missingRoot = join(root, 'nope');
+    const { app, logWarn } = buildDeployApp({
+      weightsDir: missingRoot,
+      place: vi.fn(() => PLACEMENT),
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: { ...DEPLOY_BODY, modelPath: join(missingRoot, 'm1') },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(logWarn).toHaveBeenCalledTimes(1);
+    expect(logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'weights-validation-skipped', stage: 'root' }),
+      expect.any(String),
+    );
+  });
+
+  it('reports the pickle refusal before the marker refusal', async () => {
+    const weightsDir = await makeTempDir('sardeenz-deploy-weights-');
+    const modelPath = join(weightsDir, 'pickled');
+    await mkdir(modelPath);
+    await writeFile(join(modelPath, 'pytorch_model.bin'), 'x');
+    const weightsPolicy = {
+      findRefusedWeightFiles: vi.fn(() => Promise.resolve(['pytorch_model.bin'])),
+    };
+    const { app } = buildDeployApp({ weightsDir, weightsPolicy });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: { ...DEPLOY_BODY, modelPath },
+    });
+
+    expect(res.statusCode).toBe(400);
+    const message = res.json<{ error: string }>().error;
+    expect(message).toContain('pickle-based weight files');
+    expect(message).toContain('SARDEENZ_ALLOW_UNSAFE_WEIGHTS');
+    expect(message).not.toContain('does not contain model weights');
+  });
+
+  const UPDATE_BODY = {
+    runnerType: 'vllm',
+    requiredMemory: 8e9,
+    tensorParallel: 1,
+    pinned: false,
+    allowCoLocation: false,
+    allowUnsafeWeights: false,
+  };
+
+  it('refuses an absent path at update', async () => {
+    const weightsDir = await makeTempDir('sardeenz-deploy-weights-');
+    const { app } = buildApp({
+      weightsDir,
+      getInstance: vi.fn(() => Promise.resolve(null)),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+    });
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/m1',
+      payload: { ...UPDATE_BODY, modelPath: join(weightsDir, 'm1') },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ error: string }>().error).toContain('does not exist');
+  });
+
+  it('refuses a marker-less directory at update', async () => {
+    const weightsDir = await makeTempDir('sardeenz-deploy-weights-');
+    const modelPath = join(weightsDir, 'm1');
+    await mkdir(modelPath);
+    const { app } = buildApp({
+      weightsDir,
+      getInstance: vi.fn(() => Promise.resolve(null)),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+    });
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/m1',
+      payload: { ...UPDATE_BODY, modelPath },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ error: string }>().error).toContain('does not contain model weights');
+  });
+
+  it('refuses a symlink escape at update', async () => {
+    const weightsDir = await makeTempDir('sardeenz-deploy-weights-');
+    const outsideDir = await makeTempDir('sardeenz-outside-');
+    const modelPath = join(weightsDir, 'escape');
+    await symlink(outsideDir, modelPath);
+    const { app } = buildApp({
+      weightsDir,
+      getInstance: vi.fn(() => Promise.resolve(null)),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+    });
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/m1',
+      payload: { ...UPDATE_BODY, modelPath },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ error: string }>().error).toContain('resolves outside');
+  });
+
+  it('fails open with one warn when the root is missing at update', async () => {
+    const root = await makeTempDir('sardeenz-deploy-weights-');
+    const missingRoot = join(root, 'nope');
+    const { app, logWarn } = buildApp({
+      weightsDir: missingRoot,
+      getInstance: vi.fn(() => Promise.resolve(null)),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+    });
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/m1',
+      payload: { ...UPDATE_BODY, modelPath: join(missingRoot, 'm1') },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(logWarn).toHaveBeenCalledTimes(1);
+    expect(logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'weights-validation-skipped', stage: 'root' }),
+      expect.any(String),
+    );
+  });
+
+  it('refuses a stored modelPath that leaves the root through a symlink', async () => {
+    const weightsDir = await makeTempDir('sardeenz-deploy-weights-');
+    const outsideDir = await makeTempDir('sardeenz-outside-');
+    const modelPath = join(weightsDir, 'escape');
+    await symlink(outsideDir, modelPath);
+    const deployModel = vi.fn();
+    const { app } = buildDeployApp({
+      weightsDir,
+      deployModel,
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+      findByName: vi.fn(() => Promise.resolve({ ...STOPPED_RECORD, modelPath })),
+    });
+
+    const res = await app.inject({ method: 'POST', url: '/api/v1/models/m1/start' });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ error: string }>().error).toContain('resolves outside');
+    expect(deployModel).not.toHaveBeenCalled();
+  });
+
+  it('refuses a stored modelPath that no longer exists', async () => {
+    const weightsDir = await makeTempDir('sardeenz-deploy-weights-');
+    const { app } = buildDeployApp({
+      weightsDir,
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+      findByName: vi.fn(() =>
+        Promise.resolve({ ...STOPPED_RECORD, modelPath: join(weightsDir, 'gone') }),
+      ),
+    });
+
+    const res = await app.inject({ method: 'POST', url: '/api/v1/models/m1/start' });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ error: string }>().error).toContain('does not exist');
+  });
+
+  it('keeps starting when the weights root is unreadable', async () => {
+    const root = await makeTempDir('sardeenz-deploy-weights-');
+    const missingRoot = join(root, 'nope');
+    const { app, logWarn } = buildDeployApp({
+      weightsDir: missingRoot,
+      place: vi.fn(() => PLACEMENT),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+      findByName: vi.fn(() =>
+        Promise.resolve({ ...STOPPED_RECORD, modelPath: join(missingRoot, 'm1') }),
+      ),
+    });
+
+    const res = await app.inject({ method: 'POST', url: '/api/v1/models/m1/start' });
+
+    expect(res.statusCode).toBe(202);
+    expect(logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'weights-validation-skipped', stage: 'root' }),
+      expect.any(String),
+    );
+  });
+
+  it('regression: the harness default weightsDir stays fail-open', async () => {
+    const { app, logWarn } = buildDeployApp({
+      place: vi.fn(() => PLACEMENT),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+      findByName: vi.fn(() => Promise.resolve(STOPPED_RECORD)),
+    });
+
+    const res = await app.inject({ method: 'POST', url: '/api/v1/models/m1/start' });
+
+    expect(res.statusCode).toBe(202);
+    // '/weights' does not exist in CI, so the launch re-check fails open as designed.
+    expect(logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'weights-validation-skipped', stage: 'root' }),
+      expect.any(String),
+    );
   });
 });
 
@@ -3394,11 +3726,14 @@ describe('allowUnsafeWeights (#336)', () => {
   });
 
   it('fails open when the weights directory is unreadable', async () => {
-    // A real, contained weights tree whose model directory does not exist: the scan's readdir
-    // throws ENOENT on the model path itself, so findRefusedWeightFiles logs at warn and returns
-    // [], and the deploy proceeds — the shim (the enforcement point) reports the real error. A
-    // fail-closed regression would surface as a 500 here.
-    const weightsDir = await mkdtemp(join(tmpdir(), 'weights-policy-route-'));
+    // A weights root that is absent on the control plane (its parent exists, the root does not):
+    // the pickle scan's readdir throws ENOENT on the model path itself, so
+    // findRefusedWeightFiles logs at warn and returns [], and the filesystem check fails open
+    // because it cannot read the root — the shim (the enforcement point) reports the real error.
+    // A fail-closed regression would surface as a 500 here. (#370 moved the "absent path under a
+    // *readable* root" case to a refusal; see the #370 block above.)
+    const parent = await mkdtemp(join(tmpdir(), 'weights-policy-route-'));
+    const weightsDir = join(parent, 'missing-root');
     const warn = vi.fn();
     try {
       const place: Mock = vi.fn(() => PLACEMENT);
@@ -3417,7 +3752,7 @@ describe('allowUnsafeWeights (#336)', () => {
       expect(res.statusCode).toBe(202);
       expect(warn).toHaveBeenCalled();
     } finally {
-      await rm(weightsDir, { recursive: true, force: true });
+      await rm(parent, { recursive: true, force: true });
     }
   });
 

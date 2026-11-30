@@ -183,7 +183,11 @@ export function AppLayout({ children }: AppLayoutProps) {
       >
         <Nav>
           <NavList>
-            <NavItem itemId="/" isActive={location.pathname === '/'} onClick={() => void navigate('/')}>
+            <NavItem
+              itemId="/"
+              isActive={location.pathname === '/'}
+              onClick={() => void navigate('/')}
+            >
               {t('nav.clusterOverview')}
             </NavItem>
             <NavItem
@@ -214,6 +218,17 @@ export function AppLayout({ children }: AppLayoutProps) {
             >
               {t('nav.catalog')}
             </NavItem>
+            {(authMode === 'none' ||
+              user?.roles.includes('admin') ||
+              user?.roles.includes('admin-readonly')) && (
+              <NavItem
+                itemId="/weights"
+                isActive={location.pathname.startsWith('/weights')}
+                onClick={() => void navigate('/weights')}
+              >
+                {t('nav.weights')}
+              </NavItem>
+            )}
             <NavItem
               itemId="/metrics"
               isActive={location.pathname.startsWith('/metrics')}

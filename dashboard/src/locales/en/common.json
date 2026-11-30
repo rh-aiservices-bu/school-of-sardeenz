@@ -5,6 +5,7 @@
     "workers": "Workers",
     "gpuMemory": "GPU Memory",
     "catalog": "Runner Catalog",
+    "weights": "Weights",
     "metrics": "Metrics",
     "playground": "Playground"
   },
