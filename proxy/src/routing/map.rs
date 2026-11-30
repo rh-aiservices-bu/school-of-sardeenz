@@ -8,9 +8,20 @@ use crate::generated::proxy_control_plane::{ModelState, RoutingEntry, RoutingMap
 /// In-memory cache of the routing map, refreshed via Redis pub/sub.
 #[derive(Clone)]
 pub struct RoutingMapCache {
-    inner: Arc<RwLock<HashMap<String, CachedEntry>>>,
+    inner: Arc<RwLock<CacheState>>,
     notify: watch::Sender<()>,
     receiver: watch::Receiver<()>,
+}
+
+/// Entries plus the per-model change bookkeeping, all under one write lock so a reader can
+/// never observe a new entry with a stale generation (or the reverse).
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<String, CachedEntry>,
+    /// Monotonic mutation counter, advanced once per replacement that changes an entry.
+    generation: u64,
+    /// For each model, the [`generation`](Self::generation) at which its entry last differed.
+    changed_at: HashMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -36,20 +47,31 @@ impl Default for RoutingMapCache {
 impl RoutingMapCache {
     pub fn new() -> Self {
         let (notify, receiver) = watch::channel(());
-        Self { inner: Arc::new(RwLock::new(HashMap::new())), notify, receiver }
+        Self { inner: Arc::new(RwLock::new(CacheState::default())), notify, receiver }
     }
 
     pub async fn get(&self, model_name: &str) -> Option<RoutingEntry> {
-        self.inner.read().await.get(model_name).map(|entry| entry.value.clone())
+        self.inner.read().await.entries.get(model_name).map(|entry| entry.value.clone())
     }
 
     pub async fn get_all(&self) -> RoutingMap {
         self.inner
             .read()
             .await
+            .entries
             .iter()
             .map(|(name, entry)| (name.clone(), entry.value.clone()))
             .collect()
+    }
+
+    /// Generation at which `model_name`'s entry last changed; `0` means never seen.
+    ///
+    /// Parked requests sample this before reading their entry and again after each wakeup: an
+    /// unchanged value means the wake was for another model, so the entry need not be re-read
+    /// (#10). Monotonic, and stored in the map rather than carried in the lossy watch payload,
+    /// so a burst of updates cannot lose the transition a request cares about.
+    pub async fn changed_generation(&self, model_name: &str) -> u64 {
+        self.inner.read().await.changed_at.get(model_name).copied().unwrap_or(0)
     }
 
     /// Project the routing map through `f` while holding the read guard, cloning
@@ -59,7 +81,7 @@ impl RoutingMapCache {
     /// mutatively: the read guard is held throughout, so a write from inside
     /// would deadlock.
     pub async fn project<T>(&self, f: impl Fn(&str, &RoutingEntry) -> T) -> Vec<T> {
-        self.inner.read().await.iter().map(|(name, entry)| f(name, &entry.value)).collect()
+        self.inner.read().await.entries.iter().map(|(name, entry)| f(name, &entry.value)).collect()
     }
 
     pub async fn replace(&self, map: RoutingMap) {
@@ -68,6 +90,7 @@ impl RoutingMapCache {
         let mut gates = {
             let current = self.inner.read().await;
             current
+                .entries
                 .iter()
                 .filter(|(name, old)| requires_quiescence(&old.value, map.get(*name)))
                 .map(|(name, old)| (name.clone(), old.gate.clone()))
@@ -83,19 +106,43 @@ impl RoutingMapCache {
             quiescence_guards.push(gate.write_owned().await);
         }
 
-        let mut current = self.inner.write().await;
+        let mut state = self.inner.write().await;
+        // Parking only acts on its own model, so advance `changed_at` for the models whose state
+        // or endpoints actually differ — plus every added and removed key. An identical
+        // replacement advances nothing, and an unrelated update leaves other models' generations
+        // alone (#10).
+        let mut changed = Vec::new();
+        for name in map.keys() {
+            match state.entries.get(name) {
+                Some(old) if !entry_differs(&old.value, &map[name]) => {}
+                _ => changed.push(name.clone()),
+            }
+        }
+        for name in state.entries.keys() {
+            if !map.contains_key(name) {
+                changed.push(name.clone());
+            }
+        }
+        if !changed.is_empty() {
+            state.generation += 1;
+            let generation = state.generation;
+            for name in changed {
+                state.changed_at.insert(name, generation);
+            }
+        }
+
         let next = map
             .into_iter()
             .map(|(name, value)| {
-                let gate = match current.get(&name) {
+                let gate = match state.entries.get(&name) {
                     Some(old) if !requires_quiescence(&old.value, Some(&value)) => old.gate.clone(),
                     _ => Arc::new(RwLock::new(())),
                 };
                 (name, CachedEntry { value, gate })
             })
             .collect();
-        *current = next;
-        drop(current);
+        state.entries = next;
+        drop(state);
         let _ = self.notify.send(());
         drop(quiescence_guards);
     }
@@ -105,12 +152,13 @@ impl RoutingMapCache {
     /// between our map lookup and read-lock acquisition.
     pub async fn get_with_lease(&self, model_name: &str) -> Option<RoutingLease> {
         loop {
-            let snapshot = self.inner.read().await.get(model_name).cloned()?;
+            let snapshot = self.inner.read().await.entries.get(model_name).cloned()?;
             let guard = snapshot.gate.clone().read_owned().await;
             let still_current = self
                 .inner
                 .read()
                 .await
+                .entries
                 .get(model_name)
                 .is_some_and(|current| Arc::ptr_eq(&current.gate, &snapshot.gate));
             if still_current {
@@ -129,6 +177,7 @@ impl RoutingMapCache {
             .inner
             .read()
             .await
+            .entries
             .iter()
             .map(|(name, entry)| (name.clone(), entry.gate.clone()))
             .collect::<Vec<_>>();
@@ -140,6 +189,8 @@ impl RoutingMapCache {
         }
     }
 
+    /// Staged replacement for `model_name`. Goes through `replace`, whose diff advances this
+    /// model's generation (and, when nothing else changed, only this model's).
     #[allow(dead_code)]
     pub async fn update_entry(&self, model_name: String, entry: RoutingEntry) {
         let mut map = self.get_all().await;
@@ -147,6 +198,8 @@ impl RoutingMapCache {
         self.replace(map).await;
     }
 
+    /// Drop `model_name` from the map. The removal is a change: `replace` advances its
+    /// generation, so a parked request re-reads and observes the vanished entry.
     #[allow(dead_code)]
     pub async fn remove_entry(&self, model_name: &str) {
         let mut map = self.get_all().await;
@@ -165,11 +218,26 @@ impl RoutingMapCache {
         self.inner
             .read()
             .await
+            .entries
             .iter()
             .filter(|(_, entry)| entry.value.state == state)
             .map(|(name, _)| name.clone())
             .collect()
     }
+}
+
+/// Whether two entries differ in the fields parking acts on: model state and endpoint set.
+/// `updated_at` and metadata-only changes do not wake parked requests.
+fn entry_differs(old: &RoutingEntry, new: &RoutingEntry) -> bool {
+    old.state != new.state
+        || old.endpoints.len() != new.endpoints.len()
+        || old.endpoints.iter().zip(&new.endpoints).any(|(old, new)| {
+            old.host != new.host
+                || old.port != new.port
+                || old.weight != new.weight
+                || old.healthy != new.healthy
+                || old.runner_id != new.runner_id
+        })
 }
 
 fn requires_quiescence(old: &RoutingEntry, new: Option<&RoutingEntry>) -> bool {
@@ -211,6 +279,33 @@ mod tests {
             }],
             updated_at: "2026-01-01T00:00:00Z".to_string(),
             metadata: None,
+        }
+    }
+
+    fn named_entry(name: &str, state: ModelState) -> RoutingEntry {
+        RoutingEntry { model_name: name.to_string(), state, ..entry(1) }
+    }
+
+    /// The `do_park` generation gate: check once, then re-check only when this model's
+    /// generation advanced since the previous check — an unrelated update must not cost a read.
+    async fn park_until_settled(
+        cache: &RoutingMapCache,
+        model: &str,
+        rx: &mut watch::Receiver<()>,
+    ) -> Option<RoutingEntry> {
+        let mut generation = cache.changed_generation(model).await;
+        let mut check_entry = true;
+        loop {
+            if check_entry {
+                let current = cache.get(model).await;
+                if current.as_ref().is_none_or(|entry| entry.state != ModelState::Sleeping) {
+                    return current;
+                }
+            }
+            rx.changed().await.expect("routing cache alive");
+            let latest = cache.changed_generation(model).await;
+            check_entry = latest != generation;
+            generation = latest;
         }
     }
 
@@ -271,5 +366,139 @@ mod tests {
 
         drop(lease);
         quiescing.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unrelated_update_leaves_other_models_generation_alone() {
+        let cache = RoutingMapCache::new();
+        cache
+            .replace(HashMap::from([
+                ("a".to_string(), named_entry("a", ModelState::Sleeping)),
+                ("b".to_string(), named_entry("b", ModelState::Sleeping)),
+            ]))
+            .await;
+        let a_before = cache.changed_generation("a").await;
+        let b_before = cache.changed_generation("b").await;
+
+        cache
+            .replace(HashMap::from([
+                ("a".to_string(), named_entry("a", ModelState::Sleeping)),
+                ("b".to_string(), named_entry("b", ModelState::Active)),
+            ]))
+            .await;
+
+        assert_eq!(cache.changed_generation("a").await, a_before, "A must not advance");
+        assert!(cache.changed_generation("b").await > b_before, "B must advance");
+    }
+
+    #[tokio::test]
+    async fn identical_replace_advances_no_generation() {
+        let cache = RoutingMapCache::new();
+        let map = || {
+            HashMap::from([
+                ("a".to_string(), named_entry("a", ModelState::Sleeping)),
+                ("b".to_string(), named_entry("b", ModelState::Active)),
+            ])
+        };
+        cache.replace(map()).await;
+        let a = cache.changed_generation("a").await;
+        let b = cache.changed_generation("b").await;
+        assert!(a > 0 && b > 0);
+
+        cache.replace(map()).await;
+
+        assert_eq!(cache.changed_generation("a").await, a);
+        assert_eq!(cache.changed_generation("b").await, b);
+    }
+
+    #[tokio::test]
+    async fn add_update_and_remove_advance_only_the_affected_model() {
+        let cache = RoutingMapCache::new();
+        cache
+            .replace(HashMap::from([("a".to_string(), named_entry("a", ModelState::Sleeping))]))
+            .await;
+        let a_added = cache.changed_generation("a").await;
+        assert!(a_added > 0, "an added model must advance its generation");
+        assert_eq!(cache.changed_generation("b").await, 0);
+
+        cache.update_entry("b".to_string(), named_entry("b", ModelState::Sleeping)).await;
+        let b_added = cache.changed_generation("b").await;
+        assert!(b_added > a_added);
+        assert_eq!(cache.changed_generation("a").await, a_added);
+
+        cache.update_entry("a".to_string(), named_entry("a", ModelState::Active)).await;
+        let a_updated = cache.changed_generation("a").await;
+        assert!(a_updated > a_added);
+        assert_eq!(cache.changed_generation("b").await, b_added);
+
+        cache.remove_entry("b").await;
+        assert!(cache.changed_generation("b").await > b_added, "a removal must advance");
+        assert_eq!(cache.changed_generation("a").await, a_updated);
+    }
+
+    #[tokio::test]
+    async fn parked_request_keeps_its_own_transition_across_a_burst_of_unrelated_updates() {
+        let cache = RoutingMapCache::new();
+        cache
+            .replace(HashMap::from([
+                ("a".to_string(), named_entry("a", ModelState::Sleeping)),
+                ("b".to_string(), named_entry("b", ModelState::Sleeping)),
+                ("c".to_string(), named_entry("c", ModelState::Sleeping)),
+            ]))
+            .await;
+        let mut rx = cache.subscribe();
+        let before = cache.changed_generation("a").await;
+
+        // Every update below lands before the receiver is polled; the shared watch channel keeps
+        // only the latest notification (the trap the issue documents), so only the map-stored
+        // generation can still attribute A's transition.
+        cache.update_entry("b".to_string(), named_entry("b", ModelState::Active)).await;
+        cache.update_entry("c".to_string(), named_entry("c", ModelState::Error)).await;
+        cache.update_entry("a".to_string(), named_entry("a", ModelState::Active)).await;
+        cache.update_entry("b".to_string(), named_entry("b", ModelState::Sleeping)).await;
+        cache.update_entry("c".to_string(), named_entry("c", ModelState::Sleeping)).await;
+
+        rx.changed().await.expect("routing cache alive");
+        assert!(cache.changed_generation("a").await > before);
+        assert_eq!(cache.get("a").await.unwrap().state, ModelState::Active);
+    }
+
+    #[tokio::test]
+    async fn parked_request_observes_active_error_and_removal_promptly() {
+        for outcome in ["active", "error", "removed"] {
+            let cache = RoutingMapCache::new();
+            cache
+                .replace(HashMap::from([
+                    ("a".to_string(), named_entry("a", ModelState::Sleeping)),
+                    ("b".to_string(), named_entry("b", ModelState::Sleeping)),
+                ]))
+                .await;
+            let mut rx = cache.subscribe();
+            let waiter = {
+                let cache = cache.clone();
+                tokio::spawn(async move { park_until_settled(&cache, "a", &mut rx).await })
+            };
+
+            cache.update_entry("b".to_string(), named_entry("b", ModelState::Active)).await;
+            match outcome {
+                "active" => {
+                    cache.update_entry("a".to_string(), named_entry("a", ModelState::Active)).await
+                }
+                "error" => {
+                    cache.update_entry("a".to_string(), named_entry("a", ModelState::Error)).await
+                }
+                _ => cache.remove_entry("a").await,
+            }
+
+            let entry = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+                .await
+                .unwrap_or_else(|_| panic!("{outcome}: parked request must wake promptly"))
+                .unwrap();
+            match outcome {
+                "active" => assert_eq!(entry.unwrap().state, ModelState::Active),
+                "error" => assert_eq!(entry.unwrap().state, ModelState::Error),
+                _ => assert!(entry.is_none()),
+            }
+        }
     }
 }
