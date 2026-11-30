@@ -377,7 +377,7 @@ interface DeployFromRecordOptions {
   allowMoveClaim?: boolean;
   /** Durable move ownership to verify immediately before dispatching a replacement runner. */
   moveOperationId?: string;
-  /** The deploy route validated this record's path microseconds ago in strict mode. */
+  /** Same-request POST only: its path was just validated with the full marker check. */
   skipWeightsValidation?: boolean;
 }
 
@@ -452,9 +452,9 @@ async function deployFromRecord(
 
   // Re-checked here (not just at deploy time) so a stored modelPath that predates a narrowed
   // weightsDir, or that reached the table by any path other than the validated deploy route,
-  // is still rejected before a runner is launched from it. Deploy's own pre-create check
-  // (below, in the POST /api/v1/models handler) becomes a redundant first check for that path;
-  // this is the single source of truth for both callers.
+  // is still rejected before a runner is launched from it. This syntactic check runs for every
+  // caller; the real-path re-check below adds existence and symlink resolution, and only the
+  // same-request POST skips it, having just validated with the full marker check.
   if (!isContainedIn(record.modelPath, deps.config.weightsDir)) {
     throw ControlPlaneError.invalidRequest(
       `Model ${record.name} has a stored modelPath outside the weights directory`,

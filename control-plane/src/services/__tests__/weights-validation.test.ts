@@ -111,6 +111,18 @@ describe('validateModelPath', () => {
     );
   });
 
+  it('refuses a directory holding only a directory named config.json', async () => {
+    const model = join(root, 'dir-marker');
+    await mkdir(join(model, 'config.json'), { recursive: true });
+
+    const result = await verdict(model);
+
+    expect(result.outcome).toBe('refused');
+    expect(result.outcome === 'refused' ? result.message : '').toMatch(
+      /does not contain model weights/,
+    );
+  });
+
   it('accepts a marker-less directory when the operator opted in', async () => {
     const model = join(root, 'empty');
     await mkdir(model);

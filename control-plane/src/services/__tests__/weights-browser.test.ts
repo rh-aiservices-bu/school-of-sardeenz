@@ -187,6 +187,27 @@ describe('WeightsBrowserService', () => {
     expect(entry?.fileCount).toBe(1);
   });
 
+  it('does not treat a directory named like a marker as a marker', async () => {
+    const dirNamedMarker = join(root, 'org-a', 'dir-named-marker');
+    await mkdir(join(dirNamedMarker, 'config.json'), { recursive: true });
+    await writeFile(join(dirNamedMarker, 'config.json', 'weights.safetensors'), 'x');
+    await mkdir(join(dirNamedMarker, 'model.safetensors'));
+    await mkdir(join(dirNamedMarker, 'x.index.json'));
+
+    const entry = (await svc.list('org-a')).entries.find((e) => e.name === 'dir-named-marker');
+
+    expect(entry?.isModelDir).toBe(false);
+    expect(entry?.manifestHints).toEqual({
+      format: WeightsManifestHintsFormat.none,
+      sharded: false,
+      hasConfig: false,
+      hasTokenizer: false,
+    });
+    // The size walk still counts the directory's own files — hints are file-name-only.
+    expect(entry?.sizeBytes).toBe(1);
+    expect(entry?.fileCount).toBe(1);
+  });
+
   it('does not treat .bin as a marker but does treat .bst', async () => {
     const binOnly = join(root, 'org-a', 'bin-only');
     await mkdir(binOnly);

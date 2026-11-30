@@ -14,13 +14,18 @@ export interface WeightsBrowserLogger {
 export const MAX_SIZE_SCAN_DEPTH = 4;
 export const MAX_SIZE_SCAN_FILES = 5000;
 
+/** Framework config filenames that mark a model directory, with the manifest hint each sets. */
+const WEIGHTS_CONFIG_HINT_BY_NAME: Record<string, 'config' | 'tokenizer'> = {
+  'config.json': 'config',
+  'model-settings.json': 'config',
+  'tokenizer.json': 'tokenizer',
+  'tokenizer.model': 'tokenizer',
+};
+
 /** Framework config filenames that mark a model directory (immediate listing only). */
-export const WEIGHTS_CONFIG_FILE_NAMES = [
-  'config.json',
-  'model-settings.json',
-  'tokenizer.json',
-  'tokenizer.model',
-] as const;
+export const WEIGHTS_CONFIG_FILE_NAMES: readonly string[] = Object.keys(
+  WEIGHTS_CONFIG_HINT_BY_NAME,
+);
 
 /** Allowed (loadable, non-pickle) weight formats — ADR-032 decision 6's format policy. */
 export const ALLOWED_WEIGHT_EXTENSIONS = [
@@ -41,8 +46,6 @@ export const REFUSED_WEIGHT_EXTENSIONS = ['.bin', '.pt', '.pth'] as const;
 /** Sharded checkpoints carry a `<name>.index.json` weight map. */
 export const INDEX_MANIFEST_RE = /\.index\.json$/i;
 
-const WEIGHTS_CONFIG_NAME_SET = new Set<string>(WEIGHTS_CONFIG_FILE_NAMES);
-
 export interface WeightsEntryNamesScan {
   isModelDir: boolean;
   manifestHints: WeightsManifestHints;
@@ -55,10 +58,11 @@ export interface WeightsEntryScan extends WeightsEntryNamesScan {
 }
 
 /**
- * Pure, immediate-listing-only classifier. `names` are the entry's own dirents. A marker inside
- * a nested directory must NOT set isModelDir (ADR-032 "directly contains"). Filenames are
- * matched case-insensitively and without touching the filesystem; a refused (pickle) extension
- * is never a marker.
+ * Pure, immediate-listing-only classifier. `names` are the entry's own dirents. Only a regular
+ * file is a marker: a directory (or symlink) that merely shares a marker's name is not, and a
+ * marker inside a nested directory must NOT set isModelDir (ADR-032 "directly contains").
+ * Filenames are matched case-insensitively and without touching the filesystem; a refused
+ * (pickle) extension is never a marker.
  */
 export function scanEntryNames(
   names: Array<{ name: string; isFile: boolean }>,
@@ -72,11 +76,14 @@ export function scanEntryNames(
   let hasOnnx = false;
   let hasOtherFormat = false;
 
-  for (const { name } of names) {
+  for (const { name, isFile } of names) {
+    if (!isFile) continue;
     const lower = name.toLowerCase();
-    if (WEIGHTS_CONFIG_NAME_SET.has(lower)) isModelDir = true;
-    if (lower === 'config.json' || lower === 'model-settings.json') hasConfig = true;
-    if (lower === 'tokenizer.json' || lower === 'tokenizer.model') hasTokenizer = true;
+    if (Object.hasOwn(WEIGHTS_CONFIG_HINT_BY_NAME, lower)) {
+      isModelDir = true;
+      if (WEIGHTS_CONFIG_HINT_BY_NAME[lower] === 'config') hasConfig = true;
+      else hasTokenizer = true;
+    }
     if (INDEX_MANIFEST_RE.test(lower)) {
       sharded = true;
       isModelDir = true;
