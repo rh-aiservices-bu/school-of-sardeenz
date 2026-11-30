@@ -331,6 +331,14 @@ impl ParkingManager {
 
         // Wait for the model to become active, on the budget the trigger already spent from.
         let mut receiver = self.routing_cache.subscribe();
+        // Sample this model's generation BEFORE the first map read: a change that lands between
+        // that read and the wait then still makes the post-wake comparison advance, so the wake
+        // is never discarded as unrelated (#10). Generations are monotonic and live in the map,
+        // not in the lossy watch payload, so a burst of updates cannot lose A's transition.
+        let mut generation = self.routing_cache.changed_generation(model_name).await;
+        // Check the entry on the first pass (it may already be awake) and after a wake that
+        // belongs to this model; another model's update skips the read entirely.
+        let mut check_entry = true;
         // A return to SLEEPING counts as a rollback only once we have observed
         // the model leave SLEEPING (STARTING/Active). On the ordinary wake path
         // the cache still reads SLEEPING for the first iterations after the
@@ -350,37 +358,41 @@ impl ParkingManager {
         }
 
         loop {
-            match self.routing_cache.get(model_name).await {
-                Some(entry) if entry.state == ModelState::Active => {
-                    take_pending(&self.pending_wakes, model_name, "active");
-                    return Ok(());
-                }
-                Some(entry) if entry.state == ModelState::Error => {
-                    take_pending(&self.pending_wakes, model_name, "error");
-                    return Err(ProxyError::ModelUnavailable(format!(
-                        "{model_name} entered error state during wake"
-                    )));
-                }
-                None => {
-                    take_pending(&self.pending_wakes, model_name, "vanished");
-                    return Err(ProxyError::ModelNotFound(model_name.to_string()));
-                }
-                Some(entry) if entry.state == ModelState::Draining => {
-                    take_pending(&self.pending_wakes, model_name, "draining");
-                    return Err(ProxyError::ModelUnavailable(format!("{model_name} is draining")));
-                }
-                Some(entry) if entry.state == ModelState::Sleeping && left_sleeping => {
-                    take_pending(&self.pending_wakes, model_name, "sleeping-rollback");
-                    return Err(ProxyError::ModelUnavailable(format!(
-                        "{model_name} rolled back to sleeping during wake"
-                    )));
-                }
-                Some(entry) => {
-                    // STARTING (wake in progress) or still-SLEEPING-pending:
-                    // keep waiting. Record once the model has left SLEEPING so a
-                    // later return to SLEEPING is recognised as a rollback.
-                    if entry.state != ModelState::Sleeping {
-                        left_sleeping = true;
+            if check_entry {
+                match self.routing_cache.get(model_name).await {
+                    Some(entry) if entry.state == ModelState::Active => {
+                        take_pending(&self.pending_wakes, model_name, "active");
+                        return Ok(());
+                    }
+                    Some(entry) if entry.state == ModelState::Error => {
+                        take_pending(&self.pending_wakes, model_name, "error");
+                        return Err(ProxyError::ModelUnavailable(format!(
+                            "{model_name} entered error state during wake"
+                        )));
+                    }
+                    None => {
+                        take_pending(&self.pending_wakes, model_name, "vanished");
+                        return Err(ProxyError::ModelNotFound(model_name.to_string()));
+                    }
+                    Some(entry) if entry.state == ModelState::Draining => {
+                        take_pending(&self.pending_wakes, model_name, "draining");
+                        return Err(ProxyError::ModelUnavailable(format!(
+                            "{model_name} is draining"
+                        )));
+                    }
+                    Some(entry) if entry.state == ModelState::Sleeping && left_sleeping => {
+                        take_pending(&self.pending_wakes, model_name, "sleeping-rollback");
+                        return Err(ProxyError::ModelUnavailable(format!(
+                            "{model_name} rolled back to sleeping during wake"
+                        )));
+                    }
+                    Some(entry) => {
+                        // STARTING (wake in progress) or still-SLEEPING-pending:
+                        // keep waiting. Record once the model has left SLEEPING so a
+                        // later return to SLEEPING is recognised as a rollback.
+                        if entry.state != ModelState::Sleeping {
+                            left_sleeping = true;
+                        }
                     }
                 }
             }
@@ -398,6 +410,9 @@ impl ParkingManager {
                             anyhow::anyhow!("routing map channel closed")
                         ));
                     }
+                    let latest = self.routing_cache.changed_generation(model_name).await;
+                    check_entry = latest != generation;
+                    generation = latest;
                 }
                 () = wait_for_wake_failure(&mut wake_rx) => {
                     return Err(piggyback_wake_failure(model_name));
