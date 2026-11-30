@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The proxy's forwarding overhead is measured, not assumed (#186).** An `#[ignore]`d release-mode
+  integration benchmark (`proxy/tests/integration/bench_forwarding_overhead.rs`, driven by
+  `scripts/bench-proxy-overhead.sh`) compares client → runner against client → proxy → runner on
+  loopback for both protocol families. Over five rounds the p99 added latency is 354 µs (OpenAI) and
+  357 µs (OIP) — inside the Phase 1 "< 1 ms p99" criterion, now ticked in `docs/project/phase1.md`
+  and `docs/project/overall-plan.md` with the numbers and hardware in the proxy component doc.
+
 - **Parking wakeups no longer cost a routing-map read per parked request per unrelated update
   (#10).** Every placement change used to wake every parked connection, and each woke request
   re-read its own entry under the routing-map lock — O(parked × updates) lock acquisitions and

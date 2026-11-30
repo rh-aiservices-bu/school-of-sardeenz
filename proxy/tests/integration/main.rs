@@ -7,6 +7,7 @@
 
 mod common;
 
+mod bench_forwarding_overhead;
 mod test_active_model;
 mod test_body_limit;
 mod test_buffered_body_budget;

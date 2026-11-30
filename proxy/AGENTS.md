@@ -50,6 +50,9 @@ cargo check
 cargo clippy --all-targets -- -D warnings
 cargo test                                 # unit + integration, no Redis needed
 cargo test --features redis-integration    # needs Redis; REDIS_TEST_URL overrides the default
+
+# Forwarding-overhead benchmark (#186): `#[ignore]`d, release mode, takes the CPU lock.
+../scripts/bench-proxy-overhead.sh
 ```
 
 Integration tests (`tests/integration/`) inject routing data straight into `RoutingMapCache` and

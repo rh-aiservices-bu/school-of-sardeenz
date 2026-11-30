@@ -183,6 +183,28 @@ sequenceDiagram
 
 The `WeightedRoundRobin` balancer computes cumulative weight bands over the endpoint list (e.g. weights `[3, 1]` produce bands `A=[0,3)`, `B=[3,4)`) and uses a global atomic counter modulo the total weight to select a band via an O(n) scan — no expanded endpoint list is allocated. Weight 0 effectively removes an endpoint from rotation — used for graceful drain.
 
+## Measured overhead
+
+The Phase 1 acceptance criterion is "< 1 ms p99 overhead, excluding network transit" for an active model ([phase plan](../../project/phase1.md#definition-of-done)). The benchmark behind the tick is [`proxy/tests/integration/bench_forwarding_overhead.rs`](../../../proxy/tests/integration/bench_forwarding_overhead.rs), an `#[ignore]`d release-mode integration test driven by [`scripts/bench-proxy-overhead.sh`](../../../scripts/bench-proxy-overhead.sh). It sends identical bodies through two arms on loopback — client → `MockRunner` directly and client → proxy → `MockRunner` — one request at a time, 2,000 recorded requests after 200 discarded warmups per arm, five rounds, alternating arm order. The figure reported is the median of the per-round p99 differences, with the range across rounds.
+
+The proxy arm is one socket round trip longer, so the delta includes an extra loopback hop: it counts the loopback "network transit" the criterion excludes and is therefore an upper bound on the proxy's own processing cost. It is sequential — not a load or throughput test.
+
+Measured 2026-11-30 on the shared container host — Intel Core Ultra 7 265H, 16 CPUs (one thread per core), Linux 7.3.6, rustc 1.100.0, release build, commit `3a44e6d`, CPU lock held:
+
+| Surface                             | Direct p50 / p99 | Proxy p50 / p99 | Added p50 (median) | Added p99, median [range]  |
+| ----------------------------------- | ---------------- | --------------- | ------------------ | -------------------------- |
+| `POST /openai/v1/chat/completions`  | 28.8 / 269.7 µs  | 94.6 / 622.2 µs | 66.2 µs            | **354.3 µs** [297.3–439.7] |
+| `POST /oip/v2/models/{model}/infer` | 26.3 / 264.4 µs  | 88.6 / 610.5 µs | 62.0 µs            | **356.9 µs** [250.1–497.4] |
+
+Both surfaces sit well under the 1 ms bar. The direct arm's p99 varies between rounds (101–337 µs in this run) because a ~30 µs request is dominated by scheduler wakeups on a shared CPU; that is why the delta is a five-round median. Reproduce with:
+
+```bash
+scripts/bench-proxy-overhead.sh    # takes the CPU lock, records lscpu/date/sha, writes logs/
+# or the raw command:
+(cd proxy && cargo test --release --test integration bench_proxy_forwarding_overhead \
+  -- --ignored --nocapture)
+```
+
 ## Connection Parking Protocol
 
 When the resolver returns `Resolution::Sleeping`, the request enters the parking subsystem. The `ParkingManager` holds the Tokio task at an `await` point, preserving the client connection without consuming a thread.
