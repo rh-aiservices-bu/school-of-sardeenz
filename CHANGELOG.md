@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Parking wakeups no longer cost a routing-map read per parked request per unrelated update
+  (#10).** Every placement change used to wake every parked connection, and each woke request
+  re-read its own entry under the routing-map lock — O(parked × updates) lock acquisitions and
+  `RoutingEntry` clones. The cache now keeps a monotonic per-model generation
+  (`changed_generation`) under its write lock, advanced only for models whose state or endpoints
+  actually changed (added and removed keys included); `do_park` samples its model's generation
+  before its first read and skips the re-read when the wake came from another model. The shared
+  watch channel is unchanged, and generations live in the map, so a burst of updates cannot lose
+  the transition that matters.
+
 - **Documentation synchronized with the M23 code (M23 wrap-up).** The architecture overview,
   component docs and the visualizer now describe the two-replica control plane (ADR-037), the
   Redis-loss recovery model, the end-to-end `x-request-id` and the new proxy metrics; the threat
