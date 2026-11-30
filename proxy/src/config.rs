@@ -210,12 +210,16 @@ impl Config {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 anyhow::bail!(
-                    "Timed out after 120000 ms waiting for {path} (service-CA injection)"
+                    "Timed out after {} ms waiting for {path} (service-CA injection)",
+                    TLS_MATERIAL_TIMEOUT.as_millis()
                 );
             }
             if last_warn.is_none_or(|t| now.duration_since(t) >= TLS_WAIT_WARN) {
                 last_warn = Some(now);
-                tracing::warn!(path, "waiting for the service-CA bundle (SARDEENZ_SERVICE_CA_PATH)");
+                tracing::warn!(
+                    path,
+                    "waiting for the service-CA bundle (SARDEENZ_SERVICE_CA_PATH)"
+                );
             }
             tokio::time::sleep(TLS_WAIT_POLL).await;
         }
@@ -451,10 +455,8 @@ mod tests {
 
     /// Writes `contents` to a unique temp path and hands back that path.
     fn temp_file(tag: &str, contents: &[u8]) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "sardeenz-proxy-tls-{}-{tag}.pem",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir()
+            .join(format!("sardeenz-proxy-tls-{}-{tag}.pem", std::process::id()));
         std::fs::write(&path, contents).expect("write temp file");
         path
     }

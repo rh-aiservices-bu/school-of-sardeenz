@@ -115,9 +115,7 @@ impl WakeTriggerClient {
         if let Some(trust) = &tls {
             // Config validated the bundle; a second parse failure here would mean the file changed
             // between load and construction, which the process must not paper over.
-            builder = trust
-                .apply(builder)
-                .expect("service CA bundle validated at config load");
+            builder = trust.apply(builder).expect("service CA bundle validated at config load");
         }
         // No URL rewrite: reqwest derives the rustls `ServerName` from the URL host, so the
         // dialled FQDN in the manifests IS the verification name (ADR-041, decision 3).

@@ -585,38 +585,39 @@ The workflow: edit the OpenAPI spec → run code generation → TypeScript types
 
 ## ADR Index
 
-| ADR                                                          | Decision                                                                                        |
-| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
-| [ADR-001](adrs/adr-001-l7-vram-scheduling.md)                | Software-defined device memory scheduling at Layer 7                                            |
-| [ADR-002](adrs/adr-002-four-component-split.md)              | Four-component architecture split                                                               |
-| [ADR-003](adrs/adr-003-rust-proxy.md)                        | Rust for the routing proxy                                                                      |
-| [ADR-004](adrs/adr-004-highlander-runtime.md)                | Highlander runtime integration with self-contained easyconfigs _(superseded by ADR-015)_        |
-| [ADR-005](adrs/adr-005-openapi-contracts.md)                 | OpenAPI as cross-language contract                                                              |
-| [ADR-006](adrs/adr-006-new-platform.md)                      | New platform vs. v1 refactor                                                                    |
-| [ADR-007](adrs/adr-007-redundancy-and-scaling.md)            | Redundancy and scaling strategy                                                                 |
-| [ADR-008](adrs/adr-008-monorepo.md)                          | Monorepo structure                                                                              |
-| [ADR-009](adrs/adr-009-state-and-persistence.md)             | Shared state and persistence strategy                                                           |
-| [ADR-010](adrs/adr-010-engine-runners.md)                    | Engine runners                                                                                  |
-| [ADR-011](adrs/adr-011-worker-capabilities-and-placement.md) | Worker capabilities and workload placement                                                      |
-| [ADR-012](adrs/adr-012-typescript-stack.md)                  | TypeScript stack for control plane and dashboard                                                |
-| [ADR-013](adrs/adr-013-secrets-management.md)                | Secrets management policy                                                                       |
-| [ADR-014](adrs/adr-014-inference-recency-tracking.md)        | Inference recency tracking for LRU eviction                                                     |
-| [ADR-015](adrs/adr-015-sif-runtime-packaging.md)             | Engine runtime delivery via Apptainer SIF on shared RWX storage                                 |
-| [ADR-016](adrs/adr-016-sif-worker-security-posture.md)       | Worker security posture for SIF execution                                                       |
-| [ADR-017](adrs/adr-017-runner-image-pipeline.md)             | Runner image build and supply chain _(amended by ADR-018)_                                      |
-| [ADR-018](adrs/adr-018-runner-catalog-oras-distribution.md)  | Runner catalog and ORAS distribution _(amends ADR-017)_                                         |
-| [ADR-019](adrs/adr-019-logical-model-vs-instance-split.md)   | Logical model vs. instance split _(refines ADR-014)_                                            |
-| [ADR-020](adrs/adr-020-config-name-vs-served-model-name.md)  | Configuration name vs. served model name _(refines ADR-019; amended by ADR-021)_                |
-| [ADR-021](adrs/adr-021-protocol-family-path-prefixes.md)     | Protocol-family path prefixes for multi-protocol runners _(amends ADR-020)_                     |
-| [ADR-031](adrs/adr-031-in-namespace-plaintext-traffic.md)    | In-namespace traffic is plaintext by design at this stage _(extends ADR-022/ADR-025)_           |
-| [ADR-032](adrs/adr-032-pickle-weights-refusal.md)            | Pickle-based weights are refused at runner startup, with a per-model opt-in _(extends ADR-016)_ |
-| [ADR-033](adrs/adr-033-sanitise-not-escape.md)               | Untrusted text rendered into a rendered surface is sanitised by whitelist, never escaped        |
-| [ADR-034](adrs/adr-034-codeowners-for-gate-config.md)        | CI configuration is code-owned, and a self-referential gate states its ceiling                  |
-| [ADR-035](adrs/adr-035-audit-asserted-actor.md)              | The audit line records an asserted actor, never an authenticated one _(extends ADR-022)_        |
-| [ADR-036](adrs/adr-036-fixable-only-code-scanning.md)        | Code scanning reports only findings with an upstream fix _(amends ADR-030)_                     |
-| [ADR-037](adrs/adr-037-standby-mutation-routing.md)          | Standby mutations route by retry, not by a leader-only Service _(implements ADR-007)_           |
-| [ADR-038](adrs/adr-038-evidence-based-ledger-pruning.md)     | The instance ledger is pruned and reaped only on positive evidence _(refines ADR-009)_          |
-| [ADR-039](adrs/adr-039-one-request-id-rule.md)               | One request-ID rule, echoed by a response layer at every hop _(applies ADR-005)_                |
+| ADR                                                          | Decision                                                                                                                            |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
+| [ADR-001](adrs/adr-001-l7-vram-scheduling.md)                | Software-defined device memory scheduling at Layer 7                                                                                |
+| [ADR-002](adrs/adr-002-four-component-split.md)              | Four-component architecture split                                                                                                   |
+| [ADR-003](adrs/adr-003-rust-proxy.md)                        | Rust for the routing proxy                                                                                                          |
+| [ADR-004](adrs/adr-004-highlander-runtime.md)                | Highlander runtime integration with self-contained easyconfigs _(superseded by ADR-015)_                                            |
+| [ADR-005](adrs/adr-005-openapi-contracts.md)                 | OpenAPI as cross-language contract                                                                                                  |
+| [ADR-006](adrs/adr-006-new-platform.md)                      | New platform vs. v1 refactor                                                                                                        |
+| [ADR-007](adrs/adr-007-redundancy-and-scaling.md)            | Redundancy and scaling strategy                                                                                                     |
+| [ADR-008](adrs/adr-008-monorepo.md)                          | Monorepo structure                                                                                                                  |
+| [ADR-009](adrs/adr-009-state-and-persistence.md)             | Shared state and persistence strategy                                                                                               |
+| [ADR-010](adrs/adr-010-engine-runners.md)                    | Engine runners                                                                                                                      |
+| [ADR-011](adrs/adr-011-worker-capabilities-and-placement.md) | Worker capabilities and workload placement                                                                                          |
+| [ADR-012](adrs/adr-012-typescript-stack.md)                  | TypeScript stack for control plane and dashboard                                                                                    |
+| [ADR-013](adrs/adr-013-secrets-management.md)                | Secrets management policy                                                                                                           |
+| [ADR-014](adrs/adr-014-inference-recency-tracking.md)        | Inference recency tracking for LRU eviction                                                                                         |
+| [ADR-015](adrs/adr-015-sif-runtime-packaging.md)             | Engine runtime delivery via Apptainer SIF on shared RWX storage                                                                     |
+| [ADR-016](adrs/adr-016-sif-worker-security-posture.md)       | Worker security posture for SIF execution                                                                                           |
+| [ADR-017](adrs/adr-017-runner-image-pipeline.md)             | Runner image build and supply chain _(amended by ADR-018)_                                                                          |
+| [ADR-018](adrs/adr-018-runner-catalog-oras-distribution.md)  | Runner catalog and ORAS distribution _(amends ADR-017)_                                                                             |
+| [ADR-019](adrs/adr-019-logical-model-vs-instance-split.md)   | Logical model vs. instance split _(refines ADR-014)_                                                                                |
+| [ADR-020](adrs/adr-020-config-name-vs-served-model-name.md)  | Configuration name vs. served model name _(refines ADR-019; amended by ADR-021)_                                                    |
+| [ADR-021](adrs/adr-021-protocol-family-path-prefixes.md)     | Protocol-family path prefixes for multi-protocol runners _(amends ADR-020)_                                                         |
+| [ADR-031](adrs/adr-031-in-namespace-plaintext-traffic.md)    | In-namespace traffic is plaintext by design at this stage _(extends ADR-022/ADR-025; amended by ADR-041)_                           |
+| [ADR-032](adrs/adr-032-pickle-weights-refusal.md)            | Pickle-based weights are refused at runner startup, with a per-model opt-in _(extends ADR-016)_                                     |
+| [ADR-033](adrs/adr-033-sanitise-not-escape.md)               | Untrusted text rendered into a rendered surface is sanitised by whitelist, never escaped                                            |
+| [ADR-034](adrs/adr-034-codeowners-for-gate-config.md)        | CI configuration is code-owned, and a self-referential gate states its ceiling                                                      |
+| [ADR-035](adrs/adr-035-audit-asserted-actor.md)              | The audit line records an asserted actor, never an authenticated one _(extends ADR-022)_                                            |
+| [ADR-036](adrs/adr-036-fixable-only-code-scanning.md)        | Code scanning reports only findings with an upstream fix _(amends ADR-030)_                                                         |
+| [ADR-037](adrs/adr-037-standby-mutation-routing.md)          | Standby mutations route by retry, not by a leader-only Service _(implements ADR-007)_                                               |
+| [ADR-038](adrs/adr-038-evidence-based-ledger-pruning.md)     | The instance ledger is pruned and reaped only on positive evidence _(refines ADR-009)_                                              |
+| [ADR-039](adrs/adr-039-one-request-id-rule.md)               | One request-ID rule, echoed by a response layer at every hop _(applies ADR-005)_                                                    |
+| [ADR-041](adrs/adr-041-native-tls-service-hops.md)           | The control plane serves a service-serving certificate and its two clients trust the service CA _(amends ADR-031; refines ADR-022)_ |
 
 ---
 

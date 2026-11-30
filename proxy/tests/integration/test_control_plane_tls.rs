@@ -152,8 +152,7 @@ async fn wake_rejects_a_host_the_certificate_does_not_name() {
 #[tokio::test]
 async fn plaintext_mode_is_untouched() {
     let addr = spawn_plain_control_plane().await;
-    let client =
-        WakeTriggerClient::new(&format!("http://127.0.0.1:{}", addr.port()), None, None);
+    let client = WakeTriggerClient::new(&format!("http://127.0.0.1:{}", addr.port()), None, None);
 
     client
         .trigger_wake("m", "req-5", Instant::now() + Duration::from_secs(2))

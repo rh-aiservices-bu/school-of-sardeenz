@@ -1,6 +1,6 @@
 // @vitest-environment node
 // Fixtures: tests/fixtures/tls/ — test-only PKI, never referenced by a manifest (ADR-041).
-// Regenerate with `python3 tests/fixtures/tls/generate.py`. No test pins a fingerint: ECDSA
+// Regenerate with `python3 tests/fixtures/tls/generate.py`. No test pins a fingerprint: ECDSA
 // signatures are randomised, so the PEM bytes differ per regeneration.
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -113,10 +113,7 @@ async function listenApiTls(): Promise<{ port: number; close: () => Promise<void
   return { port: address.port, close: () => app.close() };
 }
 
-async function fetchWith(
-  url: string,
-  connect?: { ca?: string },
-): Promise<{ status: number }> {
+async function fetchWith(url: string, connect?: { ca?: string }): Promise<{ status: number }> {
   const agent = new Agent(connect ? { connect } : {});
   // undici's `dispatcher` is not part of DOM RequestInit; an `object`-typed init sidesteps the
   // excess-property check without a cast (same pattern as clients/prometheus.ts).

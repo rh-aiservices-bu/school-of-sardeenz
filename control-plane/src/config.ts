@@ -10,7 +10,7 @@ export interface Config {
   readonly tlsKeyPath: string;
   /**
    * PEM bundle trusted for platform Service TLS. Declared for #371 (I3, data-store clients);
-   * **no consumer in I1** — nothing in this workspace reads it but `wait-for-file`/tests.
+   * **no consumer in I1** — nothing outside this config and its tests reads it.
    */
   readonly serviceCaPath: string;
   // Admin listener: /metrics (plus the /healthz + /readyz the kubelet probes use). Separate from
