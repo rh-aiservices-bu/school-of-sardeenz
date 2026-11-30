@@ -6,7 +6,7 @@ Container image definitions for Sardeenz. The following image and artifact roles
 | ------------------ | ------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
 | **Service images** | `control-plane/`, `dashboard/` | The TypeScript services, deployed as normal K8s workloads.                                                           |
 | **Worker image**   | `worker/`                      | Deployable worker: compiled TypeScript worker agent layered on `worker-base`, running in `apptainer` mode.           |
-| **Worker base**    | `worker-base/`                 | Reusable Apptainer/FUSE/Node base for `worker/` and the librarian SIF conversion stage; it has no worker-agent code. |
+| **Worker base**    | `worker-base/`                 | Reusable Apptainer/FUSE/Node base for `worker/` and the librarian SIF conversion stage, with `cosign` for source-image verification; it has no worker-agent code. |
 | **Runner images**  | `runners/<engine>/<version>/`  | Version-specific images that **become SIFs** (for example, `runners/vllm/0.21.0/`).                                  |
 
 See [ADR-015](../docs/architecture/adrs/adr-015-sif-runtime-packaging.md) (SIF runtime delivery),

@@ -78,4 +78,80 @@ if PIPELINE_NAME=vllm-rc1-test \
   exit 1
 fi
 
+# Source-image verification (#138, ADR-040) is passed through to build-sif.sh only when enabled.
+IDENTITY='^https://github\.com/rh-aiservices-bu/school-of-sardeenz/\.github/workflows/publish-(platform-)?images\.yml@refs/heads/dev$'
+ISSUER='https://token.actions.githubusercontent.com'
+
+: >"$FAKE_BUILD_SIF_ARGS"
+PIPELINE_NAME=vllm-rc1-test \
+SIF_NAME=vllm-0.21-rc1 \
+ORAS_REPOSITORY=quay.io/rh-aiservices-bu/sardeenz-runners/vllm \
+ORAS_TAG=0.21-rc1 \
+SIGN_SIF=false \
+COSIGN_VERIFY=true \
+COSIGN_IDENTITY_REGEXP="$IDENTITY" \
+COSIGN_OIDC_ISSUER="$ISSUER" \
+RESULTS_DIR="$TEST_DIR/results" \
+SIF_WORK_DIR="$TEST_DIR/scratch" \
+BUILD_SIF_SCRIPT="$TEST_DIR/build-sif.sh" \
+  "$ROOT_DIR/scripts/build-runner-sif.sh" publish-sif >/dev/null
+
+grep -Fxq -- '--cosign-identity-regexp' "$FAKE_BUILD_SIF_ARGS"
+grep -Fxq "$IDENTITY" "$FAKE_BUILD_SIF_ARGS"
+grep -Fxq -- '--cosign-oidc-issuer' "$FAKE_BUILD_SIF_ARGS"
+grep -Fxq "$ISSUER" "$FAKE_BUILD_SIF_ARGS"
+
+# Key mode instead of the keyless identity.
+: >"$FAKE_BUILD_SIF_ARGS"
+PIPELINE_NAME=vllm-rc1-test \
+SIF_NAME=vllm-0.21-rc1 \
+ORAS_REPOSITORY=quay.io/rh-aiservices-bu/sardeenz-runners/vllm \
+ORAS_TAG=0.21-rc1 \
+SIGN_SIF=false \
+COSIGN_VERIFY=true \
+COSIGN_KEY=/etc/sardeenz/signing/cosign.pub \
+RESULTS_DIR="$TEST_DIR/results" \
+SIF_WORK_DIR="$TEST_DIR/scratch" \
+BUILD_SIF_SCRIPT="$TEST_DIR/build-sif.sh" \
+  "$ROOT_DIR/scripts/build-runner-sif.sh" publish-sif >/dev/null
+
+grep -Fxq -- '--cosign-key' "$FAKE_BUILD_SIF_ARGS"
+grep -Fxq '/etc/sardeenz/signing/cosign.pub' "$FAKE_BUILD_SIF_ARGS"
+if grep -Fxq -- '--cosign-identity-regexp' "$FAKE_BUILD_SIF_ARGS"; then
+  echo 'key mode also passed keyless identity flags' >&2
+  exit 1
+fi
+
+# Enabled without a trust anchor, or with two of them, is refused — never silently skipped.
+for cosign_env in 'COSIGN_VERIFY=true' 'COSIGN_VERIFY=maybe'; do
+  if env $cosign_env \
+    PIPELINE_NAME=vllm-rc1-test \
+    SIF_NAME=vllm-0.21-rc1 \
+    ORAS_REPOSITORY=quay.io/rh-aiservices-bu/sardeenz-runners/vllm \
+    ORAS_TAG=0.21-rc1 \
+    SIGN_SIF=false \
+    RESULTS_DIR="$TEST_DIR/results" \
+    BUILD_SIF_SCRIPT="$TEST_DIR/build-sif.sh" \
+      "$ROOT_DIR/scripts/build-runner-sif.sh" publish-sif >/dev/null 2>&1; then
+    echo "invalid COSIGN_VERIFY setting was accepted: $cosign_env" >&2
+    exit 1
+  fi
+done
+
+if PIPELINE_NAME=vllm-rc1-test \
+  SIF_NAME=vllm-0.21-rc1 \
+  ORAS_REPOSITORY=quay.io/rh-aiservices-bu/sardeenz-runners/vllm \
+  ORAS_TAG=0.21-rc1 \
+  SIGN_SIF=false \
+  COSIGN_VERIFY=true \
+  COSIGN_KEY=/etc/sardeenz/signing/cosign.pub \
+  COSIGN_IDENTITY_REGEXP="$IDENTITY" \
+  COSIGN_OIDC_ISSUER="$ISSUER" \
+  RESULTS_DIR="$TEST_DIR/results" \
+  BUILD_SIF_SCRIPT="$TEST_DIR/build-sif.sh" \
+    "$ROOT_DIR/scripts/build-runner-sif.sh" publish-sif >/dev/null 2>&1; then
+  echo 'key and identity trust anchors were accepted together' >&2
+  exit 1
+fi
+
 echo 'build-runner-sif tests passed'
