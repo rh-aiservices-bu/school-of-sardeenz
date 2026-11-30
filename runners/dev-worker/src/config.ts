@@ -41,6 +41,11 @@ export interface DevWorkerConfig {
   apptainer: ApptainerConfig;
   workerToken: string;
   catalogUrl: string;
+  /**
+   * PEM bundle trusted for platform Service TLS. Declared for #371 (I3, the Redis client);
+   * **no consumer in I1**.
+   */
+  serviceCaPath: string;
   /** Opt-in for a plaintext http:// catalog (SARDEENZ_ALLOW_INSECURE_CATALOG, default false). */
   allowInsecureCatalog: boolean;
 }
@@ -178,6 +183,7 @@ export function loadConfig(): DevWorkerConfig {
     },
     workerToken,
     catalogUrl: envStr('SARDEENZ_RUNNER_CATALOG_URL', DEFAULT_CATALOG_URL),
+    serviceCaPath: envStr('SARDEENZ_SERVICE_CA_PATH', ''),
     allowInsecureCatalog: envBool('SARDEENZ_ALLOW_INSECURE_CATALOG', false),
   };
 }

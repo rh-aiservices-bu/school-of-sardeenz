@@ -1,6 +1,18 @@
 export interface Config {
   readonly listenAddr: string;
   readonly listenPort: number;
+  /**
+   * API-listener TLS (ADR-041). Both paths set → the `:3000` listener serves HTTPS; both empty →
+   * plaintext (the development default). Set one and not the other is a load error. Paths only —
+   * the files are read after the bounded injection wait (`index.ts`), never here.
+   */
+  readonly tlsCertPath: string;
+  readonly tlsKeyPath: string;
+  /**
+   * PEM bundle trusted for platform Service TLS. Declared for #371 (I3, data-store clients);
+   * **no consumer in I1** — nothing outside this config and its tests reads it.
+   */
+  readonly serviceCaPath: string;
   // Admin listener: /metrics (plus the /healthz + /readyz the kubelet probes use). Separate from
   // the API listener so a client admitted to the API port cannot scrape operational detail.
   readonly adminListenAddr: string;
@@ -235,6 +247,19 @@ export function loadConfig(): Config {
     );
   }
 
+  // API-listener TLS (ADR-041): the pair is all-or-nothing. Half a pair would mean a listener
+  // that silently stays plaintext (only the key) or one that cannot start (only the cert), so it
+  // is a boot error naming both variables. No file IO here: the files are read after the bounded
+  // injection wait in `index.ts`, so a not-yet-injected Secret never crash-loops at config load.
+  const tlsCertPath = optionalEnv('SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH', '');
+  const tlsKeyPath = optionalEnv('SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH', '');
+  if (Boolean(tlsCertPath) !== Boolean(tlsKeyPath)) {
+    throw new Error(
+      'SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH and SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH must be set ' +
+        `together (cert ${tlsCertPath ? 'set' : 'unset'}, key ${tlsKeyPath ? 'set' : 'unset'})`,
+    );
+  }
+
   // Fail closed: an empty token means the auth hook never registers (server.ts) and WorkerClient
   // sends no Authorization header. Booting with authentication silently disabled is the failure
   // mode this closes; the opt-out is an explicit dev-only decision, never a default.
@@ -267,6 +292,9 @@ export function loadConfig(): Config {
   return {
     listenAddr: host ?? '0.0.0.0',
     listenPort,
+    tlsCertPath,
+    tlsKeyPath,
+    serviceCaPath: optionalEnv('SARDEENZ_SERVICE_CA_PATH', ''),
     adminListenAddr: adminHost ?? '0.0.0.0',
     adminListenPort,
     logLevel: optionalEnv('SARDEENZ_LOG_LEVEL', 'info'),

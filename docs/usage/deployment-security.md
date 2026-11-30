@@ -220,7 +220,7 @@ Any caller with network access to the control plane can:
 
 2. **No public-facing Ingress**: Do not create an Ingress or Route for the control plane. It should only be reachable via cluster-internal DNS (`control-plane.namespace.svc`).
 
-3. **Service mesh mTLS** (optional): If running in a service mesh (Istio, Linkerd), enable strict mTLS between the control plane and its clients. All in-namespace traffic is plaintext by design at this stage — see [ADR-031](../architecture/adrs/adr-031-in-namespace-plaintext-traffic.md).
+3. **Service mesh mTLS** (optional): If running in a service mesh (Istio, Linkerd), enable strict mTLS between the control plane and its clients. The control-plane API hop is HTTPS (ADR-041); the other in-namespace flows are plaintext by design at this stage (ADR-031).
 
 `deployment/control-plane/networkpolicy.yaml` admits port 3000 to the proxy and dashboard BFF
 only; that listener serves the API and the `/healthz`/`/readyz` the dashboard BFF reads. The admin
@@ -299,12 +299,18 @@ policy with an empty `podSelector`, `policyTypes: [Ingress]` and no ingress rule
 inbound connection to every Pod in the namespace. NetworkPolicy allows are additive, so the
 per-flow policies below supply exactly the allowed set. Egress is unrestricted.
 
-Every flow in the table below is plaintext inside the namespace: the service tokens, the Valkey
-password and the inference payloads cross it unencrypted. What bounds an in-namespace attacker is
-reachability (these policies), authentication ([ADR-022](../architecture/adrs/adr-022-fail-closed-service-tokens.md)
-service tokens, Valkey AUTH) and admission control over who may create pods in the namespace — not
-encryption. [ADR-031](../architecture/adrs/adr-031-in-namespace-plaintext-traffic.md) records the
-hop-by-hop position, the trust assumptions, the TLS client options and the direction for native TLS
+Every flow in the table below except the control-plane API hop is plaintext inside the namespace:
+the service tokens, the Valkey password and the inference payloads cross it unencrypted. What
+bounds an in-namespace attacker is reachability (these policies), authentication
+([ADR-022](../architecture/adrs/adr-022-fail-closed-service-tokens.md) service tokens, Valkey AUTH)
+and admission control over who may create pods in the namespace — not encryption. The exceptions
+are the two Service-addressed hops that carry a platform bearer token — BFF→control plane and
+proxy→control plane — which are HTTPS: the control plane serves the OpenShift service serving
+certificate `sardeenz-control-plane-serving-cert` and both clients trust the injected service CA
+([ADR-041](../architecture/adrs/adr-041-native-tls-service-hops.md)). The three remaining hops
+(CP→worker, BFF→proxy inference, proxy→runner) and the data stores keep
+[ADR-031](../architecture/adrs/adr-031-in-namespace-plaintext-traffic.md)'s plaintext posture,
+which also records the trust assumptions, the TLS client options and the direction for native TLS
 (#334).
 
 | Destination              | Port          | Allowed sources                                                                                          | Policy                                      |
@@ -318,6 +324,10 @@ hop-by-hop position, the trust assumptions, the TLS client options and the direc
 | control plane admin      | 3001          | `openshift-user-workload-monitoring` namespace                                                           | `control-plane/networkpolicy.yaml`          |
 | worker agent + shim mgmt | 9100, 9101+4n | control plane                                                                                            | existing `sif-runner/networkpolicy.yaml`    |
 | worker engines           | 9102+4n       | proxy                                                                                                    | existing `sif-runner/networkpolicy.yaml`    |
+
+Row `control plane API` (3000) is HTTPS: the control plane serves
+`sardeenz-control-plane-serving-cert` and both clients trust `sardeenz-dashboard-service-ca`
+(ADR-041). Every other row is plaintext (ADR-031).
 
 Network isolation is complemented by Valkey authentication: the server now requires
 `requirepass` from the `sardeenz-redis-credentials` Secret (see `deployment/prereq/README.md`).

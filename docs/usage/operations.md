@@ -290,12 +290,20 @@ takes its ledger-only branch: it deletes the `models` row and the `ON DELETE CAS
 
 ```bash
 SARDEENZ_NAMESPACE=school-of-sardeenz
+# The API listener is TLS-only in the shipped manifests (ADR-041); trust the same service CA the
+# cluster injected for the dashboard.
+oc get configmap sardeenz-dashboard-service-ca -n "$SARDEENZ_NAMESPACE" \
+  -o jsonpath='{.data.service-ca\.crt}' > /tmp/sardeenz-service-ca.crt
 oc port-forward svc/sardeenz-control-plane 3000:3000 -n "$SARDEENZ_NAMESPACE" &
-CP=http://localhost:3000
+CP=https://sardeenz-control-plane.${SARDEENZ_NAMESPACE}.svc:3000
 MODEL=<model-name>
 
+# The serving certificate names the Service FQDN, not localhost, so --resolve keeps SNI and Host
+# at the certificate name while the socket goes through the port-forward.
 # Whole model gone: its worker never came back.
 curl -sS -X DELETE "$CP/api/v1/models/$MODEL" \
+  --cacert /tmp/sardeenz-service-ca.crt \
+  --resolve "sardeenz-control-plane.${SARDEENZ_NAMESPACE}.svc:3000:127.0.0.1" \
   -H "Authorization: Bearer $SARDEENZ_API_TOKEN"     # -> 202 "Model record removed"
 
 # If a deploy of that model is still in flight (its row exists, its first instance does not yet),
@@ -303,9 +311,15 @@ curl -sS -X DELETE "$CP/api/v1/models/$MODEL" \
 
 # Confirm: the list is { "models": [...] } — select under `.models`, on `modelName`.
 # Before the delete this prints the model's row; after it prints [].
-curl -sS "$CP/api/v1/models" -H "Authorization: Bearer $SARDEENZ_API_TOKEN" \
+curl -sS "$CP/api/v1/models" \
+  --cacert /tmp/sardeenz-service-ca.crt \
+  --resolve "sardeenz-control-plane.${SARDEENZ_NAMESPACE}.svc:3000:127.0.0.1" \
+  -H "Authorization: Bearer $SARDEENZ_API_TOKEN" \
   | jq --arg m "$MODEL" '.models | map(select(.modelName == $m))'
 ```
+
+A plaintext development install (`deployment/` applied with the TLS patches removed) keeps the old
+recipe instead: `CP=http://localhost:3000` and the same curls without `--cacert` and `--resolve`.
 
 `sardeenz_control_plane_recovery_stalled` then falls back to `0` on the next leader tick, once no
 stalled ledger row remains.

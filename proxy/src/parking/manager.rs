@@ -497,7 +497,7 @@ mod tests {
                 max_bytes: 1_048_576,
             },
             RoutingMapCache::new(),
-            WakeTriggerClient::new("http://127.0.0.1:1", None),
+            WakeTriggerClient::new("http://127.0.0.1:1", None, None),
         )
     }
 

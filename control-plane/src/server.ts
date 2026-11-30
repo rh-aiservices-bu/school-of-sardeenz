@@ -26,6 +26,8 @@ export interface ServerDeps {
   redis: Redis;
   db: DatabasePool;
   routes: RouteDeps;
+  /** API-listener TLS material (PEM). Absent = plaintext, the development default. */
+  tls?: { key: Buffer; cert: Buffer };
 }
 
 declare module 'fastify' {
@@ -53,6 +55,9 @@ export async function buildServer(deps: ServerDeps) {
     // `genReqId` runs, bypassing the validation/cap this exists to enforce.
     genReqId: (rawReq) => normalizeRequestId(rawReq.headers['x-request-id']) ?? crypto.randomUUID(),
     requestIdLogLabel: 'requestId',
+    // API listener only (ADR-041): the admin factory below stays plaintext — it serves the
+    // NetworkPolicy-restricted metrics/probe surface.
+    ...(deps.tls ? { https: deps.tls } : {}),
   });
 
   app.decorate('hijackedResponses', new Set<ServerResponse>());

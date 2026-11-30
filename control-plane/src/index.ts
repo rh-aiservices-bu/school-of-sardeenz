@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { loadRootEnv } from './load-env.js';
 import { loadConfig, redactUrl } from './config.js';
+import type { Config } from './config.js';
+import { waitForFile } from './utils/wait-for-file.js';
 import { createRedisClient } from './clients/redis.js';
 import { createDatabasePool } from './clients/database.js';
 import { runMigrations } from './clients/migrations.js';
@@ -184,10 +187,19 @@ async function main(): Promise<void> {
     startupLogCapture,
   );
 
+  // Fresh install: the service-serving Secret and the service-CA ConfigMap are injected
+  // asynchronously. Bundles are read once, at startup (ADR-041: rotation is a rollout restart),
+  // so wait (bounded) before reading rather than crash-loop on an empty mount.
+  if (config.tlsCertPath) {
+    await waitForFile([config.tlsCertPath, config.tlsKeyPath]);
+  }
+  const tls = config.tlsCertPath ? readTlsMaterial(config) : undefined;
+
   const app = await buildServer({
     config,
     redis,
     db,
+    tls,
     routes: {
       config,
       modelRepository,
@@ -327,6 +339,7 @@ async function main(): Promise<void> {
   app.log.info(
     {
       address: `${config.listenAddr}:${config.listenPort}`,
+      apiTls: tls !== undefined,
       adminAddress: `${config.adminListenAddr}:${config.adminListenPort}`,
       redisUrl: redactUrl(config.redisUrl),
       databaseUrl: redactUrl(config.databaseUrl),
@@ -351,3 +364,19 @@ main().catch((err: unknown) => {
   console.error('Fatal startup error:', err);
   process.exit(1);
 });
+
+function readTlsMaterial(config: Config): { key: Buffer; cert: Buffer } {
+  const read = (path: string, envName: string): Buffer => {
+    try {
+      return readFileSync(path);
+    } catch (cause) {
+      throw new Error(
+        `Failed to read ${envName} (${path}): ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    }
+  };
+  return {
+    cert: read(config.tlsCertPath, 'SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH'),
+    key: read(config.tlsKeyPath, 'SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH'),
+  };
+}

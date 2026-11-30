@@ -3,6 +3,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use tokio::time::Instant;
 
+use crate::config::TlsTrust;
 use crate::generated::proxy_control_plane::{
     CpErrorResponse, WakeTriggerRequest, WakeTriggerResponse,
 };
@@ -95,24 +96,30 @@ pub struct WakeTriggerClient {
 }
 
 impl WakeTriggerClient {
-    pub fn new(control_plane_url: &str, api_token: Option<String>) -> Self {
-        Self::with_retry_delays(control_plane_url, api_token, RETRY_DELAYS.to_vec())
+    pub fn new(control_plane_url: &str, api_token: Option<String>, tls: Option<TlsTrust>) -> Self {
+        Self::with_retry_delays(control_plane_url, api_token, RETRY_DELAYS.to_vec(), tls)
     }
 
     fn with_retry_delays(
         control_plane_url: &str,
         api_token: Option<String>,
         retry_delays: Vec<Duration>,
+        tls: Option<TlsTrust>,
     ) -> Self {
         // No idle connection is ever pooled: every attempt opens a fresh TCP connection, so a
         // retry cannot reuse the socket the Kubernetes Service balanced to a replica that is not
         // the leader (or no longer exists). One client, one place to reason about timeouts.
         // Construction is infallible in practice; failing loudly beats a silent fallback to
         // `Client::default()`, which pools idle connections and would void that guarantee.
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(0)
-            .build()
-            .expect("failed to build HTTP client");
+        let mut builder = reqwest::Client::builder().pool_max_idle_per_host(0);
+        if let Some(trust) = &tls {
+            // Config validated the bundle; a second parse failure here would mean the file changed
+            // between load and construction, which the process must not paper over.
+            builder = trust.apply(builder).expect("service CA bundle validated at config load");
+        }
+        // No URL rewrite: reqwest derives the rustls `ServerName` from the URL host, so the
+        // dialled FQDN in the manifests IS the verification name (ADR-041, decision 3).
+        let client = builder.build().expect("failed to build HTTP client");
         Self {
             client,
             base_url: control_plane_url.trim_end_matches('/').to_string(),
@@ -125,7 +132,7 @@ impl WakeTriggerClient {
     /// millisecond delays instead of waiting it out.
     #[cfg(test)]
     fn with_test_delays(control_plane_url: &str, retry_delays: Vec<Duration>) -> Self {
-        Self::with_retry_delays(control_plane_url, None, retry_delays)
+        Self::with_retry_delays(control_plane_url, None, retry_delays, None)
     }
 
     /// Fire the control plane's wake trigger for `model_name`, carrying the first parked

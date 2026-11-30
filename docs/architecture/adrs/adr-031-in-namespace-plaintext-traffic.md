@@ -9,6 +9,10 @@ Direction for native TLS on the token-carrying hops: Backlog
 [#334](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/334). Flow table and CNI
 caveats live in [`docs/usage/deployment-security.md`](../../usage/deployment-security.md).
 
+Amended by [ADR-041](adr-041-native-tls-service-hops.md): the control-plane-facing Service hops
+carry a platform bearer token over HTTPS now, so the "plaintext by design" posture below applies to
+the three remaining hops (CP→worker, BFF→proxy inference, proxy→runner) and the data stores.
+
 ## Context
 
 Every connection between Sardeenz components inside the namespace is unencrypted: plaintext HTTP

@@ -395,6 +395,8 @@ fn build_config(cfg: &TestProxyConfig) -> Config {
         redis_url: "redis://test-not-connected:0".to_string(),
         redis_key_prefix: "sardeenz".to_string(),
         control_plane_url: cfg.control_plane_url.clone(),
+        service_ca_path: String::new(),
+        control_plane_tls: None,
         log_level: "error".to_string(),
         parking: ParkingConfig {
             timeout: cfg.parking_timeout,

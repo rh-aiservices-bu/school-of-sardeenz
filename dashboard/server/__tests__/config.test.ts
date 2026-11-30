@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { loadConfig, validateAuthConfig } from '../config.js';
+import { loadConfig, validateAuthConfig, controlPlaneUsesTls } from '../config.js';
 import type { Config, AuthConfigLogger } from '../config.js';
 
 /* ------------------------------------------------------------------ */
@@ -13,6 +13,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     listenPort: 4000,
     logLevel: 'info',
     controlPlaneUrl: 'http://localhost:3000',
+    serviceCaPath: '',
     redisUrl: 'redis://localhost:6379',
     redisKeyPrefix: 'sardeenz',
     prometheusUrl: 'http://localhost:9090',
@@ -379,4 +380,64 @@ describe('loadConfig auth defaults', () => {
       );
     },
   );
+});
+
+/* ------------------------------------------------------------------ */
+/* loadConfig — control-plane TLS (ADR-041)                            */
+/* ------------------------------------------------------------------ */
+
+describe('loadConfig control-plane TLS', () => {
+  const savedEnv: Record<string, string | undefined> = {};
+  const envVars = ['SARDEENZ_CONTROL_PLANE_URL', 'SARDEENZ_SERVICE_CA_PATH'];
+
+  beforeEach(() => {
+    for (const key of envVars) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
+
+  afterEach(() => {
+    for (const key of envVars) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+  });
+
+  it('defaults to a plaintext URL and an empty CA bundle', () => {
+    const config = loadConfig();
+    expect(config.controlPlaneUrl).toBe('http://localhost:3000');
+    expect(config.serviceCaPath).toBe('');
+  });
+
+  it('reads both knobs when set', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_URL'] = 'https://sardeenz-control-plane.sardeenz.svc:3000';
+    process.env['SARDEENZ_SERVICE_CA_PATH'] = '/etc/sardeenz/service-ca/service-ca.crt';
+    const config = loadConfig();
+    expect(config.controlPlaneUrl).toBe('https://sardeenz-control-plane.sardeenz.svc:3000');
+    expect(config.serviceCaPath).toBe('/etc/sardeenz/service-ca/service-ca.crt');
+  });
+
+  it('rejects an https URL with no CA bundle (no system-root fallback)', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_URL'] = 'https://sardeenz-control-plane.sardeenz.svc:3000';
+    expect(() => loadConfig()).toThrow(/SARDEENZ_SERVICE_CA_PATH/);
+  });
+
+  it('rejects an https URL whose CA path is whitespace only', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_URL'] = 'https://sardeenz-control-plane.sardeenz.svc:3000';
+    process.env['SARDEENZ_SERVICE_CA_PATH'] = '   ';
+    expect(() => loadConfig()).toThrow(/SARDEENZ_SERVICE_CA_PATH/);
+  });
+
+  it('ignores a CA bundle when the URL is plaintext (dev default)', () => {
+    process.env['SARDEENZ_SERVICE_CA_PATH'] = '/etc/sardeenz/service-ca/service-ca.crt';
+    const config = loadConfig();
+    expect(config.controlPlaneUrl).toBe('http://localhost:3000');
+    expect(controlPlaneUsesTls(config)).toBe(false);
+  });
+
+  it('controlPlaneUsesTls is true only for an https:// URL', () => {
+    expect(controlPlaneUsesTls({ controlPlaneUrl: 'https://cp.test:3000' })).toBe(true);
+    expect(controlPlaneUsesTls({ controlPlaneUrl: 'http://cp.test:3000' })).toBe(false);
+  });
 });

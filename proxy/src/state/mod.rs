@@ -70,8 +70,11 @@ impl AppState {
     ) -> Self {
         let has_existing_cache = existing_cache.is_some();
         let routing_cache = existing_cache.unwrap_or_default();
-        let wake_client =
-            WakeTriggerClient::new(&config.control_plane_url, config.api_token.clone());
+        let wake_client = WakeTriggerClient::new(
+            &config.control_plane_url,
+            config.api_token.clone(),
+            config.control_plane_tls.clone(),
+        );
         let resolver = Arc::new(ModelResolver::new(routing_cache.clone()));
         let parking =
             ParkingManager::new(config.parking.clone(), routing_cache.clone(), wake_client);
@@ -193,6 +196,8 @@ mod tests {
             admin_addr: "127.0.0.1:0".parse().expect("valid admin addr"),
             redis_url: "redis://127.0.0.1:6379".to_string(),
             control_plane_url: "http://127.0.0.1:3000".to_string(),
+            service_ca_path: String::new(),
+            control_plane_tls: None,
             log_level: "info".to_string(),
             upstream_timeout: Duration::from_secs(300),
             redis_key_prefix: "sardeenz-test".to_string(),

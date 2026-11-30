@@ -42,6 +42,15 @@ spec:
             # Separate from the API listener so an API-port client cannot scrape metrics.
             - name: SARDEENZ_CONTROL_PLANE_ADMIN_ADDR
               value: 0.0.0.0:3001
+            # API-listener TLS (ADR-041): the serving-cert Secret is required — without it the pod
+            # does not start, which is the intended fail-closed posture on a fresh install.
+            - name: SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH
+              value: /etc/sardeenz/tls/tls.crt
+            - name: SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH
+              value: /etc/sardeenz/tls/tls.key
+            # Generic platform-Service trust bundle. No consumer in I1 (declared for #371).
+            - name: SARDEENZ_SERVICE_CA_PATH
+              value: /etc/sardeenz/service-ca/service-ca.crt
             - name: SARDEENZ_REDIS_URL
               valueFrom:
                 secretKeyRef:
@@ -146,6 +155,12 @@ spec:
             - name: signing-key
               mountPath: /etc/sardeenz/keys
               readOnly: true
+            - name: tls
+              mountPath: /etc/sardeenz/tls
+              readOnly: true
+            - name: service-ca
+              mountPath: /etc/sardeenz/service-ca
+              readOnly: true
             - name: registry-auth
               mountPath: /etc/sardeenz/registry
               readOnly: true
@@ -161,6 +176,16 @@ spec:
         - name: signing-key
           configMap:
             name: sardeenz-sif-signing-pubkey
+            optional: true
+        # Not optional: no Secret, no listener — the pod must not start plaintext by accident.
+        - name: tls
+          secret:
+            secretName: sardeenz-control-plane-serving-cert
+        # optional: the ConfigMap is owned/rendered by deployment/dashboard (see ADR-041); the
+        # bounded wait surfaces a missing or un-injected bundle instead of blocking the mount.
+        - name: service-ca
+          configMap:
+            name: sardeenz-dashboard-service-ca
             optional: true
         - name: registry-auth
           secret:

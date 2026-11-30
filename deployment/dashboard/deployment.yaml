@@ -26,7 +26,11 @@ spec:
             - name: SARDEENZ_BFF_LISTEN_ADDR
               value: 0.0.0.0:4000
             - name: SARDEENZ_CONTROL_PLANE_URL
-              value: http://sardeenz-control-plane:3000
+              value: https://sardeenz-control-plane.sardeenz.svc:3000
+            # Trust bundle for the control-plane hop (ADR-041). The URL host is the verification
+            # name: an overlay that installs into another namespace patches this URL too.
+            - name: SARDEENZ_SERVICE_CA_PATH
+              value: /etc/sardeenz/service-ca/service-ca.crt
             - name: SARDEENZ_REDIS_URL
               valueFrom:
                 secretKeyRef:

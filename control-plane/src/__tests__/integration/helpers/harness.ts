@@ -509,6 +509,9 @@ const HARNESS_API_CONFIG: Config = {
   verifySif: false,
   apiToken: '',
   workerToken: '',
+  tlsCertPath: '',
+  tlsKeyPath: '',
+  serviceCaPath: '',
 };
 
 /**
