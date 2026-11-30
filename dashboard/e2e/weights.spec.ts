@@ -36,6 +36,23 @@ const ROOT_LISTING = {
         hasTokenizer: false,
       },
     },
+    {
+      // Measurement stopped at a cap (depth, per-entry or the request-wide budget): both figures
+      // are lower bounds, so the page marks them even when they are zero.
+      name: 'huge',
+      relativePath: 'huge',
+      path: '/weights/huge',
+      isModelDir: false,
+      sizeBytes: 0,
+      fileCount: 0,
+      sizeCapped: true,
+      manifestHints: {
+        format: WeightsManifestHintsFormat.none,
+        sharded: false,
+        hasConfig: false,
+        hasTokenizer: false,
+      },
+    },
   ],
 } satisfies ControlPlaneComponents['schemas']['WeightsListing'];
 
@@ -72,6 +89,9 @@ test.describe('Weights', () => {
     await expect(page.getByText('Sharded')).toBeVisible();
     // The empty directory has no files, so it renders the no-size dash.
     await expect(page.getByText('—').first()).toBeVisible();
+    // A capped entry keeps the lower-bound marker on both figures: ≥ 0 B and ≥ 0.
+    await expect(page.getByText('≥ 0 B')).toBeVisible();
+    await expect(page.getByText('≥ 0', { exact: true })).toBeVisible();
   });
 
   test('descends into a directory and back through the breadcrumb', async ({

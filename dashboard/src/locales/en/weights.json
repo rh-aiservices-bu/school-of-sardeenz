@@ -32,7 +32,8 @@
     "tokenizer": "Tokenizer"
   },
   "size": {
-    "atLeast": "≥ {{size}}"
+    "atLeast": "≥ {{size}}",
+    "atLeastCount": "≥ {{count}}"
   },
   "empty": {
     "title": "No directories here",

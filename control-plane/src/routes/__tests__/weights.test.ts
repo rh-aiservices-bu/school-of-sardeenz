@@ -66,6 +66,17 @@ describe('GET /api/v1/weights', () => {
     expect(list).toHaveBeenCalledWith('org-a');
   });
 
+  it('rejects a repeated path query instead of forwarding an array', async () => {
+    const res = await app.inject({ method: 'GET', url: '/api/v1/weights?path=a&path=b' });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ code: string; error: string }>()).toMatchObject({
+      code: 'INVALID_REQUEST',
+      error: 'path must be a single string',
+    });
+    expect(list).not.toHaveBeenCalled();
+  });
+
   it('maps an escape refusal to 400', async () => {
     list.mockRejectedValue(
       ControlPlaneError.invalidRequest('Path escapes the weights root: ../etc'),

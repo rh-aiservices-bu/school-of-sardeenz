@@ -69,13 +69,15 @@ function WeightsRow({
         </Label>
       </Td>
       <Td dataLabel={t('table.columns.size')}>
-        {entry.fileCount === 0
-          ? '—'
-          : entry.sizeCapped
-            ? t('size.atLeast', { size: formatBytes(entry.sizeBytes) })
+        {entry.sizeCapped
+          ? t('size.atLeast', { size: formatBytes(entry.sizeBytes) })
+          : entry.fileCount === 0
+            ? '—'
             : formatBytes(entry.sizeBytes)}
       </Td>
-      <Td dataLabel={t('table.columns.files')}>{entry.fileCount}</Td>
+      <Td dataLabel={t('table.columns.files')}>
+        {entry.sizeCapped ? t('size.atLeastCount', { count: entry.fileCount }) : entry.fileCount}
+      </Td>
       <Td dataLabel={t('table.columns.hints')}>
         <ManifestHints hints={entry.manifestHints} />
       </Td>

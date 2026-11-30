@@ -133,4 +133,7 @@ symlinks never followed and no file contents read — never a recursive `du` ove
 the depth cap or the file cap stops the walk, both figures are lower bounds and the entry carries
 `sizeCapped: true`; `sizeBytes` is an estimate for the operator, not an accounting figure.
 `.staging` and the `.sardeenz-weights.json` sidecar stay invisible because the listing filters
-dot-named entries (decision 7's placement rule relies on it).
+dot-named entries (decision 7's placement rule relies on it). Across one listing response the walk
+measures at most **20000** regular files, a budget shared by every entry (an entry whose turn comes
+after it is spent reports zeroes and `sizeCapped: true`), and entry scans run at most **4** at a
+time.

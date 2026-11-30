@@ -1559,15 +1559,18 @@ paths:
         (`SARDEENZ_WEIGHTS_DIR`) at the given relative `path`, so the dashboard can
         offer a folder picker for the model path and render the Weights page. Each
         entry reports its root-relative `relativePath`, a bounded `sizeBytes` and
-        `fileCount` (nested walk capped at 4 directory levels and 5000 regular files,
-        symlinks not followed, `sizeCapped` when a cap was hit) and filename-only
+        `fileCount` (nested walk capped at 4 directory levels, 5000 regular files per
+        entry and 20000 regular files per listing response across all entries, at most
+        4 entries scanned concurrently, symlinks not followed, `sizeCapped` when a cap
+        was hit) and filename-only
         `manifestHints` — no file is opened. Directories that directly contain a
         documented weights marker (a framework config file, a `*.index.json` manifest
         or an allowed weight format) are flagged with `isModelDir` and are directly
         selectable; pickle formats (`.bin`, `.pt`, `.pth`) are refused formats, not
         markers. The `path` query is resolved relative to the weights root and is
-        rejected (`400`) if it escapes it. A missing weights root yields an empty
-        listing rather than an error.
+        rejected (`400`) if it escapes it syntactically or resolves outside it through
+        a symlink (both sides are `realpath(2)`-resolved). A missing weights root
+        yields an empty listing rather than an error.
       tags:
         - Weights
       parameters:
@@ -1576,7 +1579,9 @@ paths:
           required: false
           description: |
             Directory to list, relative to the weights root. Defaults to the
-            root. Must not escape the root (no absolute paths or `..` traversal).
+            root. Must be a single string (a repeated query parameter is rejected with
+            `400`) and must not escape the root — neither syntactically (absolute paths
+            or `..` traversal) nor by resolving outside it through a symlink.
           schema:
             type: string
       responses:
@@ -3215,24 +3220,28 @@ components:
             Sum of the sizes of regular files found by a bounded walk from the
             directory: the walk reads at most 4 directory levels below the entry (the
             entry itself is level 0) and counts at most 5000 regular files, and it
-            does not follow symlinks (`lstat`). Nested directories therefore contribute
-            their in-cap files, and a file deeper than 4 levels or beyond the 5000th
-            file is not counted. A bounded estimate, not a recursive `du`; when a cap
-            stopped the walk, `sizeBytes` and `fileCount` are lower bounds and
-            `sizeCapped` is true.
+            does not follow symlinks (`lstat`). Across one listing response at most
+            20000 regular files are measured, a budget shared by every entry. Nested
+            directories therefore contribute their in-cap files, and a file deeper than
+            4 levels, beyond the 5000th file or beyond the response's 20000-file budget
+            is not counted. A bounded estimate, not a recursive `du`; when a cap stopped
+            the walk, `sizeBytes` and `fileCount` are lower bounds and `sizeCapped` is
+            true.
         fileCount:
           type: integer
           minimum: 0
           description: |
             Number of regular files counted by the same bounded walk (depth cap 4,
-            file cap 5000, no symlink following). Lower bound when `sizeCapped` is
-            true.
+            file cap 5000 per entry, 20000 per listing response across all entries, no
+            symlink following). Lower bound when `sizeCapped` is true.
         sizeCapped:
           type: boolean
           description: |
-            True when the bounded walk stopped at a cap — either the depth cap (a
-            directory exists at 4 levels below the entry) or the 5000-file cap. When
-            true, both `sizeBytes` and `fileCount` are lower bounds.
+            True when the bounded walk stopped at a cap — the depth cap (a directory
+            exists at 4 levels below the entry), the 5000-file per-entry cap, or the
+            response-wide 20000-file budget. When true, both `sizeBytes` and
+            `fileCount` are lower bounds; an entry whose measurement turn came after
+            the budget was spent reports `0` for both.
         manifestHints:
           $ref: "#/components/schemas/WeightsManifestHints"
 

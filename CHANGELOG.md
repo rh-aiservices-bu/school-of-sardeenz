@@ -256,14 +256,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Weights discovery, a Weights page, and a filesystem-backed `modelPath` check (#370).**
   `WeightsEntry` reports `relativePath`, `sizeBytes`, `fileCount`, `sizeCapped` and filename-only
-  `manifestHints` from a bounded walk (≤ 4 directory levels, ≤ 5000 regular files, symlinks not
+  `manifestHints` from a bounded walk (≤ 4 directory levels, ≤ 5000 regular files per entry and
+  ≤ 20000 per listing response across all entries, 4 entries scanned at a time, symlinks not
   followed, per-request memo — never a recursive `du`), and a standalone **Weights** page beside
-  Runner Catalog renders them. `POST`/`PUT /api/v1/models` and every start now resolve `modelPath`
-  with `realpath(2)`, re-check containment, and — only while the weights root is readable — refuse
-  an absent or marker-less directory (`400`, one 250 ms retry for CephFS lag); `allowUnsafeWeights`
-  skips the marker check only, and an unreadable root fails open with one `weights-validation-skipped`
-  warning. Pickle formats are no longer described as model markers, and ADR-032 records the
-  courtesy/strictness split, the real-path rule, the one marker list and the CephFS residual.
+  Runner Catalog renders them (a capped figure renders as a lower bound, `≥`). The listing's own
+  `path` is `realpath(2)`-checked, so a symlink planted inside the root neither escapes it nor
+  appears as a descendable directory. `POST`/`PUT /api/v1/models` and every start now resolve
+  `modelPath` with `realpath(2)`, re-check containment, and — only while the weights root is
+  readable — refuse an absent or marker-less directory (`400`, one 250 ms retry for CephFS lag);
+  `allowUnsafeWeights` skips the marker check only, and an unreadable root fails open with one
+  `weights-validation-skipped` warning. Pickle formats are no longer described as model markers,
+  and ADR-032 records the courtesy/strictness split, the real-path rule, the one marker list, the
+  request-wide measurement budget and the CephFS residual.
 - **Two decision records for M23 (#241, #342).** [ADR-038](docs/architecture/adrs/adr-038-evidence-based-ledger-pruning.md) records that the instance ledger is pruned and reaped only on positive evidence — no episode-scoped state, no time-based retirement — and names the operator's leader-gated delete as the exit for a permanently gone worker. [ADR-039](docs/architecture/adrs/adr-039-one-request-id-rule.md) records the single request-id validation rule, its seven adoption edges and the response-layer echo that makes a new route unable to forget the id.
 - **End-to-end `x-request-id` (#342)** — one correlation id per request, adopted from
   `x-request-id` when the caller sends a valid one (1–128 chars of `[A-Za-z0-9._:-]`) and

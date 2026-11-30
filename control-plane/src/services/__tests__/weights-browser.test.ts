@@ -1,11 +1,11 @@
 // @vitest-environment node
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type * as fsPromises from 'node:fs/promises';
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WeightsManifestHintsFormat } from '@sardeenz/types';
-import { MAX_SIZE_SCAN_FILES, WeightsBrowserService } from '../weights-browser.js';
+import { MAX_SIZE_SCAN_FILES, scanEntrySize, WeightsBrowserService } from '../weights-browser.js';
 import { ControlPlaneError } from '../../errors.js';
 
 // Records every readdir()/lstat() the scan issues while still running the real call, so the cost
@@ -241,5 +241,110 @@ describe('WeightsBrowserService', () => {
     expect(entry?.fileCount).toBe(2);
     expect(entry?.sizeBytes).toBe(2);
     expect(fsCalls.lstat.some((path) => path.endsWith('link.safetensors'))).toBe(false);
+  });
+
+  it('measures every entry exactly under the request-wide budget', async () => {
+    const listing = await svc.list('org-a');
+    const byName = Object.fromEntries(listing.entries.map((e) => [e.name, e]));
+
+    expect(byName['model-x']).toMatchObject({ sizeBytes: 2, fileCount: 1, sizeCapped: false });
+    expect(byName['model-y']).toMatchObject({ sizeBytes: 1, fileCount: 1, sizeCapped: false });
+    expect(byName['model-z']).toMatchObject({ sizeBytes: 2, fileCount: 1, sizeCapped: false });
+    expect(byName['scratch']).toMatchObject({ sizeBytes: 0, fileCount: 0, sizeCapped: false });
+    // The request-wide budget did not truncate anything: each file got exactly one lstat.
+    expect(fsCalls.lstat).toHaveLength(3);
+  });
+
+  it('shares one measurement budget across entries and flags the capped walk', async () => {
+    const first = join(root, 'budget', 'first');
+    const second = join(root, 'budget', 'second');
+    await mkdir(first, { recursive: true });
+    await mkdir(second, { recursive: true });
+    await writeFile(join(first, 'a.safetensors'), 'aa');
+    await writeFile(join(first, 'b.safetensors'), 'bb');
+    await writeFile(join(second, 'c.safetensors'), 'c');
+    await writeFile(join(second, 'd.safetensors'), 'd');
+    await writeFile(join(second, 'e.safetensors'), 'e');
+
+    const budget = { remaining: 3 };
+    const firstScan = await scanEntrySize(
+      first,
+      await readdir(first, { withFileTypes: true }),
+      logger,
+      budget,
+    );
+    const secondScan = await scanEntrySize(
+      second,
+      await readdir(second, { withFileTypes: true }),
+      logger,
+      budget,
+    );
+
+    expect(firstScan).toEqual({ sizeBytes: 4, fileCount: 2, sizeCapped: false });
+    // Three files of budget were available overall; the second walk got the last one and stopped.
+    expect(secondScan).toEqual({ sizeBytes: 1, fileCount: 1, sizeCapped: true });
+    expect(budget.remaining).toBe(0);
+    // Five files exist, three were measured — the cap is shared, not per entry.
+    expect(
+      fsCalls.lstat.filter((path) => path.startsWith(join(root, 'budget') + '/')),
+    ).toHaveLength(3);
+  });
+
+  it('reports an unmeasured entry when the request budget is already spent', async () => {
+    const dir = join(root, 'budget-zero');
+    await mkdir(dir);
+    await writeFile(join(dir, 'x.safetensors'), 'x');
+    const immediate = await readdir(dir, { withFileTypes: true });
+
+    const scan = await scanEntrySize(dir, immediate, logger, { remaining: 0 });
+
+    expect(scan).toEqual({ sizeBytes: 0, fileCount: 0, sizeCapped: true });
+    expect(fsCalls.lstat.some((path) => path.startsWith(dir + '/'))).toBe(false);
+  });
+
+  it('refuses a symlink that resolves outside the weights root', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'sardeenz-weights-outside-'));
+    try {
+      await mkdir(join(outside, 'etc'), { recursive: true });
+      await writeFile(join(outside, 'etc', 'passwd'), 'x');
+      await symlink(outside, join(root, 'escape'));
+
+      await expect(svc.list('escape/etc')).rejects.toBeInstanceOf(ControlPlaneError);
+      // The symlink is not a directory, so it is never offered for descent…
+      const listing = await svc.list();
+      expect(listing.entries.map((e) => e.name)).not.toContain('escape');
+      // …and descending through it is refused as well.
+      await expect(svc.list('escape')).rejects.toBeInstanceOf(ControlPlaneError);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('descends a symlink that resolves inside the root, keeping the requested namespace', async () => {
+    await symlink(join(root, 'org-a'), join(root, 'alias'));
+
+    const listing = await svc.list('alias');
+
+    expect(listing.root).toBe(root);
+    expect(listing.path).toBe(join(root, 'alias'));
+    expect(listing.relativePath).toBe('alias');
+    const modelX = listing.entries.find((e) => e.name === 'model-x');
+    expect(modelX?.path).toBe(join(root, 'alias', 'model-x'));
+    expect(modelX?.relativePath).toBe('alias/model-x');
+    expect(modelX?.isModelDir).toBe(true);
+  });
+
+  it('lists normally when the weights root itself is a symlink', async () => {
+    const linkedRoot = join(root, 'linked-root');
+    await symlink(join(root, 'org-a'), linkedRoot);
+    const linked = new WeightsBrowserService(linkedRoot, logger);
+
+    const listing = await linked.list();
+
+    expect(listing.root).toBe(linkedRoot);
+    expect(listing.path).toBe(linkedRoot);
+    const modelX = listing.entries.find((e) => e.name === 'model-x');
+    expect(modelX?.isModelDir).toBe(true);
+    expect(modelX?.path).toBe(join(linkedRoot, 'model-x'));
   });
 });
