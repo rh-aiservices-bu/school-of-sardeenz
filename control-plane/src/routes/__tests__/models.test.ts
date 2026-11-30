@@ -1631,6 +1631,127 @@ describe('launch/stop/instance paths fenced against an in-flight model DELETE (#
   });
 });
 
+describe('DELETE vs a concurrent deploy in the row-commit-to-Redis-instance window (#171)', () => {
+  const MODEL_RECORD = {
+    name: 'm1',
+    runnerType: 'vllm',
+    modelPath: '/weights/m1',
+    requiredMemory: 8e9,
+    tensorParallel: 1,
+    pinned: false,
+  };
+
+  it('refuses the DELETE (409 operation-in-progress) and lets the deploy launch with its row intact', async () => {
+    // deployFromRecord awaits the catalog lookup after the Postgres row commit and before
+    // lifecycle.createInstance — the exact window the issue describes. A DELETE injected there
+    // sees zero instances plus the committed row, so without the deploy claim it takes the
+    // record-only fast path and deletes the row out from under the launch.
+    const appHolder: { app?: FastifyInstance } = {};
+    let deleteStatus = 0;
+    let deleteBody: { code?: string; details?: { reason?: string } } = {};
+    const resolveRunnerMetadata = vi.fn(async () => {
+      const res = await appHolder.app!.inject({ method: 'DELETE', url: '/api/v1/models/m1' });
+      deleteStatus = res.statusCode;
+      deleteBody = res.json();
+      return { protocol: Protocol.openai };
+    });
+    const deployModel = vi.fn(() => Promise.resolve());
+    const { app, deps } = buildDeployApp({
+      resolveRunnerMetadata,
+      deployModel,
+      place: vi.fn(() => ({ workerId: 'w1', devices: [{ deviceIndex: 0 }] })),
+      findByName: vi.fn(() => Promise.resolve(MODEL_RECORD)),
+    });
+    appHolder.app = app;
+
+    const res = await app.inject({ method: 'POST', url: '/api/v1/models', payload: DEPLOY_BODY });
+
+    expect(deleteStatus).toBe(409);
+    expect(deleteBody.code).toBe('INVALID_STATE');
+    expect(deleteBody.details?.reason).toBe('operation-in-progress');
+
+    // The deploy was not disturbed: no row rollback, and the runner still dispatched.
+    const modelRepo = deps.modelRepository as { delete: Mock };
+    expect(modelRepo.delete).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(202);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(deployModel).toHaveBeenCalledOnce();
+  });
+
+  it('releases the claim once deployFromRecord settles, so a later DELETE takes the record-only path', async () => {
+    const { app, deps } = buildDeployApp({
+      place: vi.fn(() => ({ workerId: 'w1', devices: [{ deviceIndex: 0 }] })),
+      deployModel: vi.fn(() => Promise.resolve()),
+      findByName: vi.fn(() => Promise.resolve(MODEL_RECORD)),
+    });
+
+    const deploy = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: DEPLOY_BODY,
+    });
+    expect(deploy.statusCode).toBe(202);
+
+    const del = await app.inject({ method: 'DELETE', url: '/api/v1/models/m1' });
+    expect(del.statusCode).toBe(202);
+    expect(del.json<{ message: string }>().message).toBe('Model record removed');
+    const modelRepo = deps.modelRepository as { delete: Mock };
+    expect(modelRepo.delete).toHaveBeenCalledWith('m1');
+  });
+
+  it('releases the claim when the deploy fails synchronously', async () => {
+    const { app } = buildDeployApp({
+      place: vi.fn(() => null), // no capacity and no victims → PLACEMENT_FAILED
+      selectVictims: vi.fn(() => []),
+      findByName: vi.fn(() => Promise.resolve(MODEL_RECORD)),
+    });
+
+    const deploy = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: DEPLOY_BODY,
+    });
+    expect(deploy.statusCode).toBe(503);
+    expect(deploy.json<{ code: string }>().code).toBe('PLACEMENT_FAILED');
+
+    const del = await app.inject({ method: 'DELETE', url: '/api/v1/models/m1' });
+    expect(del.statusCode).toBe(202);
+  });
+
+  it('refuses the DELETE while an add-instance launch has not yet created its Redis instance', async () => {
+    let signalCreate: () => void = () => {};
+    const createCalled = new Promise<void>((resolve) => {
+      signalCreate = resolve;
+    });
+    let releaseCreate: () => void = () => {};
+    const createInstance = vi.fn(() => {
+      signalCreate();
+      return new Promise<void>((resolve) => {
+        releaseCreate = resolve;
+      });
+    });
+    const { app } = buildDeployApp({
+      createInstance,
+      place: vi.fn(() => ({ workerId: 'w1', devices: [{ deviceIndex: 0 }] })),
+      deployModel: vi.fn(() => Promise.resolve()),
+      findByName: vi.fn(() => Promise.resolve(MODEL_RECORD)),
+    });
+
+    const add = app.inject({ method: 'POST', url: '/api/v1/models/m1/instances' });
+    await createCalled; // launchingInFlight is held; no Redis instance exists yet
+
+    const del = await app.inject({ method: 'DELETE', url: '/api/v1/models/m1' });
+    expect(del.statusCode).toBe(409);
+    const body = del.json<{ code: string; details: { reason: string } }>();
+    expect(body.code).toBe('INVALID_STATE');
+    expect(body.details.reason).toBe('operation-in-progress');
+
+    releaseCreate();
+    const addRes = await add;
+    expect(addRes.statusCode).toBe(202);
+  });
+});
+
 describe('teardownInstance reaps the runner process (#157)', () => {
   it('resolves and cancels a runner when its start reply was ambiguous', async () => {
     const ambiguous = {
