@@ -8,7 +8,9 @@ signed SIFs via ORAS and adds the **control plane** as a second module-store wri
 `apptainer pull`, not build) alongside the librarian. Clarified by
 [ADR-030](adr-030-platform-image-signing-and-scanning.md): the scan/sign half of Decision 2 is
 implemented for the five platform images (Trivy + keyless cosign); runner SIFs stay
-apptainer-keypair signed.
+apptainer-keypair signed. Extended by
+[ADR-040](adr-040-librarian-source-image-verification.md): before it converts and countersigns a
+runner OCI image, the librarian can verify that image's own signature against a configured identity.
 
 ## Context
 

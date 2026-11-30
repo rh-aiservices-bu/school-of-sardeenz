@@ -16,7 +16,7 @@
 - [ADR-014](adr-014-inference-recency-tracking.md) — Inference Recency Tracking for LRU Eviction
 - [ADR-015](adr-015-sif-runtime-packaging.md) — Engine Runtime Delivery via Apptainer SIF on Shared RWX Storage _(supersedes ADR-004)_
 - [ADR-016](adr-016-sif-worker-security-posture.md) — Worker Security Posture for SIF Execution _(extended by ADR-032)_
-- [ADR-017](adr-017-runner-image-pipeline.md) — Runner Image Build and Supply Chain _(amended by ADR-018)_
+- [ADR-017](adr-017-runner-image-pipeline.md) — Runner Image Build and Supply Chain _(amended by ADR-018; extended by ADR-040)_
 - [ADR-018](adr-018-runner-catalog-oras-distribution.md) — Runner Catalog and ORAS Distribution _(amends ADR-017)_
 - [ADR-019](adr-019-logical-model-vs-instance-split.md) — Logical Model vs. Instance Split _(refines ADR-014)_
 - [ADR-020](adr-020-config-name-vs-served-model-name.md) — Configuration Name vs. Served Model Name _(refines ADR-019; amended by ADR-021)_
@@ -39,3 +39,4 @@
 - [ADR-037](adr-037-standby-mutation-routing.md) — Standby Mutations Route by Retry, Not by a Leader-Only Service _(implements ADR-007)_
 - [ADR-038](adr-038-evidence-based-ledger-pruning.md) — The Instance Ledger Is Pruned and Reaped Only on Positive Evidence _(refines ADR-009)_
 - [ADR-039](adr-039-one-request-id-rule.md) — One Request-ID Rule, Echoed by a Response Layer at Every Hop _(applies ADR-005)_
+- [ADR-040](adr-040-librarian-source-image-verification.md) — The Librarian Verifies a Source Image's Signature Before It Signs the SIF _(extends ADR-017; reuses ADR-030 decision 5)_

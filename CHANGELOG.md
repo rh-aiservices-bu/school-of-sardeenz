@@ -25,6 +25,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   watch channel is unchanged, and generations live in the map, so a burst of updates cannot lose
   the transition that matters.
 
+- **The threat model's accepted image-CVE list is re-triaged (#356).** The
+  `cyrus-sasl-lib` / `CVE-2026-129483` row is gone: the unfiltered all-severity inventory SARIF of
+  the last full publish no longer reports that CVE, and RHEL gives RHEL 9 `cyrus-sasl`
+  `fix_state: Not affected` (the flaw is in the SRP server mechanism). The `zlib1g` /
+  `CVE-2023-45853` row stays — Debian still ships no fixed bookworm package and the same scans
+  still report it — and the page gains a dated **Re-triage log** with the evidence for both
+  outcomes, so the next quarterly check has a baseline. #351 and #352 were re-checked the same day
+  and remain upstream-blocked (both tag digests unchanged).
+
 - **Documentation synchronized with the M23 code (M23 wrap-up).** The architecture overview,
   component docs and the visualizer now describe the two-replica control plane (ADR-037), the
   Redis-loss recovery model, the end-to-end `x-request-id` and the new proxy metrics; the threat
@@ -998,6 +1007,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Rediscovering or reaping the live runners afterwards remains #241.
 
 ### Security
+
+- **The librarian verifies a source image's own signature before it signs the SIF (#138).**
+  `scripts/build-sif.sh` gained `--cosign-identity-regexp` / `--cosign-oidc-issuer` and
+  `--cosign-key`; when either is given, `cosign verify` runs against the digest-pinned OCI image
+  **before** `apptainer build`, and every failure — unsigned, wrong identity, tampered, or no
+  `cosign` on `PATH` — aborts with nothing converted, signed or published. `worker-base` now ships
+  cosign 3.1.5 (version + SHA-256 pinned) because the librarian's conversion container *is*
+  worker-base; the OpenShift Job gained `COSIGN_VERIFY`, `COSIGN_IDENTITY_REGEXP`,
+  `COSIGN_OIDC_ISSUER` and `COSIGN_KEY`, defaulting to this repository's keyless CI identity, and
+  `build-runner-sif.sh` refuses a half-configured or doubly-configured trust anchor instead of
+  skipping. [ADR-040](docs/architecture/adrs/adr-040-librarian-source-image-verification.md)
+  records both decisions — the binary lives in worker-base, the platform's own keyless identity is
+  the trust anchor with a configured key as the air-gap alternative — and the residual: an image
+  the Job built itself carries no Sigstore identity, so verification is opt-in for that path.
+  Tested with a fake `cosign` in `tests/deployment/test-build-sif.sh` (verified source builds,
+  tampered source does not) and the pass-through in `test-build-runner-sif.sh`.
 
 - **The proxy's cargo advisories are cleared: five RUSTSEC fixes land in `proxy/Cargo.lock`
   (nightly advisory sweep, #347).** `cargo update -p <crate> --precise` moved `h2` 0.4.14 → 0.4.16

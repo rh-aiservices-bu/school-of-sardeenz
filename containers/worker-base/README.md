@@ -15,6 +15,11 @@ worker image. Engines ship as SIFs (see
   default; without them `apptainer exec` fails with `mount source /etc/localtime doesn't exist`
 - diagnostics: `procps-ng`, `iproute`, `jq`, `ca-certificates`
 - Node.js 22, used by the worker-agent layer
+- `cosign` (version + SHA-256 pinned in the Containerfile), used only by the librarian's SIF
+  conversion stage to verify a runner image's own signature before converting it — see
+  [ADR-040](../../docs/architecture/adrs/adr-040-librarian-source-image-verification.md). The
+  worker agent never calls it; it has to live here because that stage runs this image, and the
+  cosign release image is distroless, so it cannot be injected from a sidecar.
 
 ## How it must run (worker Pod)
 

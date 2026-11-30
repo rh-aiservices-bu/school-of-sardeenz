@@ -46,7 +46,7 @@ parameters:
     value: quay.io/openshift/origin-cli:4.21
     required: true
   - name: SIF_BUILDER_IMAGE
-    description: Base image containing Apptainer and FUSE helpers; worker-agent code is not needed
+    description: Base image containing Apptainer, FUSE helpers and cosign (worker-base); worker-agent code is not needed
     required: true
   - name: REGISTRY_SECRET
     description: Docker config Secret used for OCI pull/push and ORAS push
@@ -60,6 +60,29 @@ parameters:
     description: Sign and verify the SIF; set true only after provisioning SIGNING_SECRET
     value: 'false'
     required: true
+  - name: COSIGN_VERIFY
+    description: >-
+      Verify the source OCI image's own cosign signature before SIF conversion; true only when the
+      source was signed by a trusted identity (not for an image this Job built itself) — ADR-040
+    value: 'false'
+    required: true
+  - name: COSIGN_IDENTITY_REGEXP
+    description: >-
+      Keyless certificate identity trusted for the source image; defaults to this repository's
+      publish workflows on dev (ADR-030 decision 5). Used only when COSIGN_VERIFY=true
+    value: '^https://github\.com/rh-aiservices-bu/school-of-sardeenz/\.github/workflows/publish-(platform-)?images\.yml@refs/heads/dev$'
+    required: true
+  - name: COSIGN_OIDC_ISSUER
+    description: OIDC issuer of the keyless signing certificate
+    value: https://token.actions.githubusercontent.com
+    required: true
+  - name: COSIGN_KEY
+    description: >-
+      Path inside publish-sif to a cosign public key (key-based trust instead of the keyless
+      identity); put the key in SIGNING_SECRET as cosign.pub and use
+      /etc/sardeenz/signing/cosign.pub. Empty means keyless
+    value: ''
+    required: false
   - name: OCI_BUILD_CPU_REQUEST
     value: '2'
   - name: OCI_BUILD_MEMORY_REQUEST
@@ -150,6 +173,10 @@ objects:
                 - { name: ORAS_REPOSITORY, value: '${ORAS_REPOSITORY}' }
                 - { name: ORAS_TAG, value: '${ORAS_TAG}' }
                 - { name: SIGN_SIF, value: '${SIGN_SIF}' }
+                - { name: COSIGN_VERIFY, value: '${COSIGN_VERIFY}' }
+                - { name: COSIGN_IDENTITY_REGEXP, value: '${COSIGN_IDENTITY_REGEXP}' }
+                - { name: COSIGN_OIDC_ISSUER, value: '${COSIGN_OIDC_ISSUER}' }
+                - { name: COSIGN_KEY, value: '${COSIGN_KEY}' }
                 - { name: APPTAINER_TMPDIR, value: /scratch/tmp }
                 - { name: APPTAINER_CACHEDIR, value: /scratch/cache }
                 - { name: APPTAINER_AUTH_FILE, value: /etc/sardeenz/registry/auth.json }

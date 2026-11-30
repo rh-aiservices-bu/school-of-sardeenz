@@ -30,9 +30,24 @@ RUN dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.n
       tzdata \
       ca-certificates \
       nodejs \
-      npm && \
+      npm \
+      curl-minimal && \
     ln -sf /usr/share/zoneinfo/Etc/UTC /etc/localtime && \
     dnf clean all
+
+# cosign verifies the signature of a runner OCI image before the librarian converts it to a SIF
+# (#138, ADR-040). The conversion stage runs THIS image (ADR-030 decision 6) and the cosign release
+# image is distroless, so the binary cannot be injected from a sidecar — it lives here. Pin the
+# version and its SHA-256 together and bump both in one change; linux/amd64 because that is the only
+# platform the publish workflows build.
+ARG COSIGN_VERSION=3.1.5
+RUN curl -fsSL -o /tmp/cosign \
+      "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64" && \
+    echo "912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6  /tmp/cosign" \
+      | sha256sum -c - && \
+    install -m 0755 /tmp/cosign /usr/local/bin/cosign && \
+    rm -f /tmp/cosign && \
+    cosign version
 
 # Unprivileged runtime identity (uid 1001, primary group 0). Group 0 is what makes the
 # fsGroup-0 managed volumes (`/scratch`, `/weights`) writable for this uid; OpenShift SCCs

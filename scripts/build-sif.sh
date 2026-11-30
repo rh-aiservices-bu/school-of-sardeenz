@@ -8,10 +8,18 @@
 # Usage:
 #   build-sif.sh --image <ref> --name <engine>-<version> [--oras-ref oras://registry/repo:tag]
 #                [--sign true|false] [--modules-dir /modules] [--keyidx 0]
+#                [--cosign-identity-regexp <regexp> --cosign-oidc-issuer <url> | --cosign-key <file>]
+#
+# Source-image verification (#138, ADR-040): cosign verifies the OCI image's own signature BEFORE
+# it is converted, so a tampered or unsigned source can never be countersigned into a SIF. Passing
+# either identity pair or --cosign-key enables it and makes it mandatory — there is no "try and
+# continue". Absent both, the script says so and converts without verification (the path used for
+# an image this pipeline built itself).
 #
 # Env:
 #   APPTAINER_TMPDIR / APPTAINER_CACHEDIR   node-local scratch (set by the Job to /scratch)
-#   APPTAINER_AUTH_FILE Docker-style registry authentication file (optional)
+#   APPTAINER_AUTH_FILE Docker-style registry authentication file (optional; Apptainer only —
+#                     cosign reads its own credentials from DOCKER_CONFIG / ~/.docker/config.json)
 #   SIF_SIGNING_KEY   path to the private signing key to import (mounted from a Secret)
 #   APPTAINER_PASSPHRASE  passphrase for the signing key (empty for a passphraseless key)
 set -euo pipefail
@@ -22,6 +30,9 @@ ORAS_REF=""
 MODULES_DIR="/modules"
 KEYIDX="0"
 SIGN_SIF="true"
+COSIGN_IDENTITY_REGEXP=""
+COSIGN_OIDC_ISSUER=""
+COSIGN_KEY=""
 AUTH_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -32,12 +43,15 @@ while [[ $# -gt 0 ]]; do
     --sign) SIGN_SIF="$2"; shift 2 ;;
     --modules-dir) MODULES_DIR="$2"; shift 2 ;;
     --keyidx) KEYIDX="$2"; shift 2 ;;
+    --cosign-identity-regexp) COSIGN_IDENTITY_REGEXP="$2"; shift 2 ;;
+    --cosign-oidc-issuer) COSIGN_OIDC_ISSUER="$2"; shift 2 ;;
+    --cosign-key) COSIGN_KEY="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 if [[ -z "$IMAGE" || -z "$NAME" ]]; then
-  echo "Usage: build-sif.sh --image <ref> --name <engine>-<version> [--oras-ref oras://registry/repo:tag] [--sign true|false] [--modules-dir DIR] [--keyidx N]" >&2
+  echo "Usage: build-sif.sh --image <ref> --name <engine>-<version> [--oras-ref oras://registry/repo:tag] [--sign true|false] [--modules-dir DIR] [--keyidx N] [--cosign-identity-regexp REGEXP --cosign-oidc-issuer URL | --cosign-key FILE]" >&2
   exit 2
 fi
 
@@ -73,6 +87,18 @@ if [[ "$SIGN_SIF" != "true" && "$SIGN_SIF" != "false" ]]; then
   exit 2
 fi
 
+# Verification configuration is checked before any work: a half-configured trust anchor must never
+# degrade into "skipped" (ADR-040 decision 4).
+if [[ -n "$COSIGN_KEY" && ( -n "$COSIGN_IDENTITY_REGEXP" || -n "$COSIGN_OIDC_ISSUER" ) ]]; then
+  echo "--cosign-key cannot be combined with --cosign-identity-regexp/--cosign-oidc-issuer" >&2
+  exit 2
+fi
+if [[ -n "$COSIGN_IDENTITY_REGEXP" && -z "$COSIGN_OIDC_ISSUER" ]] ||
+   [[ -z "$COSIGN_IDENTITY_REGEXP" && -n "$COSIGN_OIDC_ISSUER" ]]; then
+  echo "keyless verification needs both --cosign-identity-regexp and --cosign-oidc-issuer" >&2
+  exit 2
+fi
+
 : "${APPTAINER_TMPDIR:?APPTAINER_TMPDIR must point at node-local scratch}"
 : "${APPTAINER_CACHEDIR:?APPTAINER_CACHEDIR must point at node-local scratch}"
 if [[ -n "${APPTAINER_AUTH_FILE:-}" ]]; then
@@ -95,6 +121,30 @@ if [[ "$SIGN_SIF" == "true" ]]; then
   fi
 else
   echo "==> Signing disabled (PoC mode)"
+fi
+
+# Source-image verification (ADR-040). Runs before any conversion so a failed check leaves the
+# module store and the registry untouched; cosign's own non-zero exit aborts under `set -e`.
+if [[ -n "$COSIGN_KEY" || -n "$COSIGN_IDENTITY_REGEXP" ]]; then
+  if ! command -v cosign >/dev/null 2>&1; then
+    echo "cosign is not on PATH but source verification was requested — use the worker-base SIF builder image, which ships it (ADR-040)" >&2
+    exit 1
+  fi
+  echo "==> Verifying source image signature: ${IMAGE}"
+  if [[ -n "$COSIGN_KEY" ]]; then
+    if [[ ! -f "$COSIGN_KEY" ]]; then
+      echo "--cosign-key '${COSIGN_KEY}' is missing — refusing to build an unverified SIF" >&2
+      exit 1
+    fi
+    cosign verify --key "${COSIGN_KEY}" "${IMAGE}"
+  else
+    cosign verify \
+      --certificate-identity-regexp "${COSIGN_IDENTITY_REGEXP}" \
+      --certificate-oidc-issuer "${COSIGN_OIDC_ISSUER}" \
+      "${IMAGE}"
+  fi
+else
+  echo "==> Source image signature verification disabled (no --cosign-identity-regexp / --cosign-key)"
 fi
 
 echo "==> Building SIF from ${IMAGE} (scratch: ${APPTAINER_TMPDIR})"
