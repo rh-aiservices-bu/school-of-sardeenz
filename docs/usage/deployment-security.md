@@ -444,6 +444,16 @@ start. This is a courtesy, not the guarantee: the control plane's own view of
 unreadable directory so it cannot mask the engine's real error). The shim inside the SIF always
 re-checks and its answer is authoritative.
 
+Since #370 the check also touches the filesystem. The submitted `modelPath` and the weights root
+are both resolved with `realpath(2)` and containment is re-checked on the real paths, so a symlink
+inside the root that points outside it is refused even though the syntactic check passes. While
+the root is readable, a path that is absent (after one 250 ms retry, for CephFS attribute-cache
+lag) or that directly contains no documented weights marker is refused with a `400`; the
+per-model `allowUnsafeWeights` flag skips the marker check only, never absence or containment.
+When the root is not readable the check fails open with a single `weights-validation-skipped`
+warning at `warn` level and the deploy proceeds — the shim's own error is then the operator's
+answer.
+
 ## Container securityContexts and SCC capabilities
 
 Every Sardeenz workload container hardens its own `securityContext`: no privilege escalation

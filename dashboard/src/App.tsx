@@ -23,6 +23,7 @@ import { WorkerList } from './pages/Workers/WorkerList';
 import { WorkerDetail } from './pages/Workers/WorkerDetail';
 import { GpuMemory } from './pages/GpuMemory/GpuMemory';
 import { RunnerCatalog } from './pages/Catalog/RunnerCatalog';
+import { WeightsPage } from './pages/Weights/WeightsPage';
 import { Login } from './pages/Login/Login';
 import { OAuthCallback } from './pages/Login/OAuthCallback';
 
@@ -135,6 +136,7 @@ export function App() {
                               <Route path="/workers/:workerId" element={<WorkerDetail />} />
                               <Route path="/gpu-memory" element={<GpuMemory />} />
                               <Route path="/catalog" element={<RunnerCatalog />} />
+                              <Route path="/weights" element={<WeightsPage />} />
                               <Route path="/metrics" element={<MetricsDashboard />} />
                               <Route
                                 path="/playground"

@@ -621,12 +621,17 @@ export type paths = {
         /**
          * Browse the shared model-weights directory
          * @description Lists the immediate subdirectories of the model-weights directory
-         *     (`SARDEENZ_WEIGHTS_DIR`) at the given relative `path`, so the dashboard
-         *     can offer a folder picker for the model path. Directories that look
-         *     like a model (they contain `config.json`, `*.safetensors`, `*.gguf`,
-         *     etc.) are flagged with `isModelDir` and are directly selectable. The
-         *     `path` query is resolved relative to the weights root and is rejected
-         *     (`400`) if it escapes it. A missing weights root yields an empty
+         *     (`SARDEENZ_WEIGHTS_DIR`) at the given relative `path`, so the dashboard can
+         *     offer a folder picker for the model path and render the Weights page. Each
+         *     entry reports its root-relative `relativePath`, a bounded `sizeBytes` and
+         *     `fileCount` (nested walk capped at 4 directory levels and 5000 regular files,
+         *     symlinks not followed, `sizeCapped` when a cap was hit) and filename-only
+         *     `manifestHints` — no file is opened. Directories that directly contain a
+         *     documented weights marker (a framework config file, a `*.index.json` manifest
+         *     or an allowed weight format) are flagged with `isModelDir` and are directly
+         *     selectable; pickle formats (`.bin`, `.pt`, `.pth`) are refused formats, not
+         *     markers. The `path` query is resolved relative to the weights root and is
+         *     rejected (`400`) if it escapes it. A missing weights root yields an empty
          *     listing rather than an error.
          */
         get: operations["browseWeights"];
@@ -1605,19 +1610,79 @@ export type components = {
             /** @description The directory's own name (no path separators). */
             name: string;
             /**
+             * @description The entry's location relative to the weights root, POSIX separators, no
+             *     leading slash (e.g. `org-a/model-x`). Stable identity: use it as the
+             *     `path` query to descend, and as the key for any per-directory operation.
+             */
+            relativePath: string;
+            /**
              * @description Absolute path to the directory, usable directly as a model path
              *     (the weights root joined with the entry's relative location).
              */
             path: string;
             /**
-             * @description True if the directory looks like it holds model weights (contains
-             *     `config.json`, `*.safetensors`, `*.gguf`, `*.bin`, etc.).
+             * @description True iff the directory directly contains a documented weights marker:
+             *     one of `config.json`, `model-settings.json`, `tokenizer.json`,
+             *     `tokenizer.model`, a `*.index.json` manifest, or an allowed weight format
+             *     (`.safetensors`, `.gguf`, `.onnx`, `.msgpack`, `.h5`, `.keras`, `.npy`,
+             *     `.npz`, `.bst`). "Directly" is exact: a marker inside a nested directory
+             *     does not set this flag. Pickle formats (`.bin`, `.pt`, `.pth`) are NOT
+             *     markers — they are refused by the weights policy (ADR-032).
              */
             isModelDir: boolean;
+            /**
+             * Format: int64
+             * @description Sum of the sizes of regular files found by a bounded walk from the
+             *     directory: the walk reads at most 4 directory levels below the entry (the
+             *     entry itself is level 0) and counts at most 5000 regular files, and it
+             *     does not follow symlinks (`lstat`). Nested directories therefore contribute
+             *     their in-cap files, and a file deeper than 4 levels or beyond the 5000th
+             *     file is not counted. A bounded estimate, not a recursive `du`; when a cap
+             *     stopped the walk, `sizeBytes` and `fileCount` are lower bounds and
+             *     `sizeCapped` is true.
+             */
+            sizeBytes: number;
+            /**
+             * @description Number of regular files counted by the same bounded walk (depth cap 4,
+             *     file cap 5000, no symlink following). Lower bound when `sizeCapped` is
+             *     true.
+             */
+            fileCount: number;
+            /**
+             * @description True when the bounded walk stopped at a cap — either the depth cap (a
+             *     directory exists at 4 levels below the entry) or the 5000-file cap. When
+             *     true, both `sizeBytes` and `fileCount` are lower bounds.
+             */
+            sizeCapped: boolean;
+            manifestHints: components["schemas"]["WeightsManifestHints"];
         };
         /**
-         * @description A single-level listing of the model-weights directory, used by the
-         *     dashboard's model-path folder picker.
+         * @description Filename-derived hints about a weight directory's layout. No file is opened:
+         *     every field is computed from the entry's immediate `readdir` names only (a
+         *     marker inside a nested directory does not count).
+         */
+        WeightsManifestHints: {
+            /**
+             * @description The most specific allowed weight format present, by that precedence; `other`
+             *     when only a non-precedence allowed format is present (`.msgpack`, `.h5`,
+             *     `.keras`, `.npy`, `.npz`, `.bst`); `none` when no allowed weight file is
+             *     present.
+             * @enum {string}
+             */
+            format: WeightsManifestHintsFormat;
+            /** @description A `*.index.json` manifest is present. */
+            sharded: boolean;
+            /** @description `config.json` or `model-settings.json` is present. */
+            hasConfig: boolean;
+            /** @description `tokenizer.json` or `tokenizer.model` is present. */
+            hasTokenizer: boolean;
+        };
+        /**
+         * @description A single-level listing of the model-weights directory. Backs both the deploy
+         *     form's model-path folder picker and the dashboard's Weights page: each entry
+         *     carries its root-relative identity, a bounded size/file-count estimate and
+         *     filename-only manifest hints. `entries` remains sorted by name; a missing
+         *     weights root yields an empty listing rather than an error.
          */
         WeightsListing: {
             /** @description Absolute path of the weights root (`SARDEENZ_WEIGHTS_DIR`). */
@@ -3854,6 +3919,13 @@ export enum CatalogUpdateReason {
 export enum CatalogEntryProtocol {
     openai = "openai",
     oip = "oip"
+}
+export enum WeightsManifestHintsFormat {
+    safetensors = "safetensors",
+    gguf = "gguf",
+    onnx = "onnx",
+    other = "other",
+    none = "none"
 }
 export enum RunnerLogLineStream {
     stdout = "stdout",

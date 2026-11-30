@@ -609,7 +609,7 @@ The workflow: edit the OpenAPI spec → run code generation → TypeScript types
 | [ADR-020](adrs/adr-020-config-name-vs-served-model-name.md)  | Configuration name vs. served model name _(refines ADR-019; amended by ADR-021)_                                                    |
 | [ADR-021](adrs/adr-021-protocol-family-path-prefixes.md)     | Protocol-family path prefixes for multi-protocol runners _(amends ADR-020)_                                                         |
 | [ADR-031](adrs/adr-031-in-namespace-plaintext-traffic.md)    | In-namespace traffic is plaintext by design at this stage _(extends ADR-022/ADR-025; amended by ADR-041)_                           |
-| [ADR-032](adrs/adr-032-pickle-weights-refusal.md)            | Pickle-based weights are refused at runner startup, with a per-model opt-in _(extends ADR-016)_                                     |
+| [ADR-032](adrs/adr-032-pickle-weights-refusal.md)            | Pickle-based weights are refused at runner startup, with a per-model opt-in _(extends ADR-016; amended 2026-11-30, #370)_           |
 | [ADR-033](adrs/adr-033-sanitise-not-escape.md)               | Untrusted text rendered into a rendered surface is sanitised by whitelist, never escaped                                            |
 | [ADR-034](adrs/adr-034-codeowners-for-gate-config.md)        | CI configuration is code-owned, and a self-referential gate states its ceiling                                                      |
 | [ADR-035](adrs/adr-035-audit-asserted-actor.md)              | The audit line records an asserted actor, never an authenticated one _(extends ADR-022)_                                            |

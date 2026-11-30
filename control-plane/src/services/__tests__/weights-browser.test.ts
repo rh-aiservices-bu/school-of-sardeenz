@@ -1,10 +1,33 @@
 // @vitest-environment node
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import type * as fsPromises from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WeightsBrowserService } from '../weights-browser.js';
+import { WeightsManifestHintsFormat } from '@sardeenz/types';
+import { MAX_SIZE_SCAN_FILES, WeightsBrowserService } from '../weights-browser.js';
 import { ControlPlaneError } from '../../errors.js';
+
+// Records every readdir()/lstat() the scan issues while still running the real call, so the cost
+// bound is proven by call counts and paths instead of wall-clock timing.
+const fsCalls = vi.hoisted(() => ({ readdir: [] as string[], lstat: [] as string[] }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof fsPromises>();
+  return {
+    ...actual,
+    readdir: (async (
+      path: Parameters<typeof actual.readdir>[0],
+      options?: Parameters<typeof actual.readdir>[1],
+    ) => {
+      fsCalls.readdir.push(String(path));
+      return actual.readdir(path, options as never);
+    }) as typeof actual.readdir,
+    lstat: (async (path: Parameters<typeof actual.lstat>[0]) => {
+      fsCalls.lstat.push(String(path));
+      return actual.lstat(path);
+    }) as typeof actual.lstat,
+  };
+});
 
 const logger = { error: vi.fn() };
 
@@ -28,6 +51,8 @@ describe('WeightsBrowserService', () => {
     await writeFile(join(root, 'org-a', 'model-z', 'model-settings.json'), '{}');
     await mkdir(join(root, '.hidden'), { recursive: true });
     svc = new WeightsBrowserService(root, logger);
+    fsCalls.readdir.length = 0;
+    fsCalls.lstat.length = 0;
   });
 
   afterEach(async () => {
@@ -47,7 +72,18 @@ describe('WeightsBrowserService', () => {
     expect(byName['model-x']?.isModelDir).toBe(true); // config.json
     expect(byName['model-y']?.isModelDir).toBe(true); // *.safetensors
     expect(byName['model-z']?.isModelDir).toBe(true); // model-settings.json (MLServer)
-    expect(byName['scratch']?.isModelDir).toBe(false);
+    expect(byName['scratch']).toMatchObject({
+      isModelDir: false,
+      sizeBytes: 0,
+      fileCount: 0,
+      sizeCapped: false,
+      manifestHints: {
+        format: WeightsManifestHintsFormat.none,
+        sharded: false,
+        hasConfig: false,
+        hasTokenizer: false,
+      },
+    });
   });
 
   it('returns absolute, selectable paths for entries', async () => {
@@ -72,5 +108,117 @@ describe('WeightsBrowserService', () => {
     const missing = new WeightsBrowserService(join(root, 'nope'), logger);
     const listing = await missing.list();
     expect(listing.entries).toEqual([]);
+  });
+
+  it('stays inside the depth cap and reports a lower bound', async () => {
+    const deep = join(root, 'org-a', 'model-deep');
+    await mkdir(join(deep, 'a', 'b', 'c', 'd', 'e'), { recursive: true });
+    await writeFile(join(deep, 'config.json'), '{}');
+    await writeFile(join(deep, 'a', 'b', 'c', 'd', 'keep.safetensors'), 'keep');
+    await writeFile(join(deep, 'a', 'b', 'c', 'd', 'e', 'deep.safetensors'), 'deepdeep');
+
+    const entry = (await svc.list('org-a')).entries.find((e) => e.name === 'model-deep');
+
+    // config.json (2 B) + keep.safetensors (4 B); the file one level deeper is never counted.
+    expect(entry?.sizeBytes).toBe(2 + 4);
+    expect(entry?.fileCount).toBe(2);
+    expect(entry?.sizeCapped).toBe(true);
+    const unopened = join(deep, 'a', 'b', 'c', 'd', 'e');
+    expect(fsCalls.lstat.some((path) => path.startsWith(unopened + '/'))).toBe(false);
+    expect(fsCalls.readdir).not.toContain(unopened);
+  });
+
+  it('stops at the file-count cap', async () => {
+    const many = join(root, 'org-a', 'model-many');
+    await mkdir(many);
+    await Promise.all(
+      Array.from({ length: MAX_SIZE_SCAN_FILES + 1 }, (_, i) =>
+        writeFile(join(many, `f${i}.safetensors`), ''),
+      ),
+    );
+
+    const entry = (await svc.list('org-a')).entries.find((e) => e.name === 'model-many');
+
+    expect(entry?.fileCount).toBe(MAX_SIZE_SCAN_FILES);
+    expect(entry?.sizeCapped).toBe(true);
+    expect(entry?.sizeBytes).toBe(0);
+    // One lstat per counted file and not one more — the cap stops the walk.
+    expect(fsCalls.lstat.filter((path) => path.startsWith(many + '/'))).toHaveLength(
+      MAX_SIZE_SCAN_FILES,
+    );
+  }, 30_000);
+
+  it('sums nested regular files within the cap', async () => {
+    const modelX = join(root, 'org-a', 'model-x');
+    await writeFile(join(modelX, 'model-00001-of-00002.safetensors'), 'a'.repeat(100));
+    await writeFile(join(modelX, 'model-00002-of-00002.safetensors'), 'b'.repeat(200));
+    await mkdir(join(modelX, 'nested'));
+    await writeFile(join(modelX, 'nested', 'blob.bin'), Buffer.alloc(1024 * 1024));
+
+    const entry = (await svc.list('org-a')).entries.find((e) => e.name === 'model-x');
+
+    expect(entry?.sizeBytes).toBe(2 + 100 + 200 + 1024 * 1024);
+    expect(entry?.fileCount).toBe(4);
+    expect(entry?.sizeCapped).toBe(false);
+  });
+
+  it('fills relativePath with posix separators and no leading slash', async () => {
+    const entry = (await svc.list('org-a')).entries.find((e) => e.name === 'model-x');
+
+    expect(entry?.relativePath).toBe('org-a/model-x');
+  });
+
+  it('classifies markers from the immediate listing only', async () => {
+    const nestedOnly = join(root, 'org-a', 'nested-only');
+    await mkdir(join(nestedOnly, 'nested'), { recursive: true });
+    await writeFile(join(nestedOnly, 'nested', 'config.json'), '{}');
+
+    const entry = (await svc.list('org-a')).entries.find((e) => e.name === 'nested-only');
+
+    expect(entry?.isModelDir).toBe(false);
+    expect(entry?.manifestHints).toEqual({
+      format: WeightsManifestHintsFormat.none,
+      sharded: false,
+      hasConfig: false,
+      hasTokenizer: false,
+    });
+    // The size walk still counts the nested file — hints are filename-only, sizes are not.
+    expect(entry?.sizeBytes).toBe(2);
+    expect(entry?.fileCount).toBe(1);
+  });
+
+  it('does not treat .bin as a marker but does treat .bst', async () => {
+    const binOnly = join(root, 'org-a', 'bin-only');
+    await mkdir(binOnly);
+    await writeFile(join(binOnly, 'pytorch_model.bin'), 'x');
+    const bstOnly = join(root, 'org-a', 'bst-only');
+    await mkdir(bstOnly);
+    await writeFile(join(bstOnly, 'model.bst'), 'x');
+
+    const byName = Object.fromEntries(
+      (await svc.list('org-a')).entries.map((entry) => [entry.name, entry]),
+    );
+
+    expect(byName['bin-only']?.isModelDir).toBe(false);
+    expect(byName['bin-only']?.manifestHints.format).toBe('none');
+    expect(byName['bst-only']?.isModelDir).toBe(true);
+    expect(byName['bst-only']?.manifestHints.format).toBe('other');
+  });
+
+  it('counts zero-byte files and does not follow symlinked files', async () => {
+    const modelSym = join(root, 'org-a', 'model-sym');
+    await mkdir(modelSym);
+    await writeFile(join(modelSym, 'config.json'), '{}');
+    await writeFile(join(modelSym, 'empty.safetensors'), '');
+    const targets = join(root, 'org-a', 'targets');
+    await mkdir(targets);
+    await writeFile(join(targets, 'big.safetensors'), Buffer.alloc(2048));
+    await symlink(join(targets, 'big.safetensors'), join(modelSym, 'link.safetensors'));
+
+    const entry = (await svc.list('org-a')).entries.find((e) => e.name === 'model-sym');
+
+    expect(entry?.fileCount).toBe(2);
+    expect(entry?.sizeBytes).toBe(2);
+    expect(fsCalls.lstat.some((path) => path.endsWith('link.safetensors'))).toBe(false);
   });
 });

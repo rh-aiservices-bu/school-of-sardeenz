@@ -30,6 +30,7 @@ export {
   CatalogUpdateReason,
   ConflictReason,
   StartupLogSessionOutcome,
+  WeightsManifestHintsFormat,
 } from './generated/control-plane.js';
 
 export type {

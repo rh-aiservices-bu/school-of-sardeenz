@@ -1,0 +1,44 @@
+{
+  "page": {
+    "title": "Weights",
+    "description": "Browse the shared model-weights directory that deploys select from. Sizes are a bounded estimate of each directory's contents."
+  },
+  "breadcrumb": {
+    "root": "Weights"
+  },
+  "table": {
+    "label": "Weights",
+    "columns": {
+      "name": "Name",
+      "type": "Type",
+      "size": "Size",
+      "files": "Files",
+      "hints": "Hints"
+    }
+  },
+  "type": {
+    "modelDir": "Model directory",
+    "directory": "Directory"
+  },
+  "hints": {
+    "format": {
+      "safetensors": "safetensors",
+      "gguf": "GGUF",
+      "onnx": "ONNX",
+      "other": "Other",
+      "none": "—"
+    },
+    "sharded": "Sharded",
+    "tokenizer": "Tokenizer"
+  },
+  "size": {
+    "atLeast": "≥ {{size}}"
+  },
+  "empty": {
+    "title": "No directories here",
+    "body": "This directory is empty, or the weights directory is not readable from the control plane."
+  },
+  "errors": {
+    "failedToLoad": "Failed to load the weights directory"
+  }
+}

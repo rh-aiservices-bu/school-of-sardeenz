@@ -39,6 +39,7 @@ test.describe('Navigation', () => {
     ).toBeVisible();
     await expect(page.locator('nav').getByText('Models')).toBeVisible();
     await expect(page.locator('nav').getByText('Workers')).toBeVisible();
+    await expect(page.locator('nav').getByText('Weights')).toBeVisible();
     await expect(page.locator('nav').getByText('Metrics')).toBeVisible();
   });
 
@@ -56,6 +57,14 @@ test.describe('Navigation', () => {
     await page.goto(bffUrl(bffPort, '/'));
     await page.locator('nav').getByText('Workers').click();
     await expect(page).toHaveURL(/\/workers$/);
+  });
+
+  test('navigates to weights page via sidebar', async ({ page, bffPort, mockControlPlane }) => {
+    mockControlPlane.setWeights({});
+
+    await page.goto(bffUrl(bffPort, '/'));
+    await page.locator('nav').getByText('Weights').click();
+    await expect(page).toHaveURL(/\/weights$/);
   });
 
   test('navigates to metrics page via sidebar', async ({ page, bffPort }) => {

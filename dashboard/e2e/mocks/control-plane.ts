@@ -178,6 +178,8 @@ interface MockState {
   clusterStatus: MockClusterStatus;
   clusterMemory: MockClusterMemory;
   catalog: MockRunnerCatalog;
+  /** Weights listing keyed by root-relative path (`''` is the root) — #370. */
+  weights: Record<string, ControlPlaneComponents['schemas']['WeightsListing']>;
   notifications: MockNotification[];
   healthy: boolean;
   apiError: boolean;
@@ -213,6 +215,7 @@ export class MockControlPlane {
       },
       clusterMemory: { workers: [] },
       catalog: MockControlPlane.defaultCatalog(),
+      weights: {},
       notifications: [],
       healthy: true,
       apiError: false,
@@ -491,6 +494,19 @@ export class MockControlPlane {
       return reply.code(204).send();
     });
 
+    // Weights browser (#370) — the standalone Weights page and the deploy-form folder picker.
+    app.get<{ Querystring: { path?: string } }>('/api/v1/weights', async (req, reply) => {
+      const path = req.query.path ?? '';
+      const listing = this.state.weights[path];
+      if (listing) return reply.send(listing);
+      return reply.send({
+        root: '/weights',
+        path: path ? `/weights/${path}` : '/weights',
+        relativePath: path,
+        entries: [],
+      });
+    });
+
     // Notifications
     app.get('/api/v1/notifications', async (req, reply) => {
       const query = req.query as Record<string, string | undefined>;
@@ -657,6 +673,11 @@ export class MockControlPlane {
   /** Replace the mock runner catalog (deploy form's Runtime Module source). */
   setCatalog(catalog: MockRunnerCatalog): void {
     this.state.catalog = catalog;
+  }
+
+  /** Replace the weights listings returned by the control plane (#370), keyed by relativePath. */
+  setWeights(listings: Record<string, ControlPlaneComponents['schemas']['WeightsListing']>): void {
+    this.state.weights = listings;
   }
 
   /** Replace the notification history returned by the control plane. */

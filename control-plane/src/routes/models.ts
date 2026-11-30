@@ -19,6 +19,7 @@ import {
   type RunnerDisposition,
 } from '../services/model-lifecycle.js';
 import { refreshModelRoutingState } from '../services/sleep-wake.js';
+import { validateModelPath } from '../services/weights-validation.js';
 import { coLocationGroup, type CoLocationContext } from '../services/placement.js';
 import type { EvictionCandidate } from '../services/eviction.js';
 import { WorkerHttpError, type WorkerClient } from '../clients/worker.js';
@@ -376,6 +377,8 @@ interface DeployFromRecordOptions {
   allowMoveClaim?: boolean;
   /** Durable move ownership to verify immediately before dispatching a replacement runner. */
   moveOperationId?: string;
+  /** The deploy route validated this record's path microseconds ago in strict mode. */
+  skipWeightsValidation?: boolean;
 }
 
 /**
@@ -456,6 +459,23 @@ async function deployFromRecord(
     throw ControlPlaneError.invalidRequest(
       `Model ${record.name} has a stored modelPath outside the weights directory`,
     );
+  }
+  // Real-path re-check at launch (ADR-032 amendment 2): a symlink inside the root that points
+  // outside it fails here even though the syntactic check above passed. Existence is enforced
+  // too (one retry absorbs CephFS attribute-cache lag); markers are deliberately authoring-time
+  // only, so a directory whose marker files are not visible yet cannot block a wake — the
+  // engine's own error is the honest one then.
+  if (!options.skipWeightsValidation) {
+    const weightsVerdict = await validateModelPath({
+      modelPath: record.modelPath,
+      weightsDir: deps.config.weightsDir,
+      checkContents: false,
+      allowUnmarked: true,
+      logger: app.log,
+    });
+    if (weightsVerdict.outcome === 'refused') {
+      throw ControlPlaneError.invalidRequest(weightsVerdict.message);
+    }
   }
 
   if (record.requiredMemory === null || record.requiredMemory <= 0) {
@@ -1072,6 +1092,20 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       }
     }
 
+    // Validate against the real filesystem (ADR-032 amendment 1/2): real-path containment plus
+    // absence and marker checks, strict only while the control plane can read the weights root
+    // (fail-open with one warn otherwise — the shim inside the SIF stays the authority).
+    const weightsVerdict = await validateModelPath({
+      modelPath: body.modelPath,
+      weightsDir: deps.config.weightsDir,
+      checkContents: true,
+      allowUnmarked: body.allowUnsafeWeights === true,
+      logger: app.log,
+    });
+    if (weightsVerdict.outcome === 'refused') {
+      throw ControlPlaneError.invalidRequest(weightsVerdict.message);
+    }
+
     // #171: claim the model before the row commit, because the row exists — and DELETE's
     // record-only fast path is reachable (zero Redis instances) — until `deployFromRecord` writes
     // the first instance. A same-named deploy in flight is refused outright rather than sharing
@@ -1115,6 +1149,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       try {
         const { state, message } = await deployFromRecord(app, deps, claims, record, instanceId, {
           requestId: request.id,
+          skipWeightsValidation: true,
         });
         return reply.code(202).send({ modelName: record.name, instanceId, state, message });
       } catch (err) {
@@ -1583,6 +1618,19 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
               'allowUnsafeWeights (SARDEENZ_ALLOW_UNSAFE_WEIGHTS=1) if you trust their source',
           );
         }
+      }
+
+      // Validate against the real filesystem (ADR-032 amendment 1/2) — see the deploy route's
+      // note: strict only while the weights root is readable, fail-open with one warn otherwise.
+      const weightsVerdict = await validateModelPath({
+        modelPath: body.modelPath,
+        weightsDir: deps.config.weightsDir,
+        checkContents: true,
+        allowUnmarked: body.allowUnsafeWeights === true,
+        logger: app.log,
+      });
+      if (weightsVerdict.outcome === 'refused') {
+        throw ControlPlaneError.invalidRequest(weightsVerdict.message);
       }
 
       configurationUpdateInFlight.add(modelName);
