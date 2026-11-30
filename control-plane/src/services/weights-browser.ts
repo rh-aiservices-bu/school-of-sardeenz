@@ -148,6 +148,13 @@ export async function scanEntrySize(
 
     for (const entry of listing) {
       if (entry.isFile()) {
+        // Stop BEFORE debiting when the request-wide budget is spent: with
+        // ENTRY_SCAN_CONCURRENCY walks in flight, a check made after the debit lets every
+        // in-flight walker lstat one file past MAX_LISTING_SCAN_FILES.
+        if (budget && budget.remaining <= 0) {
+          acc.sizeCapped = true;
+          return true;
+        }
         acc.fileCount += 1;
         if (budget) budget.remaining -= 1;
         // Either cap (this entry's 5000 files or the request-wide budget) ends the walk.
@@ -193,7 +200,8 @@ export async function scanEntrySize(
 // one lstat() per counted file, symlinks never followed, no file contents read, no recursive du,
 // entry scans running ENTRY_SCAN_CONCURRENCY at a time, and a per-request memo keyed by real path
 // so the same absolute path is scanned once. When a cap stops the walk the totals are lower bounds
-// and sizeCapped is true (an entry never measured reports zeroes).
+// and sizeCapped is true (an entry never measured — its directory unreadable, or its turn after
+// the budget was spent — reports zeroes and sizeCapped: true).
 export class WeightsBrowserService {
   private readonly root: string;
 
@@ -282,7 +290,8 @@ export class WeightsBrowserService {
             isModelDir: false,
             sizeBytes: 0,
             fileCount: 0,
-            sizeCapped: false,
+            // Unreadable is unmeasured: zeroes are a lower bound, not an exact empty total.
+            sizeCapped: true,
             manifestHints: {
               format: WeightsManifestHintsFormat.none,
               sharded: false,

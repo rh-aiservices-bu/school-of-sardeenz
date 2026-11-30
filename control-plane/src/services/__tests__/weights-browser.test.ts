@@ -1,16 +1,27 @@
 // @vitest-environment node
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type * as fsPromises from 'node:fs/promises';
-import { mkdtemp, mkdir, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WeightsManifestHintsFormat } from '@sardeenz/types';
-import { MAX_SIZE_SCAN_FILES, scanEntrySize, WeightsBrowserService } from '../weights-browser.js';
+import {
+  MAX_LISTING_SCAN_FILES,
+  MAX_SIZE_SCAN_FILES,
+  scanEntrySize,
+  WeightsBrowserService,
+} from '../weights-browser.js';
 import { ControlPlaneError } from '../../errors.js';
 
 // Records every readdir()/lstat() the scan issues while still running the real call, so the cost
 // bound is proven by call counts and paths instead of wall-clock timing.
-const fsCalls = vi.hoisted(() => ({ readdir: [] as string[], lstat: [] as string[] }));
+// `failReaddirFor` makes the recording readdir reject for exactly one path, so the
+// per-entry unreadable fallback is exercised without chmod (unreliable as root).
+const fsCalls = vi.hoisted(() => ({
+  readdir: [] as string[],
+  lstat: [] as string[],
+  failReaddirFor: null as string | null,
+}));
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof fsPromises>();
   return {
@@ -20,6 +31,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       options?: Parameters<typeof actual.readdir>[1],
     ) => {
       fsCalls.readdir.push(String(path));
+      if (fsCalls.failReaddirFor !== null && String(path) === fsCalls.failReaddirFor) {
+        throw Object.assign(new Error(`EACCES: permission denied, scandir '${String(path)}'`), {
+          code: 'EACCES',
+        });
+      }
       return actual.readdir(path, options as never);
     }) as typeof actual.readdir,
     lstat: (async (path: Parameters<typeof actual.lstat>[0]) => {
@@ -53,6 +69,8 @@ describe('WeightsBrowserService', () => {
     svc = new WeightsBrowserService(root, logger);
     fsCalls.readdir.length = 0;
     fsCalls.lstat.length = 0;
+    fsCalls.failReaddirFor = null;
+    logger.error.mockClear();
   });
 
   afterEach(async () => {
@@ -300,6 +318,94 @@ describe('WeightsBrowserService', () => {
 
     expect(scan).toEqual({ sizeBytes: 0, fileCount: 0, sizeCapped: true });
     expect(fsCalls.lstat.some((path) => path.startsWith(dir + '/'))).toBe(false);
+  });
+
+  it('never debits a file past a spent budget when walks overlap', async () => {
+    // Two walks in flight (a slice of the 4-way pool), two files of budget. The first walk
+    // debits its first file during its synchronous start, the second walk then spends the
+    // last unit; when the first walk resumes it must stop BEFORE debiting, not after.
+    const longer = join(root, 'budget-overlap', 'longer');
+    const shorter = join(root, 'budget-overlap', 'shorter');
+    await mkdir(longer, { recursive: true });
+    await mkdir(shorter, { recursive: true });
+    await writeFile(join(longer, 'a.safetensors'), 'aa');
+    await writeFile(join(longer, 'b.safetensors'), 'bb');
+    await writeFile(join(shorter, 'c.safetensors'), 'c');
+
+    // Read both listings first: an await between the two scanEntrySize calls would let the
+    // first walk resume (and spend its second file) before the second walk even starts.
+    const longerImmediate = await readdir(longer, { withFileTypes: true });
+    const shorterImmediate = await readdir(shorter, { withFileTypes: true });
+    const budget = { remaining: 2 };
+    const scans = await Promise.all([
+      scanEntrySize(longer, longerImmediate, logger, budget),
+      scanEntrySize(shorter, shorterImmediate, logger, budget),
+    ]);
+
+    expect(budget.remaining).toBe(0);
+    expect(
+      fsCalls.lstat.filter((path) => path.startsWith(join(root, 'budget-overlap') + '/')),
+    ).toHaveLength(2);
+    expect(scans).toEqual([
+      { sizeBytes: 2, fileCount: 1, sizeCapped: true },
+      { sizeBytes: 1, fileCount: 1, sizeCapped: true },
+    ]);
+  });
+
+  it('never measures more than the request-wide budget across one listing', async () => {
+    // 8 entries × 2600 files = 20800 regular files: more than the 20000-file budget, and both
+    // 4-entry batches are wide enough that the budget runs out with several walks in flight.
+    const filesPerEntry = 2600;
+    for (let e = 0; e < 8; e += 1) {
+      const dir = join(root, 'budget-listing', `bulk-${e}`);
+      await mkdir(dir, { recursive: true });
+      // Batched so setup does not queue twenty thousand descriptors at once.
+      for (let start = 0; start < filesPerEntry; start += 500) {
+        await Promise.all(
+          Array.from({ length: Math.min(500, filesPerEntry - start) }, (_, i) =>
+            writeFile(join(dir, `f${start + i}.safetensors`), ''),
+          ),
+        );
+      }
+    }
+
+    const listing = await svc.list('budget-listing');
+
+    // One lstat per measured file, and the request-wide budget is a hard ceiling on both.
+    expect(fsCalls.lstat.length).toBeLessThanOrEqual(MAX_LISTING_SCAN_FILES);
+    expect(fsCalls.lstat).toHaveLength(MAX_LISTING_SCAN_FILES);
+    expect(listing.entries.reduce((sum, entry) => sum + entry.fileCount, 0)).toBe(
+      MAX_LISTING_SCAN_FILES,
+    );
+    expect(listing.entries.some((entry) => entry.sizeCapped)).toBe(true);
+  }, 60_000);
+
+  it('flags an unreadable entry as capped instead of reporting an exact empty total', async () => {
+    const unreadable = join(root, 'org-a', 'unreadable');
+    await mkdir(unreadable);
+    await writeFile(join(unreadable, 'model.safetensors'), 'x');
+    fsCalls.failReaddirFor = join(await realpath(root), 'org-a', 'unreadable');
+
+    const entry = (await svc.list('org-a')).entries.find((e) => e.name === 'unreadable');
+
+    // Nothing was measured, so the zeroes are a lower bound: the entry is flagged, never exact.
+    expect(entry).toMatchObject({
+      isModelDir: false,
+      sizeBytes: 0,
+      fileCount: 0,
+      sizeCapped: true,
+      manifestHints: {
+        format: WeightsManifestHintsFormat.none,
+        sharded: false,
+        hasConfig: false,
+        hasTokenizer: false,
+      },
+    });
+    expect(fsCalls.lstat.some((path) => path.startsWith(unreadable + '/'))).toBe(false);
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ dir: fsCalls.failReaddirFor }),
+      'Failed to scan weights directory entry',
+    );
   });
 
   it('refuses a symlink that resolves outside the weights root', async () => {

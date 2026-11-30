@@ -839,6 +839,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ModelActionResponse"
+        "400":
+          description: |
+            Invalid deployment request — the stored model record's `modelPath` no
+            longer resolves inside the weights directory (it is absent, or resolves
+            outside it through a symlink), or the record has no usable
+            `requiredMemory`. Code `INVALID_REQUEST`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: No model record exists
           content:
@@ -3239,9 +3249,10 @@ components:
           description: |
             True when the bounded walk stopped at a cap — the depth cap (a directory
             exists at 4 levels below the entry), the 5000-file per-entry cap, or the
-            response-wide 20000-file budget. When true, both `sizeBytes` and
-            `fileCount` are lower bounds; an entry whose measurement turn came after
-            the budget was spent reports `0` for both.
+            response-wide 20000-file budget — or when the entry's directory could not be
+            read at all. When true, both `sizeBytes` and `fileCount` are lower bounds; an
+            entry whose measurement turn came after the budget was spent, or whose
+            directory could not be read, reports `0` for both.
         manifestHints:
           $ref: "#/components/schemas/WeightsManifestHints"
 

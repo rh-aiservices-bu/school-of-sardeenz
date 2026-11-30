@@ -111,10 +111,11 @@ directory"), never absence and never containment.
 derive from the *Format policy* table in `docs/usage/deployment-security.md`: the allowed
 extensions plus the framework config names (`config.json`, `model-settings.json`,
 `tokenizer.json`, `tokenizer.model`) and `*.index.json`. Both are computed from a directory's own
-immediate listing — a marker inside a nested directory does not count. Pickle formats (`.bin`,
-`.pt`, `.pth`) are refused by decision 1 and are therefore not model markers — a `.bin`-only
-directory is reported as not-a-model and refused earlier by the pickle scan, never as a valid
-model directory.
+immediate listing — a marker inside a nested directory does not count. Pickle formats — `.bin`,
+`.pt`, `.pth` (the three the published contract previously called markers) and decision 1's other
+four, `.ckpt`, `.pkl`, `.pickle` and `.joblib` — are refused by decision 1 and are therefore not
+model markers, so a `.bin`-only directory is reported as not-a-model and refused earlier by the
+pickle scan, never as a valid model directory.
 
 **4. CephFS attribute-cache residual.** The control plane's view of `SARDEENZ_WEIGHTS_DIR` goes
 through the same RWX mount as the workers, and CephFS caches attributes (directory entries

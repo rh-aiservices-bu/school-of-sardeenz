@@ -1656,9 +1656,10 @@ export type components = {
             /**
              * @description True when the bounded walk stopped at a cap — the depth cap (a directory
              *     exists at 4 levels below the entry), the 5000-file per-entry cap, or the
-             *     response-wide 20000-file budget. When true, both `sizeBytes` and
-             *     `fileCount` are lower bounds; an entry whose measurement turn came after
-             *     the budget was spent reports `0` for both.
+             *     response-wide 20000-file budget — or when the entry's directory could not be
+             *     read at all. When true, both `sizeBytes` and `fileCount` are lower bounds; an
+             *     entry whose measurement turn came after the budget was spent, or whose
+             *     directory could not be read, reports `0` for both.
              */
             sizeCapped: boolean;
             manifestHints: components["schemas"]["WeightsManifestHints"];
@@ -2725,6 +2726,20 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ModelActionResponse"];
+                };
+            };
+            /**
+             * @description Invalid deployment request — the stored model record's `modelPath` no
+             *     longer resolves inside the weights directory (it is absent, or resolves
+             *     outside it through a symlink), or the record has no usable
+             *     `requiredMemory`. Code `INVALID_REQUEST`.
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Missing or invalid API token */
