@@ -982,9 +982,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (pulled by `url`) and the drop of the duplicate Windows-only `windows-sys` 0.60 /
   `windows-targets` 0.53 tree that the new `quinn-udp` no longer pins; `cargo check`, clippy
   (`-D warnings`) and the full test suite pass against the new lockfile. `cargo audit` on it
-  reports no vulnerabilities; the three warnings it still prints — unmaintained `chrono`, unsound
-  `anyhow` 1.0.102 and `tokio` 1.52.3 — are the non-blocking maintenance debt the sweep already
-  tracks as warnings `(#347 "Other warnings")`, deliberately left for a separate bump.
+  reports no vulnerabilities; of the three warnings it still printed — unmaintained `chrono`,
+  unsound `anyhow` 1.0.102 and `tokio` 1.52.3 — the last two are cleared by the entry below, and
+  only `chrono` (no fixed upgrade) stays.
+- **The proxy's two unsound-dependency warnings are cleared too: `anyhow` and `tokio` bump
+  (nightly advisory sweep, #347 "Other warnings").** `anyhow` 1.0.102 → 1.0.105 closes
+  RUSTSEC-2026-0190 (`Error::downcast_mut()` unsoundness) and `tokio` 1.52.3 → 1.54.1 closes
+  RUSTSEC-2026-0386 (`AsyncFd::new` I/O safety, fixed in ≥1.51.6/<1.52.0 or ≥1.53.3); both are
+  inside the `1`/`2` requirements the manifests already declare, so `Cargo.toml` is untouched and
+  the change is lockfile-only. Re-resolving the graph also re-unified two wide-range dependencies:
+  `hyper-util`, `quinn` and `quinn-udp` (all three declare `socket2 >=0.5,<0.7`) now share the
+  `socket2` 0.5.10 that `redis` already pinned, and `quinn-udp`, `errno` and `ring` (`windows-sys
+  >=0.52,<=0.61`) share 0.52.0 — `tokio` itself keeps `socket2` 0.6.4 and `windows-sys` 0.61.2,
+  so both versions stay in the lock and the Windows-only entries are not compiled on Linux.
+  `cargo check`, clippy (`-D warnings`) and the full test suite pass, and `cargo audit` now reports
+  no vulnerabilities and a single warning: unmaintained `chrono`, which has no fixed upgrade.
 - **The security posture is published: a reporting policy and a one-page threat model (#337).**
   `SECURITY.md` states which line receives fixes (`dev`, released from `main`, latest tag `v0.2.0`,
   older tags not backported) and routes reports through GitHub private vulnerability reporting —
