@@ -972,6 +972,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- **The proxy's cargo advisories are cleared: five RUSTSEC fixes land in `proxy/Cargo.lock`
+  (nightly advisory sweep, #347).** `cargo update -p <crate> --precise` moved `h2` 0.4.14 → 0.4.16
+  (RUSTSEC-2026-0258, unbounded empty DATA frames), `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592, stack
+  overflow in `Url::origin`), `crossbeam-epoch` 0.9.18 → 0.9.20 (RUSTSEC-2026-0204),
+  `webpki-roots` 1.0.7 → 1.0.10 (RUSTSEC-2026-0381, distrusted roots) and `quinn-udp`
+  0.5.14 → 0.5.16 (RUSTSEC-2026-0538) — every one inside the range the existing manifests already
+  allow, so no `Cargo.toml` change. The only other movement is `form_urlencoded` 1.2.2 → 1.2.3
+  (pulled by `url`) and the drop of the duplicate Windows-only `windows-sys` 0.60 /
+  `windows-targets` 0.53 tree that the new `quinn-udp` no longer pins; `cargo check`, clippy
+  (`-D warnings`) and the full test suite pass against the new lockfile. `cargo audit` on it
+  reports no vulnerabilities; the three warnings it still prints — unmaintained `chrono`, unsound
+  `anyhow` 1.0.102 and `tokio` 1.52.3 — are the non-blocking maintenance debt the sweep already
+  tracks as warnings `(#347 "Other warnings")`, deliberately left for a separate bump.
 - **The security posture is published: a reporting policy and a one-page threat model (#337).**
   `SECURITY.md` states which line receives fixes (`dev`, released from `main`, latest tag `v0.2.0`,
   older tags not backported) and routes reports through GitHub private vulnerability reporting —
