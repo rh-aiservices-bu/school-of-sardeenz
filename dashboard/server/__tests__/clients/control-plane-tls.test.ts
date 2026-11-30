@@ -2,9 +2,11 @@
 // Fixtures: tests/fixtures/tls/ — test-only PKI, never referenced by a manifest (ADR-041).
 // Regenerate with `python3 tests/fixtures/tls/generate.py`. No test pins a fingerprint: ECDSA
 // signatures are randomised, so the PEM bytes differ per regeneration.
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import https from 'node:https';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 import { Agent } from 'undici';
@@ -186,6 +188,23 @@ describe('ControlPlaneClient over TLS (ADR-041)', () => {
           FAST_RETRY,
         ),
     ).toThrow(/Failed to read SARDEENZ_SERVICE_CA_PATH/);
+  });
+
+  it('throws at construction when the CA bundle does not parse', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sardeenz-garbage-ca-'));
+    const path = join(dir, 'ca.crt');
+    await writeFile(path, 'garbage bytes, not a certificate bundle\n');
+    try {
+      expect(
+        () =>
+          new ControlPlaneClient(
+            tlsConfig({ controlPlaneUrl: 'https://127.0.0.1:1', serviceCaPath: path }),
+            FAST_RETRY,
+          ),
+      ).toThrow(/Failed to parse SARDEENZ_SERVICE_CA_PATH/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('throws at construction for an https URL built with no CA path (defence in depth)', () => {

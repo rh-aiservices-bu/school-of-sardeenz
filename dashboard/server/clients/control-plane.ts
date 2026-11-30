@@ -1,3 +1,4 @@
+import { X509Certificate } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 import { Agent } from 'undici';
@@ -87,6 +88,24 @@ function delayMs(ms: number): Promise<void> {
   });
 }
 
+/**
+ * Parses every certificate in the bundle so a corrupt CA fails at construction (ADR-041 decision
+ * 4: read once at startup, fail loudly) instead of as a per-request `502 UPSTREAM_ERROR`.
+ *
+ * `tls.createSecureContext({ ca })` is not a validator on Node 22 — it silently skips PEM it
+ * cannot parse, so a garbage bundle would pass. `X509Certificate` runs the same OpenSSL parse as
+ * `tls.connect` and throws `ERR_OSSL_*` for a malformed block or a bundle with none.
+ */
+function assertCaBundleParses(ca: string): void {
+  const blocks = ca.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+  if (blocks.length === 0) {
+    throw new Error('bundle contains no certificate block');
+  }
+  for (const block of blocks) {
+    void new X509Certificate(block);
+  }
+}
+
 export class ControlPlaneClient {
   private readonly baseUrl: string;
   private readonly token: string;
@@ -121,6 +140,17 @@ export class ControlPlaneClient {
       } catch (cause) {
         throw new Error(
           `Failed to read SARDEENZ_SERVICE_CA_PATH (${config.serviceCaPath}): ${
+            cause instanceof Error ? cause.message : String(cause)
+          }`,
+        );
+      }
+      // Parse at load, not first use: a corrupt bundle is a startup error (ADR-041 decision 4),
+      // never a per-request 502 from a dispatcher that cannot build a trust store.
+      try {
+        assertCaBundleParses(ca);
+      } catch (cause) {
+        throw new Error(
+          `Failed to parse SARDEENZ_SERVICE_CA_PATH (${config.serviceCaPath}): ${
             cause instanceof Error ? cause.message : String(cause)
           }`,
         );

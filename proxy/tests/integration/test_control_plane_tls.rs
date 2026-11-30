@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::ServerConfig;
@@ -44,17 +45,33 @@ fn acceptor() -> TlsAcceptor {
     TlsAcceptor::from(Arc::new(config))
 }
 
-/// Minimal HTTP/1.1 wake responder: one request head, one JSON ack, close.
-async fn spawn_tls_control_plane() -> std::net::SocketAddr {
+/// Minimal HTTP/1.1 wake responder: one request head, one JSON ack, close. Every connection
+/// reports its TLS handshake verdict on the returned channel: `handshake completed` on success,
+/// the rustls alert text (e.g. `received fatal alert: UnknownCA`) when the client rejected the
+/// certificate. The negative cases need this because [`WakeTriggerClient::trigger_wake`]
+/// deliberately reduces every transport failure to one generic error (#245), so the returned
+/// error chain carries no cause.
+async fn spawn_tls_control_plane() -> (std::net::SocketAddr, mpsc::UnboundedReceiver<String>) {
     let acceptor = acceptor();
     let listener = TcpListener::bind("0.0.0.0:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let (outcomes, observed) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else { return };
             let acceptor = acceptor.clone();
+            let outcomes = outcomes.clone();
             tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(stream).await else { return };
+                let mut tls = match acceptor.accept(stream).await {
+                    Ok(tls) => {
+                        let _ = outcomes.send("handshake completed".to_string());
+                        tls
+                    }
+                    Err(error) => {
+                        let _ = outcomes.send(format!("{error}"));
+                        return;
+                    }
+                };
                 let mut buf = [0u8; 4096];
                 let _ = tls.read(&mut buf).await;
                 let body = br#"{"accepted":true,"modelName":"m"}"#;
@@ -68,7 +85,7 @@ async fn spawn_tls_control_plane() -> std::net::SocketAddr {
             });
         }
     });
-    addr
+    (addr, observed)
 }
 
 /// Plain HTTP/1.1 responder with the same ack, for the plaintext-path case.
@@ -99,9 +116,19 @@ fn trust(pem: &[u8]) -> Option<TlsTrust> {
     Some(TlsTrust { ca_pem: pem.to_vec() })
 }
 
+/// The TLS verdict the server reports for the next connection: a completed handshake, or the
+/// alert the client sent after rejecting the certificate. A connection that dies before the
+/// handshake reports nothing, so an observed alert proves a *verification* failure.
+async fn handshake_verdict(mut outcomes: mpsc::UnboundedReceiver<String>) -> String {
+    tokio::time::timeout(Duration::from_secs(2), outcomes.recv())
+        .await
+        .expect("the server must observe the rejected handshake")
+        .expect("the handshake verdict channel closed")
+}
+
 #[tokio::test]
 async fn wake_over_tls_trusts_the_service_ca_by_ip_san() {
-    let addr = spawn_tls_control_plane().await;
+    let (addr, _handshake) = spawn_tls_control_plane().await;
     let client =
         WakeTriggerClient::new(&format!("https://127.0.0.1:{}", addr.port()), None, trust(CA));
 
@@ -113,7 +140,7 @@ async fn wake_over_tls_trusts_the_service_ca_by_ip_san() {
 
 #[tokio::test]
 async fn wake_over_tls_trusts_the_service_ca_by_dns_san() {
-    let addr = spawn_tls_control_plane().await;
+    let (addr, _handshake) = spawn_tls_control_plane().await;
     let client =
         WakeTriggerClient::new(&format!("https://localhost:{}", addr.port()), None, trust(CA));
 
@@ -125,28 +152,46 @@ async fn wake_over_tls_trusts_the_service_ca_by_dns_san() {
 
 #[tokio::test]
 async fn wake_rejects_an_unrelated_ca() {
-    let addr = spawn_tls_control_plane().await;
+    let (addr, outcomes) = spawn_tls_control_plane().await;
     let client = WakeTriggerClient::new(
         &format!("https://127.0.0.1:{}", addr.port()),
         None,
         trust(WRONG_CA),
     );
 
-    let result =
-        client.trigger_wake("m", "req-3", Instant::now() + Duration::from_millis(500)).await;
-    assert!(result.is_err(), "an unrelated CA must not be trusted");
+    let error = client
+        .trigger_wake("m", "req-3", Instant::now() + Duration::from_millis(500))
+        .await
+        .expect_err("an unrelated CA must not be trusted");
+    // The wake client deliberately reduces every transport failure to one generic error (#245),
+    // so the returned chain carries no cause. The server-observed alert is what proves the
+    // rejection was certificate verification, not a connection failure: a connection that never
+    // reaches the handshake sends no alert.
+    assert_eq!(error.to_string(), "wake trigger transport error");
+    let verdict = handshake_verdict(outcomes).await;
+    assert!(
+        verdict.contains("UnknownCA"),
+        "an unrelated CA must fail verification with an UnknownCA alert, got: {verdict}"
+    );
 }
 
 #[tokio::test]
 async fn wake_rejects_a_host_the_certificate_does_not_name() {
-    let addr = spawn_tls_control_plane().await;
+    let (addr, outcomes) = spawn_tls_control_plane().await;
     // The listener binds 0.0.0.0, so this is a name-verification failure, not a refused connect.
     let client =
         WakeTriggerClient::new(&format!("https://127.0.0.2:{}", addr.port()), None, trust(CA));
 
-    let result =
-        client.trigger_wake("m", "req-4", Instant::now() + Duration::from_millis(500)).await;
-    assert!(result.is_err(), "a host outside the certificate's SANs must be rejected");
+    let error = client
+        .trigger_wake("m", "req-4", Instant::now() + Duration::from_millis(500))
+        .await
+        .expect_err("a host outside the certificate's SANs must be rejected");
+    assert_eq!(error.to_string(), "wake trigger transport error");
+    let verdict = handshake_verdict(outcomes).await;
+    assert!(
+        verdict.contains("BadCertificate"),
+        "a name mismatch must fail verification with a BadCertificate alert, got: {verdict}"
+    );
 }
 
 #[tokio::test]
