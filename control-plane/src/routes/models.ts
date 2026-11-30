@@ -861,6 +861,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
   // are orthogonal operations that need only each exclude themselves.
   const deletingInFlight = new Set<string>();
 
+  // Deploy-side per-model claim, symmetric to deletingInFlight (#171): closes the window in which
+  // a new model's Postgres row exists but `deployFromRecord` has not yet created its Redis
+  // instance. DELETE's record-only fast path (zero visible instances + a row) would otherwise
+  // remove the row and return 202 in exactly that window, and the launch that follows would run a
+  // runner with no model row. Held from before the row commit until `deployFromRecord` settles;
+  // by then the Redis instance exists and DELETE's ordinary instance guards apply.
+  const deployingInFlight = new Set<string>();
+
   // A move owns the model from replacement reservation until the old runner has been reaped.
   // The local set closes same-leader races; the durable MoveOperation fences a leader handoff.
   const movingInFlight = new Set<string>();
@@ -1064,41 +1072,58 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       }
     }
 
-    let record: ModelRecord;
-    try {
-      record = await deps.modelRepository.create({
-        name: body.modelName,
-        runnerType: body.runnerType,
-        modelPath: body.modelPath,
-        requiredMemory: body.requiredMemory,
-        deviceType: body.deviceType,
-        tensorParallel: body.tensorParallel,
-        engineConfig: body.engineConfig,
-        engineArgs: body.engineArgs,
-        runtimeModule: body.runtimeModule,
-        servedModelName: body.servedModelName,
-        displayName: trimmedDisplayName,
-        pinned: body.pinned,
-        allowCoLocation: body.allowCoLocation,
-        allowUnsafeWeights: body.allowUnsafeWeights,
-      });
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('unique')) {
-        throw ControlPlaneError.modelAlreadyExists(body.modelName);
-      }
-      throw err;
+    // #171: claim the model before the row commit, because the row exists — and DELETE's
+    // record-only fast path is reachable (zero Redis instances) — until `deployFromRecord` writes
+    // the first instance. A same-named deploy in flight is refused outright rather than sharing
+    // the claim: a second request's release in `finally` must never clear the first one's.
+    if (deployingInFlight.has(body.modelName)) {
+      throw ControlPlaneError.operationInProgress(
+        body.modelName,
+        'deploy',
+        'operation-in-progress',
+        'a deployment is already in progress',
+      );
     }
-
-    const instanceId = mintInstanceId();
+    deployingInFlight.add(body.modelName);
     try {
-      const { state, message } = await deployFromRecord(app, deps, claims, record, instanceId, {
-        requestId: request.id,
-      });
-      return reply.code(202).send({ modelName: record.name, instanceId, state, message });
-    } catch (err) {
-      // Placement failed synchronously — roll back the DB row so the name is free to retry.
-      await deps.modelRepository.delete(record.name).catch(() => {});
-      throw err;
+      let record: ModelRecord;
+      try {
+        record = await deps.modelRepository.create({
+          name: body.modelName,
+          runnerType: body.runnerType,
+          modelPath: body.modelPath,
+          requiredMemory: body.requiredMemory,
+          deviceType: body.deviceType,
+          tensorParallel: body.tensorParallel,
+          engineConfig: body.engineConfig,
+          engineArgs: body.engineArgs,
+          runtimeModule: body.runtimeModule,
+          servedModelName: body.servedModelName,
+          displayName: trimmedDisplayName,
+          pinned: body.pinned,
+          allowCoLocation: body.allowCoLocation,
+          allowUnsafeWeights: body.allowUnsafeWeights,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('unique')) {
+          throw ControlPlaneError.modelAlreadyExists(body.modelName);
+        }
+        throw err;
+      }
+
+      const instanceId = mintInstanceId();
+      try {
+        const { state, message } = await deployFromRecord(app, deps, claims, record, instanceId, {
+          requestId: request.id,
+        });
+        return reply.code(202).send({ modelName: record.name, instanceId, state, message });
+      } catch (err) {
+        // Placement failed synchronously — roll back the DB row so the name is free to retry.
+        await deps.modelRepository.delete(record.name).catch(() => {});
+        throw err;
+      }
+    } finally {
+      deployingInFlight.delete(body.modelName);
     }
   });
 
@@ -1685,6 +1710,18 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
             'delete',
             'delete-in-progress',
             'a delete is already in progress',
+          );
+        }
+        // #171: the row can exist with zero visible instances while a launch is mid-flight — a
+        // deploy's row commit, which precedes its first Redis instance, or an add-instance/start
+        // claimed in `launchingInFlight` but not yet past `lifecycle.createInstance`. Deleting the
+        // row here would let that launch proceed to a runner with no model row.
+        if (deployingInFlight.has(modelName) || launchingInFlight.has(modelName)) {
+          throw ControlPlaneError.operationInProgress(
+            modelName,
+            'delete',
+            'operation-in-progress',
+            'a deployment is already in progress',
           );
         }
         deletingInFlight.add(modelName);

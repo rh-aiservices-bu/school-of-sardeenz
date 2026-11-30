@@ -29,6 +29,7 @@ export default tseslint.config(
       'site/',
       '**/.claude/',
       '**/.qwen/worktrees/',
+      '**/.omp/worktrees/',
       'packages/types/src/generated/',
       'vitest.config.ts',
       'vitest.workspace.ts',

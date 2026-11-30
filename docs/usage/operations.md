@@ -298,6 +298,9 @@ MODEL=<model-name>
 curl -sS -X DELETE "$CP/api/v1/models/$MODEL" \
   -H "Authorization: Bearer $SARDEENZ_API_TOKEN"     # -> 202 "Model record removed"
 
+# If a deploy of that model is still in flight (its row exists, its first instance does not yet),
+# the delete answers 409 with details.reason "operation-in-progress": retry once the deploy settles.
+
 # Confirm: the list is { "models": [...] } — select under `.models`, on `modelName`.
 # Before the delete this prints the model's row; after it prints [].
 curl -sS "$CP/api/v1/models" -H "Authorization: Bearer $SARDEENZ_API_TOKEN" \

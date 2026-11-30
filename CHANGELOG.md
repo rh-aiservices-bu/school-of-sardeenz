@@ -471,6 +471,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A DELETE of a model whose deploy has committed its Postgres row but not yet created its first
+  Redis instance no longer removes the row out from under the launch (#171).** `POST
+  /api/v1/models` now holds a process-local per-model deploy claim — symmetric to the #140 delete
+  claim — from just before `modelRepository.create` until `deployFromRecord` settles, and the
+  DELETE record-only fast path (zero visible instances plus a row) answers `409 INVALID_STATE` with
+  `details.reason: operation-in-progress` while that claim, or an add-instance/start launch claim,
+  is held. This closes the last interleaving of the orphaned-runner class #140 targeted (a live
+  runner with no model row); the claim is released on every exit path — success, synchronous
+  placement failure and row rollback.
+
 - **The `monitoring` CI job's `promtool check rules` step now reads the file the extractor wrote
   (#341).** `tests/deployment/verify-prometheus-rules.mjs` honours `RULES_OUT` — an explicit
   `--out` still wins — instead of relying on `os.tmpdir()`, which is `/tmp` on a GitHub runner and
