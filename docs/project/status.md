@@ -4,8 +4,9 @@ Living record of what is delivered and what comes next. Update when a phase or m
 Last update: 2026-12-01 (M24 merged via six PRs — #374 `54ef076`, #375 `85c9832`, #376 `2add8f9`,
 #378 `1664d26`, #379 `95b85d5`, #380 `033726b` — closing #369/#370/#371/#372/#373 and the #377
 follow-ups; its decisions are ADR-041 (amended) and ADR-042. M23 is merged and recorded below.
-Next: M24's cluster-gated proofs, the two umbrella issues #334/#284, M19's #315, the vLLM/MLServer
-SIF republishes and the Base-image bumps — see [Open follow-ups](#open-follow-ups).)
+Next: M24's cluster-gated proofs, the recorded TLS-hop narrows (#334 closed 2026-12-01), M19's
+#315, the vLLM/MLServer SIF republishes and the Base-image bumps — see
+[Open follow-ups](#open-follow-ups).)
 
 ## Phases (complete)
 
@@ -352,10 +353,10 @@ Next, in execution order (as of 2026-12-01):
 | ----- | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | —     | M23 merge                    | #135, #241, #329, #342, #250, #341      | **Merged via #360 → `2b7ab65`**; ADR-038/ADR-039 via #361 (`e849cfd`). The cluster-gated proofs (pod-kill TTR, alert load test, a live stalled-ledger remedy) are still owner-run. |
 | —     | M24 merge                    | #369, #370, #371, #372, #373, #377      | **Merged via #374 (`54ef076`), #375 (`85c9832`), #376 (`2add8f9`), #378 (`1664d26`), #379 (`95b85d5`), #380 (`033726b`)**; ADR-041 amended, ADR-042 added. Every item's cluster-gated proofs are owner-run (see the M24 section). |
-| 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs, the #334/#284 umbrella fate, the two test residuals (SSE-degraded backoff, `hasConfig` hint) and the control-plane late-CA wait |
+| 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs, the recorded #334 TLS-hop narrows, the two test residuals (SSE-degraded backoff, `hasConfig` hint) and the control-plane late-CA wait |
 | 2     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The review seats' flagged residuals: shim 500s carry no request id, Fastify's `FSTDEP024` startup warning, the metric-stripper latent gap, the request-ids hop-table nit             |
 | —     | M19 (remainder)              | #315                                    | Cluster-only; also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof                                                                  |
-| —     | Backlog                      | #334, #284, #351, #352                  | #334/#284 now carry the M24 narrows (three deferred TLS hops; the weights clauses have landed) and close when those re-entries do; #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-11-30, still blocked) |
+| —     | Backlog                      | #351, #352                              | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-11-30, still blocked) |
 | —     | CVE re-triage (no milestone) | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 — evidence in the threat model's re-triage log |
 | —     | Parking Lot                  | —                                       | Emptied 2026-11-30: #10 via #364 (`27f89f8`), #171 via #365 (`3a44e6d`), #186 via #366 (`3e0a6a2`).                                                                                 |
 
@@ -435,8 +436,9 @@ milestone integration branch), through the Full pipeline with its assigned add-o
 and/or boundary) — blueprint → implement → review rounds → fix → verify → independent acceptance.
 Closed: #369, #370, #371, #372, #373 and the #377 follow-ups. The umbrellas
 [#334](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/334) and
-[#284](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/284) keep their recorded
-narrows (see Open follow-ups).
+[#284](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/284) were closed on
+2026-12-01 once every sub-issue had landed; their closing comments carry the record, and #334's
+three deferred hops remain recorded narrows (see Open follow-ups).
 
 - **#369 / I1 (PR #374 → `54ef076`)** — native TLS on the two Service-addressed token hops
   (BFF→control plane, proxy→control plane). The API listener on `:3000` serves the OpenShift
@@ -596,9 +598,12 @@ From M24 (recorded at the item level; none blocks the merge):
   rotation, two-replica cert sharing, non-default-namespace overlay, a live `rediss://` and
   `sslmode=verify-full` handshake with `pg_stat_ssl`, the multi-GB ORAS pull and CephFS
   `rename(2)`. Owner-run; ADR-041 §6 and ADR-042 carry the procedures.
-- **Umbrella fate** — #334's three narrows (control plane→worker pod-IP hop, BFF→proxy inference,
-  proxy→runner) and #284's remaining clauses are recorded on the umbrellas; closing either is the
-  owner's call now that I2/I3/I4a/I4b have landed.
+- **Recorded TLS-hop narrows** — #334 and #284 were closed on 2026-12-01 with every sub-issue
+  landed. #334's three deferred hops remain narrows with their re-entry conditions: control
+  plane→worker (pod-IP addressed; re-entry = StatefulSet + per-pod Services or cert-manager IP
+  SANs), dashboard BFF→proxy inference (re-entry = a second TLS listener + Route re-encrypt), and
+  proxy→runner (mesh territory). They are recorded in ADR-041 §3 and here; scheduling one means a
+  new issue and a decision, not a reopening of the umbrella.
 - **Test residuals** — the weights placement SSE-degraded 5 s backoff branch is not exercised by a
   test, and the Weights directory table's hint column still omits `hasConfig` (pre-existing #370
   asymmetry). Both are non-blocking; candidates for a small Backlog issue.
