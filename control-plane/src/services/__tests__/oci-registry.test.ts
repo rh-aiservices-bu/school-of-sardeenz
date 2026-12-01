@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   MAX_MANIFEST_BYTES,
+  MAX_TOKEN_RESPONSE_BYTES,
   OCI_MANIFEST,
   parseOrasReference,
   registryUrl,
@@ -71,6 +72,10 @@ describe('parseOrasReference', () => {
     for (const image of ['oras://registry.example/org/repo:tag', 'docker://r/x@sha256:' + 'a'.repeat(64)]) {
       expect(() => parseOrasReference(image)).toThrow(/digest-pinned ORAS reference/);
     }
+    // The default subject keeps the SIF importer's caller-facing wording.
+    expect(() => parseOrasReference('oras://registry.example/org/repo:tag')).toThrow(
+      /^Catalog image is not a digest-pinned ORAS reference/,
+    );
   });
 
   it('encodes each repository segment in the registry URL', () => {
@@ -139,7 +144,7 @@ describe('RegistryClient.resolveLayer', () => {
     ).rejects.toThrow(/safety limit/);
   });
 
-  it('manifest-oversize-actual refuses a body over the cap even without a content-length', async () => {
+  it('manifest-oversize-actual refuses a body over the cap', async () => {
     const huge = Buffer.alloc(MAX_MANIFEST_BYTES + 1, 0x20);
     const fixture = registryFixture({ layer: Buffer.from('x'), mediaType: TAR_MEDIA_TYPE, manifest: huge });
 
@@ -150,6 +155,85 @@ describe('RegistryClient.resolveLayer', () => {
         SIGNAL,
       ),
     ).rejects.toThrow(/safety limit/);
+  });
+
+  it('manifest-oversize-without-content-length stops reading at the cap', async () => {
+    // 32 MiB available but no `content-length`: a buffered read would swallow all of it first.
+    const chunk = Buffer.alloc(256 * 1024, 0x20);
+    const maxChunks = 128;
+    let pulls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls > maxChunks) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const fixture = registryFixture({
+      layer: Buffer.from('x'),
+      mediaType: TAR_MEDIA_TYPE,
+      manifestBody: stream,
+    });
+
+    await expect(
+      clientFor(fixture.fetchFn).resolveLayer(
+        parseOrasReference(fixture.reference),
+        new Set([TAR_MEDIA_TYPE]),
+        SIGNAL,
+      ),
+    ).rejects.toThrow(/safety limit/);
+
+    // One chunk past the cap, then the body is cancelled instead of drained.
+    expect(pulls).toBeLessThanOrEqual(MAX_MANIFEST_BYTES / chunk.length + 2);
+    expect(cancelled).toBe(true);
+  });
+
+  it('token-body-oversize refuses a token response over the cap', async () => {
+    const basic = Buffer.from('robot:secret').toString('base64');
+    const chunk = Buffer.alloc(8 * 1024, 0x20);
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let index = 0; index < (MAX_TOKEN_RESPONSE_BYTES / chunk.length) * 2; index++) {
+          controller.enqueue(chunk);
+        }
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const fetchFn = vi.fn((url: string, init?: RequestInit) => {
+      if (url.startsWith('https://auth.example/token')) {
+        return Promise.resolve(
+          new Response(stream, { headers: { 'content-type': 'application/json' } }),
+        );
+      }
+      if (!new Headers(init?.headers).get('authorization')) {
+        return Promise.resolve(
+          new Response(null, {
+            status: 401,
+            headers: { 'www-authenticate': 'Bearer realm="https://auth.example/token"' },
+          }),
+        );
+      }
+      throw new Error('the manifest must not be requested');
+    }) as unknown as FetchFn;
+
+    await expect(
+      clientFor(fetchFn, await authFileWithBasic(basic)).resolveLayer(
+        parseOrasReference(`oras://registry.example/org/repo@sha256:${'a'.repeat(64)}`),
+        new Set([TAR_MEDIA_TYPE]),
+        SIGNAL,
+      ),
+    ).rejects.toThrow(`token response exceeds the ${MAX_TOKEN_RESPONSE_BYTES}-byte safety limit`);
+    expect(cancelled).toBe(true);
   });
 
   it('two-layers-refused requires exactly one layer', async () => {

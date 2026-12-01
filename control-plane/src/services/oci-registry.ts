@@ -24,6 +24,8 @@ export interface OciLayerDescriptor {
 }
 
 export const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
+/** Cap on the token-service JSON body: a token response is a few hundred bytes. */
+export const MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
 export const OCI_MANIFEST = 'application/vnd.oci.image.manifest.v1+json';
 export const DOCKER_MANIFEST = 'application/vnd.docker.distribution.manifest.v2+json';
 
@@ -56,11 +58,13 @@ interface DockerAuthFile {
   auths?: Record<string, RegistryCredential>;
 }
 
-/** Parse `oras://<registry>/<repo>[:tag]@sha256:<64 hex>`; refuses every other shape. */
-export function parseOrasReference(image: string): OrasReference {
+/** Parse `oras://<registry>/<repo>[:tag]@sha256:<64 hex>`; refuses every other shape.
+ *  `subject` names the caller's artifact in the refusal so the two callers (catalog image,
+ *  weights reference) read correctly. */
+export function parseOrasReference(image: string, subject = 'Catalog image'): OrasReference {
   const match = /^oras:\/\/([^/]+)\/(.+)@sha256:([a-fA-F0-9]{64})$/.exec(image);
   if (!match) {
-    throw new Error(`Catalog image is not a digest-pinned ORAS reference: ${image}`);
+    throw new Error(`${subject} is not a digest-pinned ORAS reference: ${image}`);
   }
   const [, registry, taggedRepository, digest] = match;
   if (
@@ -119,6 +123,35 @@ function decodeBasicCredential(credential: RegistryCredential): string | undefin
   return undefined;
 }
 
+/**
+ * Read a response body into memory under a hard byte cap enforced while it streams — a registry
+ * that omits `content-length` cannot make the caller buffer an unbounded body. The body is
+ * cancelled as soon as the cap is crossed (and on any read error).
+ */
+async function readBodyCapped(
+  response: Response,
+  cap: number,
+  subject: string,
+): Promise<Buffer> {
+  if (!response.body) return Buffer.alloc(0);
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let complete = false;
+  try {
+    for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
+      size += chunk.length;
+      if (size > cap) {
+        throw new Error(`${subject} exceeds the ${cap}-byte safety limit`);
+      }
+      chunks.push(chunk);
+    }
+    complete = true;
+  } finally {
+    if (!complete) await response.body.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks);
+}
+
 export class RegistryClient {
   private authFilePromise?: Promise<DockerAuthFile>;
 
@@ -173,7 +206,15 @@ export class RegistryClient {
       await response.body?.cancel();
       throw new Error(`Registry token request failed with HTTP ${response.status}`);
     }
-    const body = (await response.json()) as { token?: unknown; access_token?: unknown };
+    const bytes = await readBodyCapped(
+      response,
+      MAX_TOKEN_RESPONSE_BYTES,
+      'Registry token response',
+    );
+    const body = JSON.parse(bytes.toString('utf8')) as {
+      token?: unknown;
+      access_token?: unknown;
+    };
     const token =
       typeof body.token === 'string'
         ? body.token
@@ -238,10 +279,8 @@ export class RegistryClient {
       await response.body?.cancel();
       throw new Error(`OCI manifest exceeds the ${MAX_MANIFEST_BYTES}-byte safety limit`);
     }
-    const bytes = Buffer.from(await response.arrayBuffer());
-    if (bytes.length > MAX_MANIFEST_BYTES) {
-      throw new Error(`OCI manifest exceeds the ${MAX_MANIFEST_BYTES}-byte safety limit`);
-    }
+    // The declared length is advisory: the cap is enforced while the body streams too.
+    const bytes = await readBodyCapped(response, MAX_MANIFEST_BYTES, 'OCI manifest');
     const actualDigest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
     if (actualDigest !== ref.manifestDigest) {
       throw new Error(

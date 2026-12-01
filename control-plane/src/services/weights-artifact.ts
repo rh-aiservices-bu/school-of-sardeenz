@@ -44,7 +44,7 @@ export class WeightsArtifactService implements WeightsArtifactPlacer {
 
   async place(opts: PlaceWeightsArtifactOptions): Promise<PlacedWeightsArtifact> {
     // Refused before any network call: a mutable tag would let the artifact change after review.
-    const ref = parseOrasReference(opts.reference);
+    const ref = parseOrasReference(opts.reference, 'Weights reference');
 
     const controller = new AbortController();
     const timer = setTimeout(

@@ -51,6 +51,10 @@ export const STAGING_DIR = '.staging';
 export const MAX_TERMINAL = 20;
 /** A placement can only ever create a direct child of the weights root. */
 export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** Contract `maxLength` of `WeightsPlacementRequest.reference`. */
+export const MAX_REFERENCE_LENGTH = 2048;
+/** Cap on a stored failure message: the text is partly attacker-chosen (registry responses). */
+export const MAX_ERROR_LENGTH = 512;
 
 const TERMINAL_STATES: ReadonlySet<string> = new Set([
   WeightsPlacementState.PLACED,
@@ -115,8 +119,13 @@ export class WeightsPlacementService {
     if (typeof reference !== 'string' || reference.length === 0) {
       throw ControlPlaneError.invalidRequest('reference must be a digest-pinned oras:// reference');
     }
+    if (reference.length > MAX_REFERENCE_LENGTH) {
+      throw ControlPlaneError.invalidRequest(
+        `reference must be at most ${MAX_REFERENCE_LENGTH} characters`,
+      );
+    }
     try {
-      parseOrasReference(reference);
+      parseOrasReference(reference, 'Weights reference');
     } catch (error) {
       throw ControlPlaneError.invalidRequest(errorMessage(error));
     }
@@ -182,7 +191,7 @@ export class WeightsPlacementService {
     return this.statuses.get(id);
   }
 
-  /** In-flight first, then terminal entries; newest first. */
+  /** In-flight placements plus the last 20 terminal ones, newest first (contract wording). */
   list(): WeightsPlacementStatus[] {
     const statuses: WeightsPlacementStatus[] = [];
     for (const id of this.order) {
@@ -229,10 +238,15 @@ export class WeightsPlacementService {
       realTarget = await realpath(target);
     } catch (error) {
       const code = fsErrorCode(error);
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
-        throw ControlPlaneError.weightsProvenanceNotFound(relPath);
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        // A permission or I/O problem on the weights root is not the caller's mistake: the 400 is
+        // reserved for an escaping path, so this reads as "no provenance".
+        this.logger.warn(
+          { path: relPath, err: errorMessage(error) },
+          'Failed to resolve a weights provenance path',
+        );
       }
-      throw ControlPlaneError.invalidRequest(`Cannot read directory: ${relPath}`);
+      throw ControlPlaneError.weightsProvenanceNotFound(relPath);
     }
     if (realTarget !== realRoot && !isContainedIn(realTarget, realRoot)) {
       throw ControlPlaneError.invalidRequest(`Path resolves outside the weights root: ${relPath}`);
@@ -279,7 +293,13 @@ export class WeightsPlacementService {
     } catch (error) {
       const code = fsErrorCode(error);
       if (code === 'ENOENT' || code === 'ENOTDIR') return;
-      throw error;
+      // Among the mount errors, only this sweep is non-essential: refuse the sweep, not the boot
+      // (the write path still surfaces a real permission problem as 503 at submit).
+      this.logger.warn(
+        { path: this.stagingRoot, err: errorMessage(error) },
+        'Failed to read the weights staging directory; skipping the startup sweep',
+      );
+      return;
     }
     const cutoff = Date.now() - 2 * this.config.timeoutSecs * 1000;
     for (const name of names) {
@@ -393,7 +413,9 @@ export class WeightsPlacementService {
           );
         }
       } else {
-        const message = errorMessage(error);
+        const raw = errorMessage(error);
+        const message =
+          raw.length > MAX_ERROR_LENGTH ? `${raw.slice(0, MAX_ERROR_LENGTH - 1)}…` : raw;
         status.state = WeightsPlacementState.FAILED;
         status.error = message;
         status.finishedAt = new Date().toISOString();

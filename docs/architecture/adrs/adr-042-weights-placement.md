@@ -148,8 +148,15 @@ becomes platform-written only.
 - Residual risk: **a compromised BFF remains a weights writer** — it holds the token and proxies
   the call. The blast radius is narrowed (only accounts with admin authz can trigger it, the
   artifact must be digest-pinned and single-layer, every step is logged and recorded), not removed.
-  There is no signature over the artifact beyond the digest, so a registry compromise that serves
-  different bytes under a previously recorded digest is impossible (the hash is verified) but the
+  The registry in a reference is **request-supplied**, not operator-curated (the SIF importer's
+  registry comes from `runners.yaml`): a weights-token holder can aim the pull at any `https:` host,
+  so the leader's outbound fetch is an SSRF/probing primitive — inherent to a pull feature. The
+  mounted `auth.json` credentials only ever go to a host that file names, and the manifest and
+  token bodies are streamed under fixed byte caps, so a registry that omits `content-length`
+  cannot make the leader buffer an unbounded body.
+- There is no signature over the artifact beyond the digest: a registry compromise cannot swap the
+  bytes under a *pinned* digest undetected (the hash is verified), but it can serve a different,
+  separately digest-pinned artifact, and a submitter can be talked into pinning that one — the
   *review* of a digest is a human step.
 - CephFS `rename(2)` semantics between `.staging` and the final name, the VAP's CEL behaviour on a
   real cluster, and the CP UID's write permission are cluster-verified facts (owner-run); the

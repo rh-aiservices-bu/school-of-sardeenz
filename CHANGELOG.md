@@ -1610,8 +1610,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `sardeenz.io/module-guard: enforce` label as the module guard) admits only the
   `sardeenz-control-plane` ServiceAccount as a writer; the air-gapped runner catalog moves off the
   claim to a ConfigMap-mounted `/etc/sardeenz/catalog/runners.yaml`. The shared token keeps
-  read-only access to every weights route. Residuals recorded in ADR-042: a BFF compromise is still
-  a weights writer, and integrity is the OCI digest only (no signature, ADR-032 unchanged).
+  read-only access to every weights route. A second submit for a name that is already in flight is
+  refused `409` before any pull; the reference is bounded by the contract's 2048 characters; the
+  manifest and token-service bodies are streamed under fixed byte caps (a registry that omits
+  `content-length` cannot make the leader buffer an unbounded body); a failed job stores its
+  registry-supplied message truncated; and the audit line for a submit carries the placed `name`
+  and `reference`. Residuals recorded in ADR-042: a BFF compromise is still a weights writer, the
+  reference's registry is request-supplied (an SSRF/probing surface inherent to a pull), and
+  integrity is the OCI digest only (no signature, ADR-032 unchanged).
 
 - **Data-store connections can be encrypted with the same service CA (#371, ADR-041).** The
   proxy's Redis client gains the `tokio-rustls-comp` feature and one `build_redis_client` helper

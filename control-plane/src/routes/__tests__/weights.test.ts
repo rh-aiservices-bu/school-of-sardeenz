@@ -224,6 +224,31 @@ describe('weights placement routes', () => {
     await app.close();
   });
 
+  it('audit-line-records-what-was-placed carries the name and reference in the audit params', async () => {
+    const { app } = await buildApp();
+    const infoSpy = vi.spyOn(app.log, 'info');
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/weights/placements',
+      headers: { ...bearer(WEIGHTS_TOKEN), 'x-sardeenz-actor': 'alice' },
+      payload: { reference: REFERENCE, name: 'model-a' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(202);
+    const line = infoSpy.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .find((entry) => entry['audit'] === true);
+    // The audit stream outlives the process-local status store, so the line names the artifact.
+    expect(line).toMatchObject({
+      action: 'startWeightsPlacement',
+      actor: 'alice',
+      target: {},
+      params: { name: 'model-a', reference: REFERENCE },
+    });
+  });
+
   it('weights-token-cannot-read-anything-else is refused on other routes', async () => {
     const { app } = await buildApp();
 

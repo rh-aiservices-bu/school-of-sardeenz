@@ -39,6 +39,8 @@ export interface RegistryFixtureSpec {
   mediaType: string;
   /** Full manifest override (digest-mismatch and multi-layer cases); pinned by digest as given. */
   manifest?: Buffer;
+  /** Custom manifest body (wins over `manifest`), e.g. a stream that omits `content-length`. */
+  manifestBody?: BodyInit;
   /** Override the manifests response `content-length` header. */
   manifestContentLength?: string;
   /** Override the blob response body (defaults to `layer`). */
@@ -85,7 +87,9 @@ export function registryFixture(spec: RegistryFixtureSpec): RegistryFixture {
       if (spec.manifestContentLength !== undefined) {
         headers['content-length'] = spec.manifestContentLength;
       }
-      return Promise.resolve(new Response(manifest, { status: 200, headers }));
+      return Promise.resolve(
+        new Response(spec.manifestBody ?? manifest, { status: 200, headers }),
+      );
     }
     if (url.includes('/blobs/')) {
       const headers: Record<string, string> = {};

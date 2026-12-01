@@ -229,11 +229,8 @@ describe('validateAuthConfig', () => {
   });
 });
 
-/* ------------------------------------------------------------------ */
-/* loadConfig — auth defaults                                          */
-/* ------------------------------------------------------------------ */
-
-  // ADR-042: the weights placement writer credential is fail-closed outside AUTH_MODE=none.
+describe('validateAuthConfig — weights placement token (ADR-042)', () => {
+  // The weights placement writer credential is fail-closed outside AUTH_MODE=none.
   it('missing-weights-token-refuses-start names the variable', () => {
     const config = makeConfig({
       authMode: 'simple',
@@ -261,6 +258,11 @@ describe('validateAuthConfig', () => {
 
     expect(() => validateAuthConfig(config, makeLogger())).not.toThrow();
   });
+});
+
+/* ------------------------------------------------------------------ */
+/* loadConfig — auth defaults                                          */
+/* ------------------------------------------------------------------ */
 
 describe('loadConfig auth defaults', () => {
   const savedEnv: Record<string, string | undefined> = {};
