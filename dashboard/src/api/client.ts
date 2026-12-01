@@ -26,6 +26,9 @@ type CatalogItem = ControlPlaneComponents['schemas']['CatalogItem'];
 type CatalogItemStatus = ControlPlaneComponents['schemas']['CatalogItemStatus'];
 type WeightsListing = ControlPlaneComponents['schemas']['WeightsListing'];
 type WeightsEntry = ControlPlaneComponents['schemas']['WeightsEntry'];
+type WeightsPlacementRequest = ControlPlaneComponents['schemas']['WeightsPlacementRequest'];
+type WeightsPlacementStatus = ControlPlaneComponents['schemas']['WeightsPlacementStatus'];
+type WeightsProvenance = ControlPlaneComponents['schemas']['WeightsProvenance'];
 
 export {
   type ModelInfo,
@@ -46,6 +49,9 @@ export {
   type CatalogItemStatus,
   type WeightsListing,
   type WeightsEntry,
+  type WeightsPlacementRequest,
+  type WeightsPlacementStatus,
+  type WeightsProvenance,
 };
 
 export const BASE_URL = import.meta.env.VITE_API_URL ?? '/api';
@@ -354,6 +360,24 @@ export const api = {
     list: (path?: string, signal?: AbortSignal) => {
       const qs = path ? `?path=${encodeURIComponent(path)}` : '';
       return request<WeightsListing>(`/weights${qs}`, { signal });
+    },
+    // 404 is a state here, not a failure: the directory has no `.sardeenz-weights.json` sidecar.
+    provenance: (path: string, signal?: AbortSignal) =>
+      request<WeightsProvenance>(`/weights/provenance?path=${encodeURIComponent(path)}`, {
+        signal,
+      }),
+    placements: {
+      list: (signal?: AbortSignal) =>
+        request<WeightsPlacementStatus[]>('/weights/placements', { signal }),
+      start: (body: WeightsPlacementRequest) =>
+        request<WeightsPlacementStatus>('/weights/placements', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      cancel: (id: string) =>
+        request<WeightsPlacementStatus>(`/weights/placements/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
     },
   },
   catalog: {

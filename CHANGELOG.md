@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **The Weights page can place a model directory and show where it came from (#373).** Admins get a
+  **Place weights** action that submits a digest-pinned `oras://…@sha256:…` reference and a target
+  directory name; an in-page placements table follows each pull/extract to `PLACED`, `FAILED` (with
+  the reason) or `CANCELLED`, with cancel for admins. Every user can open a directory's **Details**
+  to see its `.sardeenz-weights.json` provenance — or an explicit "no provenance recorded" state when
+  the sidecar is absent. Read-only admins see the page and provenance but no control; the BFF keeps
+  the write authorization.
+
 ### Changed
 
 - **The proxy's forwarding overhead is measured, not assumed (#186).** An `#[ignore]`d release-mode
