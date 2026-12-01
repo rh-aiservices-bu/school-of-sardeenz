@@ -135,6 +135,19 @@ export function useEventStreamConnection(): EventStreamState {
           case ClusterEventType.CATALOG_MODULE_REMOVED:
             void queryClient.invalidateQueries({ queryKey: ['catalog'] });
             break;
+          case ClusterEventType.WEIGHTS_PLACEMENT_STARTED:
+          case ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS:
+            void queryClient.invalidateQueries({ queryKey: ['weights', 'placements'] });
+            break;
+          case ClusterEventType.WEIGHTS_PLACEMENT_COMPLETED:
+          case ClusterEventType.WEIGHTS_PLACEMENT_FAILED:
+          case ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED:
+            // A terminal placement changes the placements table, and a completed one adds a
+            // directory (with its provenance sidecar) to the weights root.
+            void queryClient.invalidateQueries({ queryKey: ['weights', 'placements'] });
+            void queryClient.invalidateQueries({ queryKey: ['weights'] });
+            void queryClient.invalidateQueries({ queryKey: ['weights', 'provenance'] });
+            break;
           case ClusterEventType.NOTIFICATION:
             // Notification events are handled by NotificationContext
             // Fire a custom event that NotificationContext listens for

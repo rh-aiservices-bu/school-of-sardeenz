@@ -8,6 +8,7 @@
 
 import Fastify, { type FastifyInstance } from 'fastify';
 import { EventEmitter } from 'node:events';
+import { WeightsPlacementState } from '@sardeenz/types';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 
 // ---------------------------------------------------------------------------
@@ -164,6 +165,12 @@ export interface MockSseEvent {
 
 type MockNotification = ControlPlaneComponents['schemas']['Notification'];
 
+/** One weights placement (#373). */
+export type MockWeightsPlacement = ControlPlaneComponents['schemas']['WeightsPlacementStatus'];
+
+/** One directory's recorded placement provenance (#373). */
+export type MockWeightsProvenance = ControlPlaneComponents['schemas']['WeightsProvenance'];
+
 // ---------------------------------------------------------------------------
 // State store
 // ---------------------------------------------------------------------------
@@ -180,6 +187,10 @@ interface MockState {
   catalog: MockRunnerCatalog;
   /** Weights listing keyed by root-relative path (`''` is the root) — #370. */
   weights: Record<string, ControlPlaneComponents['schemas']['WeightsListing']>;
+  /** Weights placements, newest first — #373. */
+  placements: MockWeightsPlacement[];
+  /** Provenance sidecars keyed by root-relative directory path — #373. */
+  provenance: Record<string, MockWeightsProvenance>;
   notifications: MockNotification[];
   healthy: boolean;
   apiError: boolean;
@@ -194,6 +205,7 @@ export class MockControlPlane {
   private sseEmitter = new EventEmitter();
   private state: MockState;
   private _port = 0;
+  private placementSeq = 0;
 
   constructor() {
     this.app = Fastify({ logger: false });
@@ -216,6 +228,8 @@ export class MockControlPlane {
       clusterMemory: { workers: [] },
       catalog: MockControlPlane.defaultCatalog(),
       weights: {},
+      placements: [],
+      provenance: {},
       notifications: [],
       healthy: true,
       apiError: false,
@@ -507,6 +521,44 @@ export class MockControlPlane {
       });
     });
 
+    // Weights placements (#373) — the Weights page's placement surface.
+    app.get('/api/v1/weights/placements', async (_req, reply) => {
+      return reply.send(this.state.placements);
+    });
+
+    app.post<{ Body: { reference: string; name: string } }>(
+      '/api/v1/weights/placements',
+      async (req, reply) => {
+        const placement: MockWeightsPlacement = {
+          id: `placement-${++this.placementSeq}`,
+          name: req.body.name,
+          reference: req.body.reference,
+          state: WeightsPlacementState.PULLING,
+          percentComplete: 0,
+          startedAt: new Date().toISOString(),
+        };
+        this.state.placements = [placement, ...this.state.placements];
+        return reply.code(202).send(placement);
+      },
+    );
+
+    app.delete<{ Params: { id: string } }>('/api/v1/weights/placements/:id', async (req, reply) => {
+      const placement = this.state.placements.find((row) => row.id === req.params.id);
+      if (!placement) return reply.code(404).send({ error: 'not found' });
+      placement.state = WeightsPlacementState.CANCELLED;
+      placement.finishedAt = new Date().toISOString();
+      return reply.send(placement);
+    });
+
+    app.get<{ Querystring: { path?: string } }>(
+      '/api/v1/weights/provenance',
+      async (req, reply) => {
+        const provenance = this.state.provenance[req.query.path ?? ''];
+        if (!provenance) return reply.code(404).send({ error: 'no provenance recorded' });
+        return reply.send(provenance);
+      },
+    );
+
     // Notifications
     app.get('/api/v1/notifications', async (req, reply) => {
       const query = req.query as Record<string, string | undefined>;
@@ -678,6 +730,16 @@ export class MockControlPlane {
   /** Replace the weights listings returned by the control plane (#370), keyed by relativePath. */
   setWeights(listings: Record<string, ControlPlaneComponents['schemas']['WeightsListing']>): void {
     this.state.weights = listings;
+  }
+
+  /** Replace the placements list returned by the control plane (#373), newest first. */
+  setPlacements(placements: MockWeightsPlacement[]): void {
+    this.state.placements = placements;
+  }
+
+  /** Replace the provenance sidecars returned by the control plane (#373), keyed by relativePath. */
+  setProvenance(provenance: Record<string, MockWeightsProvenance>): void {
+    this.state.provenance = provenance;
   }
 
   /** Replace the notification history returned by the control plane. */
