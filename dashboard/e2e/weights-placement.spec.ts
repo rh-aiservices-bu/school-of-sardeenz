@@ -72,20 +72,27 @@ test.describe('Weights placement', () => {
     // POST /api/v1/weights/placements → 202 PULLING, the mutation invalidates the placements query.
     await expect(page.getByRole('progressbar', { name: 'Pulling' })).toBeVisible();
 
-    // No event here: the active-placement poll (2 s refetchInterval) must pick the row up.
+    // The SSE accelerator over Redis reaches the browser for an in-flight placement.
     mockControlPlane.setPlacements([
-      placement({ state: WeightsPlacementState.EXTRACTING, percentComplete: 90 }),
+      placement({ state: WeightsPlacementState.EXTRACTING, percentComplete: 20 }),
     ]);
-    await expect(page.getByRole('progressbar', { name: 'Extracting' })).toBeVisible({
-      timeout: 5_000,
-    });
-
-    // And the SSE accelerator over Redis reaches the browser for an in-flight placement too.
     await testRedis.publishClusterEvent({
       type: 'WEIGHTS_PLACEMENT_PROGRESS',
       timestamp: new Date().toISOString(),
     });
+    await expect(page.getByRole('progressbar', { name: 'Extracting' })).toBeVisible({
+      timeout: 5_000,
+    });
 
+    // No event here: only the active-placement poll (2 s refetchInterval) can surface this
+    // percentage, so dropping the poll path fails here instead of passing on SSE alone.
+    mockControlPlane.setPlacements([
+      placement({ state: WeightsPlacementState.EXTRACTING, percentComplete: 60 }),
+    ]);
+    await expect(page.getByText('60%', { exact: true })).toBeVisible({ timeout: 6_000 });
+
+    // Terminal state + listing refresh ride the SSE stream: only the COMPLETED event invalidates
+    // ['weights'], and the poll has stopped by then.
     mockControlPlane.setPlacements([
       placement({
         state: WeightsPlacementState.PLACED,

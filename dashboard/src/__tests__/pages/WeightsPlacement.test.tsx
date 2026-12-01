@@ -194,6 +194,9 @@ describe('Weights placement: admin gating and details', () => {
     expect(screen.getByText(provenance.digest)).toBeInTheDocument();
     expect(screen.getByText('alice')).toBeInTheDocument();
     expect(screen.getByText('Placed at')).toBeInTheDocument();
+    // `entry` has hasConfig: true, so the hints must show the translated label, never the raw key.
+    expect(screen.getByText('Config')).toBeInTheDocument();
+    expect(screen.queryByText('hints.hasConfig')).toBeNull();
   });
 
   it('renders the unrecorded state, not an error, when no sidecar exists', async () => {

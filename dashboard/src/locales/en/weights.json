@@ -29,7 +29,8 @@
       "none": "—"
     },
     "sharded": "Sharded",
-    "tokenizer": "Tokenizer"
+    "tokenizer": "Tokenizer",
+    "hasConfig": "Config"
   },
   "size": {
     "atLeast": "≥ {{size}}",
