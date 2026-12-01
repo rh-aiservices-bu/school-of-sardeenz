@@ -16,7 +16,7 @@ import { createNvmlReader } from './nvml.js';
 import { buildMeasuredSample } from './measured-sample.js';
 import { createServer } from './server.js';
 import { buildEntrypointAllowlist } from './entrypoint-allowlist.js';
-import { Redis } from 'ioredis';
+import { createWorkerRedis } from './redis-client.js';
 
 loadRootEnv();
 const config = loadConfig();
@@ -90,7 +90,7 @@ function kvCacheDeviceProvider(): Promise<Map<number, KVCacheDeviceStats> | null
 // configured (simulated) fleet. Done before registration so the control plane budgets real VRAM.
 const deviceReport = resolveDevices(config, nvmlReader);
 
-const redis = new Redis(config.redisUrl);
+const redis = createWorkerRedis(config);
 const registration = new WorkerRegistration(
   redis,
   config,

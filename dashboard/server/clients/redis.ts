@@ -1,5 +1,6 @@
 import { Redis } from 'ioredis';
 import type { Config } from '../config.js';
+import { redisTlsOptions } from './redis-tls.js';
 import { ModelLifecycleState, WorkerStatus } from '@sardeenz/types';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 
@@ -40,6 +41,7 @@ export class RedisReader {
     this.client = new Redis(config.redisUrl, {
       maxRetriesPerRequest: 3,
       retryStrategy: (times: number) => Math.min(times * 200, 2000),
+      ...redisTlsOptions(config.redisUrl, config.serviceCaPath),
     });
     this.prefix = config.redisKeyPrefix;
   }

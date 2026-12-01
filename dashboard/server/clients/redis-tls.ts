@@ -1,0 +1,28 @@
+import { readFileSync } from 'node:fs';
+
+// Deliberate per-package copy of `redisTlsOptions` (control plane, BFF, worker agent): ADR-041 §8
+// scopes the knob to one bundle per client, and `@sardeenz/utils` is browser-adjacent — a
+// `node:fs` helper there would drag Node builtins toward the dashboard bundle.
+
+/** `tls` for an ioredis client: `ca` set means "trust only this bundle" (ADR-041 §8). */
+export type RedisTlsOptions = { tls?: { ca?: string } };
+
+export function redisTlsOptions(redisUrl: string, caPath: string): RedisTlsOptions {
+  if (!/^rediss:\/\//i.test(redisUrl)) return {}; // a redis:// client must never get tls
+  if (!caPath.trim()) {
+    // Explicit even though ioredis sets tls itself: its check is a case-sensitive
+    // startsWith("rediss://") (5.11.1), so an upper-case scheme would otherwise go plaintext.
+    return { tls: {} }; // host store; a private CA fails closed
+  }
+  let ca: string;
+  try {
+    ca = readFileSync(caPath, 'utf8');
+  } catch (cause) {
+    throw new Error(
+      `Failed to read SARDEENZ_SERVICE_CA_PATH (${caPath}): ${
+        cause instanceof Error ? cause.message : String(cause)
+      }`,
+    );
+  }
+  return { tls: { ca } };
+}

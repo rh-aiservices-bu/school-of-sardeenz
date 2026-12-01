@@ -397,6 +397,7 @@ fn build_config(cfg: &TestProxyConfig) -> Config {
         control_plane_url: cfg.control_plane_url.clone(),
         service_ca_path: String::new(),
         control_plane_tls: None,
+        redis_ca_pem: None,
         log_level: "error".to_string(),
         parking: ParkingConfig {
             timeout: cfg.parking_timeout,

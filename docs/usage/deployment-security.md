@@ -299,19 +299,24 @@ policy with an empty `podSelector`, `policyTypes: [Ingress]` and no ingress rule
 inbound connection to every Pod in the namespace. NetworkPolicy allows are additive, so the
 per-flow policies below supply exactly the allowed set. Egress is unrestricted.
 
-Every flow in the table below except the control-plane API hop is plaintext inside the namespace:
-the service tokens, the Valkey password and the inference payloads cross it unencrypted. What
-bounds an in-namespace attacker is reachability (these policies), authentication
+Every flow in the table below is plaintext inside the namespace **by default**: the service
+tokens, the Valkey and PostgreSQL passwords and the inference payloads cross it unencrypted unless
+one of the opt-ins below is enabled. What bounds an in-namespace attacker is reachability (these
+policies), authentication
 ([ADR-022](../architecture/adrs/adr-022-fail-closed-service-tokens.md) service tokens, Valkey AUTH)
-and admission control over who may create pods in the namespace — not encryption. The exceptions
-are the two Service-addressed hops that carry a platform bearer token — BFF→control plane and
-proxy→control plane — which are HTTPS: the control plane serves the OpenShift service serving
+and admission control over who may create pods in the namespace — plus, where enabled, encryption.
+The two Service-addressed hops that carry a platform bearer token — BFF→control plane and
+proxy→control plane — are **always** HTTPS: the control plane serves the OpenShift service serving
 certificate `sardeenz-control-plane-serving-cert` and both clients trust the injected service CA
-([ADR-041](../architecture/adrs/adr-041-native-tls-service-hops.md)). The three remaining hops
-(CP→worker, BFF→proxy inference, proxy→runner) and the data stores keep
+([ADR-041](../architecture/adrs/adr-041-native-tls-service-hops.md)). The two data-store hops can be
+encrypted **at the client** by opting in through the connection string — `rediss://` for
+Redis/Valkey, `sslmode=verify-full` for PostgreSQL — using the same `SARDEENZ_SERVICE_CA_PATH`
+bundle (see [Encrypting data-store
+connections](#encrypting-data-store-connections)); the shipped Valkey and PostgreSQL deployments
+stay plaintext by decision (M24 D2). The three remaining hops (CP→worker, BFF→proxy inference,
+proxy→runner) keep
 [ADR-031](../architecture/adrs/adr-031-in-namespace-plaintext-traffic.md)'s plaintext posture,
-which also records the trust assumptions, the TLS client options and the direction for native TLS
-(#334).
+which also records the trust assumptions and the direction for native TLS (#334).
 
 | Destination              | Port          | Allowed sources                                                                                          | Policy                                      |
 | ------------------------ | ------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
@@ -327,7 +332,9 @@ which also records the trust assumptions, the TLS client options and the directi
 
 Row `control plane API` (3000) is HTTPS: the control plane serves
 `sardeenz-control-plane-serving-cert` and both clients trust `sardeenz-dashboard-service-ca`
-(ADR-041). Every other row is plaintext (ADR-031).
+(ADR-041). Every other row is plaintext (ADR-031) unless the client opts into TLS. Rows `redis
+(Valkey)` and `PostgreSQL` are plaintext unless the client's connection string opts into TLS — see
+[Encrypting data-store connections](#encrypting-data-store-connections).
 
 Network isolation is complemented by Valkey authentication: the server now requires
 `requirepass` from the `sardeenz-redis-credentials` Secret (see `deployment/prereq/README.md`).
@@ -351,6 +358,115 @@ One flow is intentionally absent from the table: the proxy pod's `preStop` hook 
 call is kubelet-originated — node-originated traffic is unaffected by pod-scoped NetworkPolicy,
 like the liveness/readiness probes, so it needs no allow rule. The endpoint is stateless (it
 holds the response for 5 s and answers `200 drained`) and is never exposed to any other source.
+
+## Encrypting data-store connections
+
+The four components each hold a data-store credential, and every one of those clients can verify
+the store's certificate against the same bundle the control-plane hops use. Nothing changes by
+default: a plain `redis://` URL and a PostgreSQL URL without `sslmode` behave exactly as before
+([ADR-041](../architecture/adrs/adr-041-native-tls-service-hops.md), Decision 8).
+
+### Opting in through the connection string
+
+Encryption is selected by the connection string, never by a switch or a second variable:
+
+- **Redis/Valkey** — `rediss://user:password@sardeenz-redis:6379/0` in `SARDEENZ_REDIS_URL`.
+- **PostgreSQL** — `?sslmode=verify-full` on `SARDEENZ_DATABASE_URL`.
+
+One knob supplies the trust material: `SARDEENZ_SERVICE_CA_PATH`, the PEM bundle already mounted at
+`/etc/sardeenz/service-ca/service-ca.crt` in the control-plane, proxy and worker pods (and read by
+the BFF for its control-plane hop). `NODE_EXTRA_CA_CERTS` is deliberately **not** used — it is
+process-global and already carries the Kubernetes API CA. A plain `redis://` URL, or a PostgreSQL
+URL without `sslmode`, never reads the bundle, even if the path is set and unreadable.
+
+### Trust-store semantics
+
+The bundle is the **whole** trust store for the client that reads it: the Redis crate's `root_cert`,
+Node's `tls.ca`, and `pg`'s `ssl.ca` all *replace* the defaults rather than adding to them. A
+deployment that must trust the platform service CA **and** a public CA (a managed Redis, say)
+supplies **one combined PEM file** at that path — concatenate the platform CA with the public roots.
+No public CA is trusted implicitly for these clients. (The proxy's control-plane HTTP client is the
+one additive exception, because it may be handed an intermediate.)
+
+### Certificate SANs
+
+The verified name is the **host in the connection string** — the short Service name
+(`sardeenz-redis`, `sardeenz-postgres`) or the FQDN if that is what you dial. The certificate must
+carry it as a SAN. There is no server-name knob for either data store, exactly as for the
+control-plane hops.
+
+### Managed Valkey or PostgreSQL with a public CA
+
+Change only the connection string. Leave `SARDEENZ_SERVICE_CA_PATH` unset for that hop and the
+client verifies against the host trust store; or, if the knob is set for another hop, add the public
+roots to the combined bundle above. A private CA without the bundle fails the handshake — that is
+the intended closed state.
+
+### Self-managed Valkey on OpenShift (service-ca)
+
+This is an operator change; `deployment/prereq/` is untouched (M24 D2). Annotate the Valkey Service
+so the operator issues a serving certificate:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: sardeenz-redis
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: sardeenz-redis-serving-cert
+```
+
+Mount the generated Secret (`tls.crt`, `tls.key`) and the namespace service CA into the Valkey pod,
+then serve TLS on the same port and keep authentication on:
+
+```bash
+valkey-server --port 0 --tls-port 6379 \
+  --tls-cert-file /etc/valkey/tls/tls.crt \
+  --tls-key-file /etc/valkey/tls/tls.key \
+  --tls-ca-cert-file /etc/valkey/service-ca/service-ca.crt \
+  --tls-auth-clients no \
+  --requirepass "$(cat /etc/valkey/auth/password)"
+```
+
+Point the `sardeenz-redis-credentials` Secret at `rediss://…` and the four consumers pick it up on
+their next rollout.
+
+### Non-OpenShift / cert-manager
+
+Issue a certificate whose `dnsNames` include the short Service name and
+`sardeenz-redis.<namespace>.svc`, and place the issuing CA in the mounted service-CA bundle path
+(the existing `sardeenz-dashboard-service-ca` ConfigMap, or an equivalent operator-managed ConfigMap
+at the same path). Otherwise the flow is identical to the service-ca case.
+
+### PostgreSQL
+
+Append `sslmode=verify-full` to `SARDEENZ_DATABASE_URL`. The control plane turns
+`SARDEENZ_SERVICE_CA_PATH` into that URL's `sslrootcert`, which `pg` reads as `ssl.ca`; a URL that
+already carries its own `sslrootcert` keeps it. `verify-full` is the documented mode — it verifies
+both the chain and the host name. `prefer`, `require`, `verify-ca` and `no-verify` are accepted
+because `pg` accepts them, but they are weaker (and `pg` warns about the legacy ones); do not use
+them for a new deployment. Confirm TLS is in use from a control-plane connection:
+
+```sql
+SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid();
+```
+
+### Rotation and failure
+
+Certificates and bundles are read at process start (`pg` re-reads `sslrootcert` when it opens a new
+connection, but the supported path is the same). Rotating either means updating the store
+certificate and the bundle, then `oc rollout restart` the four consumer Deployments. Failure is
+loud, never a downgrade: an unreadable or non-PEM `SARDEENZ_SERVICE_CA_PATH` stops the pod at
+startup with a message naming the variable, and no code path sets `rejectUnauthorized: false`,
+relaxes rustls verification or falls back to plaintext for an opted-in URL. A fresh install whose
+CA ConfigMap lands after the pod may restart the pod once; the restart loop ends when the file
+appears.
+
+### What stays plaintext
+
+The shipped PoC Valkey and PostgreSQL and their manifests (`deployment/prereq/`, M24 D2), the
+CP→worker, BFF→proxy inference and proxy→runner hops (ADR-031), and the control-plane admin
+listener `:3001`.
 
 ## Module store write protection
 

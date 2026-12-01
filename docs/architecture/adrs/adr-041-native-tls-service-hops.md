@@ -6,8 +6,8 @@ Accepted. Implements [#369](https://github.com/rh-aiservices-bu/school-of-sardee
 (I1 of M24). Amends
 [ADR-031](adr-031-in-namespace-plaintext-traffic.md) (which stays accepted for the hops below) and
 refines [ADR-022](adr-022-fail-closed-service-tokens.md) (fail-closed trust at load).
-[#371](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/371) (I3) amends this ADR for
-the data stores.
+Amended by [#371](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/371) (I3) for the
+data stores (Decision 8).
 
 ## Context
 
@@ -52,8 +52,9 @@ HTTPS. Everything else stays plaintext under ADR-031, by recorded decision, with
   the Route already terminates would only move the plaintext.
 - **`proxy → runner` inference** — mesh territory (Istio/Linkerd mTLS), not application code.
 
-The data stores (`Redis`/Valkey and PostgreSQL) are [#371](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/371),
-which amends this ADR. The policy and probe surface (`:3001`) never leaves the cluster's monitoring
+The data stores (Redis/Valkey and PostgreSQL) are [#371](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/371):
+their clients trust the same bundle (Decision 8), the objects stay plaintext by default and the
+client opts in by URL. The policy and probe surface (`:3001`) never leaves the cluster's monitoring
 path and is NetworkPolicy-restricted, so it stays plaintext.
 
 ### 2. Certificate source and the SAN rule
@@ -103,13 +104,30 @@ The rule is the same in both clients:
 - `NODE_EXTRA_CA_CERTS` is **not** used for this purpose: it already carries the Kubernetes API CA
   on both Node pods, it is process-global, and it cannot be scoped to one hop.
 
+The data stores reuse the same knob, with the connection string as the only opt-in (Decision 8):
+
+- `rediss://` (Redis/Valkey) or a PostgreSQL URL carrying `sslmode` is the opt-in; there is no
+  switch, no second variable.
+- `https://` without a bundle stays a **config-load error**, while `rediss://` without one means the
+  **host** trust store: a public CA (managed Redis) works unconfigured, a private one fails the
+  handshake.
+- The knob is the *whole* store for the Node `tls.ca` and for `pg`'s `ssl.ca` (injected as
+  `sslrootcert`), and for the Redis crate's `root_cert`, which **replaces** the anchors. It stays
+  additive only for the proxy's `reqwest` control-plane hop (above) — a mixed-trust deployment
+  supplies one combined bundle at this path rather than relying on either default.
+
 ### 5. Rotation is a rollout restart
 
 Server certificates **and** client CA bundles are read at process start, so rotating either is a
-rollout of the pods that hold it: the control plane (server certificate), the proxy and the
-dashboard (client bundle). The service-ca operator's own CA rotation is covered by the same roll of
-the control plane, proxy, worker and dashboard pods. There is no hot reload, no inotify watch and no
+rollout of the pods that hold it: the control plane (server certificate and its PostgreSQL bundle),
+the proxy and the dashboard (client bundle), the worker agent (Redis bundle), and the control plane
+and BFF Redis clients. The service-ca operator's own CA rotation is covered by the same roll of the
+control plane, proxy, worker and dashboard pods. There is no hot reload, no inotify watch and no
 per-request re-read in this decision.
+
+One nuance for `pg`: the path is resolved once at pool construction and `sslrootcert` is re-read by
+`pg` when it opens a new connection, so a rotated file is picked up by the next connection. The
+documented rule is still a rollout restart — that is the supported and tested path.
 
 ### 6. A fresh install is bounded, not crash-looping
 
@@ -140,7 +158,40 @@ manifests on a cluster without the service-ca operator has two options:
 Half-configured — a cert without a key, or `https://` without a CA — is a startup error, not a
 degraded mode.
 
-### 8. Consumer audit
+### 8. Data-store clients trust the same bundle
+
+Five clients carry a data-store credential and all of them now trust `SARDEENZ_SERVICE_CA_PATH`
+when — and only when — their connection string opts into TLS: the proxy's Redis client (routing-map
+sync and inference tracker), the control plane's Redis and PostgreSQL clients, the dashboard BFF's
+Redis client, and the worker agent's Redis client.
+
+- **Opt-in is the connection string, never a switch.** `rediss://` (case-insensitive, and the URL
+  scheme is lowercased before matching) for Redis; a PostgreSQL URL with `sslmode` in
+  {`require`, `verify-ca`, `verify-full`, `no-verify`, `prefer`}. A plain `redis://` URL or a
+  PostgreSQL URL without `sslmode` never reads the bundle, even when the path is set and invalid.
+- **The bundle replaces the root store** for these clients: the Redis crate's
+  `TlsCertificates.root_cert` replaces the anchors (`unwrap_or(root_store)`), Node's `tls.ca`
+  replaces the default store, and `pg`'s `ssl.ca` (from `sslrootcert`) replaces it. A deployment
+  that must trust both the platform service CA and a public CA supplies **one combined PEM** at the
+  same path (M24 decision D2). Nothing appends to the system roots implicitly. The proxy's
+  `reqwest` control-plane hop stays additive (§4) — the asymmetry is deliberate.
+- **Read once at startup** (proxy `Config::with_tls_material`, Node client construction, the `pg`
+  pool's connection string). Rotation is a rollout restart (§5).
+- **The verified name is the host in the URL** — the short Service name (`sardeenz-redis`,
+  `sardeenz-postgres`) or the FQDN if that is what the client dials. Certificate SANs must contain
+  it; there is no server-name knob for either data store.
+- **Fail closed.** A bundle that cannot be read or is not a PEM bundle fails startup with a message
+  naming `SARDEENZ_SERVICE_CA_PATH`; no code path sets `rejectUnauthorized: false`, relaxes rustls
+  verification, or downgrades an opted-in URL to plaintext. The Node helpers pass an explicit
+  `tls` object for an opted-in URL even with no bundle, because `ioredis`'s own scheme check is
+  case-sensitive.
+- **The PoC stays plaintext.** `deployment/prereq/` (the shipped Valkey Deployment and the
+  PostgreSQL StatefulSet, README included) is untouched, and so is every `deployment/` manifest:
+  the capability and the operator paths are documented in `docs/usage/deployment-security.md`
+  ("Encrypting data-store connections"), and turning TLS on is an operator change to the store and
+  its Secret.
+
+### 9. Consumer audit
 
 Every in-repo client of the control plane, found by grepping
 `SARDEENZ_CONTROL_PLANE_URL|controlPlaneUrl|control_plane_url`:
@@ -153,7 +204,7 @@ Every in-repo client of the control plane, found by grepping
 | `.env.example`, `compose.yaml` | dev default `http://localhost:3000`; there is no control-plane container in `compose.yaml` |
 | `control-plane/`, `runners/`, `packages/`, `scripts/` | nothing dials the control plane |
 
-### 9. Consequences
+### 10. Consequences
 
 - The two token-bearing Service hops gain confidentiality; reachability is unchanged (no
   NetworkPolicy change, no second listener).
@@ -169,9 +220,11 @@ Every in-repo client of the control plane, found by grepping
 
 - The `:3001` admin listener (metrics plus kubelet probes): plaintext and NetworkPolicy-restricted.
 - The CP→worker, BFF→proxy inference and proxy→runner hops (Decision 1).
-- Data-store TLS (#371), BFF Route re-encryption, service-mesh mTLS.
+- BFF Route re-encryption, service-mesh mTLS.
 - Certificate hot reload, per-request bundle re-reads, and any `*_TLS_SERVER_NAME` knob.
 - `NODE_EXTRA_CA_CERTS` for the service CA.
+- `ssl=true` without `sslmode` (that is the host store, not this knob) and unix-socket database URLs
+  (no host to verify; they are not rewritten).
 
 ## References
 
@@ -185,3 +238,7 @@ Every in-repo client of the control plane, found by grepping
   [#371](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/371) (data-store TLS).
 - OpenShift *service serving certificates* — the `serving-cert-secret-name` annotation and the
   `inject-cabundle` ConfigMap behaviour (SAN set and injection timing).
+- The data-store clients this decision binds: `redis` 0.29's `Client::build_with_tls` /
+  `TlsCertificates { root_cert }` and its `ConnectionAddr::TcpTls` mapping; `ioredis` 5.11's
+  `parseURL` + `.tls` merge; `pg-connection-string`'s `sslrootcert` → `ssl.ca` mapping and `pg`'s
+  string-over-options precedence.
