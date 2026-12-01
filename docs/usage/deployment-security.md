@@ -424,13 +424,15 @@ metadata:
 ```
 
 Mount the generated Secret (`tls.crt`, `tls.key`) and the namespace service CA into the Valkey pod,
-then serve TLS on the same port and keep authentication on. Put the directives — `requirepass`
-included — in a `valkey.conf` mounted from the Secret and start the server from that file: an
-`--requirepass "…"` argument would put the password in the pod's argv, readable through `ps` and
-`/proc/<pid>/cmdline` by anything that can exec in the container.
+then serve TLS on the same port and keep authentication on. Create one further Secret of your own —
+`sardeenz-redis-tls`, holding a single `valkey.conf` key (this is not the service-ca Secret, which
+the operator owns) — and mount it read-only. Put the directives — `requirepass` included — in that
+file and start the server from it: an `--requirepass "…"` argument would put the password in the
+pod's argv, readable through `ps` and `/proc/<pid>/cmdline` by anything that can exec in the
+container.
 
 ```conf
-# /etc/valkey/valkey.conf, mounted from the Secret (never a command-line flag)
+# /etc/valkey/valkey.conf, from the sardeenz-redis-tls Secret (never a command-line flag)
 port 0
 tls-port 6379
 tls-cert-file /etc/valkey/tls/tls.crt

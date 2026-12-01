@@ -53,10 +53,19 @@ describe('createRedisClient data-store TLS (ADR-041 §8)', () => {
     expect(client.options.tls?.ca).toBe(PEM);
   });
 
-  it('rejects a rediss URL that carries a tls query parameter', () => {
-    // ioredis folds URL query keys into its options BEFORE the helper's object (lodash.defaults),
-    // so `?tls=` would silently shadow `tls: { ca }`.
-    expect(() => createRedisClient(config('rediss://sardeenz-redis:6379?tls=1'))).toThrow(
+  it.each(['?tls=1', '?tls', '?%74ls=1'])(
+    'rejects a rediss URL that carries a tls query parameter (%s)',
+    (query) => {
+      // ioredis folds URL query keys into its options BEFORE the helper's object (lodash.defaults),
+      // so a `tls` key — valued, valueless or percent-encoded — would silently shadow `tls: { ca }`.
+      expect(() => createRedisClient(config(`rediss://sardeenz-redis:6379${query}`))).toThrow(
+        /"tls" URL query parameter/,
+      );
+    },
+  );
+
+  it('fails closed when a rediss URL cannot be parsed', () => {
+    expect(() => createRedisClient(config('rediss://sardeenz-redis:notaport'))).toThrow(
       /"tls" URL query parameter/,
     );
   });

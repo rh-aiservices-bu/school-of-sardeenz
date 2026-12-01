@@ -10,8 +10,15 @@ export type RedisTlsOptions = { tls?: { ca?: string } };
 export function redisTlsOptions(redisUrl: string, caPath: string): RedisTlsOptions {
   if (!/^rediss:\/\//i.test(redisUrl)) return {}; // a redis:// client must never get tls
   // ioredis parses URL query keys into its options and merges them FIRST (lodash.defaults), so a
-  // `tls` parameter would shadow the `ca` below and silently drop the bundle.
-  if (/[?&]tls=/.test(redisUrl)) {
+  // `tls` key would shadow the `ca` below and silently drop the bundle. Test the decoded query
+  // (`?tls`, `?tls=…`, `?%74ls=…`; a fragment is ignored), not the raw string.
+  let hasTlsParam: boolean;
+  try {
+    hasTlsParam = new URL(redisUrl).searchParams.has('tls');
+  } catch {
+    hasTlsParam = true; // the scheme check accepted it but WHATWG URL will not parse it: fail closed
+  }
+  if (hasTlsParam) {
     throw new Error(
       'The "tls" URL query parameter is not supported: TLS is configured by the rediss:// scheme and SARDEENZ_SERVICE_CA_PATH',
     );
