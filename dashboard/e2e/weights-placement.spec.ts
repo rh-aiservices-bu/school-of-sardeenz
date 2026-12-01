@@ -3,8 +3,10 @@
  * through progress to a terminal state, cancel a running one, and read provenance.
  *
  * The mock control plane owns the placement state; SSE events are the accelerator the UI listens
- * to (WEIGHTS_PLACEMENT_* invalidate the placements query in useEventStream), so each step pushes
- * the event after updating the mock — exactly what the control plane does.
+ * to (WEIGHTS_PLACEMENT_* invalidate the placements query in useEventStream). The browser's SSE
+ * stream comes from the BFF bridging Redis `{prefix}:cluster-events`, so events are published with
+ * `testRedis.publishClusterEvent` — exactly what the control plane does. One step deliberately
+ * observes the in-flight poll (no event) to keep the poll fallback covered.
  */
 import { WeightsManifestHintsFormat, WeightsPlacementState } from '@sardeenz/types';
 import { test, expect, bffUrl } from './fixtures.js';
@@ -57,6 +59,7 @@ test.describe('Weights placement', () => {
     page,
     bffPort,
     mockControlPlane,
+    testRedis,
   }) => {
     await page.goto(bffUrl(bffPort, '/weights'));
 
@@ -69,15 +72,18 @@ test.describe('Weights placement', () => {
     // POST /api/v1/weights/placements → 202 PULLING, the mutation invalidates the placements query.
     await expect(page.getByRole('progressbar', { name: 'Pulling' })).toBeVisible();
 
+    // No event here: the active-placement poll (2 s refetchInterval) must pick the row up.
     mockControlPlane.setPlacements([
       placement({ state: WeightsPlacementState.EXTRACTING, percentComplete: 90 }),
     ]);
-    mockControlPlane.pushEvent({
-      type: 'WEIGHTS_PLACEMENT_PROGRESS',
-      timestamp: new Date().toISOString(),
-    });
     await expect(page.getByRole('progressbar', { name: 'Extracting' })).toBeVisible({
       timeout: 5_000,
+    });
+
+    // And the SSE accelerator over Redis reaches the browser for an in-flight placement too.
+    await testRedis.publishClusterEvent({
+      type: 'WEIGHTS_PLACEMENT_PROGRESS',
+      timestamp: new Date().toISOString(),
     });
 
     mockControlPlane.setPlacements([
@@ -89,14 +95,17 @@ test.describe('Weights placement', () => {
       }),
     ]);
     mockControlPlane.setWeights({ '': listing('model-x') });
-    mockControlPlane.pushEvent({
+    await testRedis.publishClusterEvent({
       type: 'WEIGHTS_PLACEMENT_COMPLETED',
       timestamp: new Date().toISOString(),
     });
 
     await expect(page.getByText('Placed', { exact: true })).toBeVisible({ timeout: 5_000 });
-    // The completed placement refreshes the directory table.
-    await expect(page.getByRole('button', { name: 'model-x' })).toBeVisible({ timeout: 5_000 });
+    // The completed placement refreshes the directory table (only the terminal event invalidates
+    // ['weights'] once the poll has stopped). Exact name: the row's kebab is "Actions for model-x".
+    await expect(page.getByRole('button', { name: 'model-x', exact: true })).toBeVisible({
+      timeout: 5_000,
+    });
   });
 
   test('shows the failure reason and no progress bar for a FAILED placement', async ({
