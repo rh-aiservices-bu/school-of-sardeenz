@@ -14,6 +14,11 @@ pub struct Config {
     pub service_ca_path: String,
     /// Trust material for the control-plane hop; `Some` iff the URL is `https://` (ADR-041).
     pub control_plane_tls: Option<TlsTrust>,
+    /// The platform bundle handed to the Redis clients (#371), read once in
+    /// `with_tls_material` from the same file as `control_plane_tls`. `Some` iff the Redis
+    /// URL is `rediss://` and `SARDEENZ_SERVICE_CA_PATH` is set; `None` means plaintext or
+    /// the host trust store (ADR-041 §8). Single source — `AppState` reads it from `Config`.
+    pub redis_ca_pem: Option<std::sync::Arc<[u8]>>,
     pub log_level: String,
     pub upstream_timeout: Duration,
     pub redis_key_prefix: String,
@@ -59,6 +64,7 @@ pub struct TlsTrust {
 const TLS_MATERIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const TLS_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 const TLS_WAIT_WARN: std::time::Duration = std::time::Duration::from_secs(10);
+const NO_CA_BUNDLE_ERROR: &str = "SARDEENZ_CONTROL_PLANE_URL is https:// but SARDEENZ_SERVICE_CA_PATH is not set: refusing to start without a CA bundle (no plaintext or system-root fallback; ADR-041)";
 
 impl TlsTrust {
     /// Reads and validates a PEM bundle. `reqwest::Certificate` is not `Debug`, so `Config`
@@ -130,10 +136,7 @@ impl Config {
             .unwrap_or_else(|_| "http://127.0.0.1:3000".to_string());
         let service_ca_path = std::env::var("SARDEENZ_SERVICE_CA_PATH").unwrap_or_default();
         if control_plane_url.starts_with("https://") && service_ca_path.trim().is_empty() {
-            anyhow::bail!(
-                "SARDEENZ_CONTROL_PLANE_URL is https:// but SARDEENZ_SERVICE_CA_PATH is not set: \
-                 refusing to start without a CA bundle (no plaintext or system-root fallback; ADR-041)"
-            );
+            anyhow::bail!(NO_CA_BUNDLE_ERROR);
         }
 
         Ok(Self {
@@ -150,6 +153,7 @@ impl Config {
             control_plane_url,
             service_ca_path,
             control_plane_tls: None,
+            redis_ca_pem: None,
             log_level: std::env::var("SARDEENZ_LOG_LEVEL").unwrap_or_else(|_| "info".to_string()),
             upstream_timeout,
             redis_key_prefix: std::env::var("SARDEENZ_REDIS_KEY_PREFIX")
@@ -194,10 +198,23 @@ impl Config {
     }
 
     /// Completes the TLS half of the configuration: waits (bounded) for the injected bundle, then
-    /// reads and validates it. Plaintext mode returns `self` untouched — the knob is ignored.
+    /// reads and validates it once for both opt-in hops (the control plane's `https://` URL and a
+    /// `rediss://` data store, #371). Plaintext mode returns `self` untouched — the knob is ignored.
     /// Call after the tracing subscriber is initialised so the wait's warnings are visible.
     pub async fn with_tls_material(mut self) -> anyhow::Result<Self> {
-        if !self.control_plane_url.starts_with("https://") {
+        let control_plane_tls = self.control_plane_url.starts_with("https://");
+        let redis_tls = crate::redis_client::is_tls_redis_url(&self.redis_url);
+        if !control_plane_tls && !redis_tls {
+            // Plaintext: nothing opted in, so the knob is never read (ADR-041 §§4,8).
+            return Ok(self);
+        }
+        if self.service_ca_path.trim().is_empty() {
+            if control_plane_tls {
+                // `from_env` already refuses this; the check keeps a directly built `Config` honest.
+                anyhow::bail!(NO_CA_BUNDLE_ERROR);
+            }
+            // `rediss://` without a bundle: the host trust store (public CA works, a private
+            // one fails the handshake — fail closed).
             return Ok(self);
         }
         let path = self.service_ca_path.clone();
@@ -223,7 +240,13 @@ impl Config {
             }
             tokio::time::sleep(TLS_WAIT_POLL).await;
         }
-        self.control_plane_tls = Some(TlsTrust::from_path(&path)?);
+        let trust = TlsTrust::from_path(&path)?;
+        if redis_tls {
+            self.redis_ca_pem = Some(std::sync::Arc::from(trust.ca_pem.as_slice()));
+        }
+        if control_plane_tls {
+            self.control_plane_tls = Some(trust);
+        }
         Ok(self)
     }
 }
@@ -461,13 +484,14 @@ mod tests {
         path
     }
 
-    /// Restores the two TLS env vars after a case, so a panic cannot leak state into the next.
+    /// Restores the TLS env vars after a case, so a panic cannot leak state into the next.
     struct TlsEnvGuard;
 
     impl Drop for TlsEnvGuard {
         fn drop(&mut self) {
             std::env::remove_var("SARDEENZ_CONTROL_PLANE_URL");
             std::env::remove_var("SARDEENZ_SERVICE_CA_PATH");
+            std::env::remove_var("SARDEENZ_REDIS_URL");
         }
     }
 
@@ -581,6 +605,117 @@ mod tests {
         assert!(
             message.contains("not a PEM bundle") || message.contains("no certificates"),
             "unexpected message: {message}"
+        );
+    }
+
+    // ---- #371 / ADR-041 §8: the data-store half of the same bundle -----------------------
+
+    /// Loads a config with `env` applied and completes the TLS half.
+    fn load_with_tls(env: &[(&str, &str)]) -> anyhow::Result<Config> {
+        for (key, value) in env {
+            std::env::set_var(key, value);
+        }
+        let config = Config::from_env()?;
+        tokio::runtime::Runtime::new().expect("runtime").block_on(config.with_tls_material())
+    }
+
+    #[test]
+    fn rediss_with_a_bundle_loads_trust_material() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+        let ca_path = temp_file("redis-good", FIXTURE_CA);
+
+        let result = load_with_tls(&[
+            ("SARDEENZ_CONTROL_PLANE_URL", "http://cp.test:3000"),
+            ("SARDEENZ_REDIS_URL", "rediss://sardeenz-redis:6379"),
+            ("SARDEENZ_SERVICE_CA_PATH", ca_path.to_str().expect("utf-8 path")),
+        ]);
+        std::fs::remove_file(&ca_path).ok();
+
+        let config = result.expect("a rediss URL with a bundle loads");
+        assert_eq!(
+            config.redis_ca_pem.as_deref(),
+            Some(FIXTURE_CA),
+            "the bundle is handed to the Redis clients byte-exact"
+        );
+        assert!(
+            config.control_plane_tls.is_none(),
+            "a plaintext control-plane hop stays untouched"
+        );
+    }
+
+    #[test]
+    fn https_and_rediss_share_one_bundle() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+        let ca_path = temp_file("shared", FIXTURE_CA);
+
+        let result = load_with_tls(&[
+            ("SARDEENZ_CONTROL_PLANE_URL", "https://cp.test:3000"),
+            ("SARDEENZ_REDIS_URL", "rediss://sardeenz-redis:6379"),
+            ("SARDEENZ_SERVICE_CA_PATH", ca_path.to_str().expect("utf-8 path")),
+        ]);
+        std::fs::remove_file(&ca_path).ok();
+
+        let config = result.expect("both opt-in hops load from one bundle");
+        assert_eq!(config.redis_ca_pem.as_deref(), Some(FIXTURE_CA));
+        let trust = config.control_plane_tls.expect("the control-plane hop is trusted");
+        assert_eq!(trust.ca_pem, FIXTURE_CA, "one read, one set of bytes for both hops");
+    }
+
+    #[test]
+    fn rediss_without_a_bundle_uses_the_host_store() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+
+        let config = load_with_tls(&[
+            ("SARDEENZ_CONTROL_PLANE_URL", "http://cp.test:3000"),
+            ("SARDEENZ_REDIS_URL", "rediss://sardeenz-redis:6379"),
+            ("SARDEENZ_SERVICE_CA_PATH", ""),
+        ])
+        .expect("an opt-in URL without a bundle starts on the host store");
+
+        assert!(
+            config.redis_ca_pem.is_none(),
+            "no bundle means the crate's host store; a private CA fails the handshake"
+        );
+    }
+
+    #[test]
+    fn plaintext_redis_ignores_the_ca_knob() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+
+        let config = load_with_tls(&[
+            ("SARDEENZ_CONTROL_PLANE_URL", "http://cp.test:3000"),
+            ("SARDEENZ_REDIS_URL", "redis://127.0.0.1:6379"),
+            // Nonexistent on purpose: a plaintext Redis URL must never read the path.
+            ("SARDEENZ_SERVICE_CA_PATH", "/nonexistent/sardeenz/service-ca.crt"),
+        ])
+        .expect("a plaintext Redis URL never touches the bundle");
+
+        assert!(config.redis_ca_pem.is_none());
+        assert!(config.control_plane_tls.is_none());
+    }
+
+    #[test]
+    fn rediss_with_a_garbage_bundle_fails_closed() {
+        let _env = env_lock();
+        let _guard = TlsEnvGuard;
+        let bad_path = temp_file("redis-garbage", b"not a pem bundle");
+
+        let result = load_with_tls(&[
+            ("SARDEENZ_CONTROL_PLANE_URL", "http://cp.test:3000"),
+            ("SARDEENZ_REDIS_URL", "rediss://sardeenz-redis:6379"),
+            ("SARDEENZ_SERVICE_CA_PATH", bad_path.to_str().expect("utf-8 path")),
+        ]);
+        std::fs::remove_file(&bad_path).ok();
+
+        let error = result.expect_err("a garbage bundle must fail startup, never a downgrade");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(bad_path.to_str().expect("utf-8 path")),
+            "the error must name the path: {message}"
         );
     }
 }

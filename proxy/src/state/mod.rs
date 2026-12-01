@@ -85,8 +85,11 @@ impl AppState {
             config.max_concurrent_forwards_per_model,
         );
         let buffered_body_budget = BufferedBodyBudget::new(config.max_buffered_bytes);
-        let inference_tracker =
-            InferenceTracker::new(config.redis_url.clone(), config.redis_key_prefix.clone());
+        let inference_tracker = InferenceTracker::new(
+            config.redis_url.clone(),
+            config.redis_key_prefix.clone(),
+            config.redis_ca_pem.clone(), // Arc clone; no I/O, no AppState field
+        );
 
         // Series that must exist from the first scrape (#341): the Redis-connected gauge has to be
         // observable as 0 when the sync loop never connects, and the parking limits are static
@@ -198,6 +201,7 @@ mod tests {
             control_plane_url: "http://127.0.0.1:3000".to_string(),
             service_ca_path: String::new(),
             control_plane_tls: None,
+            redis_ca_pem: None,
             log_level: "info".to_string(),
             upstream_timeout: Duration::from_secs(300),
             redis_key_prefix: "sardeenz-test".to_string(),

@@ -9,6 +9,7 @@ mod health;
 mod inference_tracker;
 mod parking;
 mod protocol;
+mod redis_client;
 mod request_id;
 mod routes;
 mod routing;

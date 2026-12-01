@@ -74,6 +74,7 @@ impl RedisTestHarness {
             control_plane_url: "http://127.0.0.1:1".to_string(),
             service_ca_path: String::new(),
             control_plane_tls: None,
+            redis_ca_pem: None,
             log_level: "warn".to_string(),
             upstream_timeout,
             redis_key_prefix: self.prefix.clone(),

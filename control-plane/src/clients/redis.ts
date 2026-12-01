@@ -1,6 +1,7 @@
 import { Redis } from 'ioredis';
 
 import type { Config } from '../config.js';
+import { redisTlsOptions } from './redis-tls.js';
 
 export type { Redis };
 
@@ -11,6 +12,7 @@ export function createRedisClient(config: Config): Redis {
     retryStrategy(times: number) {
       return Math.min(times * 200, 5000);
     },
+    ...redisTlsOptions(config.redisUrl, config.serviceCaPath),
   });
 }
 

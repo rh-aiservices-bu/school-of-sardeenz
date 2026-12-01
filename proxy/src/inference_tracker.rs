@@ -18,15 +18,18 @@ pub struct InferenceTracker {
     conn: Arc<tokio::sync::OnceCell<redis::aio::ConnectionManager>>,
     redis_url: String,
     key_prefix: String,
+    /// The platform bundle for a `rediss://` URL (#371); `None` = plaintext or host store.
+    ca_pem: Option<Arc<[u8]>>,
 }
 
 impl InferenceTracker {
-    pub fn new(redis_url: String, key_prefix: String) -> Self {
+    pub fn new(redis_url: String, key_prefix: String, ca_pem: Option<Arc<[u8]>>) -> Self {
         Self {
             last_write: Arc::new(Mutex::new(HashMap::new())),
             conn: Arc::new(tokio::sync::OnceCell::new()),
             redis_url,
             key_prefix,
+            ca_pem,
         }
     }
 
@@ -55,7 +58,10 @@ impl InferenceTracker {
         let result = self
             .conn
             .get_or_try_init(|| async {
-                let client = redis::Client::open(self.redis_url.as_str())?;
+                let client = crate::redis_client::build_redis_client(
+                    &self.redis_url,
+                    self.ca_pem.as_deref(),
+                )?;
                 redis::aio::ConnectionManager::new(client).await
             })
             .await;
@@ -90,7 +96,7 @@ mod tests {
     #[tokio::test]
     async fn debounce_skips_rapid_writes() {
         let tracker =
-            InferenceTracker::new("redis://not-connected:0".to_string(), "test".to_string());
+            InferenceTracker::new("redis://not-connected:0".to_string(), "test".to_string(), None);
 
         // First call should update the cache
         {
@@ -127,7 +133,7 @@ mod tests {
     #[tokio::test]
     async fn different_models_tracked_independently() {
         let tracker =
-            InferenceTracker::new("redis://not-connected:0".to_string(), "test".to_string());
+            InferenceTracker::new("redis://not-connected:0".to_string(), "test".to_string(), None);
 
         tracker.record("model-a").await;
         tracker.record("model-b").await;

@@ -1592,6 +1592,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   accordingly. `NODE_EXTRA_CA_CERTS` is deliberately not used for the service CA (it already
   carries the Kubernetes API CA on both Node pods).
 
+- **Data-store connections can be encrypted with the same service CA (#371, ADR-041).** The
+  proxy's Redis client gains the `tokio-rustls-comp` feature and one `build_redis_client` helper
+  used by both the routing-map sync and the inference tracker (`Client::build_with_tls`, the
+  bundle replacing the trust anchors); the control plane, dashboard BFF and worker agent pass
+  `tls: { ca }` from `SARDEENZ_SERVICE_CA_PATH` for a `rediss://` URL, and the control plane
+  injects the same bundle into `SARDEENZ_DATABASE_URL` as `sslrootcert` when the URL carries
+  `sslmode`. TLS is opted in by the URL only: a plain `redis://` or a PostgreSQL URL without
+  `sslmode` never reads the bundle, and an opted-in URL with no bundle trusts the host store
+  (managed public CA) and fails closed for a private one. The bundle is read at startup
+  (rotation is a rollout restart). The shipped PoC Valkey and PostgreSQL stay plaintext by
+  decision (D2, `deployment/prereq/**` untouched); the managed, self-managed and cert-manager
+  operator paths are documented.
+
 ## [0.2.1] - 2026-10-29
 
 Records what had accumulated in `[Unreleased]` when the application version was bumped to 0.2.1

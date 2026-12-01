@@ -128,7 +128,10 @@ async fn refresh_routing_map(
 /// loads the initial routing map, ensuring no updates are missed during
 /// the initial load.
 pub async fn start_redis_sync(state: AppState) -> anyhow::Result<()> {
-    let client = redis::Client::open(state.config.redis_url.as_str())?;
+    let client = crate::redis_client::build_redis_client(
+        state.config.redis_url.as_str(),
+        state.config.redis_ca_pem.as_deref(),
+    )?;
     let mut conn = client.get_multiplexed_async_connection().await?;
 
     tracing::info!("connected to Redis");
