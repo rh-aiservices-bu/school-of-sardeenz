@@ -1605,6 +1605,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   decision (D2, `deployment/prereq/**` untouched); the managed, self-managed and cert-manager
   operator paths are documented.
 
+- **A `rediss`-only BFF or worker now waits for the service-CA bundle instead of crash-looping
+  (#377).** With data-store TLS (#371) the BFF's Redis client and the worker agent read
+  `SARDEENZ_SERVICE_CA_PATH` at startup, but their bounded injection wait covered only the
+  control-plane hop, so a fresh install whose service-ca ConfigMap landed late restarted on the
+  fail-closed read. Both now wait up to 120 s (500 ms poll, a warning every 10 s) when their Redis
+  URL is `rediss://` and the knob is set; a plaintext run never waits. ADR-041 §6 records the
+  worker's wait, and ADR-031 §3 carries the pointer to ADR-041 §8, which supersedes its
+  pre-#371 data-store text.
+
 ## [0.2.1] - 2026-10-29
 
 Records what had accumulated in `[Unreleased]` when the application version was bumped to 0.2.1

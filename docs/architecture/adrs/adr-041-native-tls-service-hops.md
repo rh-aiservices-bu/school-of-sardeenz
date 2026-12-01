@@ -135,7 +135,10 @@ A pod can start before the operator injects the Secret or the ConfigMap. Because
 read once, each consumer waits for it first:
 
 - the control plane waits up to **120 s** (500 ms poll, a WARN every 10 s) for its cert and key;
-- the proxy and the BFF wait the same bound for the CA bundle;
+- the proxy and the BFF wait the same bound for the CA bundle (the BFF when either its
+  control-plane hop or its Redis client opts into TLS);
+- the worker agent waits the same bound for the CA bundle when its Redis URL is `rediss://`
+  ([#377](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/377));
 - a plaintext run never waits.
 
 Every startup probe allows 150 s, so the wait fits inside it. Expiry ends in a loud startup error

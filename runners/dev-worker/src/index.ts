@@ -16,7 +16,8 @@ import { createNvmlReader } from './nvml.js';
 import { buildMeasuredSample } from './measured-sample.js';
 import { createServer } from './server.js';
 import { buildEntrypointAllowlist } from './entrypoint-allowlist.js';
-import { createWorkerRedis } from './redis-client.js';
+import { createWorkerRedis, needsServiceCaWait } from './redis-client.js';
+import { waitForFile } from './wait-for-file.js';
 
 loadRootEnv();
 const config = loadConfig();
@@ -90,6 +91,11 @@ function kvCacheDeviceProvider(): Promise<Map<number, KVCacheDeviceStats> | null
 // configured (simulated) fleet. Done before registration so the control plane budgets real VRAM.
 const deviceReport = resolveDevices(config, nvmlReader);
 
+// Fresh install: the service-ca operator injects the bundle asynchronously, and an opted-in Redis
+// client reads it once here (#377, ADR-041 §6). Plaintext runs never wait.
+if (needsServiceCaWait(config)) {
+  await waitForFile([config.serviceCaPath]);
+}
 const redis = createWorkerRedis(config);
 const registration = new WorkerRegistration(
   redis,
