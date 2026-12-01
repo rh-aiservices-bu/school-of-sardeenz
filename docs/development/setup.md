@@ -68,10 +68,19 @@ connect to whatever host ports you configured.
 > at a bundle that trusts the listener, plus a cert/key pair for the control plane — a half-configured
 > pair, or `https://` without a bundle, is a startup error (ADR-041).
 
-> **Tokens fail closed.** The control plane requires both `SARDEENZ_API_TOKEN` and
-> `SARDEENZ_WORKER_TOKEN` at startup (the dev worker needs only `SARDEENZ_WORKER_TOKEN`);
-> missing, empty or whitespace-only values fail the start. Set
+> **Tokens fail closed.** The control plane requires `SARDEENZ_API_TOKEN`, `SARDEENZ_WORKER_TOKEN`
+> and `SARDEENZ_WEIGHTS_API_TOKEN` at startup (the dev worker needs only
+> `SARDEENZ_WORKER_TOKEN`); missing, empty or whitespace-only values fail the start
+> ([ADR-022](../architecture/adrs/adr-022-fail-closed-service-tokens.md),
+> [ADR-042](../architecture/adrs/adr-042-weights-placement.md)). Set
 > `SARDEENZ_ALLOW_UNAUTHENTICATED_API=true` in `.env` for local unauthenticated runs (dev only).
+>
+> The weights placement write routes need their own token even under the escape hatch: with
+> `SARDEENZ_WEIGHTS_API_TOKEN` blank the control plane starts but every placement answers `503
+> PLACEMENT_FAILED`, so set a value (e.g. `dev-weights-token`) on the control plane **and** the BFF
+> to exercise placement locally. Two knobs bound a job:
+> `SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS` (default 3600) and the optional
+> `SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES` (default: 4x the layer's declared size).
 
 ## Project Structure
 

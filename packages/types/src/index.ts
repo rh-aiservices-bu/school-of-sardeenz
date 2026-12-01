@@ -31,6 +31,7 @@ export {
   ConflictReason,
   StartupLogSessionOutcome,
   WeightsManifestHintsFormat,
+  WeightsPlacementState,
 } from './generated/control-plane.js';
 
 export type {

@@ -118,9 +118,11 @@ spec:
             - { name: SARDEENZ_SCRATCH_DIR, value: /scratch }
             # Runner catalog read once at worker startup (#289). The worker defaults
             # SARDEENZ_RUNNER_CATALOG_URL to the official school-of-sardeenz runners.yaml, so a
-            # stock apply needs nothing here. Air-gapped clusters: mount a catalog file on the
-            # weights volume and set SARDEENZ_RUNNER_CATALOG_URL=file:///weights/runners.yaml in
-            # an overlay (plain http:// additionally needs SARDEENZ_ALLOW_INSECURE_CATALOG=true).
+            # stock apply needs nothing here. Air-gapped clusters: mount runners.yaml from a
+            # ConfigMap at /etc/sardeenz/catalog (readOnly) and set
+            # SARDEENZ_RUNNER_CATALOG_URL=file:///etc/sardeenz/catalog/runners.yaml in an overlay —
+            # NOT on the weights volume, which is platform-written only and guarded (ADR-042, D12).
+            # A plain http:// source additionally needs SARDEENZ_ALLOW_INSECURE_CATALOG=true.
             - { name: SARDEENZ_VERIFY_SIF, value: 'true' }
             # Generic platform-Service trust bundle. No consumer in I1; #371 (I3) wires the
             # Redis client to it, which is why the mount lands now (ADR-041 decision 4).
@@ -156,7 +158,9 @@ spec:
               nvidia.com/gpu: '1'
           volumeMounts:
             - { name: modules, mountPath: /modules, readOnly: true }
-            - { name: weights, mountPath: /weights }
+            # Read-only: the control plane is the sole read-write writer of the weights claim
+            # (write protection: see weights-pvc-write-protection.yaml, ADR-042).
+            - { name: weights, mountPath: /weights, readOnly: true }
             - { name: scratch, mountPath: /scratch }
             - { name: dshm, mountPath: /dev/shm }
             - { name: signing-key, mountPath: /etc/sardeenz/keys, readOnly: true }

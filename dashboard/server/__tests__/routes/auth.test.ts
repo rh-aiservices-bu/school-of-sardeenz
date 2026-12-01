@@ -38,6 +38,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     k8sApiUrl: '',
     namespace: 'sardeenz',
     controlPlaneApiToken: '',
+    weightsApiToken: '',
     publicUrl: '',
     repoStatsUrl: '',
     ...overrides,

@@ -1620,6 +1620,238 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/weights/placements:
+    post:
+      operationId: startWeightsPlacement
+      summary: Pull and place a weights artifact (leader only)
+      description: |
+        Starts an asynchronous placement of one model directory: the control plane
+        streams the single digest-verified layer of the digest-pinned ORAS artifact
+        `reference`, extracts it into `<weights>/.staging/<name>.<random>` with a
+        hardened reader, writes the `.sardeenz-weights.json` provenance sidecar inside
+        that staging directory, and promotes the directory into `<weights>/<name>` with
+        one atomic `rename(2)`. Progress is published on the SSE event stream as
+        `WEIGHTS_PLACEMENT_*` events and is also readable from the status endpoint.
+
+        Leader-only: every write is performed by the serving replica holding the
+        leader Lease, so a `503 NOT_LEADER` is thrown before any work and the request
+        is safe to retry (the dashboard BFF retries it, ADR-037). Statuses are
+        process-local — after a leader change a previously returned `id` answers `404`.
+
+        This route requires the dedicated `SARDEENZ_WEIGHTS_API_TOKEN` (held by the
+        dashboard BFF only), not the shared `SARDEENZ_API_TOKEN`: it is the one write
+        path the shared token cannot reach (ADR-042). A control plane with no weights
+        token configured answers `503 PLACEMENT_FAILED` and accepts nothing.
+      tags:
+        - Weights
+      parameters:
+        - $ref: "#/components/parameters/ActorHeader"
+        - $ref: "#/components/parameters/ActorRolesHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WeightsPlacementRequest"
+      responses:
+        "202":
+          description: Placement accepted and started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WeightsPlacementStatus"
+        "400":
+          description: |
+            The `reference` is not a digest-pinned `oras://` reference, or `name` is not a
+            single directory name (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid weights API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: |
+            Refused before any work. `code` is `INVALID_STATE` and `details.reason` is a
+            free-form string: `placement-in-progress` when a placement of the same `name`
+            is already running, `directory-exists` when `<weights>/<name>` already exists
+            (replacing a placed directory is out of scope).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: |
+            `NOT_LEADER` when the serving replica does not hold the leader Lease (thrown
+            before any work, safe to retry), or `PLACEMENT_FAILED` when weights placement
+            is not configured (no `SARDEENZ_WEIGHTS_API_TOKEN`) or the weights root is not
+            writable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    get:
+      operationId: listWeightsPlacements
+      summary: List weights placements
+      description: |
+        Returns the in-flight placements plus the last 20 terminal ones, newest first.
+        Read-only: this accepts the shared `SARDEENZ_API_TOKEN`. The store is
+        process-local, so the listing is what the serving replica knows.
+      tags:
+        - Weights
+      responses:
+        "200":
+          description: Placement statuses, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/WeightsPlacementStatus"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/weights/placements/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Placement id returned by `startWeightsPlacement`.
+        schema:
+          type: string
+    get:
+      operationId: getWeightsPlacement
+      summary: Read one weights placement status
+      description: |
+        Read-only (shared `SARDEENZ_API_TOKEN`). Statuses are process-local: an id from a
+        previous leader answers `404`.
+      tags:
+        - Weights
+      responses:
+        "200":
+          description: Placement status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WeightsPlacementStatus"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No placement with that id on this replica
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      operationId: cancelWeightsPlacement
+      summary: Cancel an in-flight weights placement (leader only)
+      description: |
+        Aborts the job and removes its staging directory; nothing becomes visible under
+        `<weights>/`. Leader-only, and authorised by the dedicated
+        `SARDEENZ_WEIGHTS_API_TOKEN` like the submit route (ADR-042).
+      tags:
+        - Weights
+      parameters:
+        - $ref: "#/components/parameters/ActorHeader"
+        - $ref: "#/components/parameters/ActorRolesHeader"
+      responses:
+        "202":
+          description: Cancellation accepted; the status is `CANCELLED`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WeightsPlacementStatus"
+        "401":
+          description: Missing or invalid weights API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No placement with that id on this replica
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: |
+            The placement is already terminal. `code` is `INVALID_STATE` and
+            `details.reason` is `placement-terminal`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: |
+            `NOT_LEADER` (thrown before any work, safe to retry) or `PLACEMENT_FAILED`
+            when weights placement is not configured.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/weights/provenance:
+    get:
+      operationId: getWeightsProvenance
+      summary: Read the placement provenance of a weights directory
+      description: |
+        Reads the `.sardeenz-weights.json` sidecar the platform wrote inside a placed
+        directory. It **records** the artifact reference, the layer digest, the asserted
+        actor and the placement time; it is not a signature and grants nothing
+        (ADR-032, ADR-042). Read-only (shared `SARDEENZ_API_TOKEN`).
+
+        `404` means "no platform placement is recorded" (a directory placed before this
+        feature, or a hand-edited sidecar), never a platform error.
+      tags:
+        - Weights
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: |
+            Directory relative to the weights root. Must be a single non-empty string and
+            must not escape the root — neither syntactically nor by resolving outside it
+            through a symlink (both sides are `realpath(2)`-resolved).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Recorded provenance
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WeightsProvenance"
+        "400":
+          description: The `path` is missing, repeated, or escapes the weights root
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No provenance sidecar, or it is unparsable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   # ---------------------------------------------------------------------------
   # Notifications
   # ---------------------------------------------------------------------------
@@ -1947,6 +2179,10 @@ components:
           exactly one entry each (one event per instance per stall episode)
           and `stalledTicks`. The operator remedy is deleting the model
           through the leader-gated API.
+
+        - `WEIGHTS_PLACEMENT_{STARTED,PROGRESS,COMPLETED,FAILED,CANCELLED}` — one
+          weights placement (ADR-042) changed state. `data` carries `id`, `name`,
+          `reference`, `state`, `percentComplete` and, on failure, `error`.
       enum:
         - MODEL_STATE_CHANGED
         - MODEL_DEPLOYED
@@ -1963,6 +2199,11 @@ components:
         - CATALOG_IMPORT_COMPLETED
         - CATALOG_IMPORT_FAILED
         - CATALOG_MODULE_REMOVED
+        - WEIGHTS_PLACEMENT_STARTED
+        - WEIGHTS_PLACEMENT_PROGRESS
+        - WEIGHTS_PLACEMENT_COMPLETED
+        - WEIGHTS_PLACEMENT_FAILED
+        - WEIGHTS_PLACEMENT_CANCELLED
         - RUNNER_ORPHANED
         - RECOVERY_STALLED
 
@@ -3184,6 +3425,126 @@ components:
     # -------------------------------------------------------------------------
     # Weights
     # -------------------------------------------------------------------------
+
+    WeightsPlacementState:
+      type: string
+      description: |
+        Placement lifecycle of one weights artifact.
+
+        - `PULLING` — resolving the manifest and streaming the layer; `percentComplete` is 1–79
+        - `EXTRACTING` — writing the verified tar entries into the staging directory; 80–99
+        - `PLACED` — renamed into `<weights>/<name>`; 100
+        - `FAILED` — the pull, the extraction or the promotion failed; `error` says why
+        - `CANCELLED` — cancelled through the API before the rename
+      enum:
+        - PULLING
+        - EXTRACTING
+        - PLACED
+        - FAILED
+        - CANCELLED
+
+    WeightsPlacementRequest:
+      type: object
+      description: |
+        One model directory to place. The reference is digest-pinned — a mutable tag is
+        refused before any network call — and the artifact must carry exactly one tar
+        layer (`application/vnd.oci.image.layer.v1.tar` or `…tar+gzip`) holding the
+        directory's contents, published with `cd <modeldir> && oras push <ref> .`.
+      required:
+        - reference
+        - name
+      properties:
+        reference:
+          type: string
+          pattern: '^oras://[^/]+/.+@sha256:[a-fA-F0-9]{64}$'
+          maxLength: 2048
+          description: Digest-pinned ORAS reference of the artifact.
+        name:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+          description: |
+            Name of the directory to create directly under the weights root. Cannot be
+            `.`, `..`, start with a dot, or contain a path separator, so placement can
+            only ever create a direct child of the root.
+
+    WeightsPlacementStatus:
+      type: object
+      description: |
+        Current state of one placement. `percentComplete` bands the phases: 1–79 while
+        `PULLING` (byte-based), 80–99 while `EXTRACTING`, 100 once `PLACED`.
+      required:
+        - id
+        - name
+        - reference
+        - state
+        - percentComplete
+        - startedAt
+      properties:
+        id:
+          type: string
+          description: Placement id (uuid).
+        name:
+          type: string
+          description: Destination directory name.
+        reference:
+          type: string
+          description: The digest-pinned reference that was submitted.
+        digest:
+          type: string
+          pattern: '^sha256:[a-f0-9]{64}$'
+          description: |
+            The single layer's digest — the bytes that were extracted. Absent until the
+            manifest resolves; the reference itself carries the manifest digest.
+        state:
+          $ref: "#/components/schemas/WeightsPlacementState"
+        percentComplete:
+          type: integer
+          minimum: 0
+          maximum: 100
+          description: Progress percent (a status exists before the first byte, hence 0).
+        path:
+          type: string
+          description: Absolute path of the placed directory; set when `state` is `PLACED`.
+        error:
+          type: string
+          description: Failure reason; set when `state` is `FAILED`.
+        startedAt:
+          type: string
+          format: date-time
+          description: When the placement was accepted.
+        finishedAt:
+          type: string
+          format: date-time
+          description: When the placement reached a terminal state.
+
+    WeightsProvenance:
+      type: object
+      description: |
+        Contents of the `.sardeenz-weights.json` sidecar written inside the staging
+        directory before the atomic rename. It **records** what the platform did — the
+        artifact reference, the extracted layer's digest, the asserted actor (ADR-035)
+        and the placement time. It is not a signature and is never used for
+        authorisation (ADR-032, ADR-042).
+      required:
+        - reference
+        - digest
+        - actor
+        - placedAt
+      properties:
+        reference:
+          type: string
+          description: The digest-pinned ORAS reference that was placed.
+        digest:
+          type: string
+          pattern: '^sha256:[a-f0-9]{64}$'
+          description: The placed layer's digest.
+        actor:
+          type: string
+          description: The actor asserted by the BFF and recorded in the audit line.
+        placedAt:
+          type: string
+          format: date-time
+          description: When the sidecar was written (before the rename).
 
     WeightsEntry:
       type: object

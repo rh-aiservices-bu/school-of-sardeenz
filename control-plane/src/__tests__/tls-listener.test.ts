@@ -48,6 +48,8 @@ function makeConfig(): Config {
     runnerCatalogUrl: 'http://catalog.test/runners.yaml',
     modulesDir: '/modules',
     weightsDir: '/weights',
+    weightsApiToken: '',
+    weightsPlacementTimeoutSecs: 3600,
     sifImporter: 'stub',
     apptainerBin: 'apptainer',
     verifySif: false,

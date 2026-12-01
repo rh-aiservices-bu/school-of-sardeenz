@@ -47,6 +47,10 @@ export interface Config {
   readonly serviceAccountTokenPath?: string;
   readonly namespace: string;
   readonly controlPlaneApiToken: string;
+  /** ADR-042/D10: the weights placement writer credential (`SARDEENZ_WEIGHTS_API_TOKEN`).
+   *  Held server-side only and sent **only** on the placement write calls; the shared
+   *  `SARDEENZ_API_TOKEN` keeps read-only access to the weights routes. */
+  readonly weightsApiToken: string;
   /** Optional static inference API key for the proxy (`SARDEENZ_INFERENCE_API_KEY`, #332).
    *  Held server-side only; never sent to the browser. Raw Secret value — it may be the proxy's
    *  comma-separated rotation list, from which `InferenceClient` presents the first key. Empty =
@@ -135,6 +139,7 @@ export function loadConfig(): Config {
     ),
     namespace: optionalEnv('NAMESPACE', 'sardeenz'),
     controlPlaneApiToken: optionalEnv('SARDEENZ_API_TOKEN', ''),
+    weightsApiToken: optionalEnv('SARDEENZ_WEIGHTS_API_TOKEN', ''),
     inferenceApiKey: optionalEnv('SARDEENZ_INFERENCE_API_KEY', ''),
     publicUrl: optionalEnv('SARDEENZ_PUBLIC_URL', ''),
   };
@@ -180,6 +185,13 @@ export function validateAuthConfig(config: Config, logger?: AuthConfigLogger): v
     throw new Error(
       'ADMIN_PASSWORD must be explicitly set and non-empty when AUTH_MODE=simple. ' +
         'An empty password would allow unauthenticated admin access.',
+    );
+  }
+
+  if (config.authMode !== 'none' && !config.weightsApiToken.trim()) {
+    throw new Error(
+      'SARDEENZ_WEIGHTS_API_TOKEN must be explicitly set and non-empty when AUTH_MODE is not ' +
+        '"none"; an empty value makes every weights placement fail with 503.',
     );
   }
 

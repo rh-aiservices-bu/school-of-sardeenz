@@ -59,6 +59,20 @@ function collectReasonLiterals(): ReasonLiteral[] {
   return found;
 }
 
+/**
+ * Documented exception (ADR-042, #372): the weights placement 409s are answered with
+ * `ErrorResponse`, not `ConflictErrorResponse` — their `details.reason` is a free-form placement
+ * reason (`placement-in-progress` / `directory-exists` / `placement-terminal`), deliberately not a
+ * member of the contract's closed `ConflictReason` enum. The exemption is scoped to the exact
+ * value *and* the modules that own it, so the same literal anywhere else still fails the guard.
+ */
+const FREE_FORM_PLACEMENT_REASONS: ReadonlyArray<{ value: string; where: RegExp }> = [
+  {
+    value: 'placement-in-progress',
+    where: /^(errors\.ts|services\/weights-placement\.ts)$/,
+  },
+];
+
 const enumValues: string[] = Object.values(ConflictReason);
 const literals = collectReasonLiterals();
 const emitted = new Set(literals.map((entry) => entry.value));
@@ -71,6 +85,12 @@ describe('ConflictReason drift', () => {
   it('emits no conflict reason outside the contract enum', () => {
     const strays = literals
       .filter((entry) => !enumValues.includes(entry.value))
+      .filter((entry) => {
+        const file = entry.where.slice(0, entry.where.lastIndexOf(':'));
+        return !FREE_FORM_PLACEMENT_REASONS.some(
+          (exempt) => exempt.value === entry.value && exempt.where.test(file),
+        );
+      })
       .map((entry) => `${entry.where} — ${entry.value}`);
 
     expect(strays).toEqual([]);

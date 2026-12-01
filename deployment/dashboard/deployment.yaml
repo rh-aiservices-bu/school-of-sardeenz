@@ -69,6 +69,12 @@ spec:
                 secretKeyRef:
                   name: sardeenz-service-tokens
                   key: SARDEENZ_API_TOKEN
+            # ADR-042: the BFF is the only holder of the weights placement writer credential.
+            - name: SARDEENZ_WEIGHTS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_WEIGHTS_API_TOKEN
           envFrom:
             - secretRef:
                 name: sardeenz-dashboard-auth

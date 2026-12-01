@@ -15,6 +15,7 @@ import type { CatalogService } from '../services/catalog-service.js';
 import type { ModuleStoreService } from '../services/module-store.js';
 import type { WeightsBrowserService } from '../services/weights-browser.js';
 import type { WeightsPolicyService } from '../services/weights-policy.js';
+import type { WeightsPlacementService } from '../services/weights-placement.js';
 import type { ProxyProtocolsService } from '../services/proxy-protocols.js';
 import type { MoveOrchestrationService } from '../services/move-orchestration.js';
 import type { RunnerClient } from '../clients/runner.js';
@@ -41,6 +42,7 @@ export interface RouteDeps {
   moduleStore: ModuleStoreService;
   weightsBrowser: WeightsBrowserService;
   weightsPolicy: WeightsPolicyService;
+  weightsPlacement: WeightsPlacementService;
   proxyProtocols: ProxyProtocolsService;
   /** `requestId` correlates the call with the client request that caused it (#342). */
   createRunnerClient: (host: string, port: number, requestId?: string) => RunnerClient;

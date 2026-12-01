@@ -37,6 +37,8 @@ const ACTION_NAMES: Readonly<Record<string, string>> = {
   'POST /api/v1/notifications/read-all': 'markAllNotificationsRead',
   'DELETE /api/v1/notifications/:id': 'removeNotification',
   'DELETE /api/v1/notifications': 'clearAllNotifications',
+  'POST /api/v1/weights/placements': 'startWeightsPlacement',
+  'DELETE /api/v1/weights/placements/:id': 'cancelWeightsPlacement',
   // Proxy-only wake trigger: its callers have no user, so it always logs `actor: "service"`.
   'POST /api/v1/wake': 'triggerWake',
 };
@@ -76,12 +78,16 @@ const MAX_ROLES = 32;
 /** Fixed target key set, read from the path (plus the deploy/wake body) only. */
 const TARGET_KEYS = ['modelName', 'instanceId', 'id', 'workerId'] as const;
 /** Per-action detail allowlist. Never a body or header spread (domain rule 7). */
-const PARAM_SOURCE: Readonly<Record<string, 'force' | 'move' | 'deployment'>> = {
+const PARAM_SOURCE: Readonly<
+  Record<string, 'force' | 'move' | 'deployment' | 'placement'>
+> = {
   deleteModel: 'force',
   stopModel: 'force',
   moveModelInstance: 'move',
   deployModel: 'deployment',
   updateModel: 'deployment',
+  startWeightsPlacement: 'placement',
+  cancelWeightsPlacement: 'placement',
 };
 
 /**
@@ -172,6 +178,18 @@ export function captureAssertedActor(request: FastifyRequest): void {
     .filter((role) => role.length > 0)
     .slice(0, MAX_ROLES);
   if (roles.length > 0) ctx.actorRoles = roles;
+}
+
+/**
+ * The actor this request will be audited as: the captured asserted identity, or — when no audit
+ * context exists — the same header re-read with the same cap, defaulting to `service`. Used by the
+ * weights placement routes to stamp the provenance sidecar with the actor the audit line records.
+ */
+export function assertedActor(request: FastifyRequest): string {
+  const ctx = contexts.get(request);
+  if (ctx) return ctx.actor;
+  const actor = capString(headerValue(request.headers[ACTOR_HEADER]) ?? '', MAX_ACTOR_LENGTH);
+  return actor || SERVICE_ACTOR;
 }
 
 function headerValue(value: string | string[] | undefined): string | undefined {
@@ -266,6 +284,18 @@ function buildParams(action: string, request: FastifyRequest): Record<string, un
     }
     if (typeof body['requiredMemory'] === 'number') {
       params['requiredMemory'] = body['requiredMemory'];
+    }
+    return params;
+  }
+  if (source === 'placement') {
+    // What was placed, not only which status id: the audit stream outlives the process-local store.
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const params: Record<string, unknown> = {};
+    if (typeof body['name'] === 'string') {
+      params['name'] = capString(body['name'], MAX_FIELD_LENGTH);
+    }
+    if (typeof body['reference'] === 'string') {
+      params['reference'] = capString(body['reference'], MAX_FIELD_LENGTH);
     }
     return params;
   }

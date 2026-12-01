@@ -17,6 +17,8 @@ export type ErrorCode =
   | 'CATALOG_FETCH_FAILED'
   | 'MODULE_IN_USE'
   | 'PROXY_PROTOCOL_UNSUPPORTED'
+  | 'WEIGHTS_PLACEMENT_NOT_FOUND'
+  | 'WEIGHTS_PROVENANCE_NOT_FOUND'
   | 'UNAUTHORIZED'
   | 'INTERNAL_ERROR';
 
@@ -201,6 +203,48 @@ export class ControlPlaneError extends Error {
 
   static unauthorized(): ControlPlaneError {
     return new ControlPlaneError(401, 'UNAUTHORIZED', 'Missing or invalid API token');
+  }
+
+  static weightsPlacementNotFound(id: string): ControlPlaneError {
+    return new ControlPlaneError(
+      404,
+      'WEIGHTS_PLACEMENT_NOT_FOUND',
+      `Weights placement not found: ${id}`,
+      { id },
+    );
+  }
+
+  /**
+   * A weights placement is refused before any work starts. The 409s use `ErrorResponse` (not
+   * `ConflictErrorResponse`): `details.reason` is the free-form placement reason
+   * (`placement-in-progress`, `directory-exists`, `placement-terminal`), not the contract's
+   * closed `ConflictReason` enum.
+   */
+  static weightsPlacementRejected(name: string, reason: string): ControlPlaneError {
+    return new ControlPlaneError(
+      409,
+      'INVALID_STATE',
+      `Weights placement for ${name} refused: ${reason}`,
+      { name, reason },
+    );
+  }
+
+  static weightsPlacementFailed(reason: string): ControlPlaneError {
+    return new ControlPlaneError(
+      503,
+      'PLACEMENT_FAILED',
+      `Weights placement failed: ${reason}`,
+      { reason },
+    );
+  }
+
+  static weightsProvenanceNotFound(path: string): ControlPlaneError {
+    return new ControlPlaneError(
+      404,
+      'WEIGHTS_PROVENANCE_NOT_FOUND',
+      `No weights provenance recorded for: ${path}`,
+      { path },
+    );
   }
 }
 

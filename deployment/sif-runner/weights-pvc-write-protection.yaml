@@ -1,0 +1,78 @@
+# Weights-PVC write protection (M24 I4a #372 — mechanism CHOSEN: ValidatingAdmissionPolicy).
+#
+# Why this is needed: the `sardeenz-weights` claim holds the model directories every worker loads,
+# and WRITE ACCESS TO IT IS EQUIVALENT TO CODE EXECUTION on every GPU worker that mounts it — a
+# writer can drop a pickle checkpoint in a model directory or repoint a load path. ADR-042 makes
+# placement a platform path (digest-pinned ORAS pull, hardened extraction, atomic rename), which is
+# only meaningful if the control plane is the ONLY read-write mount: every worker mounts `/weights`
+# `readOnly` (worker-deployment.yaml) and this policy denies any other Pod a read-write mount.
+#
+# CHOSEN: a native ValidatingAdmissionPolicy (no extra operator; requires OCP 4.17+/k8s 1.30+,
+# satisfied by the 4.21 target) that DENIES any Pod mounting the `sardeenz-weights` PVC read-write,
+# unless its spec.serviceAccountName is the control-plane SA. The exemption checks
+# object.spec.serviceAccountName (not the admission request's caller identity) because Pods
+# created by Job or Deployment controllers carry a controller-manager identity, not the workload SA.
+# It reuses the namespace label the module guard already relies on (`sardeenz.io/module-guard:
+# enforce`, deployment/prereq/namespace.yaml): one label means "Sardeenz admission guards are
+# active", and removing it disables both guards.
+#
+# FALLBACK (if VAP is unavailable): the documented convention that every Sardeenz worker
+# Deployment mounts `/weights` `readOnly` (this repo's manifest does), plus restricted RBAC — and,
+# at minimum, the recorded operational rule that only the control plane may mount the claim
+# read-write. Pick per cluster.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: sardeenz-weights-readonly
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: ['v1']
+        operations: ['CREATE', 'UPDATE']
+        resources: ['pods', 'pods/ephemeralcontainers']
+  matchConditions:
+    - name: exclude-weights-writer
+      # has() guard: a Pod with no serviceAccountName must fall through to the validation (and be
+      # guarded), not error the expression — with failurePolicy: Fail an expression error denies
+      # every such Pod outright.
+      expression: >-
+        !(has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'sardeenz-control-plane')
+  variables:
+    - name: weightsVolumeNames
+      # Guard has(object.spec.volumes) — a volumeless Pod would otherwise error the expression and,
+      # with failurePolicy: Fail, be denied outright.
+      expression: >-
+        (has(object.spec.volumes) ? object.spec.volumes : []).filter(v,
+          has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'sardeenz-weights'
+        ).map(v, v.name)
+    - name: allContainers
+      expression: >-
+        object.spec.containers +
+        (has(object.spec.initContainers) ? object.spec.initContainers : []) +
+        (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+  validations:
+    # Every mount of a weights volume must be readOnly: true.
+    - expression: >-
+        variables.allContainers.all(c,
+          !has(c.volumeMounts) ||
+          c.volumeMounts.all(m,
+            !(m.name in variables.weightsVolumeNames) || (has(m.readOnly) && m.readOnly == true)
+          )
+        )
+      message: 'The sardeenz-weights PVC must be mounted readOnly; only the sardeenz-control-plane ServiceAccount may write weights (ADR-042).'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: sardeenz-weights-readonly-binding
+spec:
+  policyName: sardeenz-weights-readonly
+  validationActions: ['Deny']
+  matchResources:
+    # Scope to namespaces labelled for Sardeenz; protection ships active via the
+    # ../prereq/ Namespace resource — removing the label is the explicit opt-out.
+    namespaceSelector:
+      matchLabels:
+        sardeenz.io/module-guard: enforce

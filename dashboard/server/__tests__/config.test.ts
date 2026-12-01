@@ -34,6 +34,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     k8sApiUrl: '',
     namespace: 'sardeenz',
     controlPlaneApiToken: '',
+    weightsApiToken: 'test-weights-token',
     publicUrl: '',
     repoStatsUrl: '',
     ...overrides,
@@ -225,6 +226,37 @@ describe('validateAuthConfig', () => {
     expect(() => validateAuthConfig(config)).toThrow(
       /OAUTH_CLIENT_ID.*OAUTH_CLIENT_SECRET.*OAUTH_ISSUER_URL.*K8S_API_URL.*SARDEENZ_PUBLIC_URL/,
     );
+  });
+});
+
+describe('validateAuthConfig — weights placement token (ADR-042)', () => {
+  // The weights placement writer credential is fail-closed outside AUTH_MODE=none.
+  it('missing-weights-token-refuses-start names the variable', () => {
+    const config = makeConfig({
+      authMode: 'simple',
+      adminPassword: 'secret',
+      weightsApiToken: '   ',
+    });
+
+    expect(() => validateAuthConfig(config, makeLogger())).toThrow(
+      /SARDEENZ_WEIGHTS_API_TOKEN must be explicitly set and non-empty/,
+    );
+  });
+
+  it('weights-token-present-starts', () => {
+    const config = makeConfig({
+      authMode: 'simple',
+      adminPassword: 'secret',
+      weightsApiToken: 'weights-secret',
+    });
+
+    expect(() => validateAuthConfig(config, makeLogger())).not.toThrow();
+  });
+
+  it('AUTH_MODE=none-starts-with-blank-token', () => {
+    const config = makeConfig({ authMode: 'none', weightsApiToken: '' });
+
+    expect(() => validateAuthConfig(config, makeLogger())).not.toThrow();
   });
 });
 

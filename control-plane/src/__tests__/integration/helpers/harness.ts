@@ -504,6 +504,8 @@ const HARNESS_API_CONFIG: Config = {
   allowInsecureCatalog: true,
   modulesDir: '/modules',
   weightsDir: '/models',
+  weightsApiToken: '',
+  weightsPlacementTimeoutSecs: 3600,
   sifImporter: 'stub',
   apptainerBin: 'apptainer',
   verifySif: false,

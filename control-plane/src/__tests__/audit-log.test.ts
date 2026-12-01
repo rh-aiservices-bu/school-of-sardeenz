@@ -40,6 +40,8 @@ function makeConfig(apiToken: string): Config {
     runnerCatalogUrl: 'http://catalog.test/runners.yaml',
     modulesDir: '/modules',
     weightsDir: '/weights',
+    weightsApiToken: '',
+    weightsPlacementTimeoutSecs: 3600,
     sifImporter: 'stub',
     apptainerBin: 'apptainer',
     verifySif: false,
@@ -93,6 +95,7 @@ function makeRouteDeps(config: Config): RouteDeps {
     },
     eviction: { recordEviction: vi.fn() },
     weightsPolicy: { findRefusedWeightFiles: vi.fn(() => Promise.resolve([])) },
+    weightsPlacement: {},
     memoryBudget: {
       getAllBudgets: vi.fn(() => []),
       getWorkerBudget: vi.fn(() => undefined),
