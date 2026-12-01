@@ -55,11 +55,14 @@ describe('withServiceCa (ADR-041 §8)', () => {
     expect(url.searchParams.get('sslrootcert')).toBe(caPath);
   });
 
-  it.each(['require', 'prefer', 'no-verify'])('adds sslrootcert for sslmode=%s', (mode) => {
-    const url = new URL(withServiceCa(`${BASE}?sslmode=${mode}`, caPath));
+  it.each(['require', 'verify-ca', 'prefer', 'no-verify'])(
+    'adds sslrootcert for sslmode=%s',
+    (mode) => {
+      const url = new URL(withServiceCa(`${BASE}?sslmode=${mode}`, caPath));
 
-    expect(url.searchParams.get('sslrootcert')).toBe(caPath);
-  });
+      expect(url.searchParams.get('sslrootcert')).toBe(caPath);
+    },
+  );
 
   it('leaves sslmode=disable alone', () => {
     expect(withServiceCa(`${BASE}?sslmode=disable`, caPath)).toBe(`${BASE}?sslmode=disable`);
@@ -77,8 +80,13 @@ describe('withServiceCa (ADR-041 §8)', () => {
     );
   });
 
-  it('throws on an unparseable URL', () => {
-    expect(() => withServiceCa('not a url', caPath)).toThrow();
+  it('passes through a URL that WHATWG URL rejects but pg accepts', () => {
+    // A libpq empty-host form: `new URL` throws, `pg-connection-string` parses it. `pg` owns
+    // parsing, so the string passes through untouched — and the knob is never read (the
+    // missing path would throw if it were).
+    const unixSocket = 'postgres://user@/db?sslmode=require';
+    expect(withServiceCa(unixSocket, join(caDir, 'missing.crt'))).toBe(unixSocket);
+    expect(withServiceCa('not a url', join(caDir, 'missing.crt'))).toBe('not a url');
   });
 });
 

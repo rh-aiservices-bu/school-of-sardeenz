@@ -379,6 +379,13 @@ the BFF for its control-plane hop). `NODE_EXTRA_CA_CERTS` is deliberately **not*
 process-global and already carries the Kubernetes API CA. A plain `redis://` URL, or a PostgreSQL
 URL without `sslmode`, never reads the bundle, even if the path is set and unreadable.
 
+A `rediss://` URL must not carry a `tls` **query parameter**: `ioredis` folds URL parameters into
+its options ahead of the client's own `tls` object, so `?tls=…` would silently drop the bundle. The
+Redis clients therefore reject such a URL at construction with a message naming the parameter —
+remove it and let the scheme opt in. A PostgreSQL URL that `WHATWG URL` cannot parse (the libpq
+unix-socket/empty-host forms) is passed through untouched: it has no host to verify with this
+bundle, and `pg` keeps its own parsing.
+
 ### Trust-store semantics
 
 The bundle is the **whole** trust store for the client that reads it: the Redis crate's `root_cert`,
@@ -417,19 +424,31 @@ metadata:
 ```
 
 Mount the generated Secret (`tls.crt`, `tls.key`) and the namespace service CA into the Valkey pod,
-then serve TLS on the same port and keep authentication on:
+then serve TLS on the same port and keep authentication on. Put the directives — `requirepass`
+included — in a `valkey.conf` mounted from the Secret and start the server from that file: an
+`--requirepass "…"` argument would put the password in the pod's argv, readable through `ps` and
+`/proc/<pid>/cmdline` by anything that can exec in the container.
 
-```bash
-valkey-server --port 0 --tls-port 6379 \
-  --tls-cert-file /etc/valkey/tls/tls.crt \
-  --tls-key-file /etc/valkey/tls/tls.key \
-  --tls-ca-cert-file /etc/valkey/service-ca/service-ca.crt \
-  --tls-auth-clients no \
-  --requirepass "$(cat /etc/valkey/auth/password)"
+```conf
+# /etc/valkey/valkey.conf, mounted from the Secret (never a command-line flag)
+port 0
+tls-port 6379
+tls-cert-file /etc/valkey/tls/tls.crt
+tls-key-file /etc/valkey/tls/tls.key
+tls-ca-cert-file /etc/valkey/service-ca/service-ca.crt
+# No client certificate: the Sardeenz clients authenticate with AUTH only.
+tls-auth-clients no
+requirepass <the password already in the sardeenz-redis-credentials Secret>
 ```
 
-Point the `sardeenz-redis-credentials` Secret at `rediss://…` and the four consumers pick it up on
-their next rollout.
+```bash
+valkey-server /etc/valkey/valkey.conf
+```
+
+`tls-auth-clients no` is required, not a relaxation: the four consumers present no client
+certificate, so a server demanding one would refuse every connection; reachability
+(NetworkPolicy) and `requirepass` remain the controls. Point the `sardeenz-redis-credentials`
+Secret at `rediss://…` and the four consumers pick it up on their next rollout.
 
 ### Non-OpenShift / cert-manager
 
@@ -456,11 +475,12 @@ SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid();
 Certificates and bundles are read at process start (`pg` re-reads `sslrootcert` when it opens a new
 connection, but the supported path is the same). Rotating either means updating the store
 certificate and the bundle, then `oc rollout restart` the four consumer Deployments. Failure is
-loud, never a downgrade: an unreadable or non-PEM `SARDEENZ_SERVICE_CA_PATH` stops the pod at
-startup with a message naming the variable, and no code path sets `rejectUnauthorized: false`,
-relaxes rustls verification or falls back to plaintext for an opted-in URL. A fresh install whose
-CA ConfigMap lands after the pod may restart the pod once; the restart loop ends when the file
-appears.
+loud, never a downgrade: an unreadable `SARDEENZ_SERVICE_CA_PATH` stops the client at construction
+with a message naming the variable; a readable but non-PEM bundle stops the proxy at startup
+(`TlsTrust::from_path` parses it) and fails the Node clients' TLS handshake at connect, still
+closed. No code path sets `rejectUnauthorized: false`, relaxes rustls verification or falls back to
+plaintext for an opted-in URL. A fresh install whose CA ConfigMap lands after the pod may restart
+the pod once; the restart loop ends when the file appears.
 
 ### What stays plaintext
 

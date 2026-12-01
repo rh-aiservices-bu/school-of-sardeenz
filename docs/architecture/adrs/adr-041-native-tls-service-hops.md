@@ -165,8 +165,9 @@ when — and only when — their connection string opts into TLS: the proxy's Re
 sync and inference tracker), the control plane's Redis and PostgreSQL clients, the dashboard BFF's
 Redis client, and the worker agent's Redis client.
 
-- **Opt-in is the connection string, never a switch.** `rediss://` (case-insensitive, and the URL
-  scheme is lowercased before matching) for Redis; a PostgreSQL URL with `sslmode` in
+- **Opt-in is the connection string, never a switch.** `rediss://`, matched case-insensitively
+  (an ASCII-case-insensitive prefix compare in the proxy, an `/i` regex in the Node helpers —
+  nothing is lowercased) for Redis; a PostgreSQL URL with `sslmode` in
   {`require`, `verify-ca`, `verify-full`, `no-verify`, `prefer`}. A plain `redis://` URL or a
   PostgreSQL URL without `sslmode` never reads the bundle, even when the path is set and invalid.
 - **The bundle replaces the root store** for these clients: the Redis crate's
@@ -180,11 +181,24 @@ Redis client, and the worker agent's Redis client.
 - **The verified name is the host in the URL** — the short Service name (`sardeenz-redis`,
   `sardeenz-postgres`) or the FQDN if that is what the client dials. Certificate SANs must contain
   it; there is no server-name knob for either data store.
-- **Fail closed.** A bundle that cannot be read or is not a PEM bundle fails startup with a message
-  naming `SARDEENZ_SERVICE_CA_PATH`; no code path sets `rejectUnauthorized: false`, relaxes rustls
+- **Fail closed.** A bundle path that cannot be read is a startup error in every client, with a
+  message naming `SARDEENZ_SERVICE_CA_PATH`. A readable but non-PEM bundle stops the proxy at
+  startup (`TlsTrust::from_path` parses it before the listener binds); the Node clients hand the
+  bytes to the TLS stack, which accepts the file and fails the handshake at connect — still
+  fail-closed, one step later. No code path sets `rejectUnauthorized: false`, relaxes rustls
   verification, or downgrades an opted-in URL to plaintext. The Node helpers pass an explicit
   `tls` object for an opted-in URL even with no bundle, because `ioredis`'s own scheme check is
-  case-sensitive.
+  case-sensitive; a `tls` **query parameter** on a `rediss://` URL is rejected at construction
+  instead, because `ioredis` merges URL parameters ahead of the helper's `tls: { ca }`
+  (`lodash.defaults`, first source wins) and the bundle would be silently ignored.
+- **The crate's `#insecure` fragment is refused.** `build_redis_client` returns an
+  `InvalidClientConfig` error for a `rediss://` or `valkeys://` URL carrying `#insecure`, which the
+  crate maps to `TcpTls { insecure: true }` (no chain or hostname verification). `tls-rustls-insecure`
+  is not compiled, so no such path exists today; the local reject keeps a future feature change from
+  turning the fragment into a downgrade.
+- **`valkeys://` is not an opt-in.** The crate treats it as TLS, but the knob understands only
+  `rediss://`: a `valkeys://` URL gets the host store, so a private CA fails the handshake (closed,
+  never plaintext).
 - **The PoC stays plaintext.** `deployment/prereq/` (the shipped Valkey Deployment and the
   PostgreSQL StatefulSet, README included) is untouched, and so is every `deployment/` manifest:
   the capability and the operator paths are documented in `docs/usage/deployment-security.md`

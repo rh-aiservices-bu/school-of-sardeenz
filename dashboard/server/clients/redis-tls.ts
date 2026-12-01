@@ -9,6 +9,13 @@ export type RedisTlsOptions = { tls?: { ca?: string } };
 
 export function redisTlsOptions(redisUrl: string, caPath: string): RedisTlsOptions {
   if (!/^rediss:\/\//i.test(redisUrl)) return {}; // a redis:// client must never get tls
+  // ioredis parses URL query keys into its options and merges them FIRST (lodash.defaults), so a
+  // `tls` parameter would shadow the `ca` below and silently drop the bundle.
+  if (/[?&]tls=/.test(redisUrl)) {
+    throw new Error(
+      'The "tls" URL query parameter is not supported: TLS is configured by the rediss:// scheme and SARDEENZ_SERVICE_CA_PATH',
+    );
+  }
   if (!caPath.trim()) {
     // Explicit even though ioredis sets tls itself: its check is a case-sensitive
     // startsWith("rediss://") (5.11.1), so an upper-case scheme would otherwise go plaintext.

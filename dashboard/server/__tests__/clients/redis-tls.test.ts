@@ -69,9 +69,19 @@ describe('RedisReader data-store TLS (ADR-041 §8)', () => {
   });
 
   it('honours an upper-case REDISS scheme', () => {
-    redisReader('REDISS://sardeenz-redis:6379', '');
+    redisReader('REDISS://sardeenz-redis:6379');
 
-    const [, options] = redisSpy.mock.calls[0] as [string, Record<string, unknown>];
-    expect(options).toHaveProperty('tls');
+    expect(redisSpy).toHaveBeenCalledWith(
+      'REDISS://sardeenz-redis:6379',
+      expect.objectContaining({ tls: { ca: PEM } }),
+    );
+  });
+
+  it('rejects a rediss URL that carries a tls query parameter', () => {
+    // ioredis folds URL query keys into its options BEFORE the helper's object (lodash.defaults),
+    // so `?tls=` would silently shadow `tls: { ca }`.
+    expect(() => redisReader('rediss://sardeenz-redis:6379?tls=1')).toThrow(
+      /"tls" URL query parameter/,
+    );
   });
 });

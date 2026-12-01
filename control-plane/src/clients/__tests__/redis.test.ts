@@ -46,11 +46,19 @@ describe('createRedisClient data-store TLS (ADR-041 §8)', () => {
 
   it('honours an upper-case REDISS scheme', () => {
     // ioredis's own scheme check is a case-sensitive startsWith("rediss://"); the helper must
-    // not let the upper-case form silently downgrade to plaintext.
-    const client = createRedisClient(config('REDISS://sardeenz-redis:6379', ''));
+    // not let the upper-case form silently downgrade to plaintext or drop the bundle.
+    const client = createRedisClient(config('REDISS://sardeenz-redis:6379'));
     clients.push(client);
 
-    expect(client.options.tls).toBeDefined();
+    expect(client.options.tls?.ca).toBe(PEM);
+  });
+
+  it('rejects a rediss URL that carries a tls query parameter', () => {
+    // ioredis folds URL query keys into its options BEFORE the helper's object (lodash.defaults),
+    // so `?tls=` would silently shadow `tls: { ca }`.
+    expect(() => createRedisClient(config('rediss://sardeenz-redis:6379?tls=1'))).toThrow(
+      /"tls" URL query parameter/,
+    );
   });
 
   it('throws naming SARDEENZ_SERVICE_CA_PATH when the bundle cannot be read', () => {
