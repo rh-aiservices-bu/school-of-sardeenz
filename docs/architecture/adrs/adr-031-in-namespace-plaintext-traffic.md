@@ -121,6 +121,11 @@ statement of _who may reach_ each destination; this table states what travels on
      without the tls feature" (crate source, `connection.rs:365` and `:826-831`). A cluster-wide
      `rediss://` migration therefore strands the proxy until its Redis client gains a TLS feature,
      which is #334's work.
+
+   _Superseded for the data-store clients by [ADR-041](adr-041-native-tls-service-hops.md) §8
+   (#371): all four Redis clients and `pg` honour `SARDEENZ_SERVICE_CA_PATH`, opt in by
+   `rediss://` / `sslmode`, and the proxy's Redis client carries `tokio-rustls-comp`. The
+   paragraphs above are the pre-#371 record and are kept as written._
 4. **The intended direction is native TLS on the token-carrying hops — Backlog #334**: the
    control-plane API, the worker-agent API and Redis. For the payload hops (proxy → runner engine,
    runner management), #334 tracks their scope as an open decision; until it is settled they remain

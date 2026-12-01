@@ -10,8 +10,13 @@ import type { DevWorkerConfig } from './config.js';
 /** `tls` for an ioredis client: `ca` set means "trust only this bundle" (ADR-041 §8). */
 export type RedisTlsOptions = { tls?: { ca?: string } };
 
+/** True when the URL opts into TLS by scheme (`rediss://`, case-insensitive) — ADR-041 §8. */
+export function isTlsRedisUrl(redisUrl: string): boolean {
+  return /^rediss:\/\//i.test(redisUrl);
+}
+
 export function redisTlsOptions(redisUrl: string, caPath: string): RedisTlsOptions {
-  if (!/^rediss:\/\//i.test(redisUrl)) return {}; // a redis:// client must never get tls
+  if (!isTlsRedisUrl(redisUrl)) return {}; // a redis:// client must never get tls
   // ioredis parses URL query keys into its options and merges them FIRST (lodash.defaults), so a
   // `tls` key would shadow the `ca` below and silently drop the bundle. Test the decoded query
   // (`?tls`, `?tls=…`, `?%74ls=…`; a fragment is ignored), not the raw string.
@@ -42,6 +47,16 @@ export function redisTlsOptions(redisUrl: string, caPath: string): RedisTlsOptio
     );
   }
   return { tls: { ca } };
+}
+
+/**
+ * True when startup must wait for the injected service-CA bundle (#377, ADR-041 §6): a `rediss://`
+ * Redis URL with the knob set. A plaintext worker never waits.
+ */
+export function needsServiceCaWait(
+  config: Pick<DevWorkerConfig, 'redisUrl' | 'serviceCaPath'>,
+): boolean {
+  return Boolean(config.serviceCaPath.trim()) && isTlsRedisUrl(config.redisUrl);
 }
 
 /** Extracted so the worker's Redis wiring is unit-testable without the entrypoint's side effects. */
