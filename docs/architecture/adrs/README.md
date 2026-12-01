@@ -41,3 +41,4 @@
 - [ADR-039](adr-039-one-request-id-rule.md) — One Request-ID Rule, Echoed by a Response Layer at Every Hop _(applies ADR-005)_
 - [ADR-040](adr-040-librarian-source-image-verification.md) — The Librarian Verifies a Source Image's Signature Before It Signs the SIF _(extends ADR-017; reuses ADR-030 decision 5)_
 - [ADR-041](adr-041-native-tls-service-hops.md) — The Control Plane Serves a Service-Serving Certificate and Its Two Clients Trust the Service CA _(amends ADR-031; refines ADR-022)_
+- [ADR-042](adr-042-weights-placement.md) — The Control Plane Is the Only Writer of the Weights Claim, Through a Digest-Pinned Single-Layer Tar _(amends ADR-022; extends ADR-032)_

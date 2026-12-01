@@ -11,7 +11,7 @@ spike's §5/§8 manifests as a reusable Kustomize base.
 | `scc.yaml`                         | `sardeenz-sif-runner` SCC — restricted-v2 + two deliberate deltas: seccomp `Unconfined` (userns unlock), `fsGroup: RunAsAny` (gid-0 `/scratch`); `supplementalGroups: RunAsAny` is stock, not a delta. No privilege, no added caps.      |
 | `rbac.yaml`                        | `sardeenz-worker` ServiceAccount + Role/RoleBinding granting `use` on the SCC.                                                                                                                                                           |
 | `pvcs.yaml`                        | RWX `sardeenz-modules` (module store) + `sardeenz-weights` claims. Set `storageClassName` per cluster.                                                                                                                                   |
-| `worker-deployment.yaml`           | The worker Pod: `/dev/fuse` annotation, seccomp `Unconfined`, no `hostUsers:false`, GPU limit, mem req/limit, `fsGroup:0`, `HOME=/scratch/home`, module (readOnly)/weights/scratch/`/dev/shm` mounts. Runs the agent `--mode=apptainer`. |
+| `worker-deployment.yaml`           | The worker Pod: `/dev/fuse` annotation, seccomp `Unconfined`, no `hostUsers:false`, GPU limit, mem req/limit, `fsGroup:0`, `HOME=/scratch/home`, module (readOnly)/weights (readOnly)/scratch/`/dev/shm` mounts. Runs the agent `--mode=apptainer`. |
 | `networkpolicy.yaml`               | Same-namespace ingress allow-list: control plane to worker API and runner management ports, proxy to runner HTTP engine ports.                                                                                                           |
 | `module-pvc-write-protection.yaml` | ValidatingAdmissionPolicy denying non-librarian pods that mount the module PVC read-write (chosen mechanism; fallbacks documented inline).                                                                                               |
 
@@ -44,10 +44,17 @@ stock apply needs no catalog env. The catalog is where the worker's `kvCacheElas
 capability comes from; without a reachable catalog the worker still starts but advertises
 `kvCacheElasticSharing: false`, which makes Phase 5 co-location unreachable for its runners (the
 worker logs a `[dev-worker] … catalog …` warning naming each unresolved runner type). Air-gapped
-clusters: mount a catalog file on the weights PVC and point the variable at
-`file:///weights/runners.yaml` (a plain path works too; a plaintext `http://` URL additionally
-requires `SARDEENZ_ALLOW_INSECURE_CATALOG=true`). The catalog is read once — restart the worker
-after changing it.
+clusters: mount `runners.yaml` from a ConfigMap at `/etc/sardeenz/catalog` (`readOnly`) and point
+the variable at `file:///etc/sardeenz/catalog/runners.yaml` (a plain path works too; a plaintext
+`http://` URL additionally requires `SARDEENZ_ALLOW_INSECURE_CATALOG=true`). Never the weights
+volume: it is platform-written only (ADR-042). The catalog is read once — restart the worker after
+changing it.
+
+The worker mounts `/weights` **read-only**: since #372 the control plane is the only read-write
+writer of the `sardeenz-weights` claim, and `weights-pvc-write-protection.yaml` (a
+`ValidatingAdmissionPolicy` active through the `sardeenz.io/module-guard: enforce` namespace label,
+the same one the module guard uses) denies any other Pod a read-write mount
+([ADR-042](../../docs/architecture/adrs/adr-042-weights-placement.md)).
 
 The Deployment also mounts `sardeenz-dashboard-service-ca` at `/etc/sardeenz/service-ca` (read-only)
 and sets `SARDEENZ_SERVICE_CA_PATH=/etc/sardeenz/service-ca/service-ca.crt`. The worker has **no

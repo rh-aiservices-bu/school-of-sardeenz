@@ -35,6 +35,7 @@ const mockConfig: Config = {
   k8sApiUrl: '',
   namespace: 'sardeenz',
   controlPlaneApiToken: 'bff-service-token',
+  weightsApiToken: '',
   publicUrl: '',
   repoStatsUrl: '',
 };

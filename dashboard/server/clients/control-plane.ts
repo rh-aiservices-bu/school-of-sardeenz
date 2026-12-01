@@ -109,6 +109,8 @@ function assertCaBundleParses(ca: string): void {
 export class ControlPlaneClient {
   private readonly baseUrl: string;
   private readonly token: string;
+  /** ADR-042: sent only on the weights placement write calls (submit/cancel). */
+  private readonly weightsApiToken: string;
   private readonly upstreamTimeoutMs: number;
   private readonly retryDelaysMs: readonly number[];
   private readonly retryPerAttemptMs: number;
@@ -121,6 +123,7 @@ export class ControlPlaneClient {
   constructor(config: Config, retry: ControlPlaneRetryPolicy = {}) {
     this.baseUrl = config.controlPlaneUrl;
     this.token = config.controlPlaneApiToken;
+    this.weightsApiToken = config.weightsApiToken;
     this.upstreamTimeoutMs = config.upstreamTimeoutMs;
     this.retryDelaysMs = retry.delaysMs ?? CONTROL_PLANE_RETRY_DELAYS_MS;
     this.retryPerAttemptMs = retry.perAttemptMs ?? CONTROL_PLANE_RETRY_PER_ATTEMPT_MS;
@@ -168,6 +171,7 @@ export class ControlPlaneClient {
     body?: unknown,
     signal?: AbortSignal,
     dispatcher?: Agent,
+    tokenOverride?: string,
   ): Promise<Response> {
     // Default to the long-lived TLS dispatcher: the model-log SSE stream calls this method
     // directly, and a plaintext-only default would 502 every log stream under TLS (ADR-041).
@@ -181,9 +185,10 @@ export class ControlPlaneClient {
       init.headers = { 'Content-Type': 'application/json' };
       init.body = JSON.stringify(body);
     }
-    if (this.token) {
+    const bearer = tokenOverride ?? this.token;
+    if (bearer) {
       const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
-      headers['Authorization'] = `Bearer ${this.token}`;
+      headers['Authorization'] = `Bearer ${bearer}`;
       init.headers = headers;
     }
     // Forward the identity the BFF verified so the control plane can attribute the action
@@ -236,6 +241,7 @@ export class ControlPlaneClient {
     path: string,
     body?: unknown,
     signal?: AbortSignal,
+    tokenOverride?: string,
   ): Promise<ProxyResult> {
     const deadline = Date.now() + this.upstreamTimeoutMs;
     for (let attempt = 1; ; attempt++) {
@@ -246,7 +252,14 @@ export class ControlPlaneClient {
         throw BffError.upstreamError('Control plane unreachable', { path });
       }
 
-      const outcome = await this.attemptOnce(method, path, body, signal, deadline - Date.now());
+      const outcome = await this.attemptOnce(
+        method,
+        path,
+        body,
+        signal,
+        deadline - Date.now(),
+        tokenOverride,
+      );
       if (outcome.kind === 'response') return outcome.result;
 
       // The schedule doubles as the attempt counter: one delay per retry, so `len + 1` attempts.
@@ -266,6 +279,7 @@ export class ControlPlaneClient {
     body: unknown,
     signal: AbortSignal | undefined,
     remainingMs: number,
+    tokenOverride?: string,
   ): Promise<AttemptOutcome> {
     const perAttemptMs = perAttemptTimeoutMs(remainingMs, this.retryPerAttemptMs);
     const attemptController = new AbortController();
@@ -282,7 +296,7 @@ export class ControlPlaneClient {
     try {
       let res: Response;
       try {
-        res = await this.proxyRequest(method, path, body, composed, agent);
+        res = await this.proxyRequest(method, path, body, composed, agent, tokenOverride);
       } catch (cause) {
         if (cause instanceof UpstreamAttemptTimeoutError) {
           // No answer at all. The pre-#329 outcome for an upstream that never replies is a
@@ -478,6 +492,48 @@ export class ControlPlaneClient {
   async browseWeights(path?: string, signal?: AbortSignal): Promise<ProxyResult> {
     const qs = path ? `?path=${encodeURIComponent(path)}` : '';
     return this.request('GET', `/api/v1/weights${qs}`, undefined, signal);
+  }
+
+  async startWeightsPlacement(body: unknown, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      '/api/v1/weights/placements',
+      body,
+      signal,
+      this.weightsApiToken,
+    );
+  }
+
+  async listWeightsPlacements(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', '/api/v1/weights/placements', undefined, signal);
+  }
+
+  async getWeightsPlacement(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'GET',
+      `/api/v1/weights/placements/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+    );
+  }
+
+  async cancelWeightsPlacement(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'DELETE',
+      `/api/v1/weights/placements/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+      this.weightsApiToken,
+    );
+  }
+
+  async getWeightsProvenance(path: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'GET',
+      `/api/v1/weights/provenance?path=${encodeURIComponent(path)}`,
+      undefined,
+      signal,
+    );
   }
 
   async listWorkers(signal?: AbortSignal): Promise<ProxyResult> {

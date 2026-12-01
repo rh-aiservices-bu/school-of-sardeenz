@@ -108,6 +108,13 @@ spec:
                 secretKeyRef:
                   name: sardeenz-service-tokens
                   key: SARDEENZ_WORKER_TOKEN
+            # ADR-042: the dedicated weights placement writer credential (fail-closed). Only the
+            # dashboard BFF holds the same value; the shared API token keeps read-only access.
+            - name: SARDEENZ_WEIGHTS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_WEIGHTS_API_TOKEN
           ports:
             - name: http
               containerPort: 3000
@@ -149,9 +156,11 @@ spec:
           volumeMounts:
             - name: modules
               mountPath: /modules
+            # Read-write: the control plane is the ONLY writer of the weights claim (ADR-042;
+            # guarded by ../sif-runner/weights-pvc-write-protection.yaml). Staging and the atomic
+            # promotion both live on this claim — never on the /tmp emptyDir (EXDEV).
             - name: weights
               mountPath: /weights
-              readOnly: true
             - name: signing-key
               mountPath: /etc/sardeenz/keys
               readOnly: true

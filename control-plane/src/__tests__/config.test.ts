@@ -22,6 +22,9 @@ describe('loadConfig', () => {
     'SARDEENZ_SIF_IMPORTER',
     'SARDEENZ_API_TOKEN',
     'SARDEENZ_WORKER_TOKEN',
+    'SARDEENZ_WEIGHTS_API_TOKEN',
+    'SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS',
+    'SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES',
     'SARDEENZ_ALLOW_UNAUTHENTICATED_API',
     'SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH',
     'SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH',
@@ -36,6 +39,7 @@ describe('loadConfig', () => {
     // Default fixture: the shape every in-cluster deployment runs — both tokens set, no opt-out.
     process.env['SARDEENZ_API_TOKEN'] = 'test-api-token';
     process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_WEIGHTS_API_TOKEN'] = 'test-weights-token';
   });
 
   afterEach(() => {
@@ -380,6 +384,67 @@ describe('loadConfig', () => {
   it('reads SARDEENZ_SERVICE_CA_PATH when set (dead wiring until #371)', () => {
     process.env['SARDEENZ_SERVICE_CA_PATH'] = '/etc/sardeenz/service-ca/service-ca.crt';
     expect(loadConfig().serviceCaPath).toBe('/etc/sardeenz/service-ca/service-ca.crt');
+  });
+
+  // ADR-042: the third fail-closed token, its dev escape hatch, and the two placement knobs.
+  it('throws-when-weights-token-unset names the missing variable (#372)', () => {
+    delete process.env['SARDEENZ_WEIGHTS_API_TOKEN'];
+    expect(() => loadConfig()).toThrow(
+      'SARDEENZ_WEIGHTS_API_TOKEN must be set. ' +
+        'Set SARDEENZ_ALLOW_UNAUTHENTICATED_API=true to run without authentication (dev only).',
+    );
+  });
+
+  it('throws-when-weights-token-blank treats an empty Secret value as missing (#372)', () => {
+    process.env['SARDEENZ_WEIGHTS_API_TOKEN'] = '';
+    expect(() => loadConfig()).toThrow('SARDEENZ_WEIGHTS_API_TOKEN must be set.');
+  });
+
+  it('throws-when-weights-token-whitespace treats a whitespace value as missing (#372)', () => {
+    process.env['SARDEENZ_WEIGHTS_API_TOKEN'] = ' \t ';
+    expect(() => loadConfig()).toThrow('SARDEENZ_WEIGHTS_API_TOKEN must be set.');
+  });
+
+  it('starts-with-opt-out-and-blank-weights-token keeps the token empty (#372)', () => {
+    delete process.env['SARDEENZ_WEIGHTS_API_TOKEN'];
+    process.env['SARDEENZ_ALLOW_UNAUTHENTICATED_API'] = 'true';
+
+    const config = loadConfig();
+
+    expect(config.weightsApiToken).toBe('');
+    expect(config.apiToken).toBe('test-api-token');
+  });
+
+  it('keeps-padded-weights-token-byte-exact leaves the stored value untouched (#372)', () => {
+    process.env['SARDEENZ_WEIGHTS_API_TOKEN'] = ' padded-weights ';
+    expect(loadConfig().weightsApiToken).toBe(' padded-weights ');
+  });
+
+  it('weights-placement-timeout-defaults-to-3600 (#372)', () => {
+    expect(loadConfig().weightsPlacementTimeoutSecs).toBe(3600);
+  });
+
+  it('weights-placement-timeout-rejects-zero-negative-junk (#372)', () => {
+    for (const raw of ['0', '-5', '86401', 'junk']) {
+      process.env['SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS'] = raw;
+      expect(() => loadConfig()).toThrow(/SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS/);
+    }
+  });
+
+  it('max-uncompressed-bytes-unset-undefined is the 4x-the-layer default (#372)', () => {
+    expect(loadConfig().weightsMaxUncompressedBytes).toBeUndefined();
+  });
+
+  it('max-uncompressed-bytes-parses (#372)', () => {
+    process.env['SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES'] = '1073741824';
+    expect(loadConfig().weightsMaxUncompressedBytes).toBe(1073741824);
+  });
+
+  it('max-uncompressed-bytes-rejects-junk instead of silently truncating (#372)', () => {
+    for (const raw of ['0', '-1', 'abc', '1.5', '1e9']) {
+      process.env['SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES'] = raw;
+      expect(() => loadConfig()).toThrow(/SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES/);
+    }
   });
 });
 

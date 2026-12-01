@@ -105,6 +105,7 @@ function toDeps(mocks: Mocks, deployTimeoutSecs = 5): RouteDeps {
     moduleStore: {} as RouteDeps['moduleStore'],
     weightsBrowser: {} as RouteDeps['weightsBrowser'],
     weightsPolicy: {} as RouteDeps['weightsPolicy'],
+    weightsPlacement: {} as RouteDeps['weightsPlacement'],
     proxyProtocols: {} as RouteDeps['proxyProtocols'],
     createRunnerClient: vi.fn(),
     createWorkerClient: mocks.createWorkerClient,

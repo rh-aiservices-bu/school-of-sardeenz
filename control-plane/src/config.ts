@@ -56,6 +56,16 @@ export interface Config {
   readonly verifySif: boolean;
   readonly apiToken: string;
   readonly workerToken: string;
+  /**
+   * ADR-042/D10: the dedicated credential of the weights placement write routes. Only the
+   * dashboard BFF holds it; a blank value (the dev escape hatch) makes every placement answer
+   * `503 PLACEMENT_FAILED` instead of accepting anything.
+   */
+  readonly weightsApiToken: string;
+  /** `SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS`: per-job pull+extract deadline, 1–86400. */
+  readonly weightsPlacementTimeoutSecs: number;
+  /** `SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES`: hard ceiling on the extracted byte count. */
+  readonly weightsMaxUncompressedBytes?: number;
 }
 
 export function requiredEnv(name: string): string {
@@ -115,6 +125,29 @@ function boolEnv(name: string, fallback: boolean): boolean {
   const raw = process.env[name];
   if (raw === undefined) return fallback;
   return ['1', 'true', 'yes', 'on'].includes(raw.toLowerCase());
+}
+
+/**
+ * ADR-042: a hard ceiling on the extracted bytes, on top of the fixed 4x-the-layer bound. Strict
+ * integer syntax — `parseInt` would silently truncate '1.5e9' to 1 and a hard ceiling that came
+ * from a mistyped value is worse than a boot error.
+ */
+function weightsMaxUncompressedBytesEnv(): number | undefined {
+  const raw = process.env['SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES'];
+  if (raw === undefined || raw === '') return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Environment variable SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES must be a positive integer byte count, got: ${raw}`,
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `Environment variable SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES must be a positive integer byte count, got: ${raw}`,
+    );
+  }
+  return parsed;
 }
 
 function sifImporterEnv(): 'stub' | 'oras' {
@@ -267,9 +300,13 @@ export function loadConfig(): Config {
   // loudly) but the stored value is never trimmed — the bearer comparison stays byte-exact.
   const apiToken = optionalEnv('SARDEENZ_API_TOKEN', '');
   const workerToken = optionalEnv('SARDEENZ_WORKER_TOKEN', '');
+  // ADR-042: the third fail-closed token. Blank means the weights placement write routes answer
+  // 503 rather than accept anything; the same dev escape hatch suppresses this startup throw.
+  const weightsApiToken = optionalEnv('SARDEENZ_WEIGHTS_API_TOKEN', '');
   const missingTokens: string[] = [];
   if (!apiToken.trim()) missingTokens.push('SARDEENZ_API_TOKEN');
   if (!workerToken.trim()) missingTokens.push('SARDEENZ_WORKER_TOKEN');
+  if (!weightsApiToken.trim()) missingTokens.push('SARDEENZ_WEIGHTS_API_TOKEN');
   if (missingTokens.length > 0 && !boolEnv('SARDEENZ_ALLOW_UNAUTHENTICATED_API', false)) {
     throw new Error(
       `${missingTokens.join(' and ')} must be set. ` +
@@ -281,6 +318,13 @@ export function loadConfig(): Config {
   // BEFORE the cross-check so the invariant also holds when only one of the two is set
   // (e.g. THRESHOLD=60 with the default target 75 would otherwise boot a wave that can never
   // relieve the band it fires in).
+  const weightsPlacementTimeoutSecs = intEnv('SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS', 3600);
+  if (weightsPlacementTimeoutSecs < 1 || weightsPlacementTimeoutSecs > 86_400) {
+    throw new Error(
+      `Environment variable SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS must be an integer between 1 and 86400, got: ${process.env['SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS']}`,
+    );
+  }
+
   const poolPressureThresholdPercent = poolPressureThresholdPercentEnv();
   const poolPressureReleaseTargetPercent = poolPressureReleaseTargetPercentEnv();
   if (poolPressureReleaseTargetPercent >= poolPressureThresholdPercent) {
@@ -339,6 +383,9 @@ export function loadConfig(): Config {
     verifySif: boolEnv('SARDEENZ_VERIFY_SIF', true),
     apiToken,
     workerToken,
+    weightsApiToken,
+    weightsPlacementTimeoutSecs,
+    weightsMaxUncompressedBytes: weightsMaxUncompressedBytesEnv(),
   };
 }
 

@@ -526,9 +526,48 @@ risks, not refusals: a `runtimeModule` the operator explicitly names (the worker
 the control plane selects) and `--trust-remote-code` passed through `engineArgs` (the engine
 imports Python from the model repository — see #337).
 
-Only deploy weights from sources you trust. The platform verifies runner SIFs against their
-published digests ([ADR-017](../architecture/adrs/adr-017-runner-image-pipeline.md)) but it does
-**not** sign or checksum model weights — that gap is tracked separately (#284).
+Since #372 the platform owns **placement**, so the claim has one writer
+([ADR-042](../architecture/adrs/adr-042-weights-placement.md)):
+
+- **Single writer.** The control-plane Deployment mounts `sardeenz-weights` read-write; every
+  worker mounts it `readOnly`, and `deployment/sif-runner/weights-pvc-write-protection.yaml` — a
+  `ValidatingAdmissionPolicy` with `failurePolicy: Fail`, the same shape as the module guard —
+  denies any other Pod a read-write mount, exempting only the `sardeenz-control-plane`
+  ServiceAccount. Both guards are active through the one namespace label
+  `sardeenz.io/module-guard: enforce` (`deployment/prereq/namespace.yaml`); removing that label is
+  the explicit opt-out and disables **both**. The policy's header documents the fallback (worker
+  `readOnly` mounts + restricted RBAC) for clusters without admission policies.
+- **Digest-pinned, hardened placement.** `POST /api/v1/weights/placements` (proxied by the
+  dashboard BFF, authorised by the BFF-only `SARDEENZ_WEIGHTS_API_TOKEN`) pulls one OCI artifact
+  whose reference must carry `@sha256:<digest>` and whose single layer is a tar (optionally gzip;
+  the reader sniffs the gzip magic). The bytes are length- and digest-checked while they stream
+  into a hardened extractor: path traversal, absolute paths, symlinks/hardlinks/device/FIFO
+  entries, non-zero directory sizes, duplicate names, more than 10 000 entries and more than
+  4 × the layer's declared size (or `SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES`) all reject the
+  whole artifact.
+- **One atomic promotion.** Extraction happens in `<weights>/.staging/<name>.<random>` on the
+  claim (never `/tmp`, which is an `emptyDir` — a cross-filesystem rename fails `EXDEV`), the
+  sidecar is written and fsynced there, and a single `rename(2)` makes the directory visible. A
+  failed, timed-out or cancelled pull removes only its staging directory. A re-place into an
+  existing name is refused; the platform never deletes or replaces a placed directory.
+- **Provenance is recorded, never verified.** `.sardeenz-weights.json` inside the placed directory
+  holds `{ reference, digest, actor, placedAt }`; `GET /api/v1/weights/provenance?path=` returns
+  it and a directory without one answers `404` ("placed before platform placement"). It is not a
+  signature, it grants nothing, and `actor` is the asserted audit identity (ADR-035).
+- **Publishing stays external.** Build the artifact with `cd <modeldir> && oras push <ref> .` — no
+  trailing slash (that prefixes every entry with the directory name) and **no symlinks** (ORAS
+  archives them and the reader refuses them). Review the digest before placing it.
+- **Residuals.** A compromised BFF still holds the placement credential and can write weights; the
+  guard narrows and records the path, it does not remove that risk. Integrity is the OCI digest
+  only — the platform does **not** sign model weights (ADR-032, #284) — so reviewing the digest
+  you place is a human step. If the control plane cannot write the claim, the fix is a pod-level
+  `securityContext.fsGroup`/`supplementalGroups` from the cluster overlay (see below), never a
+  relaxed SCC.
+
+The air-gapped runner catalog moved off the claim for the same reason: mount `runners.yaml` from a
+ConfigMap at `/etc/sardeenz/catalog/runners.yaml` (`readOnly`) and point
+`SARDEENZ_RUNNER_CATALOG_URL=file:///etc/sardeenz/catalog/runners.yaml` at it — the weights volume
+is platform-written only and the guard denies a read-write mount.
 
 ### Format policy
 
@@ -600,7 +639,18 @@ containers also run with `runAsNonRoot: true`. The control-plane and proxy conta
 `readOnlyRootFilesystem: true` and a scratch `emptyDir` mounted at `/tmp`: the control plane's
 `HOME=/tmp/sardeenz` and any temporary files live there, while persistent data stays on the
 modules/weights PVCs and the SIF importer's temp files stay inside the (writable) modules
-claim. The proxy pod sets `automountServiceAccountToken: false` — it never calls the
+claim and the weights placement's staging directories stay inside the (writable) weights claim
+(ADR-042). The control plane is therefore read-write on exactly two claims — `sardeenz-modules`
+and `sardeenz-weights` — and both are guarded by admission policies that exempt it by
+ServiceAccount.
+
+Those two mounts are the only reason the control plane needs write permission on shared storage.
+The shipped manifests set no pod-level `securityContext`, so the claims are written under the
+platform's group-0 convention like the other Sardeenz pods; on a cluster where the control plane's
+assigned UID/GID cannot create a directory under `/weights` (CephFS ownership differs), the fix is
+a pod-level `securityContext.fsGroup` or `supplementalGroups` set to the claim's owning GID in the
+cluster's own Kustomize overlay — a numeric, cluster-specific value. It must not be resolved by
+relaxing the control plane's SCC or by widening the admission guard. The proxy pod sets `automountServiceAccountToken: false` — it never calls the
 Kubernetes API, so the default ServiceAccount carries no token into the pod. The control
 plane, dashboard, and librarian keep their ServiceAccount tokens: the control plane for
 leader-election Leases, the dashboard for its Prometheus bearer token and OAuth

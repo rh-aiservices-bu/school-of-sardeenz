@@ -1591,6 +1591,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the threat-model accepted-risk row plus the deployment-security posture text are narrowed
   accordingly. `NODE_EXTRA_CA_CERTS` is deliberately not used for the service CA (it already
   carries the Kubernetes API CA on both Node pods).
+- **The control plane is now the only writer of the weights claim, through a digest-pinned
+  single-layer tar (#372, ADR-042).** `POST /api/v1/weights/placements` (leader-only, BFF-proxied,
+  authorised by a third fail-closed token `SARDEENZ_WEIGHTS_API_TOKEN` that joins ADR-022's throw
+  list) pulls one OCI artifact whose reference must carry `@sha256:`, streams its single
+  tar/`tar+gzip` layer with the descriptor's length and digest enforced, and extracts it into
+  `<weights>/.staging/<name>.<random>` with a hardened reader — path traversal, absolute paths,
+  link/device/FIFO entries, duplicate names, >10 000 entries and >4x the declared layer size (or
+  `SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES`) all reject the artifact. The reader is `tar-stream`
+  pinned exactly `3.3.0` and used parser-only behind our own sink (the spike's verdict: 5 packages,
+  0 advisories ever, vs `node-tar`'s 21 historical traversal/symlink advisories); gzip is detected
+  by its magic bytes, never the declared media type. A `.sardeenz-weights.json` sidecar
+  (`reference`, layer `digest`, asserted `actor`, `placedAt`) is written and fsynced inside staging
+  before exactly one `rename(2)` promotes the directory — it records, it never verifies — and
+  `GET /api/v1/weights/provenance?path=` returns it (`404` = placed before platform placement).
+  Workers now mount `/weights` `readOnly`, the control plane mounts it read-write, and a new
+  `sardeenz-weights` ValidatingAdmissionPolicy (same `failurePolicy: Fail` and
+  `sardeenz.io/module-guard: enforce` label as the module guard) admits only the
+  `sardeenz-control-plane` ServiceAccount as a writer; the air-gapped runner catalog moves off the
+  claim to a ConfigMap-mounted `/etc/sardeenz/catalog/runners.yaml`. The shared token keeps
+  read-only access to every weights route. Residuals recorded in ADR-042: a BFF compromise is still
+  a weights writer, and integrity is the OCI digest only (no signature, ADR-032 unchanged).
 
 - **Data-store connections can be encrypted with the same service CA (#371, ADR-041).** The
   proxy's Redis client gains the `tokio-rustls-comp` feature and one `build_redis_client` helper

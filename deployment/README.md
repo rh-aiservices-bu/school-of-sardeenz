@@ -52,6 +52,7 @@ set +x
 POSTGRES_PASSWORD="$(openssl rand -hex 24)"
 API_TOKEN="$(openssl rand -hex 32)"
 WORKER_TOKEN="$(openssl rand -hex 32)"
+WEIGHTS_API_TOKEN="$(openssl rand -hex 32)"
 INFERENCE_API_KEY="$(openssl rand -hex 32)"
 ADMIN_PASSWORD="$(openssl rand -hex 24)"
 JWT_SECRET="$(openssl rand -hex 32)"
@@ -72,6 +73,7 @@ oc create secret generic sardeenz-redis-credentials \
 oc create secret generic sardeenz-service-tokens \
   --from-literal=SARDEENZ_API_TOKEN="$API_TOKEN" \
   --from-literal=SARDEENZ_WORKER_TOKEN="$WORKER_TOKEN" \
+  --from-literal=SARDEENZ_WEIGHTS_API_TOKEN="$WEIGHTS_API_TOKEN" \
   --from-literal=SARDEENZ_PROXY_INFERENCE_API_KEY="$INFERENCE_API_KEY" \
   -n "$SARDEENZ_NAMESPACE"
 
@@ -83,8 +85,14 @@ oc create secret generic sardeenz-dashboard-auth \
   -n "$SARDEENZ_NAMESPACE"
 
 # Store the generated admin password securely before clearing these shell variables.
-unset POSTGRES_PASSWORD API_TOKEN WORKER_TOKEN INFERENCE_API_KEY ADMIN_PASSWORD JWT_SECRET REDIS_PASSWORD
+unset POSTGRES_PASSWORD API_TOKEN WORKER_TOKEN WEIGHTS_API_TOKEN INFERENCE_API_KEY ADMIN_PASSWORD JWT_SECRET REDIS_PASSWORD
 ```
+
+`SARDEENZ_WEIGHTS_API_TOKEN` is **required**: the control plane refuses to start without it
+(ADR-022/ADR-042 fail-closed) and the dashboard BFF refuses too outside `AUTH_MODE=none`. The BFF
+is its only holder and proxied weights placement authorises with it; the shared `SARDEENZ_API_TOKEN`
+keeps read-only access to the weights routes. Rotate it by updating the Secret and rolling the
+control plane **and** the dashboard together.
 
 `SARDEENZ_PROXY_INFERENCE_API_KEY` is optional: omit that `--from-literal` (and the generator
 line) to leave the proxy's inference port keyless, as before. Both the proxy and the dashboard BFF

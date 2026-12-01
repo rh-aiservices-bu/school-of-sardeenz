@@ -34,6 +34,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     k8sApiUrl: '',
     namespace: 'sardeenz',
     controlPlaneApiToken: '',
+    weightsApiToken: 'test-weights-token',
     publicUrl: '',
     repoStatsUrl: '',
     ...overrides,
@@ -231,6 +232,35 @@ describe('validateAuthConfig', () => {
 /* ------------------------------------------------------------------ */
 /* loadConfig — auth defaults                                          */
 /* ------------------------------------------------------------------ */
+
+  // ADR-042: the weights placement writer credential is fail-closed outside AUTH_MODE=none.
+  it('missing-weights-token-refuses-start names the variable', () => {
+    const config = makeConfig({
+      authMode: 'simple',
+      adminPassword: 'secret',
+      weightsApiToken: '   ',
+    });
+
+    expect(() => validateAuthConfig(config, makeLogger())).toThrow(
+      /SARDEENZ_WEIGHTS_API_TOKEN must be explicitly set and non-empty/,
+    );
+  });
+
+  it('weights-token-present-starts', () => {
+    const config = makeConfig({
+      authMode: 'simple',
+      adminPassword: 'secret',
+      weightsApiToken: 'weights-secret',
+    });
+
+    expect(() => validateAuthConfig(config, makeLogger())).not.toThrow();
+  });
+
+  it('AUTH_MODE=none-starts-with-blank-token', () => {
+    const config = makeConfig({ authMode: 'none', weightsApiToken: '' });
+
+    expect(() => validateAuthConfig(config, makeLogger())).not.toThrow();
+  });
 
 describe('loadConfig auth defaults', () => {
   const savedEnv: Record<string, string | undefined> = {};

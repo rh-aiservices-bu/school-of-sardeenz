@@ -646,6 +646,104 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/weights/placements": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List weights placements
+         * @description Returns the in-flight placements plus the last 20 terminal ones, newest first.
+         *     Read-only: this accepts the shared `SARDEENZ_API_TOKEN`. The store is
+         *     process-local, so the listing is what the serving replica knows.
+         */
+        get: operations["listWeightsPlacements"];
+        put?: never;
+        /**
+         * Pull and place a weights artifact (leader only)
+         * @description Starts an asynchronous placement of one model directory: the control plane
+         *     streams the single digest-verified layer of the digest-pinned ORAS artifact
+         *     `reference`, extracts it into `<weights>/.staging/<name>.<random>` with a
+         *     hardened reader, writes the `.sardeenz-weights.json` provenance sidecar inside
+         *     that staging directory, and promotes the directory into `<weights>/<name>` with
+         *     one atomic `rename(2)`. Progress is published on the SSE event stream as
+         *     `WEIGHTS_PLACEMENT_*` events and is also readable from the status endpoint.
+         *
+         *     Leader-only: every write is performed by the serving replica holding the
+         *     leader Lease, so a `503 NOT_LEADER` is thrown before any work and the request
+         *     is safe to retry (the dashboard BFF retries it, ADR-037). Statuses are
+         *     process-local — after a leader change a previously returned `id` answers `404`.
+         *
+         *     This route requires the dedicated `SARDEENZ_WEIGHTS_API_TOKEN` (held by the
+         *     dashboard BFF only), not the shared `SARDEENZ_API_TOKEN`: it is the one write
+         *     path the shared token cannot reach (ADR-042). A control plane with no weights
+         *     token configured answers `503 PLACEMENT_FAILED` and accepts nothing.
+         */
+        post: operations["startWeightsPlacement"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/weights/placements/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Placement id returned by `startWeightsPlacement`. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read one weights placement status
+         * @description Read-only (shared `SARDEENZ_API_TOKEN`). Statuses are process-local: an id from a
+         *     previous leader answers `404`.
+         */
+        get: operations["getWeightsPlacement"];
+        put?: never;
+        post?: never;
+        /**
+         * Cancel an in-flight weights placement (leader only)
+         * @description Aborts the job and removes its staging directory; nothing becomes visible under
+         *     `<weights>/`. Leader-only, and authorised by the dedicated
+         *     `SARDEENZ_WEIGHTS_API_TOKEN` like the submit route (ADR-042).
+         */
+        delete: operations["cancelWeightsPlacement"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/weights/provenance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the placement provenance of a weights directory
+         * @description Reads the `.sardeenz-weights.json` sidecar the platform wrote inside a placed
+         *     directory. It **records** the artifact reference, the layer digest, the asserted
+         *     actor and the placement time; it is not a signature and grants nothing
+         *     (ADR-032, ADR-042). Read-only (shared `SARDEENZ_API_TOKEN`).
+         *
+         *     `404` means "no platform placement is recorded" (a directory placed before this
+         *     feature, or a hand-edited sidecar), never a platform error.
+         */
+        get: operations["getWeightsProvenance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notifications": {
         parameters: {
             query?: never;
@@ -793,6 +891,10 @@ export type components = {
          *       exactly one entry each (one event per instance per stall episode)
          *       and `stalledTicks`. The operator remedy is deleting the model
          *       through the leader-gated API.
+         *
+         *     - `WEIGHTS_PLACEMENT_{STARTED,PROGRESS,COMPLETED,FAILED,CANCELLED}` — one
+         *       weights placement (ADR-042) changed state. `data` carries `id`, `name`,
+         *       `reference`, `state`, `percentComplete` and, on failure, `error`.
          * @enum {string}
          */
         ClusterEventType: ClusterEventType;
@@ -1607,6 +1709,87 @@ export type components = {
                 /** @description Human-readable, actionable validation failure reason. */
                 reason: string;
             }[];
+        };
+        /**
+         * @description Placement lifecycle of one weights artifact.
+         *
+         *     - `PULLING` — resolving the manifest and streaming the layer; `percentComplete` is 1–79
+         *     - `EXTRACTING` — writing the verified tar entries into the staging directory; 80–99
+         *     - `PLACED` — renamed into `<weights>/<name>`; 100
+         *     - `FAILED` — the pull, the extraction or the promotion failed; `error` says why
+         *     - `CANCELLED` — cancelled through the API before the rename
+         * @enum {string}
+         */
+        WeightsPlacementState: WeightsPlacementState;
+        /**
+         * @description One model directory to place. The reference is digest-pinned — a mutable tag is
+         *     refused before any network call — and the artifact must carry exactly one tar
+         *     layer (`application/vnd.oci.image.layer.v1.tar` or `…tar+gzip`) holding the
+         *     directory's contents, published with `cd <modeldir> && oras push <ref> .`.
+         */
+        WeightsPlacementRequest: {
+            /** @description Digest-pinned ORAS reference of the artifact. */
+            reference: string;
+            /**
+             * @description Name of the directory to create directly under the weights root. Cannot be
+             *     `.`, `..`, start with a dot, or contain a path separator, so placement can
+             *     only ever create a direct child of the root.
+             */
+            name: string;
+        };
+        /**
+         * @description Current state of one placement. `percentComplete` bands the phases: 1–79 while
+         *     `PULLING` (byte-based), 80–99 while `EXTRACTING`, 100 once `PLACED`.
+         */
+        WeightsPlacementStatus: {
+            /** @description Placement id (uuid). */
+            id: string;
+            /** @description Destination directory name. */
+            name: string;
+            /** @description The digest-pinned reference that was submitted. */
+            reference: string;
+            /**
+             * @description The single layer's digest — the bytes that were extracted. Absent until the
+             *     manifest resolves; the reference itself carries the manifest digest.
+             */
+            digest?: string;
+            state: components["schemas"]["WeightsPlacementState"];
+            /** @description Progress percent (a status exists before the first byte, hence 0). */
+            percentComplete: number;
+            /** @description Absolute path of the placed directory; set when `state` is `PLACED`. */
+            path?: string;
+            /** @description Failure reason; set when `state` is `FAILED`. */
+            error?: string;
+            /**
+             * Format: date-time
+             * @description When the placement was accepted.
+             */
+            startedAt: string;
+            /**
+             * Format: date-time
+             * @description When the placement reached a terminal state.
+             */
+            finishedAt?: string;
+        };
+        /**
+         * @description Contents of the `.sardeenz-weights.json` sidecar written inside the staging
+         *     directory before the atomic rename. It **records** what the platform did — the
+         *     artifact reference, the extracted layer's digest, the asserted actor (ADR-035)
+         *     and the placement time. It is not a signature and is never used for
+         *     authorisation (ADR-032, ADR-042).
+         */
+        WeightsProvenance: {
+            /** @description The digest-pinned ORAS reference that was placed. */
+            reference: string;
+            /** @description The placed layer's digest. */
+            digest: string;
+            /** @description The actor asserted by the BFF and recorded in the audit line. */
+            actor: string;
+            /**
+             * Format: date-time
+             * @description When the sidecar was written (before the rename).
+             */
+            placedAt: string;
         };
         /** @description A subdirectory within the model-weights directory. */
         WeightsEntry: {
@@ -3619,6 +3802,278 @@ export interface operations {
             };
         };
     };
+    listWeightsPlacements: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Placement statuses, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WeightsPlacementStatus"][];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    startWeightsPlacement: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WeightsPlacementRequest"];
+            };
+        };
+        responses: {
+            /** @description Placement accepted and started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WeightsPlacementStatus"];
+                };
+            };
+            /**
+             * @description The `reference` is not a digest-pinned `oras://` reference, or `name` is not a
+             *     single directory name (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`).
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid weights API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description Refused before any work. `code` is `INVALID_STATE` and `details.reason` is a
+             *     free-form string: `placement-in-progress` when a placement of the same `name`
+             *     is already running, `directory-exists` when `<weights>/<name>` already exists
+             *     (replacing a placed directory is out of scope).
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `NOT_LEADER` when the serving replica does not hold the leader Lease (thrown
+             *     before any work, safe to retry), or `PLACEMENT_FAILED` when weights placement
+             *     is not configured (no `SARDEENZ_WEIGHTS_API_TOKEN`) or the weights root is not
+             *     writable.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getWeightsPlacement: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Placement id returned by `startWeightsPlacement`. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Placement status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WeightsPlacementStatus"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No placement with that id on this replica */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    cancelWeightsPlacement: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path: {
+                /** @description Placement id returned by `startWeightsPlacement`. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancellation accepted; the status is `CANCELLED` */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WeightsPlacementStatus"];
+                };
+            };
+            /** @description Missing or invalid weights API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No placement with that id on this replica */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The placement is already terminal. `code` is `INVALID_STATE` and
+             *     `details.reason` is `placement-terminal`.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `NOT_LEADER` (thrown before any work, safe to retry) or `PLACEMENT_FAILED`
+             *     when weights placement is not configured.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getWeightsProvenance: {
+        parameters: {
+            query: {
+                /**
+                 * @description Directory relative to the weights root. Must be a single non-empty string and
+                 *     must not escape the root — neither syntactically nor by resolving outside it
+                 *     through a symlink (both sides are `realpath(2)`-resolved).
+                 */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recorded provenance */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WeightsProvenance"];
+                };
+            };
+            /** @description The `path` is missing, repeated, or escapes the weights root */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No provenance sidecar, or it is unparsable */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listNotifications: {
         parameters: {
             query?: {
@@ -3915,6 +4370,11 @@ export enum ClusterEventType {
     CATALOG_IMPORT_COMPLETED = "CATALOG_IMPORT_COMPLETED",
     CATALOG_IMPORT_FAILED = "CATALOG_IMPORT_FAILED",
     CATALOG_MODULE_REMOVED = "CATALOG_MODULE_REMOVED",
+    WEIGHTS_PLACEMENT_STARTED = "WEIGHTS_PLACEMENT_STARTED",
+    WEIGHTS_PLACEMENT_PROGRESS = "WEIGHTS_PLACEMENT_PROGRESS",
+    WEIGHTS_PLACEMENT_COMPLETED = "WEIGHTS_PLACEMENT_COMPLETED",
+    WEIGHTS_PLACEMENT_FAILED = "WEIGHTS_PLACEMENT_FAILED",
+    WEIGHTS_PLACEMENT_CANCELLED = "WEIGHTS_PLACEMENT_CANCELLED",
     RUNNER_ORPHANED = "RUNNER_ORPHANED",
     RECOVERY_STALLED = "RECOVERY_STALLED"
 }
@@ -3943,6 +4403,13 @@ export enum CatalogUpdateReason {
 export enum CatalogEntryProtocol {
     openai = "openai",
     oip = "oip"
+}
+export enum WeightsPlacementState {
+    PULLING = "PULLING",
+    EXTRACTING = "EXTRACTING",
+    PLACED = "PLACED",
+    FAILED = "FAILED",
+    CANCELLED = "CANCELLED"
 }
 export enum WeightsManifestHintsFormat {
     safetensors = "safetensors",

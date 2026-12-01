@@ -3,10 +3,11 @@ import { describe, it, expect, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 
 import { buildServer } from '../server.js';
+import { isWeightsWriteRequest } from '../utils/api-token-hook.js';
 import type { Config } from '../config.js';
 import type { RouteDeps } from '../routes/deps.js';
 
-function makeConfig(apiToken: string): Config {
+function makeConfig(apiToken: string, weightsApiToken = ''): Config {
   return {
     listenAddr: '0.0.0.0',
     listenPort: 3000,
@@ -40,13 +41,15 @@ function makeConfig(apiToken: string): Config {
     allowInsecureCatalog: false,
     apiToken,
     workerToken: '',
+    weightsApiToken,
+    weightsPlacementTimeoutSecs: 3600,
     tlsCertPath: '',
     tlsKeyPath: '',
     serviceCaPath: '',
   };
 }
 
-function makeRouteDeps(config: Config): RouteDeps {
+function makeRouteDeps(config: Config, weightsPlacement: unknown = {}): RouteDeps {
   return {
     config,
     modelRepository: { findAll: vi.fn(() => Promise.resolve([])) },
@@ -69,20 +72,24 @@ function makeRouteDeps(config: Config): RouteDeps {
     catalogService: {},
     moduleStore: {},
     weightsBrowser: {},
+    weightsPlacement,
     createRunnerClient: vi.fn(() => ({})),
     createWorkerClient: vi.fn(() => ({})),
   } as unknown as RouteDeps;
 }
 
-async function buildTestApp(apiToken: string): Promise<FastifyInstance> {
-  const config = makeConfig(apiToken);
+async function buildTestApp(
+  apiToken: string,
+  options: { weightsApiToken?: string; weightsPlacement?: unknown } = {},
+): Promise<FastifyInstance> {
+  const config = makeConfig(apiToken, options.weightsApiToken ?? '');
   const redis = { ping: vi.fn(() => Promise.resolve('PONG')) };
   const db = { query: vi.fn(() => Promise.resolve({ rowCount: 1 })) };
   const app = await buildServer({
     config,
     redis: redis as unknown as Parameters<typeof buildServer>[0]['redis'],
     db: db as unknown as Parameters<typeof buildServer>[0]['db'],
-    routes: makeRouteDeps(config),
+    routes: makeRouteDeps(config, options.weightsPlacement ?? {}),
   });
   await app.ready();
   return app;
@@ -150,5 +157,102 @@ describe('control plane API auth hook', () => {
     });
     expect(res.statusCode).toBe(401);
     await app.close();
+  });
+});
+
+describe('weights placement token split (#372)', () => {
+  const SHARED = 'secret-token';
+  const WEIGHTS = 'weights-secret';
+  const REFERENCE = `oras://registry.example/org/repo:tag@sha256:${'b'.repeat(64)}`;
+
+  const placementStub = () => ({
+    start: vi.fn((input: { reference: string; name: string; actor: string }) =>
+      Promise.resolve({
+        id: 'placement-1',
+        name: input.name,
+        reference: input.reference,
+        state: 'PULLING',
+        percentComplete: 1,
+        startedAt: '2026-12-01T00:00:00.000Z',
+      }),
+    ),
+  });
+
+  it('full-server-shared-token-cannot-place', async () => {
+    const app = await buildTestApp(SHARED, { weightsApiToken: WEIGHTS });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/weights/placements',
+      headers: { authorization: `Bearer ${SHARED}` },
+      payload: { reference: REFERENCE, name: 'model-a' },
+    });
+
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it('full-server-weights-token-places', async () => {
+    const placement = placementStub();
+    const app = await buildTestApp(SHARED, {
+      weightsApiToken: WEIGHTS,
+      weightsPlacement: placement,
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/weights/placements',
+      headers: { authorization: `Bearer ${WEIGHTS}` },
+      payload: { reference: REFERENCE, name: 'model-a' },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(res.json<{ state: string }>().state).toBe('PULLING');
+    expect(placement.start).toHaveBeenCalledWith({
+      reference: REFERENCE,
+      name: 'model-a',
+      actor: 'service',
+    });
+    await app.close();
+  });
+
+  it('full-server-weights-token-cannot-read-models', async () => {
+    const app = await buildTestApp(SHARED, { weightsApiToken: WEIGHTS });
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/v1/models',
+      headers: { authorization: `Bearer ${WEIGHTS}` },
+    });
+
+    expect(res.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it('placement-503-when-unconfigured never accepts a request', async () => {
+    const app = await buildTestApp(SHARED, { weightsApiToken: '' });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/weights/placements',
+      headers: { authorization: `Bearer ${SHARED}` },
+      payload: { reference: REFERENCE, name: 'model-a' },
+    });
+
+    expect(res.statusCode).toBe(503);
+    expect(res.json<{ code: string }>().code).toBe('PLACEMENT_FAILED');
+    await app.close();
+  });
+
+  it('isWeightsWriteRequest-matches-exactly-post-and-delete', () => {
+    expect(isWeightsWriteRequest('POST', '/api/v1/weights/placements')).toBe(true);
+    expect(isWeightsWriteRequest('POST', '/api/v1/weights/placements/')).toBe(true);
+    expect(isWeightsWriteRequest('POST', '/api/v1/weights/placements?x=1')).toBe(true);
+    expect(isWeightsWriteRequest('POST', '/api/v1/weights/placements/abc')).toBe(false);
+    expect(isWeightsWriteRequest('DELETE', '/api/v1/weights/placements/abc')).toBe(true);
+    expect(isWeightsWriteRequest('DELETE', '/api/v1/weights/placements/')).toBe(true);
+    expect(isWeightsWriteRequest('DELETE', '/api/v1/weights/placements')).toBe(false);
+    expect(isWeightsWriteRequest('GET', '/api/v1/weights/placements')).toBe(false);
+    expect(isWeightsWriteRequest('DELETE', '/api/v1/weights')).toBe(false);
   });
 });

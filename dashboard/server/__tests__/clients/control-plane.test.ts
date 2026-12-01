@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { Headers } from 'undici';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   CONTROL_PLANE_RETRY_DELAYS_MS,
@@ -44,6 +45,7 @@ const mockConfig: Config = {
   k8sApiUrl: '',
   namespace: 'sardeenz',
   controlPlaneApiToken: '',
+  weightsApiToken: '',
   publicUrl: '',
   repoStatsUrl: '',
 };
@@ -748,5 +750,86 @@ describe('ControlPlaneClient', () => {
       expect((firstInit.headers as Record<string, string>)['X-Sardeenz-Actor']).toBe('alice');
       expect((secondInit.headers as Record<string, string>)['X-Sardeenz-Actor']).toBe('bob');
     });
+  });
+});
+
+describe('ControlPlaneClient weights placement token split', () => {
+  const placementConfig: Config = {
+    ...mockConfig,
+    controlPlaneApiToken: 'shared-secret',
+    weightsApiToken: 'weights-secret',
+  };
+
+  beforeEach(() => {
+    fetchSpy.mockReset();
+    vi.stubGlobal('fetch', fetchSpy);
+    fetchSpy.mockResolvedValue(makeFetchResponse(202, {}));
+  });
+
+  const authorization = (): string | null => {
+    const headers = firstCallInit().headers;
+    return headers ? new Headers(headers as Record<string, string>).get('authorization') : null;
+  };
+
+  it('weights-token-sent-only-on-placement sends the weights token on writes only', async () => {
+    const client = new ControlPlaneClient(placementConfig, { delaysMs: ZERO_DELAYS });
+
+    await client.startWeightsPlacement({ reference: 'oras://r/x@sha256:a', name: 'm' });
+    expect(authorization()).toBe('Bearer weights-secret');
+
+    fetchSpy.mockClear();
+    await client.cancelWeightsPlacement('placement-1');
+    expect(authorization()).toBe('Bearer weights-secret');
+
+    fetchSpy.mockClear();
+    await client.listWeightsPlacements();
+    expect(authorization()).toBe('Bearer shared-secret');
+
+    fetchSpy.mockClear();
+    await client.getWeightsProvenance('org/model');
+    expect(authorization()).toBe('Bearer shared-secret');
+  });
+
+  it('placement-methods-hit-the-contract-paths', async () => {
+    const client = new ControlPlaneClient(placementConfig, { delaysMs: ZERO_DELAYS });
+
+    await client.startWeightsPlacement({ reference: 'oras://r/x@sha256:a', name: 'm' });
+    expect(firstCallUrl()).toBe('http://cp.test/api/v1/weights/placements');
+    expect(firstCallInit().method).toBe('POST');
+    expect(firstCallInit().body).toBe(JSON.stringify({ reference: 'oras://r/x@sha256:a', name: 'm' }));
+
+    fetchSpy.mockClear();
+    await client.listWeightsPlacements();
+    expect(firstCallUrl()).toBe('http://cp.test/api/v1/weights/placements');
+
+    fetchSpy.mockClear();
+    await client.getWeightsPlacement('placement/1');
+    expect(firstCallUrl()).toBe(
+      `http://cp.test/api/v1/weights/placements/${encodeURIComponent('placement/1')}`,
+    );
+
+    fetchSpy.mockClear();
+    await client.cancelWeightsPlacement('placement/1');
+    expect(firstCallUrl()).toBe(
+      `http://cp.test/api/v1/weights/placements/${encodeURIComponent('placement/1')}`,
+    );
+    expect(firstCallInit().method).toBe('DELETE');
+
+    fetchSpy.mockClear();
+    await client.getWeightsProvenance('org-a/model x');
+    expect(firstCallUrl()).toBe(
+      `http://cp.test/api/v1/weights/provenance?path=${encodeURIComponent('org-a/model x')}`,
+    );
+  });
+
+  it('no-token-no-authorization-header never sends an empty bearer', async () => {
+    const client = new ControlPlaneClient(
+      { ...mockConfig, controlPlaneApiToken: '', weightsApiToken: '' },
+      { delaysMs: ZERO_DELAYS },
+    );
+
+    await client.startWeightsPlacement({ reference: 'oras://r/x@sha256:a', name: 'm' });
+
+    expect(authorization()).toBeNull();
   });
 });

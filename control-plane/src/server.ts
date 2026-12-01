@@ -1,7 +1,6 @@
 import Fastify from 'fastify';
 import type { FastifyInstance } from 'fastify';
 import type { ServerResponse } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
 
 import type { Config } from './config.js';
 import type { Redis } from './clients/redis.js';
@@ -18,7 +17,8 @@ import { registerInternalRoutes } from './routes/internal.js';
 import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerCatalogRoutes } from './routes/catalog.js';
 import { registerWeightsRoutes } from './routes/weights.js';
-import { registerAuditHooks, captureAssertedActor } from './utils/audit-log.js';
+import { registerAuditHooks } from './utils/audit-log.js';
+import { registerApiTokenHooks } from './utils/api-token-hook.js';
 import { normalizeRequestId } from './utils/request-id.js';
 
 export interface ServerDeps {
@@ -87,22 +87,9 @@ export async function buildServer(deps: ServerDeps) {
   // and the 401 itself must still emit its line (#335).
   registerAuditHooks(app);
 
-  if (deps.config.apiToken) {
-    const expectedBuf = Buffer.from(deps.config.apiToken);
-    app.addHook('onRequest', (request) => {
-      if (!request.url.startsWith('/api/v1/')) return Promise.resolve();
-      const authHeader = request.headers.authorization;
-      if (!authHeader?.startsWith('Bearer ')) {
-        throw ControlPlaneError.unauthorized();
-      }
-      const tokenBuf = Buffer.from(authHeader.slice(7));
-      if (tokenBuf.length !== expectedBuf.length || !timingSafeEqual(tokenBuf, expectedBuf)) {
-        throw ControlPlaneError.unauthorized();
-      }
-      captureAssertedActor(request);
-      return Promise.resolve();
-    });
-  }
+  // Shared API token (ADR-022), with the weights placement writes exempted for their own token
+  // (ADR-042); the hook registers nothing when no token is configured.
+  registerApiTokenHooks(app, deps.config);
 
   registerProbes(app, {
     redis: deps.redis,

@@ -7,6 +7,9 @@ merged `46f204d`). Extends [ADR-013](adr-013-secrets-management.md), whose "inte
 authentication … is a separate design decision for Phase 2" deferral this record resolves.
 _(extended by [ADR-035](adr-035-audit-asserted-actor.md): one shared token means an audit actor is
 asserted, not authenticated.)_
+_(amended by [ADR-042](adr-042-weights-placement.md): a third fail-closed token,
+`SARDEENZ_WEIGHTS_API_TOKEN`, authorises only the weights placement write routes; the dashboard BFF
+is its only holder.)_
 
 ## Context
 
@@ -24,7 +27,10 @@ a correctly populated Secret.
    `SARDEENZ_API_TOKEN` **or** `SARDEENZ_WORKER_TOKEN` is unset or blank (control plane — both
    required: an empty worker token makes `WorkerClient` send unauthenticated requests and 401
    every runner op at runtime, far from the config error) or when the worker's own
-   `SARDEENZ_WORKER_TOKEN` is unset or blank. "Blank" includes whitespace-only values, which
+   `SARDEENZ_WORKER_TOKEN` is unset or blank. [ADR-042](adr-042-weights-placement.md) adds a third
+   required token, `SARDEENZ_WEIGHTS_API_TOKEN`, with the same shape: blank fails the start unless
+   the escape hatch is set, and a blank value under the hatch makes the weights placement write
+   routes answer `503` rather than accept anything. "Blank" includes whitespace-only values, which
    are rejected as missing; the stored value is never trimmed, so the constant-time bearer
    comparison stays byte-exact. The throw names exactly the missing variable(s) and
    the escape hatch, mirroring the `SARDEENZ_SINGLE_INSTANCE` fail-closed pattern. The process

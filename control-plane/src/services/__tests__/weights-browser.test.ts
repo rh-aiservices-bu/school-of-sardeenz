@@ -473,6 +473,41 @@ describe('WeightsBrowserService', () => {
     expect(modelX?.isModelDir).toBe(true);
   });
 
+  it(
+    'staging-dir-adds-no-entries-and-no-stats',
+    async () => {
+      // The placement staging area (ADR-042) can hold thousands of extraction entries; the
+      // dot-directory filter runs before the scan queue, so none of them is ever stat'ed.
+      const staging = join(root, '.staging');
+      await mkdir(staging, { recursive: true });
+      for (let start = 0; start < 10_000; start += 500) {
+        await Promise.all(
+          Array.from({ length: 500 }, (_, offset) => writeFile(join(staging, `f${start + offset}`), '')),
+        );
+      }
+      await mkdir(join(root, 'real'), { recursive: true });
+      await writeFile(join(root, 'real', 'config.json'), '{}');
+      fsCalls.readdir.length = 0;
+      fsCalls.lstat.length = 0;
+      logger.error.mockClear();
+
+      const listing = await svc.list();
+
+      expect(listing.entries.map((entry) => entry.name)).toEqual(['org-a', 'real']);
+      expect(listing.entries.some((entry) => entry.name === '.staging')).toBe(false);
+      expect(listing.entries.find((entry) => entry.name === 'real')).toMatchObject({
+        isModelDir: true,
+        fileCount: 1,
+        sizeBytes: 2,
+        sizeCapped: false,
+      });
+      expect(fsCalls.readdir.some((path) => path.includes('.staging'))).toBe(false);
+      expect(fsCalls.lstat.some((path) => path.includes('.staging'))).toBe(false);
+      expect(logger.error).not.toHaveBeenCalled();
+    },
+    30_000,
+  );
+
   it('lists normally when the weights root itself is a symlink', async () => {
     const linkedRoot = join(root, 'linked-root');
     await symlink(join(root, 'org-a'), linkedRoot);

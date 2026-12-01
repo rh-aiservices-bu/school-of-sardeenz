@@ -29,6 +29,9 @@ import { CatalogService } from './services/catalog-service.js';
 import { ModuleStoreService } from './services/module-store.js';
 import { WeightsBrowserService } from './services/weights-browser.js';
 import { WeightsPolicyService } from './services/weights-policy.js';
+import { WeightsPlacementService } from './services/weights-placement.js';
+import { WeightsArtifactService } from './services/weights-artifact.js';
+import { RegistryClient } from './services/oci-registry.js';
 import { ProxyProtocolsService } from './services/proxy-protocols.js';
 import { MoveOrchestrationService } from './services/move-orchestration.js';
 import { StubImporter, OrasImporter, type SifImporter } from './services/sif-importer.js';
@@ -119,18 +122,33 @@ async function main(): Promise<void> {
     config.sifImporter === 'oras'
       ? new OrasImporter({ apptainerBin: config.apptainerBin, verifySif: config.verifySif })
       : new StubImporter();
-  const emitCatalogEvent = (event: ControlPlaneComponents['schemas']['ClusterEvent']): void => {
+  const emitClusterEvent = (event: ControlPlaneComponents['schemas']['ClusterEvent']): void => {
     clusterEvents.publish(event);
   };
   const moduleStore = new ModuleStoreService(
     config.modulesDir,
     sifImporter,
-    emitCatalogEvent,
+    emitClusterEvent,
     notificationLogger,
     notifications,
   );
   const weightsBrowser = new WeightsBrowserService(config.weightsDir, notificationLogger);
   const weightsPolicy = new WeightsPolicyService(notificationLogger);
+  // ADR-042: the control plane is the only writer of the weights claim. Placement pulls a
+  // digest-pinned single-layer tar, extracts it in `<weights>/.staging`, and renames it into place.
+  const weightsArtifact = new WeightsArtifactService(new RegistryClient());
+  const weightsPlacement = new WeightsPlacementService(
+    {
+      weightsDir: config.weightsDir,
+      timeoutSecs: config.weightsPlacementTimeoutSecs,
+      ...(config.weightsMaxUncompressedBytes !== undefined
+        ? { maxUncompressedBytes: config.weightsMaxUncompressedBytes }
+        : {}),
+    },
+    weightsArtifact,
+    emitClusterEvent,
+    notificationLogger,
+  );
   const createWorkerClient = (baseUrl: string, requestId?: string) =>
     new WorkerClient({
       baseUrl,
@@ -219,6 +237,7 @@ async function main(): Promise<void> {
       moduleStore,
       weightsBrowser,
       weightsPolicy,
+      weightsPlacement,
       proxyProtocols,
       createRunnerClient: (host, port, requestId) =>
         new RunnerClient({ host, port, ...(requestId ? { requestId } : {}) }),
@@ -296,6 +315,9 @@ async function main(): Promise<void> {
   // store could unlink the leader's in-flight import temp file mid-download.
   if (leaderElection.isLeader) {
     await moduleStore.sweepTempFiles();
+    // ADR-042: a dead leader's `.staging` leftovers are never a visible directory; remove the
+    // ones older than twice the placement timeout.
+    await weightsPlacement.sweepStaging();
   }
   await workerPool.discoverWorkers();
   await memoryBudget.refreshAll();

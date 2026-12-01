@@ -76,11 +76,15 @@ formats, model directory layout, and `model-settings.json` examples.
 | `SARDEENZ_VERIFY_SIF`             | `apptainer verify` SIFs — at catalog import (control plane) and at exec (worker). Set `false` for unsigned experimentation only (see below)                                                                      | `true`                                |
 | `APPTAINER_AUTH_FILE`             | Docker-format registry credential file used by OCI imports; credentials are sent only after an HTTPS registry authentication challenge                                                                           | unset (public registries only)        |
 
-Air-gapped clusters: mount `runners.yaml` on the worker's weights volume and set
-`SARDEENZ_RUNNER_CATALOG_URL=file:///weights/runners.yaml` (a plain path works too). A worker
-that cannot reach its catalog still starts, but advertises `kvCacheElasticSharing: false` for
-every runner type and logs one `[dev-worker] … catalog …` warning per unresolved type — which
-means Phase 5 co-location never engages for that worker.
+Air-gapped clusters: mount `runners.yaml` from a ConfigMap at `/etc/sardeenz/catalog/`
+(`catalog: runners.yaml` → `runners.yaml`, `readOnly: true`) and set
+`SARDEENZ_RUNNER_CATALOG_URL=file:///etc/sardeenz/catalog/runners.yaml` (a plain path works too).
+Do **not** put it on the weights volume: since #372 that claim is platform-written only and the
+`sardeenz-weights` admission guard denies any Pod except the control plane a read-write mount
+([ADR-042](../architecture/adrs/adr-042-weights-placement.md)). A worker that cannot reach its
+catalog still starts, but advertises `kvCacheElasticSharing: false` for every runner type and logs
+one `[dev-worker] … catalog …` warning per unresolved type — which means Phase 5 co-location never
+engages for that worker.
 
 ORAS image references (`image: oras://...`) in the catalog must be digest-pinned
 (`oras://<registry>/<repo>:<tag>@sha256:<digest>`). A mutable tag can be repointed after a catalog

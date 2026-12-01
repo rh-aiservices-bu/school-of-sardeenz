@@ -13,6 +13,12 @@ and hand-maintained Rust types are derived from them.
 | `engine-runner.yaml`       | Runner shim authors                       | Every runner's management port (`/health`, `/sleep`, …)         |
 | `worker-agent.yaml`        | Control plane ↔ worker                    | Worker agent (`POST/DELETE /runners`, logs)                     |
 
+One exception to the shared `SARDEENZ_API_TOKEN`: the weights placement **write** routes
+(`POST /api/v1/weights/placements`, `DELETE /api/v1/weights/placements/{id}`) require the
+BFF-held `SARDEENZ_WEIGHTS_API_TOKEN` and are the only paths the shared token cannot reach; the
+weights reads stay on the shared token
+([ADR-042](../architecture/adrs/adr-042-weights-placement.md)).
+
 The **inference** API is not a Sardeenz contract: the proxy forwards OpenAI-compatible requests
 under `/openai/v1/...` and KServe V2 Open Inference Protocol requests under `/oip/v2/...`
 verbatim to the engine. The prefix must match the model's `protocol` tag: the proxy is the

@@ -38,6 +38,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     k8sApiUrl: '',
     namespace: 'sardeenz',
     controlPlaneApiToken: 'api-token-should-never-leak',
+    weightsApiToken: '',
     publicUrl: '',
     ...overrides,
   };

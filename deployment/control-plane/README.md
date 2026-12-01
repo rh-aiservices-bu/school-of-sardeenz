@@ -45,7 +45,19 @@ store itself (no Kubernetes Job — so it works identically under Podman/VM). Th
 4. **Registry credentials for private artifacts.** Mount a Docker-format auth file and set
    `APPTAINER_AUTH_FILE` to its path. The checked-in Deployment mounts
    `sardeenz-librarian-registry` read-only for this purpose.
-5. **The SIF signing public key** (when `SARDEENZ_VERIFY_SIF=true`, the default) so
+5. **The weights volume, read-write.** Since #372 the control plane is the only read-write writer
+   of `sardeenz-weights` ([ADR-042](../../docs/architecture/adrs/adr-042-weights-placement.md)):
+   `POST /api/v1/weights/placements` extracts into `<weights>/.staging` and renames into
+   `<weights>/<name>`. Every worker mounts the claim `readOnly` and
+   `../sif-runner/weights-pvc-write-protection.yaml` denies any other Pod a read-write mount. If
+   the pod cannot create a directory under `/weights` (CephFS ownership), add a pod-level
+   `securityContext.fsGroup`/`supplementalGroups` set to the claim's owning GID **in your cluster
+   overlay** — never relax the SCC or the admission guard.
+6. **An air-gapped runner catalog**, if you use one: mount `runners.yaml` from a ConfigMap at
+   `/etc/sardeenz/catalog` (`readOnly`) and set
+   `SARDEENZ_RUNNER_CATALOG_URL=file:///etc/sardeenz/catalog/runners.yaml`. Do not use the weights
+   volume — it is platform-written only and guarded (ADR-042, D12).
+7. **The SIF signing public key** (when `SARDEENZ_VERIFY_SIF=true`, the default) so
    `apptainer verify` trusts pulled SIFs — same `sardeenz-sif-signing-pubkey` ConfigMap the workers
    use ([`../librarian/`](../librarian/)).
 
@@ -62,6 +74,9 @@ store itself (no Kubernetes Job — so it works identically under Podman/VM). Th
 | `SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH` | API-listener certificate (PEM); both-or-neither with the key | unset (plaintext)                         |
 | `SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH`  | API-listener private key (PEM); both-or-neither with the cert | unset (plaintext)                         |
 | `SARDEENZ_SERVICE_CA_PATH`    | PEM bundle trusted for platform Service TLS; no consumer until #371 | `/etc/sardeenz/service-ca/service-ca.crt` |
+| `SARDEENZ_WEIGHTS_API_TOKEN`  | Dedicated credential of the weights placement write routes (fail-closed; the BFF holds the same value) | — (required) |
+| `SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS` | Per-job pull+extract deadline (1–86400) | `3600` |
+| `SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES` | Hard ceiling on the extracted bytes, on top of 4x the layer's declared size | unset (4x) |
 
 The Deployment serves HTTPS on `:3000` ([ADR-041](../../docs/architecture/adrs/adr-041-native-tls-service-hops.md)):
 `service.yaml` carries `service.beta.openshift.io/serving-cert-secret-name:
