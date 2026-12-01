@@ -11,7 +11,7 @@ vi.mock('ioredis', () => ({ Redis: redisSpy, default: redisSpy }));
 
 // Dynamic on purpose (repo pattern, dashboard/server/__tests__/clients/redis.test.ts): the module
 // under test must be loaded after the hoisted ioredis mock is registered.
-const { createWorkerRedis } = await import('../redis-client.js');
+const { createWorkerRedis, needsServiceCaWait } = await import('../redis-client.js');
 import type { DevWorkerConfig } from '../config.js';
 
 const PEM = '-----BEGIN CERTIFICATE-----\nfake-ca\n-----END CERTIFICATE-----\n';
@@ -89,6 +89,19 @@ describe('createWorkerRedis data-store TLS (ADR-041 §8)', () => {
   it('fails closed when a rediss URL cannot be parsed', () => {
     expect(() => workerRedis('rediss://sardeenz-redis:notaport')).toThrow(
       /"tls" URL query parameter/,
+    );
+  });
+});
+
+describe('needsServiceCaWait (ADR-041 §6 bounded injection wait)', () => {
+  it('waits only for a rediss URL with the knob set', () => {
+    const base = { serviceCaPath: caPath };
+    expect(needsServiceCaWait({ ...base, redisUrl: 'rediss://sardeenz-redis:6379' })).toBe(true);
+    expect(needsServiceCaWait({ ...base, redisUrl: 'REDISS://sardeenz-redis:6379' })).toBe(true);
+    expect(needsServiceCaWait({ ...base, redisUrl: 'redis://localhost:6379' })).toBe(false);
+    expect(needsServiceCaWait({ ...base, redisUrl: 'valkeys://sardeenz-redis:6379' })).toBe(false);
+    expect(needsServiceCaWait({ redisUrl: 'rediss://sardeenz-redis:6379', serviceCaPath: '' })).toBe(
+      false,
     );
   });
 });

@@ -477,8 +477,9 @@ SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid();
 Certificates and bundles are read at process start (`pg` re-reads `sslrootcert` when it opens a new
 connection, but the supported path is the same). Rotating either means updating the store
 certificate and the bundle, then `oc rollout restart` the four consumer Deployments. Failure is
-loud, never a downgrade: an unreadable `SARDEENZ_SERVICE_CA_PATH` stops the client at construction
-with a message naming the variable; a readable but non-PEM bundle stops the proxy at startup
+loud, never a downgrade: on a fresh install an opted-in consumer waits up to 120 s for the bundle
+(ADR-041 §6) before the read fails; an unreadable `SARDEENZ_SERVICE_CA_PATH` then stops the client at
+construction with a message naming the variable; a readable but non-PEM bundle stops the proxy at startup
 (`TlsTrust::from_path` parses it) and fails the Node clients' TLS handshake at connect, still
 closed. No code path sets `rejectUnauthorized: false`, relaxes rustls verification or falls back to
 plaintext for an opted-in URL. A fresh install whose CA ConfigMap lands after the pod may restart
