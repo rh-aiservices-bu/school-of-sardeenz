@@ -84,7 +84,8 @@ test.describe('Weights', () => {
     await expect(page.getByText('model-x')).toBeVisible();
     await expect(page.getByText('3.0 GiB')).toBeVisible();
     await expect(page.getByRole('gridcell', { name: '4', exact: true })).toBeVisible();
-    await expect(page.getByText('Model directory')).toBeVisible();
+    // Exact: the placements empty-state body also contains the words "model directory".
+    await expect(page.getByText('Model directory', { exact: true })).toBeVisible();
     await expect(page.getByText('safetensors')).toBeVisible();
     await expect(page.getByText('Sharded')).toBeVisible();
     // The empty directory has no files, so it renders the no-size dash.
@@ -127,7 +128,8 @@ test.describe('Weights', () => {
 
     await page.goto(bffUrl(bffPort, '/weights'));
 
-    await page.getByRole('button', { name: 'model-x' }).click();
+    // Exact: the row kebab's accessible name is "Actions for model-x".
+    await page.getByRole('button', { name: 'model-x', exact: true }).click();
     await expect(page.getByText('shard-00001.safetensors')).toBeVisible();
     await expect(page.locator('.pf-v6-c-breadcrumb')).toContainText('model-x');
 
