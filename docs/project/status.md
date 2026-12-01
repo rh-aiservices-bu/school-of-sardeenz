@@ -1,12 +1,11 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-11-30 (M23 merged via #360 (`2b7ab65`), its decisions recorded as ADR-038/ADR-039
-via #361 (`e849cfd`); the parking, delete-race, cargo-advisory and proxy-benchmark items landed the
-same day (#364/#365/#366); the supply-chain follow-up closed #138 with ADR-040 via #367 (`9204681`)
-and re-triaged the accepted image CVEs (#356). M21 and M22 are merged, closed and recorded below.
-Next: the M23 cluster-gated proofs, M19's #315 and the vLLM/MLServer SIF republishes — see
-[Next](#next).)
+Last update: 2026-12-01 (M24 merged via six PRs — #374 `54ef076`, #375 `85c9832`, #376 `2add8f9`,
+#378 `1664d26`, #379 `95b85d5`, #380 `033726b` — closing #369/#370/#371/#372/#373 and the #377
+follow-ups; its decisions are ADR-041 (amended) and ADR-042. M23 is merged and recorded below.
+Next: M24's cluster-gated proofs, the two umbrella issues #334/#284, M19's #315, the vLLM/MLServer
+SIF republishes and the Base-image bumps — see [Open follow-ups](#open-follow-ups).)
 
 ## Phases (complete)
 
@@ -74,6 +73,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M21       | Failure-Mode Resilience (merged via #345 → `a5cee3f`) — lint honesty for `logs/` (#306), bounded catalog fetch (#296), no defaulted routing protocol tag (#309), typed wake-claim failures (#303), optional inference API key (#332), mass-divergence instance-row guard (#328), additive-only Redis-schema rule with version-skew tests (#331), `/wake` idempotency (#323), buffered-body budget (#300), two-replica proxy HA with PDB and a derived shutdown deadline (#330), ADR-031 plaintext posture (#333), scripted failure scenarios in both harnesses (#340) — milestone closed 2026-11-28     |
 | M22       | Security Posture & Supply Chain (merged via #344 → `270ade4`; decisions ADR-032…035 via #346 → `bebe3e8`) — OAuth exchange code instead of a URL-fragment JWT (#136), pinned Python test constraints (#182), pickle-weights refusal with `allowUnsafeWeights` (#336, ADR-032), gitleaks PR gate + nightly advisories + CODEOWNERS (#338, ADR-034), digest-pinned prereq images with a Dependabot coverage check (#339); #337 (SECURITY.md + threat model) via #348, then the Trivy triage follow-ups #350/#353 via #355 and ADR-036 (fixable-only code scanning) via #358 — milestone closed 2026-11-28 |
 | M23       | High Availability & Operability (merged via #360 → `2b7ab65`; decisions ADR-038/ADR-039 via #361 → `e849cfd`) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                 |
+| M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373) |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -346,14 +346,16 @@ last exercised in the M21-era gate), `make test-python` for both shims (228 pass
 PrometheusRule, and the strict docs build. Full per-issue reports in `.omp/reports/` (agent
 scratchpad, not committed).
 
-Next, in execution order (as of 2026-11-30):
+Next, in execution order (as of 2026-12-01):
 
 | Order | Milestone                    | Issues                                  | Notes                                                                                                                                                                                |
 | ----- | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | —     | M23 merge                    | #135, #241, #329, #342, #250, #341      | **Merged via #360 → `2b7ab65`**; ADR-038/ADR-039 via #361 (`e849cfd`). The cluster-gated proofs (pod-kill TTR, alert load test, a live stalled-ledger remedy) are still owner-run. |
-| 1     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The review seats' flagged residuals: shim 500s carry no request id, Fastify's `FSTDEP024` startup warning, the metric-stripper latent gap, the request-ids hop-table nit             |
+| —     | M24 merge                    | #369, #370, #371, #372, #373, #377      | **Merged via #374 (`54ef076`), #375 (`85c9832`), #376 (`2add8f9`), #378 (`1664d26`), #379 (`95b85d5`), #380 (`033726b`)**; ADR-041 amended, ADR-042 added. Every item's cluster-gated proofs are owner-run (see the M24 section). |
+| 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs, the #334/#284 umbrella fate, the two test residuals (SSE-degraded backoff, `hasConfig` hint) and the control-plane late-CA wait |
+| 2     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The review seats' flagged residuals: shim 500s carry no request id, Fastify's `FSTDEP024` startup warning, the metric-stripper latent gap, the request-ids hop-table nit             |
 | —     | M19 (remainder)              | #315                                    | Cluster-only; also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof                                                                  |
-| —     | Backlog                      | #334, #284, #351, #352                  | Each needs a design decision before it can be scheduled; #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-11-30, still blocked) |
+| —     | Backlog                      | #334, #284, #351, #352                  | #334/#284 now carry the M24 narrows (three deferred TLS hops; the weights clauses have landed) and close when those re-entries do; #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-11-30, still blocked) |
 | —     | CVE re-triage (no milestone) | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 — evidence in the threat model's re-triage log |
 | —     | Parking Lot                  | —                                       | Emptied 2026-11-30: #10 via #364 (`27f89f8`), #171 via #365 (`3a44e6d`), #186 via #366 (`3e0a6a2`).                                                                                 |
 
@@ -425,6 +427,65 @@ Earlier milestones:
   #286 and #288 had already merged early as P1/P2 follow-ups.
 
 Full plan: [`overall-plan.md`](overall-plan.md).
+
+## M24 — Encrypted Internal Hops & Weights Lifecycle (merged via six PRs)
+
+Planned as five work items in two waves; each item ran as its own PR off `dev` (owner merges, no
+milestone integration branch), through the Full pipeline with its assigned add-on seats (security
+and/or boundary) — blueprint → implement → review rounds → fix → verify → independent acceptance.
+Closed: #369, #370, #371, #372, #373 and the #377 follow-ups. The umbrellas
+[#334](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/334) and
+[#284](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/284) keep their recorded
+narrows (see Open follow-ups).
+
+- **#369 / I1 (PR #374 → `54ef076`)** — native TLS on the two Service-addressed token hops
+  (BFF→control plane, proxy→control plane). The API listener on `:3000` serves the OpenShift
+  service-serving certificate iff `SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH` and `…_KEY_PATH` are both
+  set (both-or-neither, a load error otherwise); both clients dial
+  `https://sardeenz-control-plane.<ns>.svc:3000` and trust the bundle at
+  `SARDEENZ_SERVICE_CA_PATH` — the single knob, now declared in all four configs and mounted from
+  `sardeenz-dashboard-service-ca` in the control-plane, proxy and worker pods. The shipped
+  manifests enable TLS (`appProtocol: https`, service-serving-cert annotation); admin `:3001`
+  stays plaintext and NetworkPolicy-bound. [ADR-041](../architecture/adrs/adr-041-native-tls-service-hops.md)
+  records the posture, the "verified name = dialed host" SAN rule, rotation by rollout restart, the
+  bounded 120 s fresh-install wait and the three narrows below; ADR-031 is marked amended.
+- **#370 / I2 (PR #375 → `85c9832`)** — weights discovery on the shared volume and a Weights page
+  (per-directory size/file count/manifest hints, breadcrumb navigation, `relativePath` identity),
+  plus deploy-time validation: `modelPath` is resolved to its real path and re-checked for
+  containment, and the deploy is refused when the path is absent or lacks weights markers while the
+  weights root is readable, failing open with a warning when it is not. ADR-032 amended with the
+  CephFS attribute-cache residual.
+- **#371 / I3 (PR #376 → `2add8f9`) and #377 (PR #378 → `1664d26`)** — the four Redis clients and
+  the control plane's PostgreSQL pool can verify a store certificate against the same bundle. Opt-in
+  is the connection string only (`rediss://`, `sslmode`), never a switch: the proxy gains
+  `tokio-rustls-comp` and one `build_redis_client` helper at both call sites; the three ioredis
+  clients pass `tls: { ca }`; `pg` receives the bundle as `sslrootcert`. D2 holds — the knob
+  replaces the trust store (a mixed-trust deployment supplies one combined PEM), a bad path fails
+  closed at startup, and the shipped PoC Valkey/PostgreSQL stay plaintext (`deployment/prereq/**`
+  untouched). ADR-041 §8 records it; the follow-up #377 extends the bounded injection wait to a
+  `rediss`-only BFF/worker and points ADR-031 §3 at the supersession.
+- **#372 / I4a (PR #379 → `95b85d5`)** — digest-pinned ORAS weights placement: the control plane
+  pulls a single-layer tar into `<weights>/.staging`, writes the `.sardeenz-weights.json` sidecar
+  inside staging, and atomically renames it into place, with a hardened reader (traversal, links,
+  entry/size bounds), progress + cancellation over the placement endpoints, five
+  `WEIGHTS_PLACEMENT_*` cluster events, and provenance read-back. Authority is a dedicated
+  `SARDEENZ_WEIGHTS_API_TOKEN` held only by the BFF; workers flip to a read-only weights mount and a
+  `sardeenz-weights` admission policy admits only the control-plane ServiceAccount as writer.
+  [ADR-042](../architecture/adrs/adr-042-weights-placement.md) records the decision; ADR-022 and the
+  air-gapped catalog path (D12, `/etc/sardeenz/catalog/runners.yaml`) move with it.
+- **#373 / I4b (PR #380 → `033726b`)** — the dashboard surface: an admin-only **Place weights**
+  action (digest-pinned reference + single-segment target, 409/503/400 mapping), an in-page
+  placements table (progress, terminal labels, failure text, admin cancel, 2 s poll only while a row
+  is active and 5 s when SSE is degraded), and a Details modal rendering the directory fields and the
+  sidecar provenance — a `404` renders "no provenance recorded", never an alert. `admin-readonly`
+  users read the page and Details and see no control; the BFF role gates remain the authority.
+
+Merged with dev CI green and the impacted-image publish green on every PR. **Cluster-gated (not
+provable in the dev container):** serving-cert SANs and CA injection lag against the 150 s probe
+budget, rotation by rollout restart, two replicas sharing one TLS Secret, a non-default namespace
+with the overlay-patched URL, a real `rediss://`/`sslmode=verify-full` handshake (including the
+knob-unset fail-closed observation and `pg_stat_ssl`), a multi-GB ORAS pull with registry auth, and
+CephFS `rename(2)`.
 
 ## Limitations and deploy-only verification
 
@@ -528,6 +589,23 @@ admission and enforcement (#232), SCC/`readOnlyRootFilesystem`/`runAsNonRoot` ru
 previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpad, not committed).
 
 ## Open follow-ups
+
+From M24 (recorded at the item level; none blocks the merge):
+
+- **Cluster-gated proofs** — the list at the end of the M24 section above: SAN/CA-injection timing,
+  rotation, two-replica cert sharing, non-default-namespace overlay, a live `rediss://` and
+  `sslmode=verify-full` handshake with `pg_stat_ssl`, the multi-GB ORAS pull and CephFS
+  `rename(2)`. Owner-run; ADR-041 §6 and ADR-042 carry the procedures.
+- **Umbrella fate** — #334's three narrows (control plane→worker pod-IP hop, BFF→proxy inference,
+  proxy→runner) and #284's remaining clauses are recorded on the umbrellas; closing either is the
+  owner's call now that I2/I3/I4a/I4b have landed.
+- **Test residuals** — the weights placement SSE-degraded 5 s backoff branch is not exercised by a
+  test, and the Weights directory table's hint column still omits `hasConfig` (pre-existing #370
+  asymmetry). Both are non-blocking; candidates for a small Backlog issue.
+- **Control plane on restart backoff for a late CA** — the BFF and worker now wait 120 s for the
+  bundle when their Redis URL opts in (#377); the control plane still relies on Kubernetes restart
+  backoff for its Redis/PostgreSQL clients on a fresh install (its startup file was shared with the
+  in-flight I4a session). One-line follow-up when convenient.
 
 From M23 (review-seat residuals, none blocking the merge):
 
