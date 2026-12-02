@@ -80,8 +80,8 @@ belongs in a decision record; put the pointer here.
 - Labels in use: `component/{proxy,contracts,control-plane,dashboard,devtools,docs}`,
   `priority/P0-critical … P3-low`, `area/{observability,security,correctness,testing,contracts,resilience}`,
   `bug`, `enhancement`, `documentation`. Pipeline labels `pipeline/direct`,
-  `pipeline/light` and `pipeline/full` exist on the repository (they have been applied per issue
-  since M15/M17); set one on every issue at planning time.
+  `pipeline/light` and `pipeline/full` exist on the repository and are used from M15/M17 onward
+  (not every older issue carries one); set one on every issue at planning time.
 - `$ARGUMENTS` matches a milestone by number or title substring
   (`M13`, `M13: Feature`, `13`).
 

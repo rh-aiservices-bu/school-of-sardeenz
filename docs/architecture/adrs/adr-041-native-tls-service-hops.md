@@ -144,8 +144,8 @@ read once, each consumer waits for it first:
   control-plane hop or its Redis client opts into TLS);
 - the worker agent waits the same bound for the CA bundle when its Redis URL is `rediss://`
   ([#377](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/377));
-- a plaintext run never waits — nor does a run with `SARDEENZ_SERVICE_CA_PATH` set while every
-  data-store URL is plaintext.
+- a plaintext run with TLS serving unset never waits — nor does a run with
+  `SARDEENZ_SERVICE_CA_PATH` set while every data-store URL is plaintext and serving TLS is unset.
 
 Every startup probe allows 150 s, so the wait fits inside it. Expiry ends in a loud startup error
 naming the missing path — never a plaintext start. The wait is in-process rather than an

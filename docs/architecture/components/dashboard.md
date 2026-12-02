@@ -140,6 +140,7 @@ The frontend never constructs PromQL queries. The BFF owns the query templates a
 | `/catalog`           | `RunnerCatalog`    | Runner catalog: browse and import runner SIFs                                     |
 | `/playground`        | `Playground`       | Chat playground against the inference endpoint (admin only; lazy chunk)           |
 | `/metrics`           | `MetricsDashboard` | Prometheus-backed performance charts (lazy chunk)                                 |
+| `/weights`           | `WeightsPage`      | Weights placement directory, provenance and admin-gated detail (ADR-042)          |
 
 ### State management
 

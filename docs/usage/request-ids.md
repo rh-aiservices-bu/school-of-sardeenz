@@ -74,6 +74,10 @@ These paths are deliberately not correlated, and no id is invented for them:
 - **Engine polling** (`/health`, `/memory-report` on a runner) is silent by design — only calls
   that arrived with an id log a line, so polling does not flood the runner's log.
 - **Startup log capture** replays a runner's stdout; those lines carry no id.
+- **A runner shim's `ClientDisconnect`.** A peer that aborts while a handler reads the body is not
+  a server fault: the shim re-raises it, so Starlette's outermost middleware renders the 500
+  outside the request-id layer and that response carries neither the header nor a shim log line
+  (the disconnected peer receives nothing).
 
 ## Operational notes
 

@@ -508,12 +508,12 @@ on top of `dev` `49e5416`. **Not yet pushed or PR'd; CI has not run on this bran
   before constructing both clients. `index.ts` constructs through it, keeps `redis.connect()` as a
   separate boot step before migrations, and loses the second serving-cert wait that would have made
   the worst case 240 s against the 150 s startup probe. No predicate semantics changed:
-  `withServiceCa` early-returns through the exported `databaseUsesServiceCa`, and `isTlsRedisUrl`
-  is the exported scheme test. ADR-041 §6 states the one-wait rule.
+  `withServiceCa` and the exported `databaseUsesServiceCa` share the same private
+  `serviceCaTarget` predicate, and `isTlsRedisUrl` is the exported scheme test. ADR-041 §6 states the one-wait rule.
 - **#385 — Weights degraded poll coverage and the `Config` hint.** The placements poll policy is
   now the exported pure `placementRefetchInterval(status, rows)` — degraded → 5 s regardless of
-  rows, connected + an active row → 2 s, otherwise off — tested directly plus one hook-wiring
-  case. The directory table renders `hasConfig` after the tokenizer, in the modal's order, with
+  rows; any other status polls at 2 s while a placement is active and not at all once every row
+  is terminal — tested directly plus one hook-wiring case. The directory table renders `hasConfig` after the tokenizer, in the modal's order, with
   `LabelGroup numLabels={4}` so four hints do not collapse; a separate render test and the
   `weights.spec.ts` `model-x` row assert `Config` without opening Details.
 - **#386 — e2e mock startup logs.** `MockControlPlane` serves
@@ -557,8 +557,10 @@ driven over ASGI with a test-only throwing route) are cluster/deploy-only; #389'
 Debt surfaced, not fixed: the security review's LOW on a pre-existing `stat`→`read` race in the
 `rediss` CA path — `waitForFile` proves the file non-empty, but the later `readFileSync` is a
 separate observation, so a CA file truncated to empty in between yields an empty `ca` (the default
-trust store) rather than failing closed. Also still open: the `request-ids.md` hop-table nit and
-Fastify's `FSTDEP024`.
+trust store) rather than failing closed — filed as
+[#390](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/390), which also covers the
+PostgreSQL `sslrootcert` half. Also still open: the `request-ids.md` hop-table nit and Fastify's
+`FSTDEP024`.
 
 ## Limitations and deploy-only verification
 

@@ -544,8 +544,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   backoff. Startup now proves all the material it will read — the CA bundle when either data-store
   client opts into TLS, and the serving cert/key when TLS serving is configured — in one
   `waitForFile` call before construction, so the total stays inside the 150 s startup probe.
-  Plaintext runs, and runs with the knob set but plaintext data-store URLs, still start with no
-  wait; expiry remains a loud error naming the missing path.
+  Plaintext runs with TLS serving unset, and runs with the knob set but plaintext data-store URLs
+  and no serving TLS, still start with no wait; expiry remains a loud error naming the missing
+  path.
 
 - **`ApptainerLauncher.stopChild` resolves a child that emits `exit` synchronously inside
   `kill('SIGTERM')` (#387).** Both stop timers are now armed before the listeners are wired and
