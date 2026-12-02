@@ -523,6 +523,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The control plane no longer crash-loops on a fresh TLS data-store install: it waits once,
+  bounded at 120 s, for the injected service-CA bundle before it opens a TLS data-store client
+  (#384).** When `SARDEENZ_SERVICE_CA_PATH` was configured with a `rediss://` Redis URL or an
+  `sslmode`-opted PostgreSQL URL and the service-ca operator had not injected the bundle yet, the
+  eager read at client construction killed the pod and recovery depended on Kubernetes restart
+  backoff. Startup now proves all the material it will read — the CA bundle when either data-store
+  client opts into TLS, and the serving cert/key when TLS serving is configured — in one
+  `waitForFile` call before construction, so the total stays inside the 150 s startup probe.
+  Plaintext runs, and runs with the knob set but plaintext data-store URLs, still start with no
+  wait; expiry remains a loud error naming the missing path.
+
 - **`ApptainerLauncher.stopChild` resolves a child that emits `exit` synchronously inside
   `kill('SIGTERM')` (#387).** Both stop timers are now armed before the listeners are wired and
   the signal is sent, so a synchronous `exit` clears two initialized timers instead of throwing a
