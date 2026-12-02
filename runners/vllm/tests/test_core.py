@@ -526,7 +526,12 @@ def _fake_memory_report(device_type: str = "CUDA") -> dict[str, object]:
     }
 
 
-def _test_app(monkeypatch: pytest.MonkeyPatch, scrape_value: int | None):
+def _test_app(
+    monkeypatch: pytest.MonkeyPatch,
+    scrape_value: int | None,
+    *,
+    raise_server_exceptions: bool = True,
+):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
@@ -538,7 +543,7 @@ def _test_app(monkeypatch: pytest.MonkeyPatch, scrape_value: int | None):
         app_module, "_scrape_active_requests", _scrape_returning(scrape_value)
     )
     app = app_module.create_app(parse_args(["--model", "/tmp/test-shim", "--port", "9101"]))
-    return TestClient(app), engine
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions), engine
 
 
 def _scrape_returning(value: int | None):
@@ -743,3 +748,72 @@ def test_uncorrelated_request_gets_an_id_but_logs_nothing(
 
     assert resp.headers["x-request-id"]
     assert not any("request_id=" in record.getMessage() for record in caplog.records)
+
+
+def test_unhandled_exception_500_carries_request_id(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    def _boom() -> None:
+        raise RuntimeError("boom")
+
+    client, _engine = _test_app(monkeypatch, scrape_value=0, raise_server_exceptions=False)
+    client.app.get("/_test/unhandled")(_boom)  # late registration is served (stack builds lazily)
+    caplog.set_level(logging.INFO)
+    with client:
+        resp = client.get("/_test/unhandled", headers={"x-request-id": "m25-388-check"})
+        assert resp.status_code == 500
+        assert resp.headers["x-request-id"] == "m25-388-check"
+        assert resp.headers["content-type"].startswith("application/json")
+        assert resp.json() == {"error": "Internal Server Error", "code": "INTERNAL_ERROR"}
+        assert "boom" not in resp.text
+
+        records = [
+            record
+            for record in caplog.records
+            if record.name == "sardeenz_vllm_runner"
+            and "request_id=m25-388-check" in record.getMessage()
+        ]
+        assert len(records) == 1
+        assert records[0].levelname == "ERROR"
+        assert records[0].exc_info is not None
+
+        # The ERROR line is not gated on an inbound header: no id in, generated id out + logged.
+        caplog.clear()
+        resp = client.get("/_test/unhandled")
+        generated = resp.headers["x-request-id"]
+        assert generated and generated != "m25-388-check"
+        assert resp.status_code == 500
+        assert resp.json() == {"error": "Internal Server Error", "code": "INTERNAL_ERROR"}
+
+        records = [
+            record
+            for record in caplog.records
+            if record.name == "sardeenz_vllm_runner"
+            and "request_id=" in record.getMessage()
+        ]
+        assert len(records) == 1
+        assert f"request_id={generated}" in records[0].getMessage()
+        assert records[0].exc_info is not None
+
+
+def test_client_disconnect_is_not_a_logged_500(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    from starlette.requests import ClientDisconnect  # after _test_app's importorskip("fastapi")
+
+    def _abort() -> None:
+        raise ClientDisconnect()
+
+    client, _engine = _test_app(monkeypatch, scrape_value=0, raise_server_exceptions=False)
+    client.app.get("/_test/disconnect")(_abort)
+    caplog.set_level(logging.INFO)
+    with client:
+        resp = client.get("/_test/disconnect", headers={"x-request-id": "m25-388-disconnect"})
+
+    # Re-raised, so the 500 is built outside the middleware: no header, no shim record.
+    assert resp.status_code == 500
+    assert "x-request-id" not in resp.headers
+    assert not any(
+        record.name == "sardeenz_vllm_runner" and "request_id=" in record.getMessage()
+        for record in caplog.records
+    )

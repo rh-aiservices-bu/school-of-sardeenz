@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.requests import ClientDisconnect
 
 from . import state as st
 from .cli import RunnerArgs
@@ -116,20 +117,33 @@ def create_app(args: RunnerArgs) -> FastAPI:
         The control plane sends `x-request-id` on its lifecycle calls; engine polling
         (`/health`) has no client request behind it, so it stays silent — otherwise every poll
         would add a log line. The printf-style message keeps the id greppable next to the line.
+        An unhandled exception is rendered here as a 500 that keeps the id and logs one
+        correlated traceback line (#388).
         """
         raw = request.headers.get("x-request-id")
         inbound = raw if raw and _REQUEST_ID_RE.fullmatch(raw) else None
         rid = inbound or str(uuid.uuid4())
-        response = await call_next(request)
-        response.headers["x-request-id"] = rid
-        if inbound:
-            log.info(
-                "%s %s -> %d request_id=%s",
-                request.method,
-                request.url.path,
-                response.status_code,
-                rid,
+        request.state.request_id = rid
+        try:
+            response = await call_next(request)
+        except ClientDisconnect:
+            # Peer abort, not a server fault: let the server layer close the connection (#388).
+            raise
+        except Exception:
+            log.exception(
+                "%s %s failed request_id=%s", request.method, request.url.path, rid
             )
+            response = _error(500, "INTERNAL_ERROR", "Internal Server Error")
+        else:
+            if inbound:
+                log.info(
+                    "%s %s -> %d request_id=%s",
+                    request.method,
+                    request.url.path,
+                    response.status_code,
+                    rid,
+                )
+        response.headers["x-request-id"] = rid
         return response
 
     def status() -> st.RunnerStatus:

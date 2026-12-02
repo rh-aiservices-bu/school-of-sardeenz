@@ -18,6 +18,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **A crash inside either runner shim now returns a 500 that keeps the request id (#388).** An
+  unhandled exception in the vLLM or MLServer runner used to escape the request-id middleware, so
+  the caller got a bare 500 with no `x-request-id` and the shim logged nothing about it. Both shims
+  now answer `500` with `Content-Type: application/json` and
+  `{"error":"Internal Server Error","code":"INTERNAL_ERROR"}` — the same envelope the handled
+  errors use — echo the adopted-or-generated `x-request-id`, and log exactly one `ERROR` line with
+  the id and the traceback. Handled-error responses, their bodies and their codes are unchanged.
+
 - **The Prometheus rule gate recognises every Rust test form (#389).** The deployment check that
   proves each alert's metric is really emitted now blanks Rust items gated by
   `#[cfg(all(test, …))]` and `#[cfg(any(test, …))]` (single- and multi-line), bare `#[test]` and
