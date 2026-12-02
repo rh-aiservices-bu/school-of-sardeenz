@@ -523,6 +523,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **`ApptainerLauncher.stopChild` resolves a child that emits `exit` synchronously inside
+  `kill('SIGTERM')` (#387).** Both stop timers are now armed before the listeners are wired and
+  the signal is sent, so a synchronous `exit` clears two initialized timers instead of throwing a
+  temporal-dead-zone `ReferenceError` that rejected the teardown; the resolved stop leaves no
+  timer behind (the un-`unref`'d backstop included). A `kill` that throws now rejects `stop()`
+  after clearing both timers, since the signal was never delivered.
+
 - **A DELETE of a model whose deploy has committed its Postgres row but not yet created its first
   Redis instance no longer removes the row out from under the launch (#171).** `POST
   /api/v1/models` now holds a process-local per-model deploy claim — symmetric to the #140 delete
