@@ -301,6 +301,14 @@ export class MockControlPlane {
       return reply.send({ ...model, instances });
     });
 
+    // Model-level startup-log sessions (#386). The real route validates the model name and
+    // answers 400 on a malformed one (control-plane/src/routes/model-logs.ts:31–45); the mock
+    // answers 200 for any name because every fixture name is valid — a deliberate divergence.
+    app.get<{ Params: { name: string } }>(
+      '/api/v1/models/:name/startup-logs',
+      async (_req, reply) => reply.send({ sessions: [] }),
+    );
+
     app.post('/api/v1/models', async (req, reply) => {
       const body = req.body as MockModelInfo;
       const existing = this.state.models.find((m) => m.modelName === body.modelName);
