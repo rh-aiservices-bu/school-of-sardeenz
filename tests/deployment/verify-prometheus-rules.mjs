@@ -15,10 +15,15 @@
 // suffix to its base name, or be cluster-provided (`up`, `kube_*` from kube-state-metrics).
 //
 // Test sources are not emission sites. `control-plane/src/**/__tests__/**` and `*.test.ts` /
-// `*.spec.ts` are skipped, and Rust items behind a `#[cfg(test)]` attribute are blanked out: a
-// metric literal that exists only in a test would resolve this gate while the series never reaches
-// Prometheus — the first failure mode above. `verify-prometheus-rules.cases.mjs` keeps both
-// exclusions honest with the positive and negative controls that prove them.
+// `*.spec.ts` are skipped, and Rust test items are blanked out: a `cfg(...)` predicate that
+// includes a bare `test` identifier (directly, or in an `all`/`any` branch), a bare `#[test]` and
+// `#[tokio::test]`. A metric literal that exists only in a test would resolve this gate while the
+// series never reaches Prometheus — the first failure mode above. The scan is token-aware, so the
+// same text inside a comment or a string blanks nothing. It is deliberately fail-closed:
+// `#[cfg(any(test, feature = "x"))]` can compile in production when the feature is enabled, so
+// blanking that item can report a real metric as undefined — a false failure, never a false pass.
+// `verify-prometheus-rules.cases.mjs` keeps both exclusions honest with the positive and negative
+// controls that prove them.
 //
 // `promtool check rules` still runs in CI: this script validates names and structure, promtool
 // validates PromQL syntax and duplicate alert names.
@@ -211,8 +216,9 @@ function collectSourceFiles(directory, extensions, found = []) {
  * quoted-name search is exact and does not match a comment that merely mentions a name.
  *
  * Test sources are excluded (`collectSourceFiles` for test files and directories, and
- * `stripRustTestItems` for inline Rust test modules): a literal that exists only under test would
- * resolve an alert that can never fire, the first failure mode in this file's header.
+ * `stripRustTestItems` for inline Rust test items — `#[test]`, `#[tokio::test]`, and `cfg(...)`
+ * predicates gated on `test`): a literal that exists only under test would resolve an alert that
+ * can never fire, the first failure mode in this file's header.
  * `--source-root` exists so `verify-prometheus-rules.cases.mjs` can prove the exclusion on a
  * synthetic tree. */
 function buildEmissionCorpus(sourceRoot = repositoryRoot) {
@@ -224,8 +230,6 @@ function buildEmissionCorpus(sourceRoot = repositoryRoot) {
   );
   return [...rustSources, ...typescriptSources].join('\n');
 }
-
-const rustTestAttribute = '#[cfg(test)]';
 
 /** Index past the end of the non-code token that starts at `index`, or `index` itself when the
  * byte there is code. Strings, raw strings, char literals and comments are skipped so a brace in
@@ -301,10 +305,136 @@ function matchingBraceEnd(source, openIndex) {
   return source.length;
 }
 
-/** Index just past the item a `#[cfg(test)]` attribute applies to: its block's closing brace, or
- * the `;` of a body-less declaration (`#[cfg(test)] mod tests;`). */
-function endOfRustTestItem(source, attributeIndex) {
-  for (let index = attributeIndex + rustTestAttribute.length; index < source.length; index += 1) {
+/** True when the non-code token that starts at `index` is a literal rather than a comment, so the
+ * attribute reader can emit one opaque string token for it. */
+function startsRustLiteral(source, index) {
+  const char = source[index];
+  if (char === '/' && (source[index + 1] === '/' || source[index + 1] === '*')) return false;
+  if (char === '"') return true;
+  return (
+    /^b?r(#*)"/.test(source.slice(index, index + 24)) ||
+    /^'(?:\\.|[^\\'])'/.test(source.slice(index, index + 4))
+  );
+}
+
+/** The tokens of the outer attribute that starts at `hashIndex`, and the index just past its
+ * closing `]` (`{ end, tokens }`), or `null` when the bytes there are not an outer attribute.
+ *
+ * Strings, raw strings, char literals and comments inside the attribute are skipped with
+ * `skipRustToken`, so a `]` or a `#` inside a `doc = "…"` value can neither end the attribute nor
+ * start another one, and a multi-line predicate reads as one attribute. Tokens are identifiers,
+ * the punctuation `(` `)` `,` `=` `::`, and one `string` token per literal; anything else inside
+ * the brackets is ignored. An unterminated attribute ends at the end of the file (fail-safe: the
+ * caller may blank that item, never crash). */
+function readRustAttribute(source, hashIndex) {
+  if (source[hashIndex] !== '#' || source[hashIndex + 1] !== '[') return null;
+  const tokens = [];
+  let depth = 0;
+  let index = hashIndex + 2;
+  while (index < source.length) {
+    const skipped = skipRustToken(source, index);
+    if (skipped !== index) {
+      if (startsRustLiteral(source, index)) tokens.push({ type: 'string', value: '' });
+      index = skipped + 1;
+      continue;
+    }
+    const char = source[index];
+    if (char === ']' && depth === 0) return { end: index + 1, tokens };
+    if (char === '(') {
+      depth += 1;
+      tokens.push({ type: 'punct', value: '(' });
+    } else if (char === ')') {
+      depth -= 1;
+      tokens.push({ type: 'punct', value: ')' });
+    } else if (char === ',' || char === '=') {
+      tokens.push({ type: 'punct', value: char });
+    } else if (char === ':' && source[index + 1] === ':') {
+      tokens.push({ type: 'punct', value: '::' });
+      index += 1;
+    } else if (/[A-Za-z_]/.test(char)) {
+      let end = index + 1;
+      while (end < source.length && /[A-Za-z0-9_]/.test(source[end])) end += 1;
+      tokens.push({ type: 'ident', value: source.slice(index, end) });
+      index = end - 1;
+    }
+    index += 1;
+  }
+  return { end: source.length, tokens };
+}
+
+/** Split one comma-separated predicate argument list at the commas outside nested parentheses. */
+function splitCfgArguments(tokens) {
+  const args = [];
+  let current = [];
+  let depth = 0;
+  for (const token of tokens) {
+    if (token.type === 'punct' && token.value === '(') depth += 1;
+    if (token.type === 'punct' && token.value === ')') depth -= 1;
+    if (token.type === 'punct' && token.value === ',' && depth === 0) {
+      args.push(current);
+      current = [];
+      continue;
+    }
+    current.push(token);
+  }
+  if (current.length > 0) args.push(current);
+  return args;
+}
+
+/** True when a `cfg(...)` predicate can be enabled for test code: a bare `test` identifier, or an
+ * `all`/`any` branch that is. `not(...)` is production by construction and is not recursed into;
+ * `feature = "test"` is a string value, never the `test` identifier. `all` and `any` share the
+ * "any branch enables it" rule: blanking is the conservative direction here. */
+function evaluateCfgPredicate(tokens) {
+  if (tokens.length === 1 && tokens[0].type === 'ident' && tokens[0].value === 'test') return true;
+  const opensCall =
+    tokens.length >= 3 &&
+    tokens[0].type === 'ident' &&
+    (tokens[0].value === 'all' || tokens[0].value === 'any') &&
+    tokens[1].type === 'punct' &&
+    tokens[1].value === '(' &&
+    tokens.at(-1).type === 'punct' &&
+    tokens.at(-1).value === ')';
+  if (!opensCall) return false;
+  return splitCfgArguments(tokens.slice(2, -1)).some(evaluateCfgPredicate);
+}
+
+/** True when this attribute gates its item on test code: `#[test]`, `#[tokio::test]`, or a
+ * `#[cfg(...)]` whose predicate evaluates true. Any other attribute (`#[ignore]`,
+ * `#[should_panic]`, `#[cfg_attr(…)]`, `#[rstest]`) leaves its item production code. */
+function isRustTestAttribute(tokens) {
+  if (tokens.length === 1 && tokens[0].type === 'ident' && tokens[0].value === 'test') {
+    return true;
+  }
+  if (
+    tokens.length === 3 &&
+    tokens[0].type === 'ident' &&
+    tokens[0].value === 'tokio' &&
+    tokens[1].type === 'punct' &&
+    tokens[1].value === '::' &&
+    tokens[2].type === 'ident' &&
+    tokens[2].value === 'test'
+  ) {
+    return true;
+  }
+  if (
+    tokens.length >= 4 &&
+    tokens[0].type === 'ident' &&
+    tokens[0].value === 'cfg' &&
+    tokens[1].type === 'punct' &&
+    tokens[1].value === '(' &&
+    tokens.at(-1).type === 'punct' &&
+    tokens.at(-1).value === ')'
+  ) {
+    return evaluateCfgPredicate(tokens.slice(2, -1));
+  }
+  return false;
+}
+
+/** Index just past the item an attribute ending at `startIndex` applies to: its block's closing
+ * brace, or the `;` of a body-less declaration (`#[cfg(test)] mod tests;`). */
+function endOfRustTestItem(source, startIndex) {
+  for (let index = startIndex; index < source.length; index += 1) {
     const skipped = skipRustToken(source, index);
     if (skipped !== index) {
       index = skipped;
@@ -323,24 +453,56 @@ function isAttributeAtLineStart(source, index) {
   return /^[ \t]*$/.test(source.slice(lineStart, index));
 }
 
-/** Blank every Rust item gated on `#[cfg(test)]` out of `source`.
+/** The next test-item attribute at or after `fromIndex`: `{ index, end }`, its `#` and the index
+ * just past its `]`, or `null`.
+ *
+ * The scan reuses `skipRustToken`, so comments, strings and raw strings are jumped over whole: a
+ * `#[cfg(test)]` quoted inside one is plain text, never an attribute. Anything else is skipped one
+ * byte at a time, so a non-test attribute's contents and whatever follows it are still scanned. */
+function findRustTestAttribute(source, fromIndex) {
+  let index = fromIndex;
+  while (index < source.length) {
+    const skipped = skipRustToken(source, index);
+    if (skipped !== index) {
+      index = skipped + 1;
+      continue;
+    }
+    if (
+      source[index] === '#' &&
+      source[index + 1] === '[' &&
+      isAttributeAtLineStart(source, index)
+    ) {
+      const attribute = readRustAttribute(source, index);
+      if (attribute !== null && isRustTestAttribute(attribute.tokens)) {
+        return { index, end: attribute.end };
+      }
+    }
+    index += 1;
+  }
+  return null;
+}
+
+/** Blank every Rust item gated on a test attribute out of `source`.
  *
  * The attribute leads a whole module (`#[cfg(test)] mod tests { … }`) or a single item inside an
  * impl block (`    #[cfg(test)] fn helper(…) { … }`), and production code follows both — so the
- * item's own braces are matched and the rest of the file is kept. */
+ * item's own braces are matched and the rest of the file is kept. The attribute is found and
+ * parsed token-wise (`findRustTestAttribute`), so the same text inside a comment or a raw string
+ * blanks nothing.
+ *
+ * Deliberately fail-closed: `#[cfg(any(test, feature = "x"))]` (or `all(test, …)`) can compile in
+ * a production build when the feature is enabled, so blanking it reports a real metric as
+ * undefined. That is a false failure, never a false pass, and no such form exists in `proxy/src`
+ * today. */
 function stripRustTestItems(source) {
   let kept = '';
   let cursor = 0;
   let searchFrom = 0;
   for (;;) {
-    const attribute = source.indexOf(rustTestAttribute, searchFrom);
-    if (attribute === -1) return kept + source.slice(cursor);
-    if (!isAttributeAtLineStart(source, attribute)) {
-      searchFrom = attribute + rustTestAttribute.length;
-      continue;
-    }
-    kept += source.slice(cursor, attribute);
-    cursor = endOfRustTestItem(source, attribute);
+    const found = findRustTestAttribute(source, searchFrom);
+    if (found === null) return kept + source.slice(cursor);
+    kept += source.slice(cursor, found.index);
+    cursor = endOfRustTestItem(source, found.end);
     searchFrom = cursor;
   }
 }

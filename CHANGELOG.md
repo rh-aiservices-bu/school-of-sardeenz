@@ -18,6 +18,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The Prometheus rule gate recognises every Rust test form (#389).** The deployment check that
+  proves each alert's metric is really emitted now blanks Rust items gated by
+  `#[cfg(all(test, …))]` and `#[cfg(any(test, …))]` (single- and multi-line), bare `#[test]` and
+  `#[tokio::test]`; previously only the exact text `#[cfg(test)]` was understood, so a test-only
+  metric in those forms could green-light a rule that never fires. The same text inside a comment or
+  a raw string no longer blanks the production code that follows, while `not(test)` and
+  `feature = "test"` items stay counted. The rule set and its 24 alerts are unchanged.
+
 - **The proxy's forwarding overhead is measured, not assumed (#186).** An `#[ignore]`d release-mode
   integration benchmark (`proxy/tests/integration/bench_forwarding_overhead.rs`, driven by
   `scripts/bench-proxy-overhead.sh`) compares client → runner against client → proxy → runner on
