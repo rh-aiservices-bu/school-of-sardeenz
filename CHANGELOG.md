@@ -1036,6 +1036,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- **The npm advisories from the 2026-12-01 nightly sweep are cleared in the root lockfile
+  (#347).** `npm update cross-spawn ws glob --package-lock-only` moved `cross-spawn`
+  7.0.6 → 7.1.2 (GHSA-ghv9-86vm-4v8m, command injection on Windows when spawning batch files;
+  dev-only via `eslint`), `ws` 8.22.2 → 8.23.1 (GHSA-37g9-w4hg-h9qr, memory exhaustion from
+  unbounded automatic pong responses; dev-only via `jsdom`) and `glob` 14.0.5 → 14.0.7 (the
+  `ignore` patterns bypassed the `braceExpandMax` limit `pattern` already honoured; runtime via
+  the dashboard BFF's `@fastify/static`). Every fix is inside the range the existing manifests
+  already allow, so no `package.json` changes: npm hoisted `glob` from under `@fastify/static`
+  to the root `node_modules` and moved its private tree with it (`brace-expansion`
+  5.0.13 → 5.1.2, `minimatch` 11.0.8 → 11.0.10, `balanced-match` unchanged), which is the only
+  other lockfile movement. `npm audit` on the new lockfile reports zero findings and the two
+  Dependabot rows (`#166` glob, `#167` cross-spawn) clear with it; the cargo sweep's two
+  unmaintained warnings (`chrono`, `rustls-pemfile`) have no fixed upgrade and stay.
+
 - **The librarian verifies a source image's own signature before it signs the SIF (#138).**
   `scripts/build-sif.sh` gained `--cosign-identity-regexp` / `--cosign-oidc-issuer` and
   `--cosign-key`; when either is given, `cosign verify` runs against the digest-pinned OCI image
