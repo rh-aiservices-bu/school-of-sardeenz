@@ -74,8 +74,13 @@ hop has to agree on the validation rule and on which copy wins when a header rep
   at each sink.
 - A client-supplied id that a proxy drops is _not_ replaced with a fresh one for the downstream hop:
   the adopted value travels, so the client's id is the one the operator greps for.
-- The Python shims' unhandled-exception (500) path does not carry the id today; the residual is
-  recorded in `docs/project/status.md` rather than papered over.
+- An unhandled exception inside either Python shim is rendered inside the same middleware
+  ([#388](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/388)): the response is the
+  contract's flat `ErrorResponse` (`500`, `{"error":"Internal Server Error","code":"INTERNAL_ERROR"}`,
+  `application/json`), it echoes the adopted-or-generated `x-request-id`, and exactly one ERROR line
+  carries the id and the traceback. `str(exc)` never reaches the body, `ClientDisconnect` is
+  re-raised as a peer abort, and handled errors keep their bodies and codes. This closes the
+  known-gap this decision originally recorded.
 
 ## Non-goals
 
