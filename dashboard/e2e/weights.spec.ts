@@ -88,6 +88,7 @@ test.describe('Weights', () => {
     await expect(page.getByText('Model directory', { exact: true })).toBeVisible();
     await expect(page.getByText('safetensors')).toBeVisible();
     await expect(page.getByText('Sharded')).toBeVisible();
+    await expect(page.getByText('Config', { exact: true })).toBeVisible();
     // The empty directory has no files, so it renders the no-size dash.
     await expect(page.getByText('—').first()).toBeVisible();
     // A capped entry keeps the lower-bound marker on both figures: ≥ 0 B and ≥ 0.

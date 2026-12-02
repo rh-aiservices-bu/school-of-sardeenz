@@ -523,6 +523,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The Weights directory table now shows the `Config` hint for a directory whose
+  `manifestHints.hasConfig` is true (#385).** The listing column previously rendered only format,
+  sharded and tokenizer, so config presence was visible only after opening Details; the hint order
+  now matches the modal and the label group shows all four hints instead of collapsing the last one.
+
 - **The control plane no longer crash-loops on a fresh TLS data-store install: it waits once,
   bounded at 120 s, for the injected service-CA bundle before it opens a TLS data-store client
   (#384).** When `SARDEENZ_SERVICE_CA_PATH` was configured with a `rediss://` Redis URL or an

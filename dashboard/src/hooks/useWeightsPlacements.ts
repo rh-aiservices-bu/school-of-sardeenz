@@ -1,12 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { WeightsPlacementState } from '@sardeenz/types';
 import { api } from '../api/client';
-import type { WeightsPlacementRequest } from '../api/client';
-import { useEventStreamStatus } from './useEventStream';
+import type { WeightsPlacementRequest, WeightsPlacementStatus } from '../api/client';
+import { useEventStreamStatus, type ConnectionStatus } from './useEventStream';
 
 // A placement that has not reached a terminal state yet (PULLING or EXTRACTING).
 export function isPlacementActive(state: WeightsPlacementState | undefined): boolean {
   return state === WeightsPlacementState.PULLING || state === WeightsPlacementState.EXTRACTING;
+}
+
+// A degraded stream polls steadily whatever the rows say; otherwise poll only while a placement
+// is actually moving, and not at all once everything is terminal.
+export function placementRefetchInterval(
+  status: ConnectionStatus,
+  rows: WeightsPlacementStatus[],
+): number | false {
+  if (status === 'degraded') return 5_000;
+  return rows.some((row) => isPlacementActive(row.state)) ? 2_000 : false;
 }
 
 // In-flight plus recent terminal placements. Progress arrives via the SSE stream
@@ -18,11 +28,7 @@ export function useWeightsPlacements() {
   return useQuery({
     queryKey: ['weights', 'placements'],
     queryFn: ({ signal }) => api.weights.placements.list(signal),
-    refetchInterval: (query) => {
-      if (sseStatus === 'degraded') return 5_000;
-      const rows = query.state.data ?? [];
-      return rows.some((row) => isPlacementActive(row.state)) ? 2_000 : false;
-    },
+    refetchInterval: (query) => placementRefetchInterval(sseStatus, query.state.data ?? []),
   });
 }
 
