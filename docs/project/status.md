@@ -1,11 +1,12 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-02 (M25 complete on `milestone/m25-backlog-hardening`, commits `a7849b6` …
-`a5e052d` on top of `dev` `49e5416` — six hardening issues #384–#389, not yet pushed or PR'd;
-ADR-041 §6 updated and ADR-039's known gap closed. M24 is merged and recorded below. Next: M24's
-cluster-gated proofs, M25's own cluster-only and CI-only proofs, the recorded TLS-hop narrows (#334
-closed 2026-12-01), M19's #315, the vLLM/MLServer SIF republishes and the Base-image bumps — see
+Last update: 2026-12-03 (M25 merged to `dev` via PR #391, squash `6ce5582` — six hardening issues
+#384–#389, all closed; the PR's CI and the post-merge impacted-image publish are green. ADR-041 §6
+updated and ADR-039's known gap closed. M24 is merged and recorded below. Next: M24's cluster-gated
+proofs, M25's own cluster-only proofs (a real late service-CA injection for #384, a real engine
+crash for #388), the recorded TLS-hop narrows (#334 closed 2026-12-01), M19's #315, the
+vLLM/MLServer SIF republishes and the Base-image bumps — see
 [Open follow-ups](#open-follow-ups).)
 
 ## Phases (complete)
@@ -75,7 +76,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M22       | Security Posture & Supply Chain (merged via #344 → `270ade4`; decisions ADR-032…035 via #346 → `bebe3e8`) — OAuth exchange code instead of a URL-fragment JWT (#136), pinned Python test constraints (#182), pickle-weights refusal with `allowUnsafeWeights` (#336, ADR-032), gitleaks PR gate + nightly advisories + CODEOWNERS (#338, ADR-034), digest-pinned prereq images with a Dependabot coverage check (#339); #337 (SECURITY.md + threat model) via #348, then the Trivy triage follow-ups #350/#353 via #355 and ADR-036 (fixable-only code scanning) via #358 — milestone closed 2026-11-28 |
 | M23       | High Availability & Operability (merged via #360 → `2b7ab65`; decisions ADR-038/ADR-039 via #361 → `e849cfd`) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                 |
 | M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373) |
-| M25       | Backlog Hardening (complete on `milestone/m25-backlog-hardening`, not yet pushed or PR'd) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
+| M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -352,7 +353,7 @@ Next, in execution order (as of 2026-12-02):
 
 | Order | Milestone                    | Issues                                  | Notes                                                                                                                                                                                |
 | ----- | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| —     | M25 merge                    | #384, #385, #386, #387, #388, #389      | **Complete on `milestone/m25-backlog-hardening`** (`a7849b6` … `a5e052d`, base `dev` `49e5416`), awaiting the owner's push and PR. Its cluster-only proofs (a real late service-CA injection for #384, a real engine crash for #388) and the CI-only `promtool` run for #389 stay open — see the M25 section. |
+| —     | M25 merge                    | #384, #385, #386, #387, #388, #389      | **Merged via #391 → `6ce5582`**, all six closed. The PR's CI proved the `promtool` half of #389; its cluster-only proofs (a real late service-CA injection for #384, a real engine crash for #388) stay owner-run — see the M25 section. |
 | —     | M23 merge                    | #135, #241, #329, #342, #250, #341      | **Merged via #360 → `2b7ab65`**; ADR-038/ADR-039 via #361 (`e849cfd`). The cluster-gated proofs (pod-kill TTR, alert load test, a live stalled-ledger remedy) are still owner-run. |
 | —     | M24 merge                    | #369, #370, #371, #372, #373, #377      | **Merged via #374 (`54ef076`), #375 (`85c9832`), #376 (`2add8f9`), #378 (`1664d26`), #379 (`95b85d5`), #380 (`033726b`)**; ADR-041 amended, ADR-042 added. Every item's cluster-gated proofs are owner-run (see the M24 section). |
 | 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs and the recorded #334 TLS-hop narrows (the M25 test residuals and the control-plane late-CA wait are delivered by #384/#385) |
@@ -491,14 +492,15 @@ with the overlay-patched URL, a real `rediss://`/`sslmode=verify-full` handshake
 knob-unset fail-closed observation and `pg_stat_ssl`), a multi-GB ORAS pull with registry auth, and
 CephFS `rename(2)`.
 
-## M25 — Backlog Hardening (complete on `milestone/m25-backlog-hardening`)
+## M25 — Backlog Hardening (merged via #391 → `6ce5582`)
 
 Planned as six independent hardening items (#384–#389) in three waves; all are in-repo, none is
 cluster- or upstream-image-gated at implementation time. Each ran its own pipeline (four
 `pipeline/light`; #384 full + security; #388 full + boundary after its dated body decision), with
 per-item review, verification and acceptance. All six are committed on the milestone branch —
 `a7849b6` #389, `f78f19a` #387, `bea760c` #384, `5700a11` #386, `1992c6c` #385, `a5e052d` #388 —
-on top of `dev` `49e5416`. **Not yet pushed or PR'd; CI has not run on this branch.**
+on top of `dev` `49e5416`. **Merged to `dev` via PR #391 (squash `6ce5582`); the PR's CI run was
+green (typecheck/lint/test, control-plane integration, dashboard e2e, pytest, `promtool`, gitleaks).**
 
 - **#384 — one bounded control-plane startup wait.** New `control-plane/src/bootstrap.ts`:
   `needsServiceCaWait` and `startupMaterialPaths` collect the material the process reads once — the
@@ -785,7 +787,7 @@ From M17 (reviewer-recorded, non-blocking):
 
 ## Notable changes
 
-M25 — Backlog Hardening (2026-12-02, milestone branch `milestone/m25-backlog-hardening`):
+M25 — Backlog Hardening (2026-12-02, merged 2026-12-03 via #391 → `6ce5582`):
 
 - The control plane now proves **all** the startup material it will read in one bounded 120 s wait
   before it constructs its Redis and PostgreSQL clients — serving cert/key and, when a data-store
