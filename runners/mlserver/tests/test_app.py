@@ -83,13 +83,16 @@ async def _wait_ready(client: httpx.AsyncClient) -> None:
 
 
 def _drive(
-    app: Any, scenario: Callable[[Any, httpx.AsyncClient], Awaitable[None]]
+    app: Any,
+    scenario: Callable[[Any, httpx.AsyncClient], Awaitable[None]],
+    *,
+    raise_app_exceptions: bool = True,
 ) -> None:
     """Run ``scenario(app, client)`` with the app's lifespan active, on the test's own loop."""
 
     async def runner() -> None:
         async with app.router.lifespan_context(app):
-            transport = httpx.ASGITransport(app=app)
+            transport = httpx.ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions)
             async with httpx.AsyncClient(transport=transport, base_url="http://shim") as client:
                 await _wait_ready(client)
                 await scenario(app, client)
@@ -322,3 +325,73 @@ def test_uncorrelated_request_gets_an_id_but_logs_nothing(
 
     _drive(conformance_app, scenario)
     assert not any("request_id=" in record.getMessage() for record in caplog.records)
+
+
+def test_unhandled_exception_500_carries_request_id(
+    conformance_app: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    def _boom() -> None:
+        raise RuntimeError("boom")
+
+    conformance_app.get("/_test/unhandled")(_boom)
+    caplog.set_level(logging.INFO)
+
+    async def scenario(_app: Any, client: httpx.AsyncClient) -> None:
+        resp = await client.get("/_test/unhandled", headers={"x-request-id": "m25-388-check"})
+        assert resp.status_code == 500
+        assert resp.headers["x-request-id"] == "m25-388-check"
+        assert resp.headers["content-type"].startswith("application/json")
+        assert resp.json() == {"error": "Internal Server Error", "code": "INTERNAL_ERROR"}
+        assert "boom" not in resp.text
+
+        records = [
+            record
+            for record in caplog.records
+            if record.name == "sardeenz_mlserver_runner"
+            and "request_id=m25-388-check" in record.getMessage()
+        ]
+        assert len(records) == 1
+        assert records[0].levelname == "ERROR"
+        assert records[0].exc_info is not None
+
+        caplog.clear()
+        resp = await client.get("/_test/unhandled")
+        generated = resp.headers["x-request-id"]
+        assert generated and generated != "m25-388-check"
+        assert resp.status_code == 500
+        assert resp.json() == {"error": "Internal Server Error", "code": "INTERNAL_ERROR"}
+
+        records = [
+            record
+            for record in caplog.records
+            if record.name == "sardeenz_mlserver_runner"
+            and "request_id=" in record.getMessage()
+        ]
+        assert len(records) == 1
+        assert f"request_id={generated}" in records[0].getMessage()
+        assert records[0].exc_info is not None
+
+    _drive(conformance_app, scenario, raise_app_exceptions=False)
+
+
+def test_client_disconnect_is_not_a_logged_500(
+    conformance_app: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    from starlette.requests import ClientDisconnect
+
+    def _abort() -> None:
+        raise ClientDisconnect()
+
+    conformance_app.get("/_test/disconnect")(_abort)
+    caplog.set_level(logging.INFO)
+
+    async def scenario(_app: Any, client: httpx.AsyncClient) -> None:
+        resp = await client.get("/_test/disconnect", headers={"x-request-id": "m25-388-disconnect"})
+        assert resp.status_code == 500
+        assert "x-request-id" not in resp.headers
+
+    _drive(conformance_app, scenario, raise_app_exceptions=False)
+    assert not any(
+        record.name == "sardeenz_mlserver_runner" and "request_id=" in record.getMessage()
+        for record in caplog.records
+    )

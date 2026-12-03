@@ -134,12 +134,18 @@ documented rule is still a rollout restart — that is the supported and tested 
 A pod can start before the operator injects the Secret or the ConfigMap. Because the material is
 read once, each consumer waits for it first:
 
-- the control plane waits up to **120 s** (500 ms poll, a WARN every 10 s) for its cert and key;
+- the control plane waits **once**, up to **120 s** (500 ms poll, a WARN every 10 s), for all the
+  startup material it will read: its serving cert and key when TLS serving is configured, and the
+  service-CA bundle when its Redis URL is `rediss://` or its PostgreSQL URL opts into TLS
+  (`sslmode` plus no operator-supplied `sslrootcert`). Both data-store clients are constructed
+  only after that one wait, so the total can never exceed the bound
+  ([#384](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/384));
 - the proxy and the BFF wait the same bound for the CA bundle (the BFF when either its
   control-plane hop or its Redis client opts into TLS);
 - the worker agent waits the same bound for the CA bundle when its Redis URL is `rediss://`
   ([#377](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/377));
-- a plaintext run never waits.
+- a plaintext run with TLS serving unset never waits — nor does a run with
+  `SARDEENZ_SERVICE_CA_PATH` set while every data-store URL is plaintext and serving TLS is unset.
 
 Every startup probe allows 150 s, so the wait fits inside it. Expiry ends in a loud startup error
 naming the missing path — never a plaintext start. The wait is in-process rather than an

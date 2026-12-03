@@ -1,11 +1,11 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-01 (M24 merged via six PRs — #374 `54ef076`, #375 `85c9832`, #376 `2add8f9`,
-#378 `1664d26`, #379 `95b85d5`, #380 `033726b` — closing #369/#370/#371/#372/#373 and the #377
-follow-ups; its decisions are ADR-041 (amended) and ADR-042. M23 is merged and recorded below.
-Next: M24's cluster-gated proofs, the recorded TLS-hop narrows (#334 closed 2026-12-01), M19's
-#315, the vLLM/MLServer SIF republishes and the Base-image bumps — see
+Last update: 2026-12-02 (M25 complete on `milestone/m25-backlog-hardening`, commits `a7849b6` …
+`a5e052d` on top of `dev` `49e5416` — six hardening issues #384–#389, not yet pushed or PR'd;
+ADR-041 §6 updated and ADR-039's known gap closed. M24 is merged and recorded below. Next: M24's
+cluster-gated proofs, M25's own cluster-only and CI-only proofs, the recorded TLS-hop narrows (#334
+closed 2026-12-01), M19's #315, the vLLM/MLServer SIF republishes and the Base-image bumps — see
 [Open follow-ups](#open-follow-ups).)
 
 ## Phases (complete)
@@ -75,6 +75,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M22       | Security Posture & Supply Chain (merged via #344 → `270ade4`; decisions ADR-032…035 via #346 → `bebe3e8`) — OAuth exchange code instead of a URL-fragment JWT (#136), pinned Python test constraints (#182), pickle-weights refusal with `allowUnsafeWeights` (#336, ADR-032), gitleaks PR gate + nightly advisories + CODEOWNERS (#338, ADR-034), digest-pinned prereq images with a Dependabot coverage check (#339); #337 (SECURITY.md + threat model) via #348, then the Trivy triage follow-ups #350/#353 via #355 and ADR-036 (fixable-only code scanning) via #358 — milestone closed 2026-11-28 |
 | M23       | High Availability & Operability (merged via #360 → `2b7ab65`; decisions ADR-038/ADR-039 via #361 → `e849cfd`) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                 |
 | M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373) |
+| M25       | Backlog Hardening (complete on `milestone/m25-backlog-hardening`, not yet pushed or PR'd) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -347,14 +348,15 @@ last exercised in the M21-era gate), `make test-python` for both shims (228 pass
 PrometheusRule, and the strict docs build. Full per-issue reports in `.omp/reports/` (agent
 scratchpad, not committed).
 
-Next, in execution order (as of 2026-12-01):
+Next, in execution order (as of 2026-12-02):
 
 | Order | Milestone                    | Issues                                  | Notes                                                                                                                                                                                |
 | ----- | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| —     | M25 merge                    | #384, #385, #386, #387, #388, #389      | **Complete on `milestone/m25-backlog-hardening`** (`a7849b6` … `a5e052d`, base `dev` `49e5416`), awaiting the owner's push and PR. Its cluster-only proofs (a real late service-CA injection for #384, a real engine crash for #388) and the CI-only `promtool` run for #389 stay open — see the M25 section. |
 | —     | M23 merge                    | #135, #241, #329, #342, #250, #341      | **Merged via #360 → `2b7ab65`**; ADR-038/ADR-039 via #361 (`e849cfd`). The cluster-gated proofs (pod-kill TTR, alert load test, a live stalled-ledger remedy) are still owner-run. |
 | —     | M24 merge                    | #369, #370, #371, #372, #373, #377      | **Merged via #374 (`54ef076`), #375 (`85c9832`), #376 (`2add8f9`), #378 (`1664d26`), #379 (`95b85d5`), #380 (`033726b`)**; ADR-041 amended, ADR-042 added. Every item's cluster-gated proofs are owner-run (see the M24 section). |
-| 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs, the recorded #334 TLS-hop narrows, the two test residuals (SSE-degraded backoff, `hasConfig` hint) and the control-plane late-CA wait |
-| 2     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The review seats' flagged residuals: shim 500s carry no request id, Fastify's `FSTDEP024` startup warning, the metric-stripper latent gap, the request-ids hop-table nit             |
+| 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs and the recorded #334 TLS-hop narrows (the M25 test residuals and the control-plane late-CA wait are delivered by #384/#385) |
+| 2     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The remaining review-seat residuals: Fastify's `FSTDEP024` startup warning and the request-ids hop-table nit (the shim-500 id and metric-stripper gaps are closed by #388/#389) |
 | —     | M19 (remainder)              | #315                                    | Cluster-only; also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof                                                                  |
 | —     | Backlog                      | #351, #352                              | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-11-30, still blocked) |
 | —     | CVE re-triage (no milestone) | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 — evidence in the threat model's re-triage log |
@@ -489,6 +491,77 @@ with the overlay-patched URL, a real `rediss://`/`sslmode=verify-full` handshake
 knob-unset fail-closed observation and `pg_stat_ssl`), a multi-GB ORAS pull with registry auth, and
 CephFS `rename(2)`.
 
+## M25 — Backlog Hardening (complete on `milestone/m25-backlog-hardening`)
+
+Planned as six independent hardening items (#384–#389) in three waves; all are in-repo, none is
+cluster- or upstream-image-gated at implementation time. Each ran its own pipeline (four
+`pipeline/light`; #384 full + security; #388 full + boundary after its dated body decision), with
+per-item review, verification and acceptance. All six are committed on the milestone branch —
+`a7849b6` #389, `f78f19a` #387, `bea760c` #384, `5700a11` #386, `1992c6c` #385, `a5e052d` #388 —
+on top of `dev` `49e5416`. **Not yet pushed or PR'd; CI has not run on this branch.**
+
+- **#384 — one bounded control-plane startup wait.** New `control-plane/src/bootstrap.ts`:
+  `needsServiceCaWait` and `startupMaterialPaths` collect the material the process reads once — the
+  service-CA bundle when `SARDEENZ_SERVICE_CA_PATH` is set and either data-store client opts into
+  TLS (`rediss://`, or an `sslmode` with no operator-supplied `sslrootcert`), plus the serving
+  cert/key when TLS serving is on — and `bootstrapDataStores` performs one `waitForFile` (≤120 s)
+  before constructing both clients. `index.ts` constructs through it, keeps `redis.connect()` as a
+  separate boot step before migrations, and loses the second serving-cert wait that would have made
+  the worst case 240 s against the 150 s startup probe. No predicate semantics changed:
+  `withServiceCa` and the exported `databaseUsesServiceCa` share the same private
+  `serviceCaTarget` predicate, and `isTlsRedisUrl` is the exported scheme test. ADR-041 §6 states the one-wait rule.
+- **#385 — Weights degraded poll coverage and the `Config` hint.** The placements poll policy is
+  now the exported pure `placementRefetchInterval(status, rows)` — degraded → 5 s regardless of
+  rows; any other status polls at 2 s while a placement is active and not at all once every row
+  is terminal — tested directly plus one hook-wiring case. The directory table renders `hasConfig` after the tokenizer, in the modal's order, with
+  `LabelGroup numLabels={4}` so four hints do not collapse; a separate render test and the
+  `weights.spec.ts` `model-x` row assert `Config` without opening Details.
+- **#386 — e2e mock startup logs.** `MockControlPlane` serves
+  `GET /api/v1/models/:name/startup-logs` → `{ sessions: [] }`, answering 200 for any name (a
+  deliberate divergence from the real route's 400 on an invalid name, recorded in the mock); the
+  model-detail spec registers the response waiter before navigating and asserts 200, so the mock
+  stack no longer logs 404 console noise.
+- **#387 — `stopChild` synchronous exit.** `ApptainerLauncher.stopChild` arms both stop timers
+  before wiring `exit`/`error` and sending `SIGTERM`, so a child that emits `exit` synchronously
+  inside `kill` resolves instead of throwing a TDZ `ReferenceError`; a resolved stop leaves no
+  timer armed (the un-`unref`'d backstop included), and a throwing `kill` rejects after clearing
+  both timers because the signal was never delivered.
+- **#388 — shim unhandled 500 carries the request id.** Both shims' `_request_id` middleware
+  stores the id on the request and wraps `call_next` in `try/except`: an unhandled exception logs
+  one `ERROR` line with `request_id=` and the traceback and answers `500 application/json`
+  `{"error":"Internal Server Error","code":"INTERNAL_ERROR"}` — the contract's flat
+  `ErrorResponse` — echoing the adopted-or-generated `x-request-id`. `str(exc)` never reaches the
+  body, `ClientDisconnect` is re-raised as a peer abort, and handled-error responses are unchanged.
+  The flat envelope was the dated decision on the issue; ADR-039's known-gap consequence is
+  updated.
+- **#389 — token-aware Rust test exclusions.** `verify-prometheus-rules.mjs` now scans attributes
+  token-wise (comments, strings and raw strings skipped) and blanks items gated by bare `#[test]`,
+  `#[tokio::test]`, and a `#[cfg(…)]` predicate that can be test-only (`test` directly, or an
+  `all`/`any` branch), including multi-line forms; `not(test)` and `feature = "test"` stay
+  production. The fixture harness covers each form in both directions, including the comment /
+  raw-string false-blank. Deliberately fail-closed: an `any(test, feature = "x")` item that can
+  compile in production may be blanked (a false failure, never a false pass). The rule set and its
+  24-alert expectation are unchanged.
+
+Cumulative verification on the integrated tree: full gate green (vitest 2,443 passed + 1 skipped;
+cargo 110/112/105), the control-plane integration suite 57/57 executed, and the full dashboard
+Playwright suite 118 passed. Per-item reports in `.omp/reports/` (agent scratchpad, not
+committed).
+
+**Not provable here (owner-run):** #384's wait against a real service-ca operator injection lag
+(the ordering is proven with a temp CA written after construction starts, and the timeout path by
+`wait-for-file.test.ts`) and #388's 500 from a real engine crash inside a SIF (both shims are
+driven over ASGI with a test-only throwing route) are cluster/deploy-only; #389's
+`promtool check rules` is the CI `monitoring` job — only the node scripts run locally.
+
+Debt surfaced, not fixed: the security review's LOW on a pre-existing `stat`→`read` race in the
+`rediss` CA path — `waitForFile` proves the file non-empty, but the later `readFileSync` is a
+separate observation, so a CA file truncated to empty in between yields an empty `ca` (the default
+trust store) rather than failing closed — filed as
+[#390](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/390), which also covers the
+PostgreSQL `sslrootcert` half. Also still open: the `request-ids.md` hop-table nit and Fastify's
+`FSTDEP024`.
+
 ## Limitations and deploy-only verification
 
 Several M17 and Phase 5 behaviors are structurally not provable in the dev container (no GPU, no
@@ -553,10 +626,10 @@ M23's own boundaries (implemented on the milestone branch):
   its ledger rows in place until an operator deletes the model; `recovery_stalled` alerts and the
   runbook documents the remedy. A time-based auto-retire was rejected: it would destroy the record
   of live runners after a long partition.
-- **Shim 500s carry no request id** — both runner shims' unhandled-exception `_error` responses are
-  built before the correlation middleware can attach the id (a #342 security LOW, deliberately
-  unassigned: fixing it changes the shims' error surface). Cosmetic correlation gap; see
-  [Open follow-ups](#open-follow-ups).
+- ~~**Shim 500s carry no request id** — both runner shims' unhandled-exception `_error` responses
+  are built before the correlation middleware can attach the id (a #342 security LOW).~~
+  — closed by M25's #388: both shims render the unhandled 500 inside the middleware with the flat
+  `ErrorResponse` envelope and the echoed id.
 - **Fastify `FSTDEP024`** — the BFF logs Fastify's `requestIdLogLabel` deprecation warning on every
   startup; accepted by two review seats with a reasoned Fastify-6 follow-up (the deprecated option
   is load-bearing for the per-request `requestId` field until Fastify 6 lands).
@@ -604,25 +677,29 @@ From M24 (recorded at the item level; none blocks the merge):
   SANs), dashboard BFF→proxy inference (re-entry = a second TLS listener + Route re-encrypt), and
   proxy→runner (mesh territory). They are recorded in ADR-041 §3 and here; scheduling one means a
   new issue and a decision, not a reopening of the umbrella.
-- **Test residuals** — the weights placement SSE-degraded 5 s backoff branch is not exercised by a
+- ~~**Test residuals** — the weights placement SSE-degraded 5 s backoff branch is not exercised by a
   test, and the Weights directory table's hint column still omits `hasConfig` (pre-existing #370
-  asymmetry). Both are non-blocking; candidates for a small Backlog issue.
-- **Control plane on restart backoff for a late CA** — the BFF and worker now wait 120 s for the
-  bundle when their Redis URL opts in (#377); the control plane still relies on Kubernetes restart
-  backoff for its Redis/PostgreSQL clients on a fresh install (its startup file was shared with the
-  in-flight I4a session). One-line follow-up when convenient.
+  asymmetry).~~ — delivered by M25's #385: `placementRefetchInterval` is tested directly (degraded,
+  active and terminal cases) with one hook-wiring case, and the table renders `hasConfig` with
+  `numLabels={4}`, covered by a unit render test and the full e2e suite.
+- ~~**Control plane on restart backoff for a late CA** — the BFF and worker waited 120 s for the
+  bundle when their Redis URL opted in (#377); the control plane still relied on Kubernetes restart
+  backoff for its Redis/PostgreSQL clients on a fresh install.~~ — delivered by M25's #384: one
+  consolidated ≤120 s wait before both data-store clients (ADR-041 §6).
 
 From M23 (review-seat residuals, none blocking the merge):
 
-- **Shim 500s carry no request id** — the runner shims' unhandled-exception error responses have
+- ~~**Shim 500s carry no request id** — the runner shims' unhandled-exception error responses had
   no `x-request-id` (the middleware cannot attach to a response built outside the request flow);
-  fixing it changes the shims' error surface and was deliberately left out of #342. Candidate
-  Backlog issue.
+  fixing it changes the shims' error surface and was deliberately left out of #342.~~ — delivered
+  by M25's #388 (flat `ErrorResponse` envelope, echoed id, one correlated ERROR line).
 - **Fastify `FSTDEP024` deprecation warning** — `requestIdLogLabel` warns on every BFF startup; the
   option is load-bearing until the Fastify 6 bump. Worth an issue/ADR note at that bump.
-- **Metric-stripper latent gap** — `verify-prometheus-rules.mjs`'s test-source exclusion does not
+- ~~**Metric-stripper latent gap** — `verify-prometheus-rules.mjs`'s test-source exclusion does not
   cover `cfg(all(test, …))` attributes or bare `#[test]` functions in `proxy/src` (no current
-  bypass exists; a round-2 LOW). A line for a future hardening pass.
+  bypass exists; a round-2 LOW). A line for a future hardening pass.~~ — delivered by M25's #389:
+  the exclusion is token-aware and covers bare `#[test]`, `#[tokio::test]` and `cfg(all/any(…,
+  test, …))`, with `not(test)` and `feature = "test"` left as production.
 - **`request-ids.md` hop-table nit** — the proxy→runner inference row says "the engine's own
   request log", understating that the shim middleware also logs the id (boundary LOW, left as-is).
 
@@ -663,11 +740,12 @@ From the Phase 5 Gate 9b run (2026-11-17, see [`phase5-gate9b-run.md`](phase5-ga
   fixed: the worker shares the control plane's catalog default and fetches http(s) catalogs, with
   a startup warning naming any unresolved runner type.
 
-Untracked candidates surfaced by M20 verification (not yet issues): `MockControlPlane`
+~~Untracked candidates surfaced by M20 verification (not yet issues): `MockControlPlane`
 (`dashboard/e2e/mocks/control-plane.ts`) has no `/api/v1/models/:name/startup-logs` route, so any
 browser session that opens a model detail page logs 404 console errors against the mock stack
 (contract + BFF route both exist); the M20 browser pass's one failing check was exactly this,
-pre-existing and unrelated to #255.
+pre-existing and unrelated to #255.~~ — closed by M25's #386: the mock serves
+`{ sessions: [] }` for that route (200 for any name) and the model-detail spec asserts the 200.
 
 From the Parking Lot:
 
@@ -699,11 +777,37 @@ From M17 (reviewer-recorded, non-blocking):
   remains).
 - **#253 carried low**: the `test_health_responds_while_memory_report_blocks` retry leaves the
   first attempt's `report_task` unawaited (harmless under `asyncio.run` teardown).
-- **#243 pre-existing**: TDZ latent bug in `ApptainerLauncher.stopChild` — a child emitting
+- ~~**#243 pre-existing**: TDZ latent bug in `ApptainerLauncher.stopChild` — a child emitting
   `exit` synchronously inside `kill` throws before the timer declarations; invisible today
-  (start swallows it, real children exit async). Worth an issue.
+  (start swallows it, real children exit async). Worth an issue.~~ — fixed by M25's #387: both
+  timers are armed before the listeners and the signal, a synchronous `exit` resolves with no
+  timer left armed, and a throwing `kill` rejects after clearing them.
 
 ## Notable changes
+
+M25 — Backlog Hardening (2026-12-02, milestone branch `milestone/m25-backlog-hardening`):
+
+- The control plane now proves **all** the startup material it will read in one bounded 120 s wait
+  before it constructs its Redis and PostgreSQL clients — serving cert/key and, when a data-store
+  URL opts into TLS, the service-CA bundle ([#384](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/384),
+  ADR-041 §6). A fresh install with `rediss://`/`sslmode` no longer crash-loops into Kubernetes
+  restart backoff, and the consolidated wait keeps the worst case inside the 150 s startup probe.
+- An **unhandled exception in either runner shim** now answers the contract's flat
+  `{"error":"Internal Server Error","code":"INTERNAL_ERROR"}` with `application/json`, echoes the
+  `x-request-id`, and logs exactly one correlated `ERROR` line
+  ([#388](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/388), ADR-039). No
+  internals in the body; handled errors unchanged.
+- The Weights directory table shows the **`Config`** manifest hint without opening Details
+  ([#385](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/385)), and its
+  SSE-degraded 5 s poll policy is now a tested pure helper.
+- The deployment **Prometheus rule gate** understands every Rust test form — bare `#[test]`,
+  `#[tokio::test]`, and `cfg(all/any(…, test, …))` in single- or multi-line form — while
+  `not(test)` and `feature = "test"` items stay counted and comments/strings blank nothing
+  ([#389](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/389)).
+- `ApptainerLauncher.stopChild` resolves a child that exits synchronously inside `kill('SIGTERM')`
+  and leaves no timer behind ([#387](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/387));
+  the e2e mock control plane serves the model startup-logs route, removing the 404 console noise
+  from the mock stack ([#386](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/386)).
 
 M23 — High Availability & Operability (2026-11-28, milestone branch `11fadd9`):
 

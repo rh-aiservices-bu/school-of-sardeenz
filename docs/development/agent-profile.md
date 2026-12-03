@@ -79,8 +79,9 @@ belongs in a decision record; put the pointer here.
   one supersedes earlier spec comments in full; decisions override it.
 - Labels in use: `component/{proxy,contracts,control-plane,dashboard,devtools,docs}`,
   `priority/P0-critical … P3-low`, `area/{observability,security,correctness,testing,contracts,resilience}`,
-  `bug`, `enhancement`, `documentation`. Pipeline labels
-  (`pipeline/direct|light|full`) do not exist yet — create on first use.
+  `bug`, `enhancement`, `documentation`. Pipeline labels `pipeline/direct`,
+  `pipeline/light` and `pipeline/full` exist on the repository and are used from M15/M17 onward
+  (not every older issue carries one); set one on every issue at planning time.
 - `$ARGUMENTS` matches a milestone by number or title substring
   (`M13`, `M13: Feature`, `13`).
 
@@ -131,10 +132,10 @@ belongs in a decision record; put the pointer here.
 
 - **Cheap gate** (Direct): `npx tsc --build` (or `make lint` for
   spec/docs-only changes; for pure docs, re-read the diff).
-- **Scoped gate** (Light): `make lint typecheck test` restricted to the
-  touched workspace — `npm run lint -w @sardeenz/<ws>`,
+- **Scoped gate** (Light): no workspace defines a `lint` script — run root
+  `npx eslint <touched paths>` (plus `npx prettier --check` where formatting matters), then
   `npm run typecheck -w @sardeenz/<ws>` (dashboard:
-  `tsc --noEmit -p tsconfig.app.json`; BFF has its own tsconfig),
+  `tsc --noEmit -p tsconfig.app.json`; BFF has its own tsconfig) and
   `npm test -w @sardeenz/<ws>`. One suite at a time; never `CI=true`.
 - **Full gate** (Full): root `make lint typecheck test` (+ `make
 test-python` when the Python shims changed and a venv exists; `cargo

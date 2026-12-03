@@ -4,6 +4,34 @@ import { readFileSync } from 'node:fs';
 const TLS_SSLMODES = new Set(['require', 'verify-ca', 'verify-full', 'no-verify', 'prefer']);
 
 /**
+ * The parsed URL `withServiceCa` would rewrite, or `null` when it must pass the string through:
+ * WHATWG-unparseable strings (`pg` still parses them — empty-host/unix-socket forms), no
+ * `sslmode`, `sslmode=disable`, any other unknown mode, or an operator-supplied `sslrootcert`.
+ */
+function serviceCaTarget(databaseUrl: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(databaseUrl);
+  } catch {
+    // `pg` accepts connection strings WHATWG `URL` rejects; it is `pg`'s to parse, and the
+    // verifying sslmodes then fail closed against the host store.
+    return null;
+  }
+  const mode = url.searchParams.get('sslmode');
+  if (!mode || mode === 'disable' || !TLS_SSLMODES.has(mode)) return null;
+  if (url.searchParams.has('sslrootcert')) return null; // operator-explicit wins
+  return url;
+}
+
+/**
+ * True when the PostgreSQL URL opts into TLS under the same rule `withServiceCa` rewrites with
+ * (ADR-041 §6, #384). No knob argument: the `SARDEENZ_SERVICE_CA_PATH` gate is the caller's.
+ */
+export function databaseUsesServiceCa(databaseUrl: string): boolean {
+  return serviceCaTarget(databaseUrl) !== null;
+}
+
+/**
  * `pg` merges the parsed connection string OVER the caller's options, so an explicit `ssl`
  * object cannot carry the CA once the string names `sslmode`. The CA therefore rides the
  * string as `sslrootcert` (pg-connection-string 2.14.1: ssl.ca = readFileSync(sslrootcert)).
@@ -13,18 +41,8 @@ const TLS_SSLMODES = new Set(['require', 'verify-ca', 'verify-full', 'no-verify'
  */
 export function withServiceCa(databaseUrl: string, caPath: string): string {
   if (!caPath.trim()) return databaseUrl; // plaintext default, byte-for-byte
-  let url: URL;
-  try {
-    url = new URL(databaseUrl);
-  } catch {
-    // `pg` accepts connection strings WHATWG `URL` rejects (libpq unix-socket/empty-host forms).
-    // Pass the string through untouched: it is `pg`'s to parse, and the verifying sslmodes then
-    // fail closed against the host store instead of this helper failing at startup.
-    return databaseUrl;
-  }
-  const mode = url.searchParams.get('sslmode');
-  if (!mode || mode === 'disable' || !TLS_SSLMODES.has(mode)) return databaseUrl;
-  if (url.searchParams.has('sslrootcert')) return databaseUrl; // operator-explicit wins
+  const url = serviceCaTarget(databaseUrl);
+  if (!url) return databaseUrl; // pass-through, byte-for-byte (every early exit)
   try {
     readFileSync(caPath, 'utf8'); // eager: pg reads it per connection, lazily
   } catch (cause) {

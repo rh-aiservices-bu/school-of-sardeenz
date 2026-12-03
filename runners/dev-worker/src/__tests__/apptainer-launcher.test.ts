@@ -777,4 +777,54 @@ describe('ApptainerLauncher stop / SIGTERM propagation', () => {
       vi.useRealTimers();
     }
   });
+
+  it('resolves when the child exits synchronously inside kill (TDZ regression, #387)', async () => {
+    vi.useFakeTimers();
+    try {
+      const { launcher, child } = makeLauncher({ stopGraceMs: 5_000 });
+      const handle = await launcher.start(makeSpec());
+
+      // A ChildHandle that answers SIGTERM by emitting 'exit' before kill() returns: the 'exit'
+      // listener runs while stopChild's timers must already be armed, so finish() clears them
+      // instead of tripping over their temporal dead zone.
+      child.kill = vi.fn(() => {
+        child.exitCode = 0;
+        child.emit('exit');
+        return true;
+      });
+
+      await expect(handle.stop()).resolves.toBeUndefined();
+      expect(child.kill).toHaveBeenCalledTimes(1);
+      expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+      expect(child.kill).not.toHaveBeenCalledWith('SIGKILL');
+      // The resolved stop leaves no timer behind — not even the un-unref'd backstop.
+      expect(vi.getTimerCount()).toBe(0);
+
+      vi.advanceTimersByTime(10_000);
+      expect(child.kill).not.toHaveBeenCalledWith('SIGKILL');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects and clears both timers when kill throws', async () => {
+    vi.useFakeTimers();
+    try {
+      const { launcher, child } = makeLauncher({ stopGraceMs: 5_000 });
+      const handle = await launcher.start(makeSpec());
+
+      child.kill = vi.fn(() => {
+        throw new Error('ESRCH');
+      });
+
+      // The signal was never delivered: stop() reports the failure rather than a clean stop.
+      await expect(handle.stop()).rejects.toThrow('ESRCH');
+      expect(vi.getTimerCount()).toBe(0);
+      expect(() => vi.advanceTimersByTime(10_000)).not.toThrow();
+      expect(child.kill).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { Config } from '../../config.js';
 import { createDatabasePool } from '../database.js';
-import { withServiceCa } from '../database-tls.js';
+import { databaseUsesServiceCa, withServiceCa } from '../database-tls.js';
 
 const PEM = '-----BEGIN CERTIFICATE-----\nfake-ca\n-----END CERTIFICATE-----\n';
 const BASE = 'postgresql://sardeenz:sardeenz@sardeenz-postgres:5432/sardeenz';
@@ -87,6 +87,37 @@ describe('withServiceCa (ADR-041 §8)', () => {
     const unixSocket = 'postgres://user@/db?sslmode=require';
     expect(withServiceCa(unixSocket, join(caDir, 'missing.crt'))).toBe(unixSocket);
     expect(withServiceCa('not a url', join(caDir, 'missing.crt'))).toBe('not a url');
+  });
+});
+
+describe('databaseUsesServiceCa (ADR-041 §6, #384)', () => {
+  it.each(['require', 'verify-ca', 'verify-full', 'no-verify', 'prefer'])(
+    'is true for sslmode=%s',
+    (mode) => {
+      expect(databaseUsesServiceCa(`${BASE}?sslmode=${mode}`)).toBe(true);
+    },
+  );
+
+  it('is false without sslmode', () => {
+    expect(databaseUsesServiceCa(BASE)).toBe(false);
+  });
+
+  it('is false for sslmode=disable or an unknown mode', () => {
+    expect(databaseUsesServiceCa(`${BASE}?sslmode=disable`)).toBe(false);
+    expect(databaseUsesServiceCa(`${BASE}?sslmode=bogus`)).toBe(false);
+  });
+
+  it('is false when the operator supplies sslrootcert', () => {
+    expect(
+      databaseUsesServiceCa(
+        `${BASE}?sslmode=verify-full&sslrootcert=${encodeURIComponent('/operator/ca.crt')}`,
+      ),
+    ).toBe(false);
+  });
+
+  it('is false for URLs WHATWG URL rejects', () => {
+    expect(databaseUsesServiceCa('postgres://user@/db?sslmode=require')).toBe(false);
+    expect(databaseUsesServiceCa('not a url')).toBe(false);
   });
 });
 

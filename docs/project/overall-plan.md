@@ -412,7 +412,10 @@ wording (#267 via #318) are merged, the four Gate 9b follow-ups (#286–#289) ar
 (#287's published-image republish is the remaining operational step), and the docs/contracts items
 merged too (#249 via #319, #248 via #320, #268 closed — fix via #273). What remains is #315
 (cluster-only) and the deploy-only vLLM SIF republish/rollout. M18 (CI & test infrastructure)
-merged via #324, and M20 (Dashboard Performance & Resilience) merged via #326. The
+merged via #324, M20 (Dashboard Performance & Resilience) via #326, M21 (Failure-Mode Resilience)
+via #345, M22 (Security Posture & Supply Chain) via #344, M23 (High Availability & Operability) via
+#360 and M24 (Encrypted Internal Hops & Weights Lifecycle) via #374…#380. M25 (Backlog Hardening)
+is complete on its milestone branch and awaiting the owner's push and PR. The
 list of themes and what each delivered is maintained in [`status.md`](status.md).
 
 ---

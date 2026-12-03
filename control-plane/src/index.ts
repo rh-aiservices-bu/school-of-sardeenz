@@ -5,9 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { loadRootEnv } from './load-env.js';
 import { loadConfig, redactUrl } from './config.js';
 import type { Config } from './config.js';
-import { waitForFile } from './utils/wait-for-file.js';
-import { createRedisClient } from './clients/redis.js';
-import { createDatabasePool } from './clients/database.js';
+import { bootstrapDataStores } from './bootstrap.js';
 import { runMigrations } from './clients/migrations.js';
 import { RunnerClient } from './clients/runner.js';
 import { buildServer, buildAdminServer } from './server.js';
@@ -45,8 +43,7 @@ async function main(): Promise<void> {
   loadRootEnv();
   const config = loadConfig();
 
-  const redis = createRedisClient(config);
-  const db = createDatabasePool(config);
+  const { redis, db } = await bootstrapDataStores(config);
 
   await redis.connect();
 
@@ -205,12 +202,6 @@ async function main(): Promise<void> {
     startupLogCapture,
   );
 
-  // Fresh install: the service-serving Secret and the service-CA ConfigMap are injected
-  // asynchronously. Bundles are read once, at startup (ADR-041: rotation is a rollout restart),
-  // so wait (bounded) before reading rather than crash-loop on an empty mount.
-  if (config.tlsCertPath) {
-    await waitForFile([config.tlsCertPath, config.tlsKeyPath]);
-  }
   const tls = config.tlsCertPath ? readTlsMaterial(config) : undefined;
 
   const app = await buildServer({

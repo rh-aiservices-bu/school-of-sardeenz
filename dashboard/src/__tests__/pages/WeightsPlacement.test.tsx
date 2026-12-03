@@ -208,3 +208,21 @@ describe('Weights placement: admin gating and details', () => {
     expect(screen.queryAllByRole('alert')).toHaveLength(0);
   });
 });
+
+describe('Weights directory hints', () => {
+  it('shows the Config hint in the directory table without opening Details', async () => {
+    vi.mocked(api.weights.list).mockResolvedValue({
+      root: '/weights',
+      path: '/weights',
+      relativePath: '',
+      entries: [{ ...entry, manifestHints: { ...entry.manifestHints, sharded: true } }],
+    });
+
+    renderWithQuery(<WeightsPage />);
+
+    expect(await screen.findByRole('button', { name: 'model-x' })).toBeInTheDocument();
+    expect(screen.getByText('Config')).toBeInTheDocument();
+    // Four hints is the LabelGroup maximum, so none may collapse into the overflow label.
+    expect(screen.queryByText('1 more')).toBeNull();
+  });
+});

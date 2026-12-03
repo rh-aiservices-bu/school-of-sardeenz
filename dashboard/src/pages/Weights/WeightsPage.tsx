@@ -50,10 +50,11 @@ function ManifestHints({ hints }: { hints: WeightsEntry['manifestHints'] }) {
   }
   if (hints.sharded) labels.push(t('hints.sharded'));
   if (hints.hasTokenizer) labels.push(t('hints.tokenizer'));
+  if (hints.hasConfig) labels.push(t('hints.hasConfig'));
 
   if (labels.length === 0) return <>—</>;
   return (
-    <LabelGroup numLabels={3}>
+    <LabelGroup numLabels={4}>
       {labels.map((label) => (
         <Label key={label} isCompact>
           {label}

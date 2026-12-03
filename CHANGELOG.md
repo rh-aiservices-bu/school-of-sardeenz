@@ -18,6 +18,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **A crash inside either runner shim now returns a 500 that keeps the request id (#388).** An
+  unhandled exception in the vLLM or MLServer runner used to escape the request-id middleware, so
+  the caller got a bare 500 with no `x-request-id` and the shim logged nothing about it. Both shims
+  now answer `500` with `Content-Type: application/json` and
+  `{"error":"Internal Server Error","code":"INTERNAL_ERROR"}` — the same envelope the handled
+  errors use — echo the adopted-or-generated `x-request-id`, and log exactly one `ERROR` line with
+  the id and the traceback. Handled-error responses, their bodies and their codes are unchanged.
+
+- **The Prometheus rule gate recognises every Rust test form (#389).** The deployment check that
+  proves each alert's metric is really emitted now blanks Rust items gated by
+  `#[cfg(all(test, …))]` and `#[cfg(any(test, …))]` (single- and multi-line), bare `#[test]` and
+  `#[tokio::test]`; previously only the exact text `#[cfg(test)]` was understood, so a test-only
+  metric in those forms could green-light a rule that never fires. The same text inside a comment or
+  a raw string no longer blanks the production code that follows, while `not(test)` and
+  `feature = "test"` items stay counted. The rule set and its 24 alerts are unchanged.
+
 - **The proxy's forwarding overhead is measured, not assumed (#186).** An `#[ignore]`d release-mode
   integration benchmark (`proxy/tests/integration/bench_forwarding_overhead.rs`, driven by
   `scripts/bench-proxy-overhead.sh`) compares client → runner against client → proxy → runner on
@@ -514,6 +530,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   user-workload-monitoring load test.
 
 ### Fixed
+
+- **The Weights directory table now shows the `Config` hint for a directory whose
+  `manifestHints.hasConfig` is true (#385).** The listing column previously rendered only format,
+  sharded and tokenizer, so config presence was visible only after opening Details; the hint order
+  now matches the modal and the label group shows all four hints instead of collapsing the last one.
+
+- **The control plane no longer crash-loops on a fresh TLS data-store install: it waits once,
+  bounded at 120 s, for the injected service-CA bundle before it opens a TLS data-store client
+  (#384).** When `SARDEENZ_SERVICE_CA_PATH` was configured with a `rediss://` Redis URL or an
+  `sslmode`-opted PostgreSQL URL and the service-ca operator had not injected the bundle yet, the
+  eager read at client construction killed the pod and recovery depended on Kubernetes restart
+  backoff. Startup now proves all the material it will read — the CA bundle when either data-store
+  client opts into TLS, and the serving cert/key when TLS serving is configured — in one
+  `waitForFile` call before construction, so the total stays inside the 150 s startup probe.
+  Plaintext runs with TLS serving unset, and runs with the knob set but plaintext data-store URLs
+  and no serving TLS, still start with no wait; expiry remains a loud error naming the missing
+  path.
+
+- **`ApptainerLauncher.stopChild` resolves a child that emits `exit` synchronously inside
+  `kill('SIGTERM')` (#387).** Both stop timers are now armed before the listeners are wired and
+  the signal is sent, so a synchronous `exit` clears two initialized timers instead of throwing a
+  temporal-dead-zone `ReferenceError` that rejected the teardown; the resolved stop leaves no
+  timer behind (the un-`unref`'d backstop included). A `kill` that throws now rejects `stop()`
+  after clearing both timers, since the signal was never delivered.
 
 - **A DELETE of a model whose deploy has committed its Postgres row but not yet created its first
   Redis instance no longer removes the row out from under the launch (#171).** `POST

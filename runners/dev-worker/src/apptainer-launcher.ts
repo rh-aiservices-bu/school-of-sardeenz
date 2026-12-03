@@ -533,7 +533,7 @@ export class ApptainerLauncher implements RunnerLauncher {
 
   // SIGTERM, then SIGKILL after the grace period if it hasn't exited (spike Gate 5: no orphan).
   private stopChild(child: ChildHandle, hasExited: () => boolean): Promise<void> {
-    return new Promise((resolve) => {
+    return new Promise<void>((resolve, reject) => {
       // Already exited — nothing to signal. Covers both a normal exit (exitCode set) and a
       // signal-killed child (exitCode null, signalCode set) — hasExited() tracks either.
       if (hasExited()) {
@@ -548,9 +548,11 @@ export class ApptainerLauncher implements RunnerLauncher {
         clearTimeout(backstopTimer);
         resolve();
       };
-      child.once('exit', finish);
-      child.once('error', finish);
-      child.kill('SIGTERM');
+      // Arm both timers before wiring the listeners and signalling: a child that emits 'exit'
+      // synchronously inside kill('SIGTERM') must find both timers initialized (they are in the
+      // temporal dead zone until these consts run) and leaves nothing armed once finish() clears
+      // them. finish() is only reachable from timer callbacks and 'exit'/'error' listeners, which
+      // never run synchronously, so closing over later consts is safe.
       const killTimer = setTimeout(() => {
         child.kill('SIGKILL');
       }, this.config.stopGraceMs);
@@ -561,6 +563,21 @@ export class ApptainerLauncher implements RunnerLauncher {
       // not unref()'d — a stop() caller waiting on this promise should keep the process alive until
       // it settles.
       const backstopTimer = setTimeout(finish, this.config.stopGraceMs + 5_000);
+      child.once('exit', finish);
+      child.once('error', finish);
+      try {
+        child.kill('SIGTERM');
+      } catch (err) {
+        // The signal was never delivered: settle the once-guard (a later 'exit'/'error' is a
+        // no-op), drop both timers — the backstop deliberately holds the loop open — and reject
+        // while the promise is still pending, which is the only way the failure is observable.
+        done = true;
+        clearTimeout(killTimer);
+        clearTimeout(backstopTimer);
+        // `kill` is typed to return a boolean, so a throw is unexpected and its reason unknown;
+        // promise rejections stay Error-typed (lint rule), non-Error throws are wrapped.
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 }

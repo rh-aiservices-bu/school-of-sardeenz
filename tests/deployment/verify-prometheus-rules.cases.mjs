@@ -5,13 +5,15 @@
 // green-lit that way is a permanently-inactive rule. This script copies the two source trees into
 // a throwaway directory, plants fixture literals there, and runs the real verifier against it:
 //
-//   * negative (Rust) — a literal only inside a `#[cfg(test)] mod tests` block and another only
-//     inside an indented `#[cfg(test)] fn` of an impl block: the verifier must exit 1 and name
-//     both, while a literal in production code placed after them must still resolve;
+//   * negative (Rust) — a literal only inside test code: a `#[cfg(test)] mod tests` block, an
+//     indented `#[cfg(test)] fn` of an impl block, an `all`/`any` test-gated `cfg` (single- and
+//     multi-line), a bare `#[test]` and a `#[tokio::test]` item: the verifier must exit 1 and name
+//     the planted literal, while literals in production code placed after them must still resolve;
 //   * negative (TypeScript) — literals only in `control-plane/src/**/__tests__/…` and only in a
 //     sibling `*.test.ts`: the verifier must exit 1 and name both;
-//   * positive — the same literals in production positions: the verifier must exit 0, so the
-//     exclusion cannot rot into "ignore everything".
+//   * positive — the same literals in production positions (including production code right after
+//     a `#[cfg(test)]` quoted in a block comment or a raw string), so neither the exclusion nor the
+//     token-aware search can rot into "ignore everything".
 //
 // Run by the CI `monitoring` job right after the real verification. Not a vitest suite: the root
 // vitest projects are the packages, and this needs the verifier's own exit codes.
@@ -59,6 +61,13 @@ function fixtureRules() {
     rules = rules.replace(from, to);
   }
   return rules;
+}
+
+/** A production function quoting each given metric literal, so a fixture can keep the metrics it
+ * does not plant inside an excluded form counted. */
+function productionEmitter(metrics) {
+  const literals = metrics.map((metric) => `    let _ = '${metric}';`).join('\n');
+  return `pub fn emits() {\n${literals}\n}\n`;
 }
 
 /** Case A: every fixture literal in production code, one of them after an impl-level test item. */
@@ -112,6 +121,126 @@ pub fn emits() {
 }
 `;
 
+/** Rust fixtures as a table: each negative plants exactly one test-only literal and keeps the
+ * other two in production code after it; each positive keeps all three in production position. */
+const rustCases = [
+  {
+    name: '#[cfg(all(test, feature = "fixture"))] function',
+    source: `#[cfg(all(test, feature = "fixture"))]
+fn planted() {
+    let _ = '${moduleOnlyMetric}';
+}
+
+${productionEmitter([implFnOnlyMetric, productionMetric])}`,
+    expect: 'reject',
+    rejected: [moduleOnlyMetric],
+  },
+  {
+    name: '#[cfg(any(test, feature = "fixture"))] function',
+    source: `#[cfg(any(test, feature = "fixture"))]
+fn planted() {
+    let _ = '${implFnOnlyMetric}';
+}
+
+${productionEmitter([moduleOnlyMetric, productionMetric])}`,
+    expect: 'reject',
+    rejected: [implFnOnlyMetric],
+  },
+  {
+    name: 'multi-line #[cfg(all(test, ...))] function',
+    source: `#[cfg(all(
+    test,
+    feature = "fixture"
+))]
+fn planted() {
+    let _ = '${moduleOnlyMetric}';
+}
+
+${productionEmitter([implFnOnlyMetric, productionMetric])}`,
+    expect: 'reject',
+    rejected: [moduleOnlyMetric],
+  },
+  {
+    name: 'bare #[test] function at module level',
+    source: `#[test]
+fn planted() {
+    let _ = '${implFnOnlyMetric}';
+}
+
+${productionEmitter([moduleOnlyMetric, productionMetric])}`,
+    expect: 'reject',
+    rejected: [implFnOnlyMetric],
+  },
+  {
+    name: '#[tokio::test] async function',
+    source: `#[tokio::test]
+async fn planted() {
+    let _ = '${moduleOnlyMetric}';
+}
+
+${productionEmitter([implFnOnlyMetric, productionMetric])}`,
+    expect: 'reject',
+    rejected: [moduleOnlyMetric],
+  },
+  {
+    name: '#[cfg(not(test))] function',
+    source: `#[cfg(not(test))]
+fn planted() {
+    let _ = '${moduleOnlyMetric}';
+}
+
+${productionEmitter([implFnOnlyMetric, productionMetric])}`,
+    expect: 'green',
+  },
+  {
+    name: '#[cfg(all(not(test), feature = "fixture"))] function',
+    source: `#[cfg(all(not(test), feature = "fixture"))]
+fn planted() {
+    let _ = '${implFnOnlyMetric}';
+}
+
+${productionEmitter([moduleOnlyMetric, productionMetric])}`,
+    expect: 'green',
+  },
+  {
+    name: '#[cfg(feature = "test")] function',
+    source: `#[cfg(feature = "test")]
+fn planted() {
+    let _ = '${moduleOnlyMetric}';
+}
+
+${productionEmitter([implFnOnlyMetric, productionMetric])}`,
+    expect: 'green',
+  },
+  {
+    name: '#[cfg(test)] inside a block comment before production code',
+    source: `/*
+#[cfg(test)]
+*/
+${productionEmitter([moduleOnlyMetric, implFnOnlyMetric, productionMetric])}`,
+    expect: 'green',
+  },
+  {
+    name: '#[cfg(test)] inside a raw string before production code',
+    source: `const _: &str = r#"
+#[cfg(test)]
+"#
+${productionEmitter([moduleOnlyMetric, implFnOnlyMetric, productionMetric])}`,
+    expect: 'green',
+  },
+  {
+    name: 'production code after an impl-level test item (case A)',
+    source: productionRustFixture,
+    expect: 'green',
+  },
+  {
+    name: 'test-only items with production code after them (case B)',
+    source: testOnlyRustFixture,
+    expect: 'reject',
+    rejected: [moduleOnlyMetric, implFnOnlyMetric],
+  },
+];
+
 const typescriptFixtures = {
   'control-plane/src/fixture/__tests__/fixture.test.ts': `// Synthetic fixture (#341 review): a __tests__ literal is not an emission site.
 import { describe, it } from 'vitest';
@@ -156,41 +285,51 @@ try {
     }
   };
 
-  // Positive control: production literals from the synthetic tree resolve, so both exclusions
-  // stay narrow (a gate that ignores everything is as useless as one that misses test code).
-  writeFileSync(proxyFixturePath, productionRustFixture, 'utf8');
-  writeTypescriptFixtures(null);
-  const positive = runVerifier();
-  assert(
-    positive.status === 0,
-    `production-position fixtures must verify green, got exit ${positive.status}: ` +
-      `${positive.stderr || positive.stdout}`,
-  );
-  assert(
-    positive.stdout.includes('verified 24 alerts, 19 metrics'),
-    `production-position fixtures must resolve through the real rule set: ${positive.stdout}`,
-  );
-
-  // Negative (Rust): a test-only literal must not resolve, and the production literal placed after
-  // the cfg(test) items must stay in the corpus.
-  writeFileSync(proxyFixturePath, testOnlyRustFixture, 'utf8');
-  const rustNegative = runVerifier();
-  assert(
-    rustNegative.status === 1,
-    `Rust test-only fixtures must be rejected with exit 1, got ${rustNegative.status}: ` +
-      `${rustNegative.stdout}`,
-  );
-  for (const metric of [moduleOnlyMetric, implFnOnlyMetric]) {
+  /** Run one Rust fixture: green cases must resolve all three metrics through the real rule set,
+   * reject cases must exit 1 naming exactly the planted test literal(s) while the production ones
+   * stay in the corpus. */
+  const runRustCase = ({ name, source, expect, rejected = [] }) => {
+    writeFileSync(proxyFixturePath, source, 'utf8');
+    writeTypescriptFixtures(null);
+    const result = runVerifier();
+    if (expect === 'green') {
+      assert(
+        result.status === 0,
+        `${name}: production-position fixtures must verify green, got exit ${result.status}: ` +
+          `${result.stderr || result.stdout}`,
+      );
+      assert(
+        result.stdout.includes('verified 24 alerts, 19 metrics'),
+        `${name}: green fixture must resolve through the real rule set: ${result.stdout}`,
+      );
+      return;
+    }
     assert(
-      rustNegative.stderr.includes(`${metric} is not defined`),
-      `${metric} must be reported as not defined: ${rustNegative.stderr}`,
+      result.status === 1,
+      `${name}: test-only fixtures must be rejected with exit 1, got ${result.status}: ` +
+        `${result.stdout}`,
     );
+    for (const metric of rejected) {
+      assert(
+        result.stderr.includes(`${metric} is not defined`),
+        `${name}: ${metric} must be reported as not defined: ${result.stderr}`,
+      );
+    }
+    const productionMetrics = [moduleOnlyMetric, implFnOnlyMetric, productionMetric].filter(
+      (metric) => !rejected.includes(metric),
+    );
+    for (const metric of productionMetrics) {
+      assert(
+        !result.stderr.includes(metric),
+        `${name}: the stripper must not blank production code, it still eats ${metric}: ` +
+          `${result.stderr}`,
+      );
+    }
+  };
+
+  for (const rustCase of rustCases) {
+    runRustCase(rustCase);
   }
-  assert(
-    !rustNegative.stderr.includes(productionMetric),
-    `the Rust stripper must resume after a cfg(test) item, it still eats ` +
-      `${productionMetric}: ${rustNegative.stderr}`,
-  );
 
   // Negative (TypeScript): __tests__/ and *.test.ts literals must not resolve.
   writeFileSync(proxyFixturePath, productionOnlyRustFixture, 'utf8');
@@ -213,7 +352,7 @@ try {
       `${typescriptNegative.stderr}`,
   );
 
-  log('Verified the rule gate rejects test-only metric literals (3/3 fixture cases).');
+  log('Verified the rule gate rejects test-only metric literals (13/13 fixture cases).');
 } catch (err) {
   error(`verify-prometheus-rules cases: ${err.message}`);
   exit(1);

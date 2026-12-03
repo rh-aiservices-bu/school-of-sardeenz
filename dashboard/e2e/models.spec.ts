@@ -344,11 +344,18 @@ test.describe('Model Management', () => {
       mockControlPlane.setModels([ACTIVE_MODEL]);
 
       const encodedName = encodeURIComponent(ACTIVE_MODEL.modelName);
+      // Register the waiter before navigation — the startup-logs hook fires on mount.
+      const startupLogsResponse = page.waitForResponse((response) =>
+        response.url().endsWith(`/api/models/${encodedName}/startup-logs`),
+      );
       await page.goto(bffUrl(bffPort, `/models/${encodedName}`));
 
       await expect(
         page.getByRole('heading', { level: 1, name: ACTIVE_MODEL.modelName }),
       ).toBeVisible();
+
+      const response = await startupLogsResponse;
+      expect(response.status()).toBe(200);
     });
   });
 
