@@ -77,6 +77,16 @@ function workerMemoryKey(prefix: string, workerId: string): string {
   return redisKey(prefix, 'workers', workerId, WORKER_MEMORY_SUBKEY);
 }
 
+/** Recover the worker id from a `<prefix>:workers:<workerId>:memory` key. */
+function workerIdFromMemoryKey(prefix: string, key: string): string {
+  const prefixSegment = redisKey(prefix, 'workers') + ':';
+  const suffixSegment = ':' + WORKER_MEMORY_SUBKEY;
+  const inner = key.startsWith(prefixSegment) ? key.slice(prefixSegment.length) : key;
+  return inner.endsWith(suffixSegment)
+    ? inner.slice(0, inner.length - suffixSegment.length)
+    : inner;
+}
+
 /** One non-negative-integer field of a kvCache block. */
 function nonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
@@ -556,10 +566,12 @@ export class MemoryBudgetService {
    * `restrictToWorkerIds` is the caller's read-model parity set — a read replica passes the
    * worker ids it currently lists (its pool), so no budget can outlive the pool record: every
    * budget outside the set is dropped first (reservations cleared) and its report key is
-   * skipped by the scan. Restricting to the pool, rather than excluding only the workers pruned
-   * this tick, also covers the next tick, when a dead worker's `info` key is already gone (so
-   * there is nothing to prune) while its `workers:<id>:memory` key lingers. An empty set
-   * therefore clears every budget. Omit the argument (leader) to refresh every reporting worker.
+   * filtered out before the scan's results are fetched, so an excluded worker is never read.
+   * Restricting to the pool, rather than excluding only the workers pruned this tick, also
+   * covers the next tick, when a dead worker's `info` key is already gone (so there is nothing
+   * to prune) while its `workers:<id>:memory` key lingers. An empty set therefore clears every
+   * budget and writes the empty snapshot. Omit the argument (leader) to refresh every reporting
+   * worker.
    *
    * After refreshing, writes a per-device memory snapshot to
    * `{prefix}:cluster:memory` so the dashboard BFF can serve stale data
@@ -572,13 +584,33 @@ export class MemoryBudgetService {
         this.budgets.delete(workerId);
         this.clearWorkerReservations(workerId);
       }
+      // A hold can outlive its budget (state recovery can adopt runner state before the worker
+      // reports again), so drop reservations by their own key too, not only via the budget map.
+      for (const rk of this.reservations.keys()) {
+        const sepIndex = rk.lastIndexOf(':');
+        const workerId = rk.slice(0, sepIndex);
+        if (restrictToWorkerIds.has(workerId)) continue;
+        this.reservations.delete(rk);
+        this.recomputeDeviceBudget(workerId, Number(rk.slice(sepIndex + 1)));
+      }
     }
 
     const pattern = redisKey(this.keyPrefix, 'workers', '*', WORKER_MEMORY_SUBKEY);
-    const keys = await this.scanKeys(pattern);
+    const scannedKeys = await this.scanKeys(pattern);
+    // Filter before fetching: a follower must not read (or transfer) a lingering report for a
+    // worker outside its pool.
+    const keys = restrictToWorkerIds
+      ? scannedKeys.filter((key) =>
+          restrictToWorkerIds.has(workerIdFromMemoryKey(this.keyPrefix, key)),
+        )
+      : scannedKeys;
     if (keys.length === 0) {
       this.budgets.clear();
       this.reservations.clear();
+      // A restricted refresh owns the fallback snapshot: an empty pool must replace the last
+      // one, or the BFF keeps serving a removed worker until its TTL expires. The leader's
+      // no-argument refresh keeps its historical write-free behavior on an empty scan.
+      if (restrictToWorkerIds) await this.writeClusterMemorySnapshot();
       return;
     }
 
@@ -589,27 +621,13 @@ export class MemoryBudgetService {
     const results = await pipeline.exec();
     if (!results) return;
 
-    // Extract workerIds from the key pattern:
-    // <prefix>:workers:<workerId>:memory
-    const prefixSegment = redisKey(this.keyPrefix, 'workers') + ':';
-    const suffixSegment = ':' + WORKER_MEMORY_SUBKEY;
-
     const seenWorkers = new Set<string>();
 
     for (let i = 0; i < results.length; i++) {
       const [err, raw] = results[i];
       if (err || typeof raw !== 'string') continue;
 
-      const key = keys[i];
-      // Strip known prefix and suffix to recover workerId
-      const inner = key.startsWith(prefixSegment) ? key.slice(prefixSegment.length) : key;
-      const workerId = inner.endsWith(suffixSegment)
-        ? inner.slice(0, inner.length - suffixSegment.length)
-        : inner;
-
-      // A worker outside the caller's read-model parity set must not restore its budget — a
-      // lingering report key is not evidence the replica still lists the worker (see method doc).
-      if (restrictToWorkerIds && !restrictToWorkerIds.has(workerId)) continue;
+      const workerId = workerIdFromMemoryKey(this.keyPrefix, keys[i]);
 
       const budget = this.parseReport(raw, workerId);
       if (budget) {
