@@ -587,10 +587,11 @@ export class MemoryBudgetService {
   async refreshAll(restrictToWorkerIds?: ReadonlySet<string>): Promise<void> {
     if (restrictToWorkerIds) {
       // Drop every budget outside the restriction. Holds are dropped by their own key below,
-      // matched on the exact worker id: clearWorkerReservations prefix-matches, so with
-      // colon-bearing ids it would also delete the holds of an included worker that merely
-      // starts with an excluded one (`rack` must not clear `rack:gpu`). Excluded budgets are
-      // already gone here, so releasing their holds needs no device recompute.
+      // matched on the exact worker id: ids may contain colons, so a prefix match would also
+      // delete the holds of an included worker that merely starts with an excluded one (`rack`
+      // must not clear `rack:gpu:0`). Kept inline rather than delegated to
+      // clearWorkerReservations because excluded budgets are already gone here, so releasing
+      // their holds needs no device recompute.
       for (const workerId of this.budgets.keys()) {
         if (restrictToWorkerIds.has(workerId)) continue;
         this.budgets.delete(workerId);
@@ -658,7 +659,10 @@ export class MemoryBudgetService {
     // Remove budgets for workers no longer present in Redis, and clear their reservations —
     // a vanished worker can no longer report usage that would ever satisfy them. Under a
     // restriction, an included worker whose report is momentarily missing is still alive, so
-    // its holds survive the budget going away.
+    // its holds survive the budget going away. This sweep also re-removes an excluded budget a
+    // concurrent no-argument refresh may have reinserted between the pre-scan sweep and here
+    // (the scan/fetch awaits are not serialized); clearing matches the exact id, so an included
+    // colon sibling (`rack:gpu:0` beside `rack`) keeps its holds either way.
     for (const workerId of this.budgets.keys()) {
       if (seenWorkers.has(workerId)) continue;
       this.budgets.delete(workerId);
@@ -842,15 +846,19 @@ export class MemoryBudgetService {
    * Clear every reservation held on any device for the given worker. Called when a
    * worker is removed (heartbeat lost, report vanished) so its reservations don't
    * linger and block placement forever.
+   *
+   * Matches the exact worker id, never a prefix. Reservation keys are
+   * `<workerId>:<deviceIndex>` and a worker id may itself contain colons
+   * (`rack:gpu:0`), so prefix matching would also clear a colon-extended sibling's holds
+   * (`rack` must not clear `rack:gpu:0`). The device index is always the numeric suffix, so
+   * splitting at the last colon recovers the full id to compare.
    */
   clearWorkerReservations(workerId: string): void {
-    const prefix = `${workerId}:`;
     for (const key of this.reservations.keys()) {
-      if (!key.startsWith(prefix)) continue;
+      const holder = this.splitReservationKey(key);
+      if (holder.workerId !== workerId) continue;
       this.reservations.delete(key);
-
-      const deviceIndex = Number(key.slice(prefix.length));
-      this.recomputeDeviceBudget(workerId, deviceIndex);
+      this.recomputeDeviceBudget(workerId, holder.deviceIndex);
     }
   }
 
