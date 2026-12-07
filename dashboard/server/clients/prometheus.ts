@@ -28,6 +28,13 @@ export class PrometheusClient {
           }`,
         );
       }
+      if (!ca.trim()) {
+        // Node's tls treats an empty `ca` as absent and loads Node's default trust store; an
+        // opted-in dispatcher must never trust that (same class as #390).
+        throw new Error(
+          `Empty SARDEENZ_PROMETHEUS_CA_PATH (${config.prometheusCaPath}): the service-CA bundle must not be empty`,
+        );
+      }
       this.dispatcher = new Agent({ connect: { ca } });
     }
   }

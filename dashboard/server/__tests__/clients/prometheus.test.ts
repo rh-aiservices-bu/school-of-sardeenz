@@ -236,6 +236,28 @@ describe('PrometheusClient', () => {
         () => new PrometheusClient({ ...baseConfig, prometheusCaPath: join(caDir, 'missing.crt') }),
       ).toThrow();
     });
+
+    it('rejects a zero-byte bundle at construction instead of trusting the default store', async () => {
+      await writeFile(caPath, '');
+
+      expect(() => new PrometheusClient({ ...baseConfig, prometheusCaPath: caPath })).toThrow(
+        /Empty SARDEENZ_PROMETHEUS_CA_PATH/,
+      );
+      expect(() => new PrometheusClient({ ...baseConfig, prometheusCaPath: caPath })).toThrow(
+        caPath,
+      );
+    });
+
+    it('rejects a whitespace-only bundle at construction', async () => {
+      await writeFile(caPath, '  \n\t ');
+
+      expect(() => new PrometheusClient({ ...baseConfig, prometheusCaPath: caPath })).toThrow(
+        /Empty SARDEENZ_PROMETHEUS_CA_PATH/,
+      );
+      expect(() => new PrometheusClient({ ...baseConfig, prometheusCaPath: caPath })).toThrow(
+        caPath,
+      );
+    });
   });
 
   describe('non-OK responses', () => {

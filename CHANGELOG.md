@@ -1076,6 +1076,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- **The dashboard BFF's Prometheus CA read now rejects an empty bundle instead of trusting Node's
+  default store (#396).** When `SARDEENZ_PROMETHEUS_CA_PATH` is set, `PrometheusClient` now throws
+  `Empty SARDEENZ_PROMETHEUS_CA_PATH (<path>): the service-CA bundle must not be empty` at
+  construction when the file reads zero bytes. A zero-byte read was forwarded to `undici`/`tls` as
+  `ca: ''`, which `tls` treats as absent and replaces with Node's default trust store — the exact
+  opposite of the opt-in. A whitespace-only read is truthy, so `tls` does not fall back for it, but
+  it is not a usable bundle either; the guard refuses it as extra strictness. A blank knob (no
+  dispatcher, no file read), an unreadable path (same `Failed to read …` error) and a valid bundle
+  (dispatcher as before) are unchanged.
+
 - **An empty service-CA bundle is now a startup error in every Node data-store client (#390).**
   The TLS helpers proved the `SARDEENZ_SERVICE_CA_PATH` file was non-empty before construction but
   read it without re-checking, so a zero-byte bundle reached Node's `tls` as `ca: ''` — which
