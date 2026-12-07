@@ -1076,6 +1076,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- **An empty service-CA bundle is now a startup error in every Node data-store client (#390).**
+  The TLS helpers proved the `SARDEENZ_SERVICE_CA_PATH` file was non-empty before construction but
+  read it without re-checking, so a zero-byte bundle reached Node's `tls` as `ca: ''` — which
+  `tls` treats as absent and replaces with Node's default trust store — and reached `pg` as
+  `ssl.ca: ''` via `sslrootcert`. A whitespace-only read is truthy, so `tls` does not fall back to
+  Node's default trust store for it, but it is not a usable bundle either; the guard refuses it as
+  extra strictness. A persistently missing or zero-byte file is normally caught earlier by
+  `waitForFile`'s path-naming timeout, so the guard closes the remaining stat→read window (and, for
+  `pg`, an empty CA file at construction: the URL names the path and `pg` reads it per connection).
+  The control plane's Redis and PostgreSQL helpers, the dashboard BFF's Redis helper and the worker
+  agent's Redis helper now throw `Empty SARDEENZ_SERVICE_CA_PATH (<path>)` when the read is blank,
+  before the affected client (or pool) is constructed; blank-knob, plaintext-URL, unreadable-path
+  and valid-bundle behaviour is unchanged. ADR-041 §8 records the strengthened reading of "fail
+  closed".
+
 - **The proxy's JSON parser moves to `serde_json` 1.0.157, clearing the two RustSec advisories the
   2026-12-07 sweep surfaced (RUSTSEC-2026-0649, RUSTSEC-2026-0650).** In 1.0.150, deserializing a
   `RawValue` from a map skipped JSON validation, and parsing a `Value` from untrusted input could

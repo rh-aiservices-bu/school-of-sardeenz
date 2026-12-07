@@ -75,4 +75,22 @@ describe('createRedisClient data-store TLS (ADR-041 §8)', () => {
       createRedisClient(config('rediss://sardeenz-redis:6379', join(caDir, 'missing.crt'))),
     ).toThrow(/SARDEENZ_SERVICE_CA_PATH/);
   });
+
+  it('rejects a zero-byte bundle instead of trusting the default store', async () => {
+    await writeFile(caPath, '');
+
+    expect(() => createRedisClient(config('rediss://sardeenz-redis:6379'))).toThrow(
+      /Empty SARDEENZ_SERVICE_CA_PATH/,
+    );
+    expect(() => createRedisClient(config('rediss://sardeenz-redis:6379'))).toThrow(caPath);
+  });
+
+  it('rejects a whitespace-only bundle at construction', async () => {
+    await writeFile(caPath, '  \n\t ');
+
+    expect(() => createRedisClient(config('rediss://sardeenz-redis:6379'))).toThrow(
+      /Empty SARDEENZ_SERVICE_CA_PATH/,
+    );
+    expect(() => createRedisClient(config('rediss://sardeenz-redis:6379'))).toThrow(caPath);
+  });
 });

@@ -57,6 +57,24 @@ describe('createWorkerRedis data-store TLS (ADR-041 §8)', () => {
     );
   });
 
+  it('rejects a zero-byte bundle instead of trusting the default store', async () => {
+    await writeFile(caPath, '');
+
+    expect(() => workerRedis('rediss://sardeenz-redis:6379')).toThrow(
+      /Empty SARDEENZ_SERVICE_CA_PATH/,
+    );
+    expect(redisSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects a whitespace-only bundle at construction', async () => {
+    await writeFile(caPath, '  \n\t ');
+
+    expect(() => workerRedis('rediss://sardeenz-redis:6379')).toThrow(
+      /Empty SARDEENZ_SERVICE_CA_PATH/,
+    );
+    expect(redisSpy).not.toHaveBeenCalled();
+  });
+
   it('passes an explicit tls object when a rediss URL has no bundle', () => {
     workerRedis('rediss://sardeenz-redis:6379', '');
 

@@ -43,5 +43,12 @@ export function redisTlsOptions(redisUrl: string, caPath: string): RedisTlsOptio
       }`,
     );
   }
+  if (!ca.trim()) {
+    // Node's tls treats an empty `ca` as absent and loads Node's default trust store; an
+    // opted-in client must never trust that (ADR-041 §8, #390).
+    throw new Error(
+      `Empty SARDEENZ_SERVICE_CA_PATH (${caPath}): the service-CA bundle must not be empty`,
+    );
+  }
   return { tls: { ca } };
 }

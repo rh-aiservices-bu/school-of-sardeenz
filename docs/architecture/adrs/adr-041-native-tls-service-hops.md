@@ -193,13 +193,19 @@ Redis client, and the worker agent's Redis client.
 - **Fail closed.** A bundle path that cannot be read is a startup error in every client, with a
   message naming `SARDEENZ_SERVICE_CA_PATH`. A readable but non-PEM bundle stops the proxy at
   startup (`TlsTrust::from_path` parses it before the listener binds); the Node clients hand the
-  bytes to the TLS stack, which accepts the file and fails the handshake at connect — still
-  fail-closed, one step later. No code path sets `rejectUnauthorized: false`, relaxes rustls
+  bytes to the TLS stack, which accepts the file and fails the handshake at connect for verifying
+  connections — still fail-closed, one step later (`sslmode=no-verify` is an operator opt-out, not
+  a fallback). No project code path sets `rejectUnauthorized: false`, relaxes rustls
   verification, or downgrades an opted-in URL to plaintext. The Node helpers pass an explicit
   `tls` object for an opted-in URL even with no bundle, because `ioredis`'s own scheme check is
   case-sensitive; a `tls` **query parameter** on a `rediss://` URL is rejected at construction
   instead, because `ioredis` merges URL parameters ahead of the helper's `tls: { ca }`
   (`lodash.defaults`, first source wins) and the bundle would be silently ignored.
+  An empty or whitespace-only bundle that *is* readable at startup is also a startup error (#390):
+  Node's `tls` treats `ca: ''` as absent and would fall back to Node's default trust store, so a
+  zero-byte read is the case that widens trust; a whitespace-only read is truthy, so `tls` does not
+  fall back to the default trust store for it, but it is not a usable bundle either, and the guard
+  refuses it as extra strictness.
 - **The crate's `#insecure` fragment is refused.** `build_redis_client` returns an
   `InvalidClientConfig` error for a `rediss://` or `valkeys://` URL carrying `#insecure`, which the
   crate maps to `TcpTls { insecure: true }` (no chain or hostname verification). `tls-rustls-insecure`
