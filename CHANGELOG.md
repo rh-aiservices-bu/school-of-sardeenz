@@ -18,6 +18,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The `zlib1g` `CVE-2023-45853` accepted risk is re-triaged and retained (#356).** The last full
+  publish's unfiltered inventory SARIF (run 46184344639, 2026-11-28) still reports it CRITICAL on
+  `zlib1g 1:1.2.13.dfsg-1` with no fixed version in both `trivy-dashboard-full-sarif` and
+  `trivy-control-plane-full-sarif`; Debian's tracker (2026-12-07) still marks bookworm and
+  bookworm-security `zlib` vulnerable — fixed only in trixie/forky/sid — while recording bookworm
+  `<ignored>` because `contrib/minizip` is not built. `node:22-slim` still resolves to the pinned
+  digest, so the scans match the shipped base. The threat model gains a dated re-triage-log entry;
+  #351/#352 were re-checked the same day and remain upstream-blocked.
+
 - **A crash inside either runner shim now returns a 500 that keeps the request id (#388).** An
   unhandled exception in the vLLM or MLServer runner used to escape the request-id middleware, so
   the caller got a bare 500 with no `x-request-id` and the shim logged nothing about it. Both shims
