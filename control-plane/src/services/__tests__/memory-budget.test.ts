@@ -603,6 +603,121 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
     expect(service.getReservationHolders(liveId, deviceIndex).size).toBe(1);
   });
 
+  it('refreshAll(restrictToWorkerIds) keeps an included worker hold when the scan is empty', async () => {
+    const workerId = 'w1';
+    const deviceIndex = 0;
+    const totalBytes = 16_000_000_000;
+    const heldBytes = 4_000_000_000;
+
+    const { redis, scan } = makeMockRedis({
+      [workerKey(workerId)]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
+      ]),
+    });
+    const service = makeService(redis);
+    await service.refreshAll();
+    service.reserveCapacity(workerId, deviceIndex, 'model-a', heldBytes);
+
+    // The pool still lists w1, but no report key is available this tick.
+    scan.mockResolvedValue(['0', []]);
+    await service.refreshAll(new Set([workerId]));
+
+    // No current budget, but the included worker's hold is not cancelled by the empty scan.
+    expect(service.getWorkerBudget(workerId)).toBeNull();
+    expect(service.getReservationHolders(workerId, deviceIndex).size).toBe(1);
+  });
+
+  it('refreshAll(restrictToWorkerIds) keeps an included hold when only another worker reports', async () => {
+    const holderId = 'w1';
+    const reporterId = 'w2';
+    const deviceIndex = 0;
+    const holderTotalBytes = 16_000_000_000;
+    const reporterTotalBytes = 8_000_000_000;
+    const heldBytes = 4_000_000_000;
+
+    const { redis, scan } = makeMockRedis({
+      [workerKey(holderId)]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: holderTotalBytes },
+      ]),
+      [workerKey(reporterId)]: workerMemoryReport([
+        {
+          deviceIndex,
+          deviceType: 'CUDA',
+          memoryUsedBytes: 0,
+          memoryTotalBytes: reporterTotalBytes,
+        },
+      ]),
+    });
+    const service = makeService(redis);
+    await service.refreshAll();
+    service.reserveCapacity(holderId, deviceIndex, 'model-a', heldBytes);
+
+    // w1 is still in the pool but its report key vanished; w2 still reports.
+    scan.mockResolvedValue(['0', [workerKey(reporterId)]]);
+    await service.refreshAll(new Set([holderId, reporterId]));
+
+    // The report-less included worker loses its budget, not its hold; the reporter refreshes.
+    expect(service.getWorkerBudget(holderId)).toBeNull();
+    expect(service.getReservationHolders(holderId, deviceIndex).size).toBe(1);
+    expect(service.getWorkerBudget(reporterId)?.devices[0]?.totalBytes).toBe(reporterTotalBytes);
+    expect(service.getClusterSummary().totalBytes).toBe(reporterTotalBytes);
+  });
+
+  it('refreshAll(restrictToWorkerIds) does not clear an included hold via a prefix-named excluded worker', async () => {
+    const excludedId = 'rack';
+    const includedId = 'rack:gpu';
+    const deviceIndex = 0;
+    const totalBytes = 16_000_000_000;
+    const heldBytes = 4_000_000_000;
+
+    const { redis } = makeMockRedis({
+      [workerKey(excludedId)]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: 8_000_000_000 },
+      ]),
+      [workerKey(includedId)]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
+      ]),
+    });
+    const service = makeService(redis);
+    await service.refreshAll();
+    service.reserveCapacity(excludedId, deviceIndex, 'model-excluded', 1_000_000_000);
+    service.reserveCapacity(includedId, deviceIndex, 'model-included', heldBytes);
+
+    // Worker ids may contain colons: dropping excluded `rack` must not take `rack:gpu`'s hold.
+    await service.refreshAll(new Set([includedId]));
+
+    expect(service.getWorkerBudget(excludedId)).toBeNull();
+    expect(service.getReservationHolders(excludedId, deviceIndex).size).toBe(0);
+    expect(service.getReservationHolders(includedId, deviceIndex).size).toBe(1);
+    expect(service.getWorkerBudget(includedId)?.devices[0]?.availableBytes).toBe(
+      totalBytes - heldBytes,
+    );
+  });
+
+  it('refreshAll() with no restriction still clears holds on an empty scan', async () => {
+    const workerId = 'w1';
+    const deviceIndex = 0;
+    const heldBytes = 4_000_000_000;
+
+    const { redis, scan, set } = makeMockRedis({
+      [workerKey(workerId)]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: 16_000_000_000 },
+      ]),
+    });
+    const service = makeService(redis);
+    await service.refreshAll();
+    service.reserveCapacity(workerId, deviceIndex, 'model-a', heldBytes);
+    const setsBefore = set.mock.calls.length;
+
+    scan.mockResolvedValue(['0', []]);
+    await service.refreshAll();
+
+    // The leader's no-argument empty-scan path is unchanged: state cleared, no snapshot write.
+    expect(service.getWorkerBudget(workerId)).toBeNull();
+    expect(service.getReservationHolders(workerId, deviceIndex).size).toBe(0);
+    expect(set.mock.calls.length).toBe(setsBefore);
+  });
+
   it("getClusterSummary's availableBytes nets out internal placement holds (holds are not a separate field)", async () => {
     const workerId = 'w1';
     const deviceIndex = 0;

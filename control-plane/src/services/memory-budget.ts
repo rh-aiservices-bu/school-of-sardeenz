@@ -233,6 +233,12 @@ export class MemoryBudgetService {
     return `${workerId}:${deviceIndex}`;
   }
 
+  /** Split a `<workerId>:<deviceIndex>` reservation key — the worker id itself may contain colons. */
+  private splitReservationKey(rk: string): { workerId: string; deviceIndex: number } {
+    const sepIndex = rk.lastIndexOf(':');
+    return { workerId: rk.slice(0, sepIndex), deviceIndex: Number(rk.slice(sepIndex + 1)) };
+  }
+
   private getReservation(workerId: string, deviceIndex: number): number {
     const perModel = this.reservations.get(this.reservationKey(workerId, deviceIndex));
     if (!perModel) return 0;
@@ -565,8 +571,9 @@ export class MemoryBudgetService {
    *
    * `restrictToWorkerIds` is the caller's read-model parity set — a read replica passes the
    * worker ids it currently lists (its pool), so no budget can outlive the pool record: every
-   * budget outside the set is dropped first (reservations cleared) and its report key is
-   * filtered out before the scan's results are fetched, so an excluded worker is never read.
+   * budget outside the set is dropped and its holds released (holds of included workers are
+   * kept, even when their report is momentarily missing), and excluded report keys are filtered
+   * out before the scan's results are fetched, so an excluded worker is never read.
    * Restricting to the pool, rather than excluding only the workers pruned this tick, also
    * covers the next tick, when a dead worker's `info` key is already gone (so there is nothing
    * to prune) while its `workers:<id>:memory` key lingers. An empty set therefore clears every
@@ -579,19 +586,21 @@ export class MemoryBudgetService {
    */
   async refreshAll(restrictToWorkerIds?: ReadonlySet<string>): Promise<void> {
     if (restrictToWorkerIds) {
+      // Drop every budget outside the restriction. Holds are dropped by their own key below,
+      // matched on the exact worker id: clearWorkerReservations prefix-matches, so with
+      // colon-bearing ids it would also delete the holds of an included worker that merely
+      // starts with an excluded one (`rack` must not clear `rack:gpu`). Excluded budgets are
+      // already gone here, so releasing their holds needs no device recompute.
       for (const workerId of this.budgets.keys()) {
         if (restrictToWorkerIds.has(workerId)) continue;
         this.budgets.delete(workerId);
-        this.clearWorkerReservations(workerId);
       }
       // A hold can outlive its budget (state recovery can adopt runner state before the worker
       // reports again), so drop reservations by their own key too, not only via the budget map.
       for (const rk of this.reservations.keys()) {
-        const sepIndex = rk.lastIndexOf(':');
-        const workerId = rk.slice(0, sepIndex);
+        const { workerId } = this.splitReservationKey(rk);
         if (restrictToWorkerIds.has(workerId)) continue;
         this.reservations.delete(rk);
-        this.recomputeDeviceBudget(workerId, Number(rk.slice(sepIndex + 1)));
       }
     }
 
@@ -606,11 +615,21 @@ export class MemoryBudgetService {
       : scannedKeys;
     if (keys.length === 0) {
       this.budgets.clear();
-      this.reservations.clear();
-      // A restricted refresh owns the fallback snapshot: an empty pool must replace the last
-      // one, or the BFF keeps serving a removed worker until its TTL expires. The leader's
-      // no-argument refresh keeps its historical write-free behavior on an empty scan.
-      if (restrictToWorkerIds) await this.writeClusterMemorySnapshot();
+      if (restrictToWorkerIds) {
+        // Only the excluded workers' holds go: an included worker with no report key is still in
+        // this replica's pool, and its hold can outlive a momentarily missing budget.
+        for (const rk of this.reservations.keys()) {
+          if (!restrictToWorkerIds.has(this.splitReservationKey(rk).workerId)) {
+            this.reservations.delete(rk);
+          }
+        }
+        // A restricted refresh owns the fallback snapshot: an empty pool must replace the last
+        // one, or the BFF keeps serving a removed worker until its TTL expires. The leader's
+        // no-argument refresh keeps its historical write-free behavior on an empty scan.
+        await this.writeClusterMemorySnapshot();
+      } else {
+        this.reservations.clear();
+      }
       return;
     }
 
@@ -637,10 +656,13 @@ export class MemoryBudgetService {
     }
 
     // Remove budgets for workers no longer present in Redis, and clear their reservations —
-    // a vanished worker can no longer report usage that would ever satisfy them.
+    // a vanished worker can no longer report usage that would ever satisfy them. Under a
+    // restriction, an included worker whose report is momentarily missing is still alive, so
+    // its holds survive the budget going away.
     for (const workerId of this.budgets.keys()) {
-      if (!seenWorkers.has(workerId)) {
-        this.budgets.delete(workerId);
+      if (seenWorkers.has(workerId)) continue;
+      this.budgets.delete(workerId);
+      if (!restrictToWorkerIds || !restrictToWorkerIds.has(workerId)) {
         this.clearWorkerReservations(workerId);
       }
     }
