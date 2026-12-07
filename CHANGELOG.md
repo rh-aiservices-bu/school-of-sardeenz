@@ -1078,7 +1078,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **An empty service-CA bundle is now a startup error in every Node data-store client (#390).**
   The TLS helpers proved the `SARDEENZ_SERVICE_CA_PATH` file was non-empty before construction but
-  re-read it without re-checking, so a zero-byte bundle reached Node's `tls` as `ca: ''` — which
+  read it without re-checking, so a zero-byte bundle reached Node's `tls` as `ca: ''` — which
   `tls` treats as absent and replaces with Node's default trust store — and reached `pg` as
   `ssl.ca: ''` via `sslrootcert`. A whitespace-only read is truthy, so `tls` does not fall back to
   Node's default trust store for it, but it is not a usable bundle either; the guard refuses it as
