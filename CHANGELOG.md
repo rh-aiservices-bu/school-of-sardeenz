@@ -1076,6 +1076,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- **The npm advisories from the 2026-12-06 nightly sweep are cleared (#347).** The root override
+  pinning `monaco-editor`'s `dompurify` now selects 3.5.1 (was 3.4.17), clearing the high
+  `SAFE_FOR_TEMPLATES` bypass GHSA-hrxw-jjj6-2g2j (`< 3.5.0`: a nested `<form>` makes a template
+  expression reassemble when the sanitized output is reparsed) and the moderate
+  GHSA-qm7q-q8h9-jg8q (`< 3.4.18`), both reachable in the dashboard through
+  `@patternfly/chatbot` → `monaco-editor` and `posthog-js`; the override follows the sanitizer in
+  both trees, so no other manifest changes. `npm audit fix` separately moved the dev-only nested
+  `minimatch` under `@typescript-eslint/typescript-estree` 11.0.9 → 11.0.10
+  (GHSA-3924-r96c-gp9w). `npm audit` on the new lockfile reports zero findings.
+
 - **The npm advisories from the 2026-12-01 nightly sweep are cleared in the root lockfile
   (#347).** `npm update cross-spawn ws glob --package-lock-only` moved `cross-spawn`
   7.0.6 → 7.1.2 (GHSA-ghv9-86vm-4v8m, command injection on Windows when spawning batch files;
