@@ -553,18 +553,22 @@ export class MemoryBudgetService {
    * pipeline round-trip. Reservations are preserved across refreshes — they are
    * only cleared explicitly via releaseModelReservations or clearWorkerReservations.
    *
-   * `excludeWorkerIds` names workers whose read-model record was pruned this tick: their
-   * budgets and reservations are dropped first, and their report keys are skipped by the
-   * scan, so a `workers:<id>:memory` key that outlives the worker's pool record cannot
-   * re-attribute memory to it — nor leak into the snapshot write below.
+   * `restrictToWorkerIds` is the caller's read-model parity set — a read replica passes the
+   * worker ids it currently lists (its pool), so no budget can outlive the pool record: every
+   * budget outside the set is dropped first (reservations cleared) and its report key is
+   * skipped by the scan. Restricting to the pool, rather than excluding only the workers pruned
+   * this tick, also covers the next tick, when a dead worker's `info` key is already gone (so
+   * there is nothing to prune) while its `workers:<id>:memory` key lingers. An empty set
+   * therefore clears every budget. Omit the argument (leader) to refresh every reporting worker.
    *
    * After refreshing, writes a per-device memory snapshot to
    * `{prefix}:cluster:memory` so the dashboard BFF can serve stale data
    * when the control plane is unreachable.
    */
-  async refreshAll(excludeWorkerIds?: ReadonlySet<string>): Promise<void> {
-    if (excludeWorkerIds) {
-      for (const workerId of excludeWorkerIds) {
+  async refreshAll(restrictToWorkerIds?: ReadonlySet<string>): Promise<void> {
+    if (restrictToWorkerIds) {
+      for (const workerId of this.budgets.keys()) {
+        if (restrictToWorkerIds.has(workerId)) continue;
         this.budgets.delete(workerId);
         this.clearWorkerReservations(workerId);
       }
@@ -603,8 +607,9 @@ export class MemoryBudgetService {
         ? inner.slice(0, inner.length - suffixSegment.length)
         : inner;
 
-      // A pruned worker's lingering report must not restore its budget (see the method doc).
-      if (excludeWorkerIds?.has(workerId)) continue;
+      // A worker outside the caller's read-model parity set must not restore its budget — a
+      // lingering report key is not evidence the replica still lists the worker (see method doc).
+      if (restrictToWorkerIds && !restrictToWorkerIds.has(workerId)) continue;
 
       const budget = this.parseReport(raw, workerId);
       if (budget) {

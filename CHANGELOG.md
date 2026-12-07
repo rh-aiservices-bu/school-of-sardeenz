@@ -545,11 +545,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   budgets were only populated once at boot — so the dashboard's Models placement panel and Workers
   panel alternated between populated and "No GPU reported yet" / "No workers registered" despite
   `200` responses. The follower now runs `discoverWorkers`, `checkHeartbeats` and
-  `refreshMemoryBudgets` every tick and mirrors the leader's removal of dead workers from its own
-  read model (excluding each removed worker from the budget refresh, so a lingering memory report
-  neither re-adds its budget nor reaches the BFF fallback snapshot), while every mutating step,
-  cluster event, instance transition and the reconciliation-tick metrics stay leader-only. Leader
-  step order is unchanged.
+  `refreshMemoryBudgets` every tick and prunes dead workers from its own read model (its budget
+  refresh is restricted to the workers it currently lists, so a lingering memory report for a worker
+  it no longer lists neither re-adds its budget nor reaches the BFF fallback snapshot), while every
+  mutating step, cluster event, instance transition and the reconciliation-tick metrics stay
+  leader-only. Leader step order is unchanged.
 
 - **The Weights directory table now shows the `Config` hint for a directory whose
   `manifestHints.hasConfig` is true (#385).** The listing column previously rendered only format,

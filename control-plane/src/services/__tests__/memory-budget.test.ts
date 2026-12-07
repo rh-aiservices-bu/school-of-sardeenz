@@ -422,7 +422,7 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
     expect(budget?.devices[1]?.availableBytes).toBe(totalBytes);
   });
 
-  it('refreshAll(excludeWorkerIds) drops a pruned worker whose report key still exists', async () => {
+  it('refreshAll(restrictToWorkerIds) keeps only the listed workers, dropping a lingering report and its holds', async () => {
     const liveId = 'w1';
     const ghostId = 'ghost';
     const deviceIndex = 0;
@@ -439,15 +439,15 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
     });
     const service = makeService(redis);
 
-    // No exclusion — both reporting workers are visible, exactly as before.
+    // No restriction — both reporting workers are visible, exactly as before.
     await service.refreshAll();
     expect(service.getWorkerBudget(liveId)).not.toBeNull();
     expect(service.getWorkerBudget(ghostId)).not.toBeNull();
     service.reserveCapacity(ghostId, deviceIndex, 'model-ghost', 4_000_000_000);
     expect(service.getReservationHolders(ghostId, deviceIndex).size).toBe(1);
 
-    // The follower pruned `ghost` from its pool, but its report key outlived the leader's delete.
-    await service.refreshAll(new Set([ghostId]));
+    // The follower's pool lists only `liveId`, though the ghost's report key lingers.
+    await service.refreshAll(new Set([liveId]));
 
     expect(service.getWorkerBudget(ghostId)).toBeNull();
     expect(service.getReservationHolders(ghostId, deviceIndex).size).toBe(0);
@@ -461,24 +461,64 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
     expect(snapshot.workers.map((w) => w.workerId)).toEqual([liveId]);
   });
 
-  it('refreshAll() with no exclusion is unaffected by a previous exclusion', async () => {
-    const workerId = 'w1';
+  it('refreshAll(restrictToWorkerIds) with an empty set clears every budget and the snapshot', async () => {
     const deviceIndex = 0;
-    const totalBytes = 16_000_000_000;
 
-    const { redis } = makeMockRedis({
-      [workerKey(workerId)]: workerMemoryReport([
-        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
+    const { redis, set } = makeMockRedis({
+      [workerKey('w1')]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: 16_000_000_000 },
+      ]),
+      [workerKey('w2')]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: 8_000_000_000 },
       ]),
     });
     const service = makeService(redis);
 
-    await service.refreshAll(new Set([workerId]));
-    expect(service.getWorkerBudget(workerId)).toBeNull();
+    await service.refreshAll();
+    expect(service.getAllBudgets()).toHaveLength(2);
+    service.reserveCapacity('w1', deviceIndex, 'model-a', 4_000_000_000);
+    service.reserveCapacity('w2', deviceIndex, 'model-b', 4_000_000_000);
 
+    // A replica with no workers must show no memory, whatever keys linger in Redis.
+    await service.refreshAll(new Set());
+
+    expect(service.getAllBudgets()).toEqual([]);
+    expect(service.getWorkerBudget('w1')).toBeNull();
+    expect(service.getWorkerBudget('w2')).toBeNull();
+    expect(service.getReservationHolders('w1', deviceIndex).size).toBe(0);
+    expect(service.getReservationHolders('w2', deviceIndex).size).toBe(0);
+    expect(service.getClusterSummary().totalBytes).toBe(0);
+    const snapshot = JSON.parse(set.mock.calls.at(-1)![1] as string) as {
+      workers: Array<{ workerId: string }>;
+    };
+    expect(snapshot.workers).toEqual([]);
+  });
+
+  it('refreshAll() with no restriction refreshes every reporting worker after a restricted refresh', async () => {
+    const deviceIndex = 0;
+    const w1TotalBytes = 16_000_000_000;
+    const w2TotalBytes = 8_000_000_000;
+
+    const { redis } = makeMockRedis({
+      [workerKey('w1')]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: w1TotalBytes },
+      ]),
+      [workerKey('w2')]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: w2TotalBytes },
+      ]),
+    });
+    const service = makeService(redis);
+
+    await service.refreshAll(new Set(['w1']));
+    expect(service.getWorkerBudget('w1')).not.toBeNull();
+    expect(service.getWorkerBudget('w2')).toBeNull();
+
+    // The leader path (no argument) restores every reporting worker.
     await service.refreshAll();
 
-    expect(service.getWorkerBudget(workerId)).not.toBeNull();
+    expect(service.getWorkerBudget('w1')).not.toBeNull();
+    expect(service.getWorkerBudget('w2')).not.toBeNull();
+    expect(service.getClusterSummary().totalBytes).toBe(w1TotalBytes + w2TotalBytes);
   });
 
   it("getClusterSummary's availableBytes nets out internal placement holds (holds are not a separate field)", async () => {

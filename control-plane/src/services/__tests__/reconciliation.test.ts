@@ -498,19 +498,27 @@ describe('ReconciliationService', () => {
 
     it('prunes dead workers from the read model without leader effects', async () => {
       mocks.leaderElection.isLeader = false;
-      mocks.workerPool.getDeadWorkers.mockReturnValue([makeWorker({ workerId: 'dead-w1' })]);
+      const live = makeWorker({ workerId: 'live-w1', status: WorkerStatus.ONLINE });
+      const dead = makeWorker({ workerId: 'dead-w1', status: WorkerStatus.OFFLINE });
+      let pool: WorkerRecord[] = [live, dead];
+      mocks.workerPool.getAllWorkers.mockImplementation(() => [...pool]);
+      mocks.workerPool.getDeadWorkers.mockReturnValue([dead]);
+      mocks.workerPool.removeWorker.mockImplementation((id: string) => {
+        pool = pool.filter((w) => w.workerId !== id);
+      });
 
       await service.tick();
 
       expect(mocks.workerPool.removeWorker).toHaveBeenCalledOnce();
       expect(mocks.workerPool.removeWorker).toHaveBeenCalledWith('dead-w1');
-      // The pruned ids are handed to the refresh itself: a `workers:<id>:memory` key that
-      // outlives the worker's pool record must not re-add the budget or reach the snapshot.
+      // The refresh is restricted to the pool the replica still lists: a
+      // `workers:<id>:memory` key that outlives the worker's pool record must not re-add the
+      // budget or reach the snapshot.
       expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
-      const excluded = mocks.memoryBudget.refreshAll.mock.calls[0][0] as ReadonlySet<string>;
-      expect(excluded).toBeInstanceOf(Set);
-      expect([...excluded]).toEqual(['dead-w1']);
-      // …and the prune precedes the refresh it excludes from.
+      const restricted = mocks.memoryBudget.refreshAll.mock.calls[0][0] as ReadonlySet<string>;
+      expect(restricted).toBeInstanceOf(Set);
+      expect([...restricted]).toEqual(['live-w1']);
+      // …and the prune precedes the refresh it feeds.
       expect(mocks.memoryBudget.refreshAll.mock.invocationCallOrder[0]).toBeGreaterThan(
         mocks.workerPool.getDeadWorkers.mock.invocationCallOrder[0],
       );
@@ -519,14 +527,44 @@ describe('ReconciliationService', () => {
       expect(mocks.workerPool.deleteWorkerState).not.toHaveBeenCalled();
     });
 
-    it('refreshes with an empty exclusion when the follower prunes nothing', async () => {
+    it('restricts each tick to the current pool, so a lingering memory key cannot resurrect a pruned worker', async () => {
+      mocks.leaderElection.isLeader = false;
+      const live = makeWorker({ workerId: 'live-w1', status: WorkerStatus.ONLINE });
+      const dead = makeWorker({ workerId: 'dead-w1', status: WorkerStatus.OFFLINE });
+      let pool: WorkerRecord[] = [live, dead];
+      mocks.workerPool.getAllWorkers.mockImplementation(() => [...pool]);
+      mocks.workerPool.getDeadWorkers.mockReturnValue([dead]);
+      mocks.workerPool.removeWorker.mockImplementation((id: string) => {
+        pool = pool.filter((w) => w.workerId !== id);
+      });
+
+      await service.tick();
+      expect(mocks.workerPool.removeWorker).toHaveBeenCalledWith('dead-w1');
+      expect([...(mocks.memoryBudget.refreshAll.mock.calls[0][0] as ReadonlySet<string>)]).toEqual([
+        'live-w1',
+      ]);
+
+      // Next tick: the dead worker's `info` key has expired, so discovery adds nothing and
+      // `getDeadWorkers` has no pool record to prune — only its `memory` key still lingers.
+      mocks.workerPool.getDeadWorkers.mockReturnValue([]);
+      await service.tick();
+
+      // The restriction, not the prune, is what keeps the dead worker's budget absent.
+      expect(mocks.workerPool.removeWorker).toHaveBeenCalledTimes(1);
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledTimes(2);
+      const restricted = mocks.memoryBudget.refreshAll.mock.calls[1][0] as ReadonlySet<string>;
+      expect(restricted).toBeInstanceOf(Set);
+      expect([...restricted]).toEqual(['live-w1']);
+    });
+
+    it('restricts the refresh to an empty set when the follower lists no workers', async () => {
       mocks.leaderElection.isLeader = false;
 
       await service.tick();
 
       expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
-      const excluded = mocks.memoryBudget.refreshAll.mock.calls[0][0] as ReadonlySet<string>;
-      expect(excluded.size).toBe(0);
+      const restricted = mocks.memoryBudget.refreshAll.mock.calls[0][0] as ReadonlySet<string>;
+      expect(restricted.size).toBe(0);
     });
 
     it('isolates a failing refresh and resets the running guard', async () => {
@@ -552,6 +590,8 @@ describe('ReconciliationService', () => {
       expect(mocks.workerPool.checkHeartbeats).toHaveBeenCalledOnce();
       expect(mocks.workerPool.getDeadWorkers).toHaveBeenCalledOnce();
       expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+      // The leader refreshes every reporting worker — no restriction argument.
+      expect(mocks.memoryBudget.refreshAll.mock.calls[0]).toEqual([]);
       expect(mocks.lifecycle.getAllInstances).toHaveBeenCalled();
     });
   });

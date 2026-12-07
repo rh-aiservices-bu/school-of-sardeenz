@@ -253,21 +253,19 @@ export class ReconciliationService {
       if (!isLeader) {
         // Mirror the leader's removal of dead workers in the read model, without any of the
         // leader-only effects (WORKER_LEFT event, instance teardown, deleteWorkerState).
-        const prunedWorkerIds = new Set<string>();
         await this.safeStep('pruneDeadWorkersFromReadModel', () => {
           for (const w of this.workerPool.getDeadWorkers()) {
             this.workerPool.removeWorker(w.workerId);
-            prunedWorkerIds.add(w.workerId);
           }
           return Promise.resolve();
         });
-        // The pruned ids are excluded by the refresh itself, not forgotten after it: a pruned
-        // worker's `workers:<id>:memory` key can outlive the leader's deletion, so a plain scan
-        // would re-add its budget — and publish it in the BFF fallback snapshot — even if the
-        // snapshot write that ends the refresh then failed.
-        await this.safeStep('refreshMemoryBudgets', () =>
-          this.memoryBudget.refreshAll(prunedWorkerIds),
-        );
+        // The refresh is restricted to the workers the replica still lists, not just the ids
+        // pruned this tick: a dead worker's `info` key can be gone on the next tick (nothing to
+        // prune) while its `workers:<id>:memory` key lingers, so an exclusion-only refresh would
+        // resurrect the budget, the cluster summary and the BFF fallback snapshot. An empty pool
+        // therefore yields no memory at all.
+        const poolIds = new Set(this.workerPool.getAllWorkers().map((w) => w.workerId));
+        await this.safeStep('refreshMemoryBudgets', () => this.memoryBudget.refreshAll(poolIds));
 
         this.wasLeader = false;
         return;
