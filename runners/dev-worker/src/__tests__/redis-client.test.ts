@@ -66,7 +66,7 @@ describe('createWorkerRedis data-store TLS (ADR-041 §8)', () => {
     expect(redisSpy).not.toHaveBeenCalled();
   });
 
-  it('rejects a whitespace-only bundle instead of trusting the default store', async () => {
+  it('rejects a whitespace-only bundle at construction', async () => {
     await writeFile(caPath, '  \n\t ');
 
     expect(() => workerRedis('rediss://sardeenz-redis:6379')).toThrow(

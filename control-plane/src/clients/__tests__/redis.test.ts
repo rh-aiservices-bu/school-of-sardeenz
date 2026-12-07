@@ -85,7 +85,7 @@ describe('createRedisClient data-store TLS (ADR-041 §8)', () => {
     expect(() => createRedisClient(config('rediss://sardeenz-redis:6379'))).toThrow(caPath);
   });
 
-  it('rejects a whitespace-only bundle instead of trusting the default store', async () => {
+  it('rejects a whitespace-only bundle at construction', async () => {
     await writeFile(caPath, '  \n\t ');
 
     expect(() => createRedisClient(config('rediss://sardeenz-redis:6379'))).toThrow(

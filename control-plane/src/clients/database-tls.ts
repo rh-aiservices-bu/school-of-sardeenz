@@ -57,7 +57,7 @@ export function withServiceCa(databaseUrl: string, caPath: string): string {
     // pg turns sslrootcert into `ssl.ca` with no presence check (pg-connection-string
     // 2.14.1), and Node treats an empty `ca` as absent → Node's default trust store (#390).
     throw new Error(
-      `Empty SARDEENZ_SERVICE_CA_PATH (${caPath}): refusing a TLS connection that would trust the default certificate store`,
+      `Empty SARDEENZ_SERVICE_CA_PATH (${caPath}): the service-CA bundle must not be empty`,
     );
   }
   url.searchParams.set('sslrootcert', caPath);

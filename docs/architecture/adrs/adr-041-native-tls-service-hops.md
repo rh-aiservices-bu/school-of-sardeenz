@@ -195,7 +195,7 @@ Redis client, and the worker agent's Redis client.
   startup (`TlsTrust::from_path` parses it before the listener binds); the Node clients hand the
   bytes to the TLS stack, which accepts the file and fails the handshake at connect for verifying
   connections — still fail-closed, one step later (`sslmode=no-verify` is an operator opt-out, not
-  a fallback). No code path sets `rejectUnauthorized: false`, relaxes rustls
+  a fallback). No project code path sets `rejectUnauthorized: false`, relaxes rustls
   verification, or downgrades an opted-in URL to plaintext. The Node helpers pass an explicit
   `tls` object for an opted-in URL even with no bundle, because `ioredis`'s own scheme check is
   case-sensitive; a `tls` **query parameter** on a `rediss://` URL is rejected at construction
