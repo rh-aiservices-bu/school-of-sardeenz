@@ -200,8 +200,10 @@ Redis client, and the worker agent's Redis client.
   case-sensitive; a `tls` **query parameter** on a `rediss://` URL is rejected at construction
   instead, because `ioredis` merges URL parameters ahead of the helper's `tls: { ca }`
   (`lodash.defaults`, first source wins) and the bundle would be silently ignored.
-  An empty or whitespace-only bundle that *is* readable at startup is also a startup error, because
-  Node's `tls` treats `ca: ''` as absent and would fall back to the default trust store (#390).
+  An empty or whitespace-only bundle that *is* readable at startup is also a startup error (#390):
+  Node's `tls` treats `ca: ''` as absent and would fall back to the default trust store, so a
+  zero-byte read is the case that widens trust, while a whitespace-only read is truthy (it would
+  fail the handshake) and is refused as extra strictness.
 - **The crate's `#insecure` fragment is refused.** `build_redis_client` returns an
   `InvalidClientConfig` error for a `rediss://` or `valkeys://` URL carrying `#insecure`, which the
   crate maps to `TcpTls { insecure: true }` (no chain or hostname verification). `tls-rustls-insecure`
