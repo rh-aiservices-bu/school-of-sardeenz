@@ -1076,6 +1076,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- **The proxy's JSON parser moves to `serde_json` 1.0.157, clearing the two RustSec advisories the
+  2026-12-07 sweep surfaced (RUSTSEC-2026-0649, RUSTSEC-2026-0650).** In 1.0.150, deserializing a
+  `RawValue` from a map skipped JSON validation, and parsing a `Value` from untrusted input could
+  overflow the stack; the proxy parses request bodies from untrusted clients, so the second path was
+  reachable. `cargo update -p serde_json` in `proxy/` moves the lockfile to 1.0.157 (the advisory's
+  fixed range is `>= 1.0.157`); the manifest already allowed it, so `Cargo.toml` is unchanged and no
+  other crate moved.
+
 - **The npm advisories from the 2026-12-06 nightly sweep are cleared (#347).** The root override
   pinning `monaco-editor`'s `dompurify` now selects 3.5.1 (was 3.4.17), clearing the high
   `SAFE_FOR_TEMPLATES` bypass GHSA-hrxw-jjj6-2g2j (`< 3.5.0`: a nested `<form>` makes a template
