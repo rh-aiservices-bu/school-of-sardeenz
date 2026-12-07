@@ -253,24 +253,21 @@ export class ReconciliationService {
       if (!isLeader) {
         // Mirror the leader's removal of dead workers in the read model, without any of the
         // leader-only effects (WORKER_LEFT event, instance teardown, deleteWorkerState).
-        const prunedWorkerIds = await this.safeStep('pruneDeadWorkersFromReadModel', () => {
-          const ids: string[] = [];
+        const prunedWorkerIds = new Set<string>();
+        await this.safeStep('pruneDeadWorkersFromReadModel', () => {
           for (const w of this.workerPool.getDeadWorkers()) {
             this.workerPool.removeWorker(w.workerId);
-            ids.push(w.workerId);
+            prunedWorkerIds.add(w.workerId);
           }
-          return Promise.resolve(ids);
+          return Promise.resolve();
         });
-        // After the prune — and after the refresh, not before: `refreshAll` keeps a budget for as
-        // long as its `workers:<id>:memory` key exists, so forgetting the pruned workers first
-        // would just let the scan re-add them. Forgetting afterwards keeps memory from being
-        // attributed to workers that are no longer in the pool.
-        await this.safeStep('refreshMemoryBudgets', async () => {
-          await this.memoryBudget.refreshAll();
-          for (const workerId of prunedWorkerIds ?? []) {
-            this.memoryBudget.forgetWorker(workerId);
-          }
-        });
+        // The pruned ids are excluded by the refresh itself, not forgotten after it: a pruned
+        // worker's `workers:<id>:memory` key can outlive the leader's deletion, so a plain scan
+        // would re-add its budget — and publish it in the BFF fallback snapshot — even if the
+        // snapshot write that ends the refresh then failed.
+        await this.safeStep('refreshMemoryBudgets', () =>
+          this.memoryBudget.refreshAll(prunedWorkerIds),
+        );
 
         this.wasLeader = false;
         return;
@@ -278,6 +275,10 @@ export class ReconciliationService {
 
       await this.safeStep('publishWorkerJoinEvents', async () => {
         for (const w of this.workerPool.getAllWorkers()) {
+          // A promoted leader can re-discover a pruned dead worker from its lingering `info` key
+          // (discovery never prunes); handleDeadWorkers publishes WORKER_LEFT for it later in the
+          // same tick, so announcing a join first would only add noise.
+          if (w.status === WorkerStatus.OFFLINE) continue;
           // Only workers this leader tick newly discovered are announced. A worker already in the
           // pool at promotion got there through the follower read-model refresh and is already
           // visible, so re-announcing it would duplicate a join on every failover.

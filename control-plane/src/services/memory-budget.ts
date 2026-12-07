@@ -553,11 +553,23 @@ export class MemoryBudgetService {
    * pipeline round-trip. Reservations are preserved across refreshes — they are
    * only cleared explicitly via releaseModelReservations or clearWorkerReservations.
    *
+   * `excludeWorkerIds` names workers whose read-model record was pruned this tick: their
+   * budgets and reservations are dropped first, and their report keys are skipped by the
+   * scan, so a `workers:<id>:memory` key that outlives the worker's pool record cannot
+   * re-attribute memory to it — nor leak into the snapshot write below.
+   *
    * After refreshing, writes a per-device memory snapshot to
    * `{prefix}:cluster:memory` so the dashboard BFF can serve stale data
    * when the control plane is unreachable.
    */
-  async refreshAll(): Promise<void> {
+  async refreshAll(excludeWorkerIds?: ReadonlySet<string>): Promise<void> {
+    if (excludeWorkerIds) {
+      for (const workerId of excludeWorkerIds) {
+        this.budgets.delete(workerId);
+        this.clearWorkerReservations(workerId);
+      }
+    }
+
     const pattern = redisKey(this.keyPrefix, 'workers', '*', WORKER_MEMORY_SUBKEY);
     const keys = await this.scanKeys(pattern);
     if (keys.length === 0) {
@@ -590,6 +602,9 @@ export class MemoryBudgetService {
       const workerId = inner.endsWith(suffixSegment)
         ? inner.slice(0, inner.length - suffixSegment.length)
         : inner;
+
+      // A pruned worker's lingering report must not restore its budget (see the method doc).
+      if (excludeWorkerIds?.has(workerId)) continue;
 
       const budget = this.parseReport(raw, workerId);
       if (budget) {
@@ -776,17 +791,6 @@ export class MemoryBudgetService {
       keys.push(...batch);
     } while (cursor !== '0');
     return keys;
-  }
-
-  /**
-   * Drop a worker's budget and every reservation it holds. Used by a follower replica's
-   * read-model prune: the worker is gone from the pool, but its `workers:<id>:memory` report can
-   * outlive the leader's key deletion, and `refreshAll()` keeps a budget for as long as that key
-   * exists. Idempotent and Redis-free — the budget is rebuilt if the worker reports again.
-   */
-  forgetWorker(workerId: string): void {
-    this.budgets.delete(workerId);
-    this.clearWorkerReservations(workerId);
   }
 
   /**

@@ -168,7 +168,6 @@ interface MockDeps {
     refreshAll: Mock;
     getAllBudgets: Mock;
     clearWorkerReservations: Mock;
-    forgetWorker: Mock;
     releaseInstanceReservations: Mock;
     getReservationHolders: Mock;
   };
@@ -294,7 +293,6 @@ function createMocks(): MockDeps {
       refreshAll: vi.fn().mockResolvedValue(undefined),
       getAllBudgets: vi.fn().mockReturnValue([]),
       clearWorkerReservations: vi.fn(),
-      forgetWorker: vi.fn(),
       releaseInstanceReservations: vi.fn(),
       // Empty hold ledger by default — the #277 group builder calls this per device; only a
       // hold-membership test overrides it.
@@ -506,19 +504,29 @@ describe('ReconciliationService', () => {
 
       expect(mocks.workerPool.removeWorker).toHaveBeenCalledOnce();
       expect(mocks.workerPool.removeWorker).toHaveBeenCalledWith('dead-w1');
-      expect(mocks.memoryBudget.forgetWorker).toHaveBeenCalledOnce();
-      expect(mocks.memoryBudget.forgetWorker).toHaveBeenCalledWith('dead-w1');
-      // Forgetting must follow the refresh: `refreshAll` re-adds any budget whose Redis report key
-      // still exists, so forgetting first would leave the pruned worker's memory in the summary.
-      expect(mocks.memoryBudget.forgetWorker.mock.invocationCallOrder[0]).toBeGreaterThan(
-        mocks.memoryBudget.refreshAll.mock.invocationCallOrder[0],
+      // The pruned ids are handed to the refresh itself: a `workers:<id>:memory` key that
+      // outlives the worker's pool record must not re-add the budget or reach the snapshot.
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+      const excluded = mocks.memoryBudget.refreshAll.mock.calls[0][0] as ReadonlySet<string>;
+      expect(excluded).toBeInstanceOf(Set);
+      expect([...excluded]).toEqual(['dead-w1']);
+      // …and the prune precedes the refresh it excludes from.
+      expect(mocks.memoryBudget.refreshAll.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mocks.workerPool.getDeadWorkers.mock.invocationCallOrder[0],
       );
       expect(mocks.redis.publish).not.toHaveBeenCalled();
       expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
       expect(mocks.workerPool.deleteWorkerState).not.toHaveBeenCalled();
-      expect(mocks.memoryBudget.refreshAll.mock.invocationCallOrder[0]).toBeGreaterThan(
-        mocks.workerPool.getDeadWorkers.mock.invocationCallOrder[0],
-      );
+    });
+
+    it('refreshes with an empty exclusion when the follower prunes nothing', async () => {
+      mocks.leaderElection.isLeader = false;
+
+      await service.tick();
+
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+      const excluded = mocks.memoryBudget.refreshAll.mock.calls[0][0] as ReadonlySet<string>;
+      expect(excluded.size).toBe(0);
     });
 
     it('isolates a failing refresh and resets the running guard', async () => {
@@ -1633,6 +1641,26 @@ describe('ReconciliationService', () => {
         c[1].includes(ClusterEventType.WORKER_JOINED),
       );
       expect(joinCalls).toHaveLength(0);
+    });
+
+    it('does not publish WORKER_JOINED for a dead worker rediscovered on promotion', async () => {
+      // A promoted leader re-discovers a pruned dead worker from its lingering `info` key; the
+      // same tick's handleDeadWorkers publishes WORKER_LEFT for it, so a join would be noise.
+      const dead = makeWorker({ workerId: 'ghost-w1', status: WorkerStatus.OFFLINE });
+      const live = makeWorker({ workerId: 'fresh-w1', status: WorkerStatus.ONLINE });
+      const pool: WorkerRecord[] = [];
+      mocks.workerPool.getAllWorkers.mockImplementation(() => [...pool]);
+      mocks.workerPool.discoverWorkers.mockImplementation(() => {
+        pool.push(dead, live);
+        return Promise.resolve();
+      });
+      mocks.workerPool.getDeadWorkers.mockReturnValue([dead]);
+
+      await service.tick();
+
+      const joins = publishedEvents(mocks, ClusterEventType.WORKER_JOINED);
+      expect(joins).toHaveLength(1);
+      expect(joins[0].workerId).toBe('fresh-w1');
     });
 
     it('publishes WORKER_LEFT before removing a dead worker', async () => {

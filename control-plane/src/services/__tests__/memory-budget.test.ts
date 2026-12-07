@@ -422,41 +422,63 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
     expect(budget?.devices[1]?.availableBytes).toBe(totalBytes);
   });
 
-  it('forgetWorker drops the budget and clears its holds', async () => {
+  it('refreshAll(excludeWorkerIds) drops a pruned worker whose report key still exists', async () => {
+    const liveId = 'w1';
+    const ghostId = 'ghost';
+    const deviceIndex = 0;
+    const liveTotalBytes = 16_000_000_000;
+    const ghostTotalBytes = 8_000_000_000;
+
+    const { redis, set } = makeMockRedis({
+      [workerKey(liveId)]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: liveTotalBytes },
+      ]),
+      [workerKey(ghostId)]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: ghostTotalBytes },
+      ]),
+    });
+    const service = makeService(redis);
+
+    // No exclusion — both reporting workers are visible, exactly as before.
+    await service.refreshAll();
+    expect(service.getWorkerBudget(liveId)).not.toBeNull();
+    expect(service.getWorkerBudget(ghostId)).not.toBeNull();
+    service.reserveCapacity(ghostId, deviceIndex, 'model-ghost', 4_000_000_000);
+    expect(service.getReservationHolders(ghostId, deviceIndex).size).toBe(1);
+
+    // The follower pruned `ghost` from its pool, but its report key outlived the leader's delete.
+    await service.refreshAll(new Set([ghostId]));
+
+    expect(service.getWorkerBudget(ghostId)).toBeNull();
+    expect(service.getReservationHolders(ghostId, deviceIndex).size).toBe(0);
+    expect(service.getWorkerBudget(liveId)).not.toBeNull();
+    expect(service.getClusterSummary().totalBytes).toBe(liveTotalBytes);
+
+    // The BFF fallback snapshot is written from the surviving budgets only.
+    const snapshot = JSON.parse(set.mock.calls.at(-1)![1] as string) as {
+      workers: Array<{ workerId: string }>;
+    };
+    expect(snapshot.workers.map((w) => w.workerId)).toEqual([liveId]);
+  });
+
+  it('refreshAll() with no exclusion is unaffected by a previous exclusion', async () => {
     const workerId = 'w1';
     const deviceIndex = 0;
     const totalBytes = 16_000_000_000;
-    const heldBytes = 4_000_000_000;
 
-    const get = vi
-      .fn()
-      .mockResolvedValue(
-        workerMemoryReport([
-          { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
-        ]),
-      );
-    const redis = { get } as unknown as Redis;
+    const { redis } = makeMockRedis({
+      [workerKey(workerId)]: workerMemoryReport([
+        { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
+      ]),
+    });
     const service = makeService(redis);
 
-    await service.refreshWorkerBudget(workerId);
-    service.reserveCapacity(workerId, deviceIndex, 'model-a', heldBytes);
-    expect(service.getReservationHolders(workerId, deviceIndex).size).toBe(1);
-
-    service.forgetWorker(workerId);
-
+    await service.refreshAll(new Set([workerId]));
     expect(service.getWorkerBudget(workerId)).toBeNull();
-    expect(service.getReservationHolders(workerId, deviceIndex).size).toBe(0);
-    expect(service.getClusterSummary().totalBytes).toBe(0);
-  });
 
-  it('forgetWorker is a no-op for an unknown worker', () => {
-    const redis = { get: vi.fn() } as unknown as Redis;
-    const service = makeService(redis);
+    await service.refreshAll();
 
-    service.forgetWorker('never-seen');
-
-    expect(service.getWorkerBudget('never-seen')).toBeNull();
-    expect(service.getClusterSummary().totalBytes).toBe(0);
+    expect(service.getWorkerBudget(workerId)).not.toBeNull();
   });
 
   it("getClusterSummary's availableBytes nets out internal placement holds (holds are not a separate field)", async () => {
