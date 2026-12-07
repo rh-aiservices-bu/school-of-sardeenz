@@ -80,6 +80,23 @@ describe('withServiceCa (ADR-041 §8)', () => {
     );
   });
 
+  it('rejects a zero-byte bundle for an opted-in URL', async () => {
+    await writeFile(caPath, '');
+
+    expect(() => withServiceCa(`${BASE}?sslmode=verify-full`, caPath)).toThrow(
+      /Empty SARDEENZ_SERVICE_CA_PATH/,
+    );
+    expect(() => withServiceCa(`${BASE}?sslmode=verify-full`, caPath)).toThrow(caPath);
+  });
+
+  it('rejects a whitespace-only bundle', async () => {
+    await writeFile(caPath, '  \n\t ');
+
+    expect(() => withServiceCa(`${BASE}?sslmode=verify-full`, caPath)).toThrow(
+      /Empty SARDEENZ_SERVICE_CA_PATH/,
+    );
+  });
+
   it('passes through a URL that WHATWG URL rejects but pg accepts', () => {
     // A libpq empty-host form: `new URL` throws, `pg-connection-string` parses it. `pg` owns
     // parsing, so the string passes through untouched — and the knob is never read (the
@@ -145,6 +162,17 @@ describe('createDatabasePool (ADR-041 §8)', () => {
     } finally {
       await pool.end();
     }
+  });
+
+  it('fails pool construction on a zero-byte bundle', async () => {
+    await writeFile(caPath, '');
+
+    expect(() =>
+      createDatabasePool({
+        databaseUrl: `${BASE}?sslmode=verify-full`,
+        serviceCaPath: caPath,
+      } as Config),
+    ).toThrow(/Empty SARDEENZ_SERVICE_CA_PATH/);
   });
 
   it('makes pg resolve the CA from the rewritten URL and keep sslmode', () => {

@@ -46,6 +46,13 @@ export function redisTlsOptions(redisUrl: string, caPath: string): RedisTlsOptio
       }`,
     );
   }
+  if (!ca.trim()) {
+    // Node's tls treats an empty `ca` as absent and loads the default Mozilla store; an
+    // opted-in client must never trust that (ADR-041 §8, #390).
+    throw new Error(
+      `Empty SARDEENZ_SERVICE_CA_PATH (${caPath}): refusing a TLS connection that would trust the default certificate store`,
+    );
+  }
   return { tls: { ca } };
 }
 
