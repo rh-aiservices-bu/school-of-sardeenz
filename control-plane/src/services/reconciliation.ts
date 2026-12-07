@@ -223,16 +223,41 @@ export class ReconciliationService {
   }
 
   async tick(): Promise<void> {
-    if (!this.leaderElection.isLeader) {
-      this.wasLeader = false;
-      return;
-    }
-
     if (this.running) return;
     this.running = true;
 
     try {
       const startedAt = Date.now();
+      // Snapshot the leader verdict once; the whole tick runs with the verdict it started with
+      // (the guarantee the single gate read gave before).
+      const isLeader = this.leaderElection.isLeader;
+
+      // Captured before discovery, leader-only: the join-event step diffs this against the pool.
+      const workerIdsBefore = isLeader
+        ? new Set(this.workerPool.getAllWorkers().map((w) => w.workerId))
+        : undefined;
+
+      // Read-model refresh — every replica. These steps only read shared Redis into the
+      // in-memory maps the read routes serve, so a follower must run them each tick, or it
+      // answers from its boot-time snapshot forever.
+      await this.safeStep('discoverWorkers', () => this.workerPool.discoverWorkers());
+      await this.safeStep('checkHeartbeats', () => this.workerPool.checkHeartbeats());
+
+      if (!isLeader) {
+        // Mirror the leader's removal of dead workers in the read model, without any of the
+        // leader-only effects (WORKER_LEFT event, instance teardown, deleteWorkerState).
+        await this.safeStep('pruneDeadWorkersFromReadModel', () => {
+          for (const w of this.workerPool.getDeadWorkers()) {
+            this.workerPool.removeWorker(w.workerId);
+          }
+          return Promise.resolve();
+        });
+        // After the prune, so the removed worker's budget drops in the same tick.
+        await this.safeStep('refreshMemoryBudgets', () => this.memoryBudget.refreshAll());
+
+        this.wasLeader = false;
+        return;
+      }
 
       if (!this.wasLeader) {
         this.logger.info({}, 'Leader promotion detected — running full state rebuild');
@@ -241,14 +266,9 @@ export class ReconciliationService {
 
       reconciliationTicksTotal.inc();
 
-      const workerIdsBefore = new Set(this.workerPool.getAllWorkers().map((w) => w.workerId));
-
-      await this.safeStep('discoverWorkers', () => this.workerPool.discoverWorkers());
-      await this.safeStep('checkHeartbeats', () => this.workerPool.checkHeartbeats());
-
       await this.safeStep('publishWorkerJoinEvents', async () => {
         for (const w of this.workerPool.getAllWorkers()) {
-          if (!workerIdsBefore.has(w.workerId)) {
+          if (workerIdsBefore && !workerIdsBefore.has(w.workerId)) {
             await this.publishClusterEvent({
               type: ClusterEventType.WORKER_JOINED,
               workerId: w.workerId,

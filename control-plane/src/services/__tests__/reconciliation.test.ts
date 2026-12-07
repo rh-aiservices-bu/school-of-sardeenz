@@ -434,15 +434,76 @@ describe('ReconciliationService', () => {
   });
 
   describe('tick — leader guard', () => {
-    it('skips all work when not leader', async () => {
+    it('refreshes the read models when not leader', async () => {
       mocks.leaderElection.isLeader = false;
 
       await service.tick();
 
-      expect(mocks.workerPool.discoverWorkers).not.toHaveBeenCalled();
-      expect(mocks.workerPool.checkHeartbeats).not.toHaveBeenCalled();
-      expect(mocks.memoryBudget.refreshAll).not.toHaveBeenCalled();
+      expect(mocks.workerPool.discoverWorkers).toHaveBeenCalledOnce();
+      expect(mocks.workerPool.checkHeartbeats).toHaveBeenCalledOnce();
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+    });
+
+    it('runs no leader-only step when not leader', async () => {
+      mocks.leaderElection.isLeader = false;
+
+      await service.tick();
+
       expect(mocks.lifecycle.getAllInstances).not.toHaveBeenCalled();
+      expect(mocks.redis.publish).not.toHaveBeenCalled();
+      expect(mocks.workerPool.deleteWorkerState).not.toHaveBeenCalled();
+      expect(mocks.workerClient.listRunners).not.toHaveBeenCalled();
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+      expect(mocks.logger.info).not.toHaveBeenCalledWith(
+        {},
+        'Leader promotion detected — running full state rebuild',
+      );
+    });
+
+    it('does not publish WORKER_JOINED when a follower discovers a new worker', async () => {
+      mocks.leaderElection.isLeader = false;
+      mocks.workerPool.getAllWorkers.mockReturnValue([
+        makeWorker({ workerId: 'new-w1', status: WorkerStatus.ONLINE }),
+      ]);
+
+      await service.tick();
+
+      const joinCalls = (mocks.redis.publish.mock.calls as unknown as [string, string][]).filter(
+        ([, payload]) => payload.includes(ClusterEventType.WORKER_JOINED),
+      );
+      expect(joinCalls).toHaveLength(0);
+    });
+
+    it('prunes dead workers from the read model without leader effects', async () => {
+      mocks.leaderElection.isLeader = false;
+      mocks.workerPool.getDeadWorkers.mockReturnValue([makeWorker({ workerId: 'dead-w1' })]);
+
+      await service.tick();
+
+      expect(mocks.workerPool.removeWorker).toHaveBeenCalledOnce();
+      expect(mocks.workerPool.removeWorker).toHaveBeenCalledWith('dead-w1');
+      expect(mocks.redis.publish).not.toHaveBeenCalled();
+      expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
+      expect(mocks.workerPool.deleteWorkerState).not.toHaveBeenCalled();
+      expect(mocks.memoryBudget.refreshAll.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mocks.workerPool.getDeadWorkers.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('isolates a failing refresh and resets the running guard', async () => {
+      mocks.leaderElection.isLeader = false;
+      mocks.memoryBudget.refreshAll.mockRejectedValueOnce(new Error('redis down'));
+
+      await expect(service.tick()).resolves.toBeUndefined();
+
+      expect(mocks.logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ step: 'refreshMemoryBudgets' }),
+        'Reconciliation step failed',
+      );
+
+      await service.tick();
+
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledTimes(2);
     });
 
     it('runs all steps when leader', async () => {
