@@ -1,12 +1,13 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-03 (M25 merged to `dev` via PR #391, squash `6ce5582` — six hardening issues
-#384–#389, all closed; the PR's CI and the post-merge impacted-image publish are green. ADR-041 §6
-updated and ADR-039's known gap closed. M24 is merged and recorded below. Next: M24's cluster-gated
-proofs, M25's own cluster-only proofs (a real late service-CA injection for #384, a real engine
-crash for #388), the recorded TLS-hop narrows (#334 closed 2026-12-01), M19's #315, the
-vLLM/MLServer SIF republishes and the Base-image bumps — see
+Last update: 2026-12-07 (the 2026-12-06/07 advisory sweeps are clean — `dompurify` 3.5.1 plus a
+nested `minimatch`, then `serde_json` 1.0.157 for RUSTSEC-2026-0649/-0650 — so #347 closed; **#390**
+(service-CA empty read) and **#396** (Prometheus CA empty read) merged via #395/`edcb4d9` and
+#397/`222c5e4`; the **#356** re-triage kept the `zlib1g` accepted-risk row via #398/`9426b29`;
+#351/#352 re-checked and still upstream-blocked; #315 evaluated and left cluster-only. M24 and M25
+are merged and recorded below. Next: the cluster-gated proofs of M24/M25 and M19's #315, the
+vLLM/MLServer SIF republishes, and the upstream-blocked base-digest bumps — see
 [Open follow-ups](#open-follow-ups).)
 
 ## Phases (complete)
@@ -69,7 +70,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M15       | Security Hardening — Cluster & Auth — Dependabot automation (#233), labeled Namespace prereq (#232), Valkey AUTH + default-deny NetworkPolicies (#230), manifest hardening manifest-half (#235), instanceId validation (#236), fail-closed tokens (#234), SSE-only query-token gate (#237), worker entrypoint allowlist (#238)                                                                                                                                                                                                                                                                          |
 | M16       | Orchestration Resilience — Proxy & Control Plane — async wake eviction (#242), piggybacked-parker wake-trigger fast-fail (#245), crashed-worker Redis key flap (#240), phantom device-memory gauges (#254), protocol-family admission (#246), control-plane dead config + proxy hot-path cleanups (#258, two PRs)                                                                                                                                                                                                                                                                                       |
 | M17       | Runner & Shim Correctness — vLLM labeled-metric scrape (#239), launcher health-probe timeout (#243), device-scope memory attribution (#244), executor offload of blocking reads (#253), worker start fixes (#257); per-issue detail in that milestone's CHANGELOG entry and Notable changes below                                                                                                                                                                                                                                                                                                       |
-| M19       | Deployment, Release & Docs Hygiene — Phase 5 co-location (#276 placement, #278 attribution rule, #277 pressure response, #279 phase doc + Gate 9b recipe) merged via #281 and its Gate 9b run recorded; publish/rollout documented, pull policy fixed (#247/#211); image hardening (#266 via #316), ADR-016/SCC wording reconciled (#267 via #318); release 0.2.1 recorded (#249 via #319), 409 reason enum (#248 via #320), token gate (#268 via #273) closed; #315 open                                                                                                                               |
+| M19       | Deployment, Release & Docs Hygiene — Phase 5 co-location (#276 placement, #278 attribution rule, #277 pressure response, #279 phase doc + Gate 9b recipe) merged via #281 and its Gate 9b run recorded; publish/rollout documented, pull policy fixed (#247/#211); image hardening (#266 via #316), ADR-016/SCC wording reconciled (#267 via #318); release 0.2.1 recorded (#249 via #319), 409 reason enum (#248 via #320), token gate (#268 via #273) closed; #315 open (evaluated 2026-12-07: cluster-only — `supplementalGroups: MustRunAs` needs a range and injects its minimum as a default gid)                                                                                                                               |
 | M18       | CI & Test Infrastructure (merged via #324 → `27a8742`, after #325 fixed the #322 cutover barrier) — blocking integration job in CI (#251), conformance conflict/ERROR/poller coverage (#252), dashboard unit-test renderability (#176), lint ignores mkdocs `site/` (#314)                                                                                                                                                                                                                                                                                                                              |
 | M20       | Dashboard Performance & Resilience (merged via #326 → `5fc0332`) — SSE re-render scope, route code splitting, one charting stack (#255); BFF timeout/abort propagation + hijacked-stream shutdown + ErrorBoundary route coverage (#256)                                                                                                                                                                                                                                                                                                                                                                 |
 | M21       | Failure-Mode Resilience (merged via #345 → `a5cee3f`) — lint honesty for `logs/` (#306), bounded catalog fetch (#296), no defaulted routing protocol tag (#309), typed wake-claim failures (#303), optional inference API key (#332), mass-divergence instance-row guard (#328), additive-only Redis-schema rule with version-skew tests (#331), `/wake` idempotency (#323), buffered-body budget (#300), two-replica proxy HA with PDB and a derived shutdown deadline (#330), ADR-031 plaintext posture (#333), scripted failure scenarios in both harnesses (#340) — milestone closed 2026-11-28     |
@@ -108,8 +109,11 @@ overlay's `images:` block, roll out — and removes the mutable-tag footgun (`im
 Always` on all four platform Deployments); its registry re-resolution and worker-restart
 behaviour are deploy-only and unproven until the first rollout.
 
-Remaining open in M19: #315 only (SCC `supplementalGroups` tightening, cluster-only validation),
-plus #287's operational half (the vLLM SIF `rc2` republish + re-import above).
+Remaining open in M19: #315 only (SCC `supplementalGroups` tightening, cluster-only validation) —
+evaluated 2026-12-07: viable but not a one-liner (`MustRunAs` requires a range and injects its
+minimum as a default supplemental gid), so the SCC + ADR-016/header change waits on the cluster run
+with the handoff checklist on the issue — plus #287's operational half (the vLLM SIF `rc2` republish
++ re-import above).
 
 | Issue | Delivered                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -271,9 +275,10 @@ scanning report only findings that have an upstream fix, keeping the unfiltered 
 artifact and the publish gate unchanged. The full `Publish platform images` run afterwards took the
 board from 2,354 open alerts to 10 — all fixable HIGH — and left the vendor-owned inventory in five
 `trivy-<role>-full-sarif` artifacts. Two of those ten need a base-digest bump that is blocked
-upstream (#351: libpam and libzstd1; #352: proxy tzdata/ca-certificates), and #356 re-triages the two
-accepted-risk CRITICAL CVEs (one of the two was retired on 2026-11-30 — see [Landed on
-2026-11-30](#landed-on-2026-11-30)).
+upstream (#351: libpam and libzstd1; #352: proxy tzdata/ca-certificates — both still blocked when
+re-checked 2026-12-07), and #356 re-triages the two accepted-risk CRITICAL CVEs (the `cyrus-sasl-lib`
+row was retired on 2026-11-30 and the `zlib1g` row kept on 2026-12-07 — see [Landed on
+2026-12-07](#landed-on-2026-12-07)).
 
 Deploy-only remainder: the MLServer `1.7.1-rc4` → `rc5` republish (then the `runners.yaml` digest and
 `shimSource` bump) and the vLLM `rc2` republish, both on cluster; a real OpenShift OAuth round trip;
@@ -349,7 +354,7 @@ last exercised in the M21-era gate), `make test-python` for both shims (228 pass
 PrometheusRule, and the strict docs build. Full per-issue reports in `.omp/reports/` (agent
 scratchpad, not committed).
 
-Next, in execution order (as of 2026-12-02):
+Next, in execution order (as of 2026-12-07):
 
 | Order | Milestone                    | Issues                                  | Notes                                                                                                                                                                                |
 | ----- | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -358,10 +363,49 @@ Next, in execution order (as of 2026-12-02):
 | —     | M24 merge                    | #369, #370, #371, #372, #373, #377      | **Merged via #374 (`54ef076`), #375 (`85c9832`), #376 (`2add8f9`), #378 (`1664d26`), #379 (`95b85d5`), #380 (`033726b`)**; ADR-041 amended, ADR-042 added. Every item's cluster-gated proofs are owner-run (see the M24 section). |
 | 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs and the recorded #334 TLS-hop narrows (the M25 test residuals and the control-plane late-CA wait are delivered by #384/#385) |
 | 2     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The remaining review-seat residuals: Fastify's `FSTDEP024` startup warning and the request-ids hop-table nit (the shim-500 id and metric-stripper gaps are closed by #388/#389) |
-| —     | M19 (remainder)              | #315                                    | Cluster-only; also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof                                                                  |
-| —     | Backlog                      | #351, #352                              | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-11-30, still blocked) |
-| —     | CVE re-triage (no milestone) | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 — evidence in the threat model's re-triage log |
+| —     | M19 (remainder)              | #315                                    | Cluster-only; evaluated 2026-12-07 (needs a range; injects a default gid), handoff checklist on the issue. Also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof |
+| —     | Backlog                      | #351, #352                              | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-12-07, both digests unchanged, still blocked) |
+| —     | CVE re-triage (no milestone) | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 and the second row was re-triaged 2026-12-07 and kept — evidence in the threat model's re-triage log |
 | —     | Parking Lot                  | —                                       | Emptied 2026-11-30: #10 via #364 (`27f89f8`), #171 via #365 (`3a44e6d`), #186 via #366 (`3e0a6a2`).                                                                                 |
+
+### Landed on 2026-12-07
+
+- **The advisory sweeps are clean again — #347 closed.** The 2026-12-06 sweep's high `dompurify`
+  finding (`SAFE_FOR_TEMPLATES` bypass, `< 3.5.0`) and its moderate sibling were cleared by moving
+  the root `monaco-editor` override to 3.5.1, with a dev-only nested `minimatch` 11.0.9 → 11.0.10
+  (`npm audit`: 0 findings) — #393 → `84807a6`. The sweep dispatched on that commit then surfaced two
+  `serde_json` RustSec advisories the npm checks cannot see (RUSTSEC-2026-0649/-0650, `< 1.0.157`);
+  `cargo update -p serde_json` in `proxy/` moved the lockfile to 1.0.157 — #394 → `a96c9d0` — and
+  the next sweep reported all four checks clean and closed #347.
+- **#390 — an empty service-CA read now fails closed (#395 → `edcb4d9`).** All three
+  `redisTlsOptions` copies (control plane, dashboard BFF, worker agent) and the control plane's
+  `withServiceCa` reject a zero-byte or whitespace-only `SARDEENZ_SERVICE_CA_PATH` at construction
+  (`Empty SARDEENZ_SERVICE_CA_PATH (<path>): the service-CA bundle must not be empty`) instead of
+  handing `ca: ''` to Node `tls` (default trust store) or an empty `sslrootcert` to `pg`. Nine new
+  cases; blank-knob, plaintext, unreadable-path and valid-bundle behaviour unchanged; ADR-041 §8
+  records the strengthened reading. Accepted residual: `pg` re-reads `sslrootcert` per pooled
+  connection (ADR-041 §5 rotation contract).
+- **#396 — the BFF's Prometheus hop gets the same guard (#397 → `222c5e4`).** `PrometheusClient`
+  rejects a blank `SARDEENZ_PROMETHEUS_CA_PATH` read before building its undici `Agent`; two new
+  cases plus the existing valid-PEM dispatcher control. Deliberate non-goals: no startup-wait change
+  (`needsServiceCaWait` stays control-plane/Redis only), no PEM parse, no shared helper.
+- **#356 re-triage — the `zlib1g` row stays (#398 → `9426b29`).** The last full publish's unfiltered
+  inventory SARIF still reports `CVE-2023-45853` CRITICAL on `zlib1g 1:1.2.13.dfsg-1`; Debian still
+  marks bookworm **and bookworm-security** `zlib` vulnerable (fixed only in trixie/sid) while
+  recording bookworm `<ignored>` because `contrib/minizip` is not built. The separate `minizip`
+  source package fixed at `1.1-8+deb12u1` is not part of `zlib1g` and is not shipped. The threat
+  model gains the dated re-triage-log entry; #356 stays open.
+- **#351/#352 re-checked; #315 evaluated.** `node:22-slim` still resolves to `sha256:be979e5…` (tag
+  built 2026-11-24) and `distroless/static-debian12:nonroot` to `sha256:afa5c872…` — both equal the
+  pins, so no base change and no new Dependabot PR. Tightening `supplementalGroups` to `MustRunAs`
+  is viable on paper but needs a chosen range and injects the range minimum as a default
+  supplemental gid into every worker/librarian pod; the cluster-run handoff checklist is on #315 and
+  M19 keeps its one open item.
+- **Verification at the tip:** `make lint typecheck test` green (vitest 2459 passed / 1 skipped across
+  141 files — the eleven new cases from #390/#396 — cargo 110/112/105, eslint/clippy clean), scoped
+  BFF tsconfig and prettier clean, the PR/publish workflows green, and the advisories sweep clean.
+  The `weights-extract` entry-count-bound test timed out once under full-suite load and passed on
+  re-run (26/26 scoped); unrelated to these diffs.
 
 ### Landed on 2026-11-30
 
@@ -556,13 +600,13 @@ committed).
 driven over ASGI with a test-only throwing route) are cluster/deploy-only; #389's
 `promtool check rules` is the CI `monitoring` job — only the node scripts run locally.
 
-Debt surfaced, not fixed: the security review's LOW on a pre-existing `stat`→`read` race in the
+Debt surfaced by the security review, now delivered: the pre-existing `stat`→`read` race in the
 `rediss` CA path — `waitForFile` proves the file non-empty, but the later `readFileSync` is a
-separate observation, so a CA file truncated to empty in between yields an empty `ca` (the default
-trust store) rather than failing closed — filed as
-[#390](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/390), which also covers the
-PostgreSQL `sslrootcert` half. Also still open: the `request-ids.md` hop-table nit and Fastify's
-`FSTDEP024`.
+separate observation, so a CA file truncated to empty in between yielded an empty `ca` (the default
+trust store) rather than failing closed — was fixed by
+[#390](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/390) (all three
+`redisTlsOptions` copies plus the PostgreSQL `sslrootcert` half), and the BFF's Prometheus knob of the
+same class by `#396`. Still open: the `request-ids.md` hop-table nit and Fastify's `FSTDEP024`.
 
 ## Limitations and deploy-only verification
 
@@ -707,17 +751,18 @@ From M23 (review-seat residuals, none blocking the merge):
 
 From the 2026-11-28 image triage (M22 follow-ups):
 
-- **#351** — `node:22-slim` still resolves to the pinned digest (re-checked 2026-11-30), so no
-  published base carries `libpam 1.5.2-6+deb12u3`; the same bump also clears `CVE-2026-124851` in
-  `libzstd1`. These are the remaining code-scanning alerts, all fixable HIGH. Re-entry condition on
-  the issue.
+- **#351** — `node:22-slim` still resolves to the pinned digest (re-checked 2026-12-07; the tag was
+  last built 2026-11-24), so no published base carries `libpam 1.5.2-6+deb12u3`; the same bump also
+  clears `CVE-2026-124851` in `libzstd1`. These are the remaining code-scanning alerts, all fixable
+  HIGH. Re-entry condition on the issue.
 - **#352** — the distroless `:nonroot` tag still resolves to the pinned digest (re-checked
-  2026-11-30; tzdata `2026b`, ca-certificates `20250419~deb12u1`). Four note-severity alerts,
+  2026-12-07; tzdata `2026b`, ca-certificates `20250419~deb12u1`). Four note-severity alerts,
   artifact-only until a rebuild.
 - **#356** — quarterly re-triage of the remaining accepted-risk CRITICAL CVE: `CVE-2023-45853`
-  zlib1g in the service images. The `cyrus-sasl-lib`/`CVE-2026-129483` row was retired on 2026-11-30
-  (the scan stopped reporting it and RHEL marks RHEL 9 `cyrus-sasl` `Not affected`); both outcomes
-  and their evidence are recorded in the
+  zlib1g in the service images. The `cyrus-sasl-lib`/`CVE-2026-129483` row was retired on 2026-11-30;
+  the `zlib1g` row was re-triaged on 2026-12-07 and kept (bookworm **and bookworm-security** still
+  vulnerable, fixed only in trixie/sid; the separate `minizip` package is not part of `zlib1g`).
+  Both outcomes and their evidence are recorded in the
   [`threat-model.md`](../architecture/threat-model.md#accepted-risks) re-triage log.
 
 From the Phase 5 Gate 9b run (2026-11-17, see [`phase5-gate9b-run.md`](phase5-gate9b-run.md)):
