@@ -168,6 +168,7 @@ interface MockDeps {
     refreshAll: Mock;
     getAllBudgets: Mock;
     clearWorkerReservations: Mock;
+    forgetWorker: Mock;
     releaseInstanceReservations: Mock;
     getReservationHolders: Mock;
   };
@@ -293,6 +294,7 @@ function createMocks(): MockDeps {
       refreshAll: vi.fn().mockResolvedValue(undefined),
       getAllBudgets: vi.fn().mockReturnValue([]),
       clearWorkerReservations: vi.fn(),
+      forgetWorker: vi.fn(),
       releaseInstanceReservations: vi.fn(),
       // Empty hold ledger by default — the #277 group builder calls this per device; only a
       // hold-membership test overrides it.
@@ -474,6 +476,28 @@ describe('ReconciliationService', () => {
       expect(joinCalls).toHaveLength(0);
     });
 
+    it('does not re-announce a worker discovered before promotion', async () => {
+      // Follower tick first: discovery populates the read model with the worker.
+      const worker = makeWorker({ workerId: 'carried-w1', status: WorkerStatus.ONLINE });
+      const pool: WorkerRecord[] = [];
+      mocks.workerPool.getAllWorkers.mockImplementation(() => [...pool]);
+      mocks.workerPool.discoverWorkers.mockImplementation(() => {
+        pool.length = 0;
+        pool.push(worker);
+      });
+      mocks.leaderElection.isLeader = false;
+      await service.tick();
+
+      // Promotion: the worker is already in the pool, so the first leader tick is silent about it.
+      mocks.leaderElection.isLeader = true;
+      await service.tick();
+
+      const joinCalls = (mocks.redis.publish.mock.calls as unknown as [string, string][]).filter(
+        ([, payload]) => payload.includes(ClusterEventType.WORKER_JOINED),
+      );
+      expect(joinCalls).toHaveLength(0);
+    });
+
     it('prunes dead workers from the read model without leader effects', async () => {
       mocks.leaderElection.isLeader = false;
       mocks.workerPool.getDeadWorkers.mockReturnValue([makeWorker({ workerId: 'dead-w1' })]);
@@ -482,6 +506,13 @@ describe('ReconciliationService', () => {
 
       expect(mocks.workerPool.removeWorker).toHaveBeenCalledOnce();
       expect(mocks.workerPool.removeWorker).toHaveBeenCalledWith('dead-w1');
+      expect(mocks.memoryBudget.forgetWorker).toHaveBeenCalledOnce();
+      expect(mocks.memoryBudget.forgetWorker).toHaveBeenCalledWith('dead-w1');
+      // Forgetting must follow the refresh: `refreshAll` re-adds any budget whose Redis report key
+      // still exists, so forgetting first would leave the pruned worker's memory in the summary.
+      expect(mocks.memoryBudget.forgetWorker.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mocks.memoryBudget.refreshAll.mock.invocationCallOrder[0],
+      );
       expect(mocks.redis.publish).not.toHaveBeenCalled();
       expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
       expect(mocks.workerPool.deleteWorkerState).not.toHaveBeenCalled();

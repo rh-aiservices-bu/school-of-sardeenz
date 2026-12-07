@@ -779,6 +779,17 @@ export class MemoryBudgetService {
   }
 
   /**
+   * Drop a worker's budget and every reservation it holds. Used by a follower replica's
+   * read-model prune: the worker is gone from the pool, but its `workers:<id>:memory` report can
+   * outlive the leader's key deletion, and `refreshAll()` keeps a budget for as long as that key
+   * exists. Idempotent and Redis-free — the budget is rebuilt if the worker reports again.
+   */
+  forgetWorker(workerId: string): void {
+    this.budgets.delete(workerId);
+    this.clearWorkerReservations(workerId);
+  }
+
+  /**
    * Clear every reservation held on any device for the given worker. Called when a
    * worker is removed (heartbeat lost, report vanished) so its reservations don't
    * linger and block placement forever.

@@ -422,6 +422,43 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
     expect(budget?.devices[1]?.availableBytes).toBe(totalBytes);
   });
 
+  it('forgetWorker drops the budget and clears its holds', async () => {
+    const workerId = 'w1';
+    const deviceIndex = 0;
+    const totalBytes = 16_000_000_000;
+    const heldBytes = 4_000_000_000;
+
+    const get = vi
+      .fn()
+      .mockResolvedValue(
+        workerMemoryReport([
+          { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
+        ]),
+      );
+    const redis = { get } as unknown as Redis;
+    const service = makeService(redis);
+
+    await service.refreshWorkerBudget(workerId);
+    service.reserveCapacity(workerId, deviceIndex, 'model-a', heldBytes);
+    expect(service.getReservationHolders(workerId, deviceIndex).size).toBe(1);
+
+    service.forgetWorker(workerId);
+
+    expect(service.getWorkerBudget(workerId)).toBeNull();
+    expect(service.getReservationHolders(workerId, deviceIndex).size).toBe(0);
+    expect(service.getClusterSummary().totalBytes).toBe(0);
+  });
+
+  it('forgetWorker is a no-op for an unknown worker', () => {
+    const redis = { get: vi.fn() } as unknown as Redis;
+    const service = makeService(redis);
+
+    service.forgetWorker('never-seen');
+
+    expect(service.getWorkerBudget('never-seen')).toBeNull();
+    expect(service.getClusterSummary().totalBytes).toBe(0);
+  });
+
   it("getClusterSummary's availableBytes nets out internal placement holds (holds are not a separate field)", async () => {
     const workerId = 'w1';
     const deviceIndex = 0;

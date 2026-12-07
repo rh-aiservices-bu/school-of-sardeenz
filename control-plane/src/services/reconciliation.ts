@@ -232,10 +232,17 @@ export class ReconciliationService {
       // (the guarantee the single gate read gave before).
       const isLeader = this.leaderElection.isLeader;
 
-      // Captured before discovery, leader-only: the join-event step diffs this against the pool.
-      const workerIdsBefore = isLeader
-        ? new Set(this.workerPool.getAllWorkers().map((w) => w.workerId))
-        : undefined;
+      // Leader bookkeeping, in the base pre-refresh order: promotion detection, the tick counter
+      // and the join-event baseline all precede the read-model refreshes.
+      let workerIdsBefore: Set<string> | undefined;
+      if (isLeader) {
+        if (!this.wasLeader) {
+          this.logger.info({}, 'Leader promotion detected — running full state rebuild');
+        }
+        this.wasLeader = true;
+        reconciliationTicksTotal.inc();
+        workerIdsBefore = new Set(this.workerPool.getAllWorkers().map((w) => w.workerId));
+      }
 
       // Read-model refresh — every replica. These steps only read shared Redis into the
       // in-memory maps the read routes serve, so a follower must run them each tick, or it
@@ -246,28 +253,34 @@ export class ReconciliationService {
       if (!isLeader) {
         // Mirror the leader's removal of dead workers in the read model, without any of the
         // leader-only effects (WORKER_LEFT event, instance teardown, deleteWorkerState).
-        await this.safeStep('pruneDeadWorkersFromReadModel', () => {
+        const prunedWorkerIds = await this.safeStep('pruneDeadWorkersFromReadModel', () => {
+          const ids: string[] = [];
           for (const w of this.workerPool.getDeadWorkers()) {
             this.workerPool.removeWorker(w.workerId);
+            ids.push(w.workerId);
           }
-          return Promise.resolve();
+          return Promise.resolve(ids);
         });
-        // After the prune, so the removed worker's budget drops in the same tick.
-        await this.safeStep('refreshMemoryBudgets', () => this.memoryBudget.refreshAll());
+        // After the prune — and after the refresh, not before: `refreshAll` keeps a budget for as
+        // long as its `workers:<id>:memory` key exists, so forgetting the pruned workers first
+        // would just let the scan re-add them. Forgetting afterwards keeps memory from being
+        // attributed to workers that are no longer in the pool.
+        await this.safeStep('refreshMemoryBudgets', async () => {
+          await this.memoryBudget.refreshAll();
+          for (const workerId of prunedWorkerIds ?? []) {
+            this.memoryBudget.forgetWorker(workerId);
+          }
+        });
 
         this.wasLeader = false;
         return;
       }
 
-      if (!this.wasLeader) {
-        this.logger.info({}, 'Leader promotion detected — running full state rebuild');
-      }
-      this.wasLeader = true;
-
-      reconciliationTicksTotal.inc();
-
       await this.safeStep('publishWorkerJoinEvents', async () => {
         for (const w of this.workerPool.getAllWorkers()) {
+          // Only workers this leader tick newly discovered are announced. A worker already in the
+          // pool at promotion got there through the follower read-model refresh and is already
+          // visible, so re-announcing it would duplicate a join on every failover.
           if (workerIdsBefore && !workerIdsBefore.has(w.workerId)) {
             await this.publishClusterEvent({
               type: ClusterEventType.WORKER_JOINED,
