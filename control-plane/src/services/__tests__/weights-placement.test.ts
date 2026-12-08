@@ -400,6 +400,75 @@ describe('WeightsPlacementService', () => {
     await expect(service.cancel('missing-id')).rejects.toThrow(/not found/);
   });
 
+  it('cancel-before-write stops a cooperative placer from promoting behind the held write', async () => {
+    // A placer that ignores the abort signal and settles only when told — the last byte of a pull
+    // arriving just as the cancel is queued. If cancel() awaited its write before aborting, that
+    // completion would promote the directory under a row the cancel already marked CANCELLED.
+    let finishPull: (() => void) | undefined;
+    const placer: WeightsArtifactPlacer = {
+      place: async (opts) => {
+        await new Promise<void>((resolve) => {
+          finishPull = resolve;
+        });
+        await writeFile(join(opts.stagingDir, 'config.json'), '{}');
+        return { digest: DIGEST, entries: 1, bytes: 2 };
+      },
+    };
+    let releaseWrite: () => void = () => {};
+    const writeGate = new Promise<void>((resolveGate) => {
+      releaseWrite = resolveGate;
+    });
+    let holding = false;
+    let heldWriteStarted = false;
+    const gatedRedis = {
+      get: (key: string) => Promise.resolve(store.get(key) ?? null),
+      set: async (key: string, value: string) => {
+        if (holding) {
+          heldWriteStarted = true;
+          await writeGate;
+        }
+        store.set(key, value);
+        return 'OK';
+      },
+    } as unknown as Redis;
+    const service = buildWith(gatedRedis, isLeader, placer);
+
+    const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await vi.waitFor(() => expect(finishPull).toBeDefined());
+
+    // Hold every write, then cancel without awaiting: the CANCELLED write parks on the gate.
+    holding = true;
+    const cancelling = service.cancel(status.id);
+    await vi.waitFor(() => expect(heldWriteStarted).toBe(true));
+
+    // The pull completes during the hold — exactly the window the old order lost. Regression
+    // sensitivity: on the pre-fix order the promotion lands (PLACED) while the CANCELLED write is
+    // still held, so wait for it before releasing. With the fix the job has already unwound on the
+    // abort and the wait simply expires — nothing signals run() between its abort check and the
+    // rename, hence the poll.
+    finishPull?.();
+    await vi
+      .waitFor(() => expect(status.state).toBe(WeightsPlacementState.PLACED), {
+        timeout: 100,
+        interval: 10,
+      })
+      .catch(() => undefined);
+
+    releaseWrite();
+    await cancelling;
+    await service.settled(status.id);
+
+    expect(status.state).toBe(WeightsPlacementState.CANCELLED);
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_COMPLETED, status.id)).toEqual([]);
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED, status.id)).toHaveLength(1);
+    expect(sharedRows().find((row) => row.id === status.id)).toMatchObject({
+      state: WeightsPlacementState.CANCELLED,
+    });
+    // The promotion never happened, so the staging tree (and only it) was removed.
+    expect(await readdir(weightsDir)).toEqual([STAGING_DIR]);
+    expect(await readdir(join(weightsDir, STAGING_DIR))).toEqual([]);
+  });
+
   it('timeout-maps-to-FAILED reports the deadline as FAILED, not CANCELLED', async () => {
     const hangingFetch = vi.fn(
       (_url: string, init?: { signal?: AbortSignal }) =>
@@ -696,7 +765,7 @@ describe('WeightsPlacementService', () => {
       place: (opts) =>
         new Promise((_resolve, reject) => {
           for (const percent of [10, 40, 60, 85]) opts.onProgress(percent);
-          // Reaching this line proves no progress callback awaited Redis (queueWrite is async).
+          // Reaching this line proves no progress callback awaited Redis (the write is queued).
           reportedSynchronously = true;
           const fail = (): void =>
             reject(
@@ -729,7 +798,177 @@ describe('WeightsPlacementService', () => {
     });
   });
 
-  it('write-before-publish stores the new state before its event (PROGRESS is queued by design)', async () => {
+  it('progress-events-follow-their-write emits after the SET, without blocking the placer', async () => {
+    // Emit-time snapshots of the shared store: the re-fetch a PROGRESS event triggers must already
+    // see the percent the event announces.
+    const snapshots: {
+      type: ClusterEventType;
+      percent?: number;
+      rows: WeightsPlacementStatus[];
+    }[] = [];
+    let releaseWrite: () => void = () => {};
+    const writeGate = new Promise<void>((resolveGate) => {
+      releaseWrite = resolveGate;
+    });
+    let holding = false;
+    let heldWriteStarted = false;
+    const gatedRedis = {
+      get: (key: string) => Promise.resolve(store.get(key) ?? null),
+      set: async (key: string, value: string) => {
+        if (holding) {
+          heldWriteStarted = true;
+          await writeGate;
+        }
+        store.set(key, value);
+        return 'OK';
+      },
+    } as unknown as Redis;
+
+    let reportProgress: (() => void) | undefined;
+    let callbackReturned = false;
+    const placer: WeightsArtifactPlacer = {
+      place: (opts) =>
+        new Promise((_resolve, reject) => {
+          reportProgress = () => {
+            opts.onProgress(40);
+            // Reaching this line synchronously proves the callback did not await the held SET.
+            callbackReturned = true;
+          };
+          const fail = (): void =>
+            reject(
+              opts.signal.reason instanceof Error ? opts.signal.reason : new Error('cancelled'),
+            );
+          if (opts.signal.aborted) {
+            fail();
+            return;
+          }
+          opts.signal.addEventListener('abort', fail, { once: true });
+        }),
+    };
+    const service = new WeightsPlacementService(
+      { weightsDir, timeoutSecs: 60 },
+      placer,
+      (event) => {
+        events.push(event);
+        snapshots.push({
+          type: event.type,
+          percent: (event.data as { percentComplete?: number } | undefined)?.percentComplete,
+          rows: sharedRows(),
+        });
+      },
+      logger,
+      gatedRedis,
+      KEY_PREFIX,
+      isLeader,
+    );
+
+    const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await vi.waitFor(() => expect(reportProgress).toBeDefined());
+
+    // Hold the write, then report: the event must wait for its own SET.
+    holding = true;
+    reportProgress?.();
+    await vi.waitFor(() => expect(heldWriteStarted).toBe(true));
+    expect(callbackReturned).toBe(true);
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS, status.id)).toEqual([]);
+
+    releaseWrite();
+    await vi.waitFor(() =>
+      expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS, status.id)).toHaveLength(1),
+    );
+    const progress = snapshots.find(
+      (snapshot) => snapshot.type === ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS,
+    );
+    expect(progress?.percent).toBe(40);
+    expect(progress?.rows.find((row) => row.id === status.id)?.percentComplete).toBe(40);
+
+    await service.cancel(status.id);
+    await service.settled(status.id);
+  });
+
+  it('progress-event-survives-a-failed-write still emits when its SET rejects', async () => {
+    let failWrites = false;
+    const flakyRedis = {
+      get: (key: string) => Promise.resolve(store.get(key) ?? null),
+      set: (key: string, value: string) => {
+        if (failWrites) return Promise.reject(new Error('redis down'));
+        store.set(key, value);
+        return Promise.resolve('OK');
+      },
+    } as unknown as Redis;
+    let reportProgress: (() => void) | undefined;
+    const placer: WeightsArtifactPlacer = {
+      place: (opts) =>
+        new Promise((_resolve, reject) => {
+          reportProgress = () => opts.onProgress(70);
+          const fail = (): void =>
+            reject(
+              opts.signal.reason instanceof Error ? opts.signal.reason : new Error('cancelled'),
+            );
+          if (opts.signal.aborted) {
+            fail();
+            return;
+          }
+          opts.signal.addEventListener('abort', fail, { once: true });
+        }),
+    };
+    const service = buildWith(flakyRedis, isLeader, placer);
+    const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await vi.waitFor(() => expect(reportProgress).toBeDefined());
+
+    failWrites = true;
+    reportProgress?.();
+    // A Redis outage must not silence progress: the event still announces the reported percent.
+    await vi.waitFor(() =>
+      expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS, status.id)).toHaveLength(1),
+    );
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ what: 'progress', err: 'redis down' }),
+      expect.stringMatching(/Failed to write the shared weights placement status/),
+    );
+
+    failWrites = false;
+    await service.cancel(status.id);
+    await service.settled(status.id);
+  });
+
+  it('progress-event-payload keeps its own progress state when the placement completes at once', async () => {
+    const payloads: { state?: string; percentComplete?: number }[] = [];
+    const placer: WeightsArtifactPlacer = {
+      place: (opts) => {
+        opts.onProgress(40);
+        opts.onProgress(85);
+        return Promise.resolve({ digest: DIGEST, entries: 1, bytes: 2 });
+      },
+    };
+    const service = new WeightsPlacementService(
+      { weightsDir, timeoutSecs: 60 },
+      placer,
+      (event) => {
+        events.push(event);
+        if (event.type === ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS) {
+          payloads.push(event.data as { state?: string; percentComplete?: number });
+        }
+      },
+      logger,
+      fakeRedis(store),
+      KEY_PREFIX,
+      isLeader,
+    );
+
+    const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await service.settled(status.id);
+
+    // The placement is PLACED/100 by the time the deferred events land, yet each event still names
+    // the progress step it was reported for.
+    expect(status.state).toBe(WeightsPlacementState.PLACED);
+    expect(payloads.map((payload) => [payload.state, payload.percentComplete])).toEqual([
+      [WeightsPlacementState.PULLING, 40],
+      [WeightsPlacementState.EXTRACTING, 85],
+    ]);
+  });
+
+  it('write-before-publish stores the new state before its event', async () => {
     // Every event synchronously snapshots the shared store: the re-fetch an event triggers must
     // already see the state it announces.
     const snapshots: { type: ClusterEventType; id: string; rows: WeightsPlacementStatus[] }[] = [];
@@ -787,9 +1026,8 @@ describe('WeightsPlacementService', () => {
     ).toMatchObject({ state: WeightsPlacementState.PLACED, percentComplete: 100 });
 
     const cancelled = await service.start({ reference: REFERENCE, name: 'hang', actor: 'a' });
-    // PROGRESS is the deliberate exception: its write is queued so the placer never blocks on
-    // Redis, so the emit-time snapshot may still show the previous percent. Only the converged
-    // value is asserted.
+    // PROGRESS is fire-and-forget so the placer never blocks on Redis; the converged value is all
+    // this test needs (`progress-events-follow-their-write` pins the event/ SET ordering).
     await vi.waitFor(() =>
       expect(sharedRows().find((row) => row.id === cancelled.id)?.percentComplete).toBe(55),
     );
@@ -1145,6 +1383,38 @@ describe('WeightsPlacementService', () => {
     const before = store.get(sharedKey());
     await expect(service.syncLeadership(true)).resolves.toBeUndefined();
     expect(store.get(sharedKey())).toBe(before);
+  });
+
+  it('reconcile-leaves-an-expired-ledger-alone instead of resurrecting it', async () => {
+    let setCalls = 0;
+    const recordingRedis = {
+      get: (key: string) => Promise.resolve(store.get(key) ?? null),
+      set: (key: string, value: string) => {
+        setCalls += 1;
+        store.set(key, value);
+        return Promise.resolve('OK');
+      },
+    } as unknown as Redis;
+    const service = buildWith(recordingRedis, isLeader);
+    const placed = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await service.settled(placed.id);
+    await service.syncLeadership(true); // adopts the shared ledger; local history is the truth
+    expect(sharedRows()).toHaveLength(1);
+
+    // The 24 h TTL fires while the leader still holds its retained history.
+    store.delete(sharedKey());
+    const before = setCalls;
+    await service.syncLeadership(true);
+
+    // An absent key is "expired", never a stale-leader clobber (a clobber always SETs): repairing
+    // it would bring the retained history back to life with a fresh TTL.
+    expect(setCalls).toBe(before);
+    expect(store.has(sharedKey())).toBe(false);
+
+    // The next write restores the value and the service keeps working.
+    const next = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await service.settled(next.id);
+    expect(store.has(sharedKey())).toBe(true);
   });
 
   it('demotion-blocks-queued-writes aborts local jobs without writing or publishing', async () => {

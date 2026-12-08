@@ -270,18 +270,27 @@ export class WeightsPlacementService {
     status.state = WeightsPlacementState.CANCELLED;
     status.finishedAt = new Date().toISOString();
     if (job) job.cancelPublished = true;
+    // Abort before the write, i.e. before this method awaits anything: a cooperative placer must
+    // be stopped while the local ledger still says CANCELLED, or it could finish during the write
+    // and let run() promote the directory (PLACED + WEIGHTS_PLACEMENT_COMPLETED) under a cancel
+    // that then publishes a CANCELLED event describing a PLACED row.
+    job?.controller.abort(new WeightsPlacementCancelled());
     // Write before publish, like every other transition. The local ledger is authoritative for a
     // cancel (a new leader adopted the shared rows, so a terminal id answers 409 above).
     await this.persistOrWarn('cancelled');
-    // Published unconditionally: the shared value is authoritative, and if this process already
-    // lost the Lease the write above is suppressed and the new leader's adoption resolves the row
-    // FAILED — a later resolution wins over this event (cosmetic race, accepted).
-    this.publish(
-      ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED,
-      status,
-      `Placement of ${status.name} cancelled`,
-    );
-    job?.controller.abort(new WeightsPlacementCancelled());
+    // The rename is the authority: if run() promoted the directory before the abort landed, the
+    // COMPLETED event is the truth and a CANCELLED row for a visible directory would lie, so the
+    // event is skipped. Otherwise it is published unconditionally: the shared value is
+    // authoritative, and if this process already lost the Lease the write above is suppressed and
+    // the new leader's adoption resolves the row FAILED — a later resolution wins over this event
+    // (cosmetic race, accepted).
+    if (status.state === WeightsPlacementState.CANCELLED) {
+      this.publish(
+        ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED,
+        status,
+        `Placement of ${status.name} cancelled`,
+      );
+    }
     return status;
   }
 
@@ -580,10 +589,26 @@ export class WeightsPlacementService {
     if (percent <= status.percentComplete) return;
     status.percentComplete = percent;
     status.state = percent < 80 ? WeightsPlacementState.PULLING : WeightsPlacementState.EXTRACTING;
+    // The payload is this callback's own snapshot: by the time the write chain resolves, run() may
+    // already have promoted or cancelled the job, and an event describing a terminal row as
+    // progress would be a lie about the percent it announces.
+    const eventStatus: WeightsPlacementStatus = { ...status };
     // Fire-and-forget: the placer's callback must never block on Redis (edge case 2). The write
-    // chain keeps successive snapshots in order; a failure only logs.
-    this.queueWrite('progress');
-    this.publish(ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS, status);
+    // chain keeps successive snapshots in order, and the event follows its own SET — or a failed
+    // SET, since a Redis outage must not silence progress — so the re-fetch it triggers already
+    // sees at least this percent. Accepted asymmetry: the SET serializes the live status, so the
+    // shared row may name a newer percent than this event; AC1 allows a replica's percent to lag
+    // by at most the latest event.
+    void this.writeShared().then(
+      () => this.publish(ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS, eventStatus),
+      (error: unknown) => {
+        this.logger.warn(
+          { what: 'progress', err: errorMessage(error) },
+          'Failed to write the shared weights placement status',
+        );
+        this.publish(ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS, eventStatus);
+      },
+    );
   }
 
   /** The write gate: this epoch is lead, and the live verdict still says so. */
@@ -627,16 +652,6 @@ export class WeightsPlacementService {
     return run;
   }
 
-  /** Fire-and-forget write (PROGRESS): the placer's callback never awaits Redis. */
-  private queueWrite(what: string): void {
-    void this.writeShared().catch((error) => {
-      this.logger.warn(
-        { what, err: errorMessage(error) },
-        'Failed to write the shared weights placement status',
-      );
-    });
-  }
-
   /** Awaited write whose failure is logged, never thrown (terminal transitions, cancel). */
   private async persistOrWarn(what: string): Promise<void> {
     try {
@@ -652,15 +667,7 @@ export class WeightsPlacementService {
   /** A malformed or absent value is "no placements", never a 500; a Redis error propagates. */
   private async readShared(): Promise<WeightsPlacementStatus[]> {
     const raw = await this.redis.get(this.key);
-    if (raw === null) return [];
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      return [];
-    }
-    if (!Array.isArray(parsed)) return [];
-    return parsed.map(asStatus).filter((s): s is WeightsPlacementStatus => s !== undefined);
+    return raw === null ? [] : parseShared(raw);
   }
 
   /** Undo the local registration of a start whose shared write failed: no leak, no running job. */
@@ -754,9 +761,9 @@ export class WeightsPlacementService {
    * republishing would duplicate that event. Never throws — the next tick retries.
    */
   private async reconcileSharedLedger(): Promise<void> {
-    let shared: WeightsPlacementStatus[];
+    let raw: string | null;
     try {
-      shared = await this.readShared();
+      raw = await this.redis.get(this.key);
     } catch (error) {
       this.logger.warn(
         { err: errorMessage(error) },
@@ -764,10 +771,14 @@ export class WeightsPlacementService {
       );
       return;
     }
+    // An absent key is an expired (or never written) value, never a stale-leader clobber: a
+    // clobber always SETs. Repairing it would resurrect this leader's retained history with a
+    // fresh 24 h TTL after the value legitimately expired.
+    if (raw === null) return;
     // Byte comparison: every shared value this epoch wrote came from snapshot(), and an adopted
     // ledger was parsed from one, so property order round-trips. A false positive only costs one
     // redundant SET; a missed divergence costs the whole TTL.
-    if (JSON.stringify(shared) === JSON.stringify(this.snapshot())) return;
+    if (JSON.stringify(parseShared(raw)) === JSON.stringify(this.snapshot())) return;
     this.logger.warn(
       { what: 'reconcile' },
       'The shared weights placement status diverged from the leader ledger; repairing',
@@ -804,6 +815,18 @@ export class WeightsPlacementService {
       if (index >= 0) this.order.splice(index, 1);
     }
   }
+}
+
+/** Parse one shared value: anything malformed reads as "no placements" (edge case 5). */
+function parseShared(raw: string): WeightsPlacementStatus[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.map(asStatus).filter((s): s is WeightsPlacementStatus => s !== undefined);
 }
 
 /** Shape-check one shared row: the six required contract fields, nothing invented. */
