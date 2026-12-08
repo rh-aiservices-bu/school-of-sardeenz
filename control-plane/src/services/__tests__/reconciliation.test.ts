@@ -1195,7 +1195,7 @@ describe('ReconciliationService', () => {
       expect(lostWorkerNotifications()).toBe(1);
     });
 
-    it("retires a vanished worker's ERROR instances only once it tracks that worker", async () => {
+    it('retires an already-ERROR instance only when this path selected it earlier (#403 ownership)', async () => {
       const svc = createService(mocks, {
         withInstanceRepository: true,
         withNotifications: true,
@@ -1203,9 +1203,10 @@ describe('ReconciliationService', () => {
       });
       mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan(['w-live']));
       const instances = [
-        // Pre-existing ERROR for the same worker as a live sibling below: it joins the worker's
-        // episode only because the ACTIVE instance is already earning the window — the shape left
-        // by a cleanup that failed after its ERROR write.
+        // Pre-existing ERROR on the vanished worker that this path never selected. It must NOT be
+        // adopted even while the worker's absence is being counted for its ACTIVE sibling: this is
+        // the shape a dead-worker departure leaves behind (#241), and only ownership — never the
+        // worker's proof counter — separates it from the teardown's own residue.
         makeModelState({
           modelName: 'errored-ghost',
           instanceId: 'inst-errored-ghost',
@@ -1240,14 +1241,13 @@ describe('ReconciliationService', () => {
         },
       );
 
-      // Tick 1 only earns the window for gone-w1 (through the ACTIVE instance): the ERROR row is
-      // not adopted yet because nothing tracks that worker.
+      // Tick 1 earns the window for gone-w1 through the ACTIVE instance, which it now owns.
       await svc.tick();
       expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
 
       await svc.tick();
 
-      // Only the ACTIVE instance needed a transition; the already-ERROR one is torn down with it.
+      // Only the selected instance is torn down; the pre-existing ERROR row is not this path's.
       expect(mocks.lifecycle.transition).toHaveBeenCalledOnce();
       expect(mocks.lifecycle.transition).toHaveBeenCalledWith(
         'active-ghost',
@@ -1255,32 +1255,23 @@ describe('ReconciliationService', () => {
         ModelLifecycleState.ERROR,
         { errorMessage: 'Worker gone-w1 is no longer registered' },
       );
-      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledWith(
-        'errored-ghost',
-        'inst-errored-ghost',
-        'worker-unreachable',
-      );
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledOnce();
       expect(mocks.lifecycle.removeInstance).toHaveBeenCalledWith(
         'active-ghost',
         'inst-active-ghost',
         'worker-unreachable',
       );
-      expect(mocks.instanceRepository.delete).toHaveBeenCalledWith('inst-errored-ghost');
+      expect(mocks.instanceRepository.delete).toHaveBeenCalledOnce();
       expect(mocks.instanceRepository.delete).toHaveBeenCalledWith('inst-active-ghost');
-      expect(mocks.memoryBudget.releaseInstanceReservations).toHaveBeenCalledWith(
+      expect(mocks.memoryBudget.releaseInstanceReservations).not.toHaveBeenCalledWith(
         'inst-errored-ghost',
       );
-      expect(mocks.routingMap.removeEndpoint).toHaveBeenCalledWith(
+      expect(mocks.routingMap.removeEndpoint).not.toHaveBeenCalledWith(
         'errored-ghost',
         '10.0.0.2',
         8011,
       );
-      // The observed worker's ERROR instance is untouched.
-      expect(mocks.lifecycle.removeInstance).not.toHaveBeenCalledWith(
-        'errored-live',
-        'inst-errored-live',
-        'worker-unreachable',
-      );
+      // The observed worker's ERROR instance is untouched too.
       expect(mocks.instanceRepository.delete).not.toHaveBeenCalledWith('inst-errored-live');
       const lefts = publishedEvents(mocks, ClusterEventType.WORKER_LEFT);
       expect(lefts).toHaveLength(1);
@@ -1587,6 +1578,221 @@ describe('ReconciliationService', () => {
       expect(mocks.lifecycle.removeInstance).not.toHaveBeenCalled();
       expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
       expect(publishedEvents(mocks, ClusterEventType.WORKER_LEFT)).toHaveLength(0);
+    });
+
+    it('resets the proof when a completed scan lists the worker even if the inventory read throws', async () => {
+      // Acceptance gap (b): a positive observation must invalidate past proofs before the fallible
+      // inventory read, or two stale proofs plus one absence would authorize a reap.
+      const svc = createService(mocks, { withInstanceRepository: true });
+      const instances = [
+        makeModelState({ modelName: 'ghost', instanceId: 'inst-ghost', workerId: 'gone-w1' }),
+      ];
+      mocks.lifecycle.getAllInstances.mockResolvedValue(instances);
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+
+      await svc.tick();
+      await svc.tick();
+
+      // The scan proves the worker is registered while the instance inventory cannot be read.
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan(['gone-w1']));
+      mocks.lifecycle.getAllInstances.mockRejectedValue(new Error('scan read failed'));
+      await svc.tick();
+
+      // One absence tick cannot chain onto the proofs collected before the observation.
+      mocks.lifecycle.getAllInstances.mockResolvedValue(instances);
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      await svc.tick();
+      expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+
+      await svc.tick();
+      expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
+
+      // Three fresh absence ticks reap exactly once.
+      await svc.tick();
+      expect(mocks.lifecycle.transition).toHaveBeenCalledTimes(1);
+      expect(mocks.instanceRepository.delete).toHaveBeenCalledTimes(1);
+    });
+
+    it('retries an owned ERROR instance at once after a follower tick clears the proof', async () => {
+      // Acceptance gap (e): the ERROR write commits before removeEndpoint fails. The follower tick
+      // clears the proof counter but the teardown is still this path's, so the retry needs no fresh
+      // window — and the departure is announced exactly once for the whole absence.
+      const svc = createService(mocks, { withInstanceRepository: true, withNotifications: true });
+      const instances = [
+        makeModelState({
+          modelName: 'ghost',
+          instanceId: 'inst-ghost',
+          workerId: 'gone-w1',
+          runnerHost: '10.0.0.9',
+          runnerPort: 8020,
+        }),
+      ];
+      mocks.lifecycle.getAllInstances.mockResolvedValue(instances);
+      mocks.lifecycle.transition.mockImplementation(
+        (_modelName: string, instanceId: string, to: ModelLifecycleState) => {
+          const record = instances.find((i) => i.instanceId === instanceId);
+          if (record) record.state = to;
+          return Promise.resolve({});
+        },
+      );
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      // The first acting tick dies after the ERROR write, leaving a terminal record behind.
+      mocks.routingMap.removeEndpoint.mockRejectedValueOnce(new Error('redis blip'));
+
+      await svc.tick();
+      await svc.tick();
+      await svc.tick();
+
+      expect(instances[0].state).toBe(ModelLifecycleState.ERROR);
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+      expect(publishedEvents(mocks, ClusterEventType.WORKER_LEFT)).toHaveLength(0);
+      expect(lostWorkerNotifications()).toBe(0);
+
+      // A follower tick proves nothing and clears the proof counter; it must not erase ownership.
+      mocks.leaderElection.isLeader = false;
+      await svc.tick();
+      mocks.leaderElection.isLeader = true;
+
+      // The next completed scan retries the owned ERROR instance immediately.
+      await svc.tick();
+      expect(mocks.lifecycle.transition).toHaveBeenCalledOnce();
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledWith(
+        'ghost',
+        'inst-ghost',
+        'worker-unreachable',
+      );
+      expect(mocks.instanceRepository.delete).toHaveBeenCalledWith('inst-ghost');
+      const lefts = publishedEvents(mocks, ClusterEventType.WORKER_LEFT);
+      expect(lefts).toHaveLength(1);
+      expect(lefts[0].message).toBe('Worker gone-w1 is no longer registered');
+      expect(lostWorkerNotifications()).toBe(1);
+    });
+
+    it('shares departure ownership with the dead-worker path, so a partial failure is finished silently', async () => {
+      // Acceptance gap (d): the dead path announces and drops the worker while one ACTIVE record
+      // survives a failed ERROR transition. The vanished path finishes that leftover later — with
+      // no second WORKER_LEFT — and never adopts the #241 ERROR sibling the dead path retained.
+      const svc = createService(mocks, { withInstanceRepository: true, withNotifications: true });
+      const offline = makeWorker({ workerId: 'w1', status: WorkerStatus.OFFLINE });
+      let pool: WorkerRecord[] = [offline];
+      mocks.workerPool.getAllWorkers.mockImplementation(() => [...pool]);
+      mocks.workerPool.getDeadWorkers.mockImplementation(() =>
+        pool.filter((w) => w.status === WorkerStatus.OFFLINE),
+      );
+      mocks.workerPool.removeWorker.mockImplementation((workerId: string) => {
+        pool = pool.filter((w) => w.workerId !== workerId);
+      });
+      // The dead-worker path deletes the worker's `info` key, so every later scan is empty.
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      let instances = [
+        makeModelState({ modelName: 'active', instanceId: 'inst-active', workerId: 'w1' }),
+        makeModelState({
+          modelName: 'errored',
+          instanceId: 'inst-errored',
+          workerId: 'w1',
+          state: ModelLifecycleState.ERROR,
+        }),
+      ];
+      mocks.lifecycle.getAllInstances.mockImplementation(() => Promise.resolve([...instances]));
+      let failFirstTransition = true;
+      mocks.lifecycle.transition.mockImplementation(
+        (_modelName: string, instanceId: string, to: ModelLifecycleState) => {
+          if (instanceId === 'inst-active' && failFirstTransition) {
+            failFirstTransition = false;
+            return Promise.reject(new Error('redis blip'));
+          }
+          const record = instances.find((i) => i.instanceId === instanceId);
+          if (record) record.state = to;
+          return Promise.resolve({});
+        },
+      );
+      mocks.lifecycle.removeInstance.mockImplementation((_model: string, instanceId: string) => {
+        instances = instances.filter((i) => i.instanceId !== instanceId);
+        return Promise.resolve();
+      });
+
+      // The dead-worker path announces the departure once, retains the ERROR row (#241) and cannot
+      // retire the ACTIVE record whose ERROR transition rejected.
+      await svc.tick();
+      expect(pool).toHaveLength(0);
+      expect(publishedEvents(mocks, ClusterEventType.WORKER_LEFT)).toHaveLength(1);
+      expect(lostWorkerNotifications()).toBe(1);
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+
+      // The vanish path counts the proven absence and erases the leftover after its window…
+      await svc.tick();
+      await svc.tick();
+      expect(instances.map((i) => i.instanceId)).toEqual(['inst-errored']);
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledOnce();
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledWith(
+        'active',
+        'inst-active',
+        'worker-unreachable',
+      );
+      expect(mocks.instanceRepository.delete).toHaveBeenCalledOnce();
+      expect(mocks.instanceRepository.delete).toHaveBeenCalledWith('inst-active');
+
+      // …while the departure stays announced once: no second event, no second notification, and
+      // the retained ERROR row is still the instance-table prune's.
+      const lefts = publishedEvents(mocks, ClusterEventType.WORKER_LEFT);
+      expect(lefts).toHaveLength(1);
+      expect(lefts[0].message).toBe('Worker w1 left the cluster (dead)');
+      expect(lostWorkerNotifications()).toBe(1);
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalledWith('inst-errored');
+    });
+
+    it('keeps ownership when a partial inventory hides a sibling, announcing the absence once', async () => {
+      // Acceptance gap (f): a tolerant inventory read can skip one of two selected instances. The
+      // tick that cleans the visible one knows the teardown is not finished — its sibling is still
+      // owned — so nothing is claimed; the complete read retries and announces exactly once.
+      const svc = createService(mocks, { withInstanceRepository: true, withNotifications: true });
+      const all = [
+        makeModelState({ modelName: 'a', instanceId: 'inst-a', workerId: 'gone-w1' }),
+        makeModelState({ modelName: 'b', instanceId: 'inst-b', workerId: 'gone-w1' }),
+      ];
+      let visible: InstanceState[] = [...all];
+      mocks.lifecycle.getAllInstances.mockImplementation(() => Promise.resolve([...visible]));
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      mocks.lifecycle.removeInstance.mockImplementation((_model: string, instanceId: string) => {
+        const index = all.findIndex((i) => i.instanceId === instanceId);
+        if (index >= 0) all.splice(index, 1);
+        return Promise.resolve();
+      });
+
+      await svc.tick();
+      await svc.tick();
+
+      // At the threshold tick the inventory returns only inst-a: its cleanup succeeds, inst-b is
+      // invisible but still owned, so the absence has not ended and nothing is claimed.
+      visible = all.filter((i) => i.instanceId === 'inst-a');
+      await svc.tick();
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledOnce();
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledWith(
+        'a',
+        'inst-a',
+        'worker-unreachable',
+      );
+      expect(publishedEvents(mocks, ClusterEventType.WORKER_LEFT)).toHaveLength(0);
+      expect(lostWorkerNotifications()).toBe(0);
+      expect(mocks.logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ workerId: 'gone-w1', pendingInstances: 1 }),
+        expect.stringContaining('still pending for instances selected on an earlier tick'),
+      );
+
+      // The next complete read sees inst-b, retries it at once and claims the episode once.
+      visible = [...all];
+      await svc.tick();
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledTimes(2);
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledWith(
+        'b',
+        'inst-b',
+        'worker-unreachable',
+      );
+      const lefts = publishedEvents(mocks, ClusterEventType.WORKER_LEFT);
+      expect(lefts).toHaveLength(1);
+      expect(lefts[0].workerId).toBe('gone-w1');
+      expect(lostWorkerNotifications()).toBe(1);
     });
   });
 

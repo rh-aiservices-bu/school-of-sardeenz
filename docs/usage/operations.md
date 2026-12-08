@@ -284,19 +284,23 @@ keys, so a worker absent from both the pool and a *completed* scan of that key n
 deregistered or let its registration key lapse. After `SARDEENZ_WORKER_VANISHED_AFTER_TICKS`
 consecutive such scans (default 3 — three consecutive scans, about 60–90 s at the default 30 s
 interval depending on where the absence starts relative to the next tick) the worker's ACTIVE and
-STARTING instances are retired — plus the ERROR instances the step already tracks for that worker,
-meaning ones it transitioned itself before a cleanup failed and ones an overdue start was deferred
-into instead of timing out. Each becomes `ERROR` (`Worker <id> is no longer
-registered`), its endpoint and VRAM reservations are released and its ledger row is deleted, and
-one `WORKER_LEFT` event and one notification are published per worker episode — only once every
-instance of that worker has been retired in the same tick, so a partially failed cleanup publishes
-nothing and retries on the next tick. ERROR rows the dead-worker path retains (#241) are **not**
-adopted: that path ran while the worker was still in the pool, so this one never counted it, and
-those rows stay with the instance-table prune. Two shapes are never evidence: a
-scan that fails or throws (a Redis outage must not retire the cluster) and any window short of the
-configured count, and because a live worker re-registers a lapsed key within seconds, its
-reappearance restarts the window instead of building toward a retirement. A follower tick neither
-counts nor preserves a proof: a tick that observes it is not the leader restarts the window.
+STARTING instances are retired, plus the ERROR instances this step itself left behind: rows it
+selected before a cleanup failed after the ERROR write, and starts an overdue timeout was deferred
+into instead of timing out. An ERROR record the step never selected is not adopted — the rows the
+dead-worker path retains (#241) are the common case, and they stay with the instance-table prune.
+Each retired instance becomes `ERROR` (`Worker <id> is no longer registered`), its endpoint and VRAM
+reservations are released and its ledger row is deleted, and one `WORKER_LEFT` event and one
+notification are published per continuous absence of a worker — only once every instance of that
+worker has been retired in the same tick, so a partially failed cleanup publishes nothing and
+retries on the next tick, and a late retry of a departure the dead-worker path already announced
+publishes nothing either. The step remembers the instances it selected, so an interrupted teardown
+survives a follower tick, a failed scan or a transiently unreadable instance record and is retried
+immediately instead of re-earning the window. Two shapes are never evidence: a scan that fails or
+throws (a Redis outage must not retire the cluster) and any window short of the configured count,
+and because a live worker re-registers a lapsed key within seconds, its reappearance restarts the
+window instead of building toward a retirement — even when the instance inventory cannot be read in
+that same tick. A follower tick neither counts nor preserves a proof: a tick that observes it is not
+the leader restarts the window, while a teardown already in flight stays owned.
 
 A time-based retirement is still not the remedy for a long partition — it would destroy the record
 of live runners. The operator delete in the remedy below remains for the rows the step does not
