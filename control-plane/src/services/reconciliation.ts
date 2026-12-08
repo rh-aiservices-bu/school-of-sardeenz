@@ -235,6 +235,11 @@ export class ReconciliationService {
     // consume. Optional (like the params above) so harnesses that don't wire it are unaffected;
     // unwired, the prune has no evidence and deletes nothing.
     private readonly stateRecovery?: StateRecoveryService,
+    // #406: resolves a dead leader's in-flight placements on promotion (and aborts local jobs on
+    // demotion). Optional like the collaborators above so existing harnesses stay unaffected.
+    private readonly weightsPlacement?: {
+      syncLeadership(isLeader: boolean): Promise<void>;
+    },
   ) {
     this.clusterEventsChannel = redisKey(keyPrefix, CLUSTER_EVENTS_CHANNEL);
   }
@@ -288,6 +293,13 @@ export class ReconciliationService {
         this.workerPool.discoverWorkers(),
       );
       await this.safeStep('checkHeartbeats', () => this.workerPool.checkHeartbeats());
+
+      // #406: the placements read model needs this replica's verdict every tick — adoption on
+      // promotion, abort on demotion — for both roles, before any leader-only step.
+      await this.safeStep(
+        'syncWeightsPlacementLeadership',
+        () => this.weightsPlacement?.syncLeadership(isLeader) ?? Promise.resolve(),
+      );
 
       // #403: a worker this tick can still see registered is not absent, so its previous departure
       // no longer suppresses the next one. Reset before either cleanup path announces, so the one

@@ -133,8 +133,10 @@ describe('weights placement routes', () => {
       weightsPlacementTimeoutSecs: 3600,
     };
     const placement = {
-      list: vi.fn(() => [PLACED_STATUS]),
-      get: vi.fn((id: string) => (id === PLACED_STATUS.id ? PLACED_STATUS : undefined)),
+      list: vi.fn(() => Promise.resolve([PLACED_STATUS])),
+      get: vi.fn((id: string) =>
+        Promise.resolve(id === PLACED_STATUS.id ? PLACED_STATUS : undefined),
+      ),
       start: vi.fn((input: { reference: string; name: string; actor: string }) =>
         Promise.resolve({
           id: 'new-1',
@@ -147,12 +149,14 @@ describe('weights placement routes', () => {
       ),
       cancel: vi.fn((id: string) => {
         if (id === 'terminal') {
-          throw ControlPlaneError.weightsPlacementRejected('model-a', 'placement-terminal');
+          return Promise.reject(
+            ControlPlaneError.weightsPlacementRejected('model-a', 'placement-terminal'),
+          );
         }
         if (id !== PLACED_STATUS.id) {
-          throw ControlPlaneError.weightsPlacementNotFound(id);
+          return Promise.reject(ControlPlaneError.weightsPlacementNotFound(id));
         }
-        return { ...PLACED_STATUS, state: 'CANCELLED' };
+        return Promise.resolve({ ...PLACED_STATUS, state: 'CANCELLED' });
       }),
       readProvenance: vi.fn((path: string) => {
         if (path === 'missing') throw ControlPlaneError.weightsProvenanceNotFound(path);

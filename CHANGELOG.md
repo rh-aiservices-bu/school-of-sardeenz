@@ -1130,6 +1130,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   are still pruned, and the guard clears by itself once instance records reappear.
   Rediscovering or reaping the live runners afterwards remains #241.
 
+- **The Weights page's placements table is the same on both control-plane pods (#406).** The status
+  store used to live in the leader's memory, so while a placement ran the table alternated between
+  the progress row and "No placements yet" — and the recent-placements history disappeared whenever
+  a request landed on the other pod. Placements are now a shared value in Redis that every replica
+  serves identically, the history survives a restart, and a placement interrupted by a leader change
+  is reported as FAILED ("interrupted by leader change") instead of vanishing. Start and cancel stay
+  leader-only.
+
 ### Security
 
 - **The dashboard BFF's Prometheus CA read now rejects an empty bundle instead of trusting Node's
