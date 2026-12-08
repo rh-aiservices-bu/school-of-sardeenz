@@ -182,6 +182,9 @@ describe.skipIf(!AVAILABLE)('Weights placement — shared read model integration
           (event.data as { id?: string } | undefined)?.id === interrupted.id,
       ),
     ).toHaveLength(1);
+    // A is a simulated death: nothing aborts its job here, so its leader cell stays true and its
+    // placer promise stays pending (a real death ends the process). Case 5 is the write-suppression
+    // proof: it flips A's cell false and shows the demoted process leaves B's value untouched.
     // The dead leader wrote nothing new: its own abort is local-only (asserted in the next case).
     expect(eventsA.map((event) => event.type)).toEqual([
       ClusterEventType.WEIGHTS_PLACEMENT_STARTED,
@@ -225,6 +228,7 @@ describe.skipIf(!AVAILABLE)('Weights placement — shared read model integration
     expect(rawBefore).toContain(LEADER_CHANGE_ERROR);
 
     // The old leader notices it lost the Lease: it resolves its job locally and writes nothing.
+    // This is case 3's simulated death actually resolved, and the write-suppression proof.
     harness.leader.value = false;
     await serviceA.syncLeadership(false);
     await serviceA.settled(interrupted.id);

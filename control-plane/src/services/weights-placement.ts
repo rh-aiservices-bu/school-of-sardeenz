@@ -625,17 +625,15 @@ export class WeightsPlacementService {
     });
   }
 
-  /** Awaited write whose failure is logged, never thrown (terminal transitions, cancel, adoption). */
-  private async persistOrWarn(what: string): Promise<boolean> {
+  /** Awaited write whose failure is logged, never thrown (terminal transitions, cancel). */
+  private async persistOrWarn(what: string): Promise<void> {
     try {
       await this.writeShared();
-      return true;
     } catch (error) {
       this.logger.warn(
         { what, err: errorMessage(error) },
         'Failed to write the shared weights placement status',
       );
-      return false;
     }
   }
 

@@ -690,16 +690,7 @@ describe('WeightsPlacementService', () => {
     expect(cold.size).toBe(0);
   });
 
-  it('shared-progress-writes-ordered keeps rapid progress snapshots ordered without blocking', async () => {
-    const recorded: number[] = [];
-    const recordingRedis = {
-      get: (key: string) => Promise.resolve(store.get(key) ?? null),
-      set: (key: string, value: string) => {
-        store.set(key, value);
-        recorded.push((JSON.parse(value) as WeightsPlacementStatus[])[0]?.percentComplete ?? -1);
-        return Promise.resolve('OK');
-      },
-    } as unknown as Redis;
+  it('progress-writes-never-block-and-converge reports synchronously, then lands the latest percent', async () => {
     let reportedSynchronously = false;
     const placer: WeightsArtifactPlacer = {
       place: (opts) =>
@@ -718,21 +709,104 @@ describe('WeightsPlacementService', () => {
           opts.signal.addEventListener('abort', fail, { once: true });
         }),
     };
-    const service = buildWith(recordingRedis, isLeader, placer);
+    const service = buildWith(fakeRedis(store), isLeader, placer);
 
     const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
-    await vi.waitFor(() => expect(recorded.length).toBeGreaterThanOrEqual(5));
+    // The queued writes converge on the last reported percent: every snapshot serializes the live
+    // map when its chain task runs, so the coalesced writes all carry the newest value.
+    await vi.waitFor(() =>
+      expect(sharedRows().find((row) => row.id === status.id)?.percentComplete).toBe(85),
+    );
     await service.cancel(status.id);
     await service.settled(status.id);
 
     expect(reportedSynchronously).toBe(true);
-    // STARTED (1), the four reports, then cancel's write: a snapshot always serializes the live
-    // state inside the chain, so concurrent reports may coalesce to the newest percent — but the
-    // written history never regresses and ends at the last reported value.
-    expect(recorded.length).toBeGreaterThanOrEqual(6);
-    expect(recorded).toEqual([...recorded].sort((a, b) => a - b));
-    expect(recorded[0]).toBe(1);
-    expect(recorded.at(-1)).toBe(85);
+    // Ordering under a blocked chain (a queued write that must not land after a demotion) is
+    // pinned by `demotion-blocks-queued-writes`; this test owns the non-blocking half.
+    expect(sharedRows().find((row) => row.id === status.id)).toMatchObject({
+      state: WeightsPlacementState.CANCELLED,
+      percentComplete: 85,
+    });
+  });
+
+  it('write-before-publish stores the new state before its event (PROGRESS is queued by design)', async () => {
+    // Every event synchronously snapshots the shared store: the re-fetch an event triggers must
+    // already see the state it announces.
+    const snapshots: { type: ClusterEventType; id: string; rows: WeightsPlacementStatus[] }[] = [];
+    const succeeding = succeedingPlacer();
+    const placer: WeightsArtifactPlacer = {
+      place: (opts) => {
+        if (opts.stagingDir.includes('/hang.')) {
+          return new Promise((_resolve, reject) => {
+            // One report, then hang: a live row for the cancel path to resolve.
+            opts.onProgress(55);
+            const fail = (): void =>
+              reject(
+                opts.signal.reason instanceof Error ? opts.signal.reason : new Error('cancelled'),
+              );
+            if (opts.signal.aborted) {
+              fail();
+              return;
+            }
+            opts.signal.addEventListener('abort', fail, { once: true });
+          });
+        }
+        if (opts.stagingDir.includes('/boom.')) return Promise.reject(new Error('registry said no'));
+        return succeeding.place(opts);
+      },
+    };
+    const service = new WeightsPlacementService(
+      { weightsDir, timeoutSecs: 60 },
+      placer,
+      (event) => {
+        events.push(event);
+        snapshots.push({
+          type: event.type,
+          id: (event.data as { id?: string } | undefined)?.id ?? '',
+          rows: sharedRows(),
+        });
+      },
+      logger,
+      fakeRedis(store),
+      KEY_PREFIX,
+      isLeader,
+    );
+    const snapshotFor = (
+      type: ClusterEventType,
+      id: string,
+    ): WeightsPlacementStatus[] | undefined =>
+      snapshots.find((snapshot) => snapshot.type === type && snapshot.id === id)?.rows;
+
+    const placed = await service.start({ reference: REFERENCE, name: 'placed-model', actor: 'a' });
+    await service.settled(placed.id);
+    expect(
+      snapshotFor(ClusterEventType.WEIGHTS_PLACEMENT_COMPLETED, placed.id)?.find(
+        (row) => row.id === placed.id,
+      ),
+    ).toMatchObject({ state: WeightsPlacementState.PLACED, percentComplete: 100 });
+
+    const cancelled = await service.start({ reference: REFERENCE, name: 'hang', actor: 'a' });
+    // PROGRESS is the deliberate exception: its write is queued so the placer never blocks on
+    // Redis, so the emit-time snapshot may still show the previous percent. Only the converged
+    // value is asserted.
+    await vi.waitFor(() =>
+      expect(sharedRows().find((row) => row.id === cancelled.id)?.percentComplete).toBe(55),
+    );
+    await service.cancel(cancelled.id);
+    await service.settled(cancelled.id);
+    expect(
+      snapshotFor(ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED, cancelled.id)?.find(
+        (row) => row.id === cancelled.id,
+      )?.state,
+    ).toBe(WeightsPlacementState.CANCELLED);
+
+    const failed = await service.start({ reference: REFERENCE, name: 'boom', actor: 'a' });
+    await service.settled(failed.id);
+    expect(
+      snapshotFor(ClusterEventType.WEIGHTS_PLACEMENT_FAILED, failed.id)?.find(
+        (row) => row.id === failed.id,
+      ),
+    ).toMatchObject({ state: WeightsPlacementState.FAILED, error: 'registry said no' });
   });
 
   it('start-write-failure-rolls-back leaks no status and leaves no job running', async () => {
@@ -777,6 +851,35 @@ describe('WeightsPlacementService', () => {
     ).rejects.toMatchObject({ statusCode: 503, code: 'NOT_LEADER' });
     expect(await readdir(weightsDir)).toEqual([]);
     expect(store.size).toBe(0);
+  });
+
+  it('completed-write-failure-keeps-PLACED warns instead of relabelling the result FAILED', async () => {
+    const placedWriteFails = {
+      get: (key: string) => Promise.resolve(store.get(key) ?? null),
+      set: (key: string, value: string) => {
+        const rows = JSON.parse(value) as WeightsPlacementStatus[];
+        // Only the terminal PLACED write fails; STARTED and PROGRESS land normally.
+        if (rows.some((row) => row.state === WeightsPlacementState.PLACED)) {
+          return Promise.reject(new Error('redis down'));
+        }
+        store.set(key, value);
+        return Promise.resolve('OK');
+      },
+    } as unknown as Redis;
+    const service = buildWith(placedWriteFails, isLeader);
+    const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await service.settled(status.id);
+
+    // The promotion happened on disk: a failed status write is logged, never thrown — a throw would
+    // fall into run()'s catch and publish a FAILED for a directory that is actually placed.
+    expect(status.state).toBe(WeightsPlacementState.PLACED);
+    expect(status.percentComplete).toBe(100);
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_COMPLETED, status.id)).toHaveLength(1);
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_FAILED, status.id)).toHaveLength(0);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ what: 'completed', err: 'redis down' }),
+      expect.stringMatching(/Failed to write the shared weights placement status/),
+    );
   });
 
   it('retention-keeps-in-flight-rows trims only terminal rows', async () => {
@@ -830,6 +933,19 @@ describe('WeightsPlacementService', () => {
     await service.settled(status.id);
 
     expect(sharedRows()).toEqual([status]);
+  });
+
+  it('shared-read-failure-propagates surfaces a Redis outage instead of an empty list', async () => {
+    const downRedis = {
+      get: () => Promise.reject(new Error('redis down')),
+      set: () => Promise.reject(new Error('redis down')),
+    } as unknown as Redis;
+    const service = buildWith(downRedis, isLeader);
+
+    // An outage must never read as "no placements": that would show an empty table and a vanished
+    // history, so the error propagates and the route answers a loud 500.
+    await expect(service.list()).rejects.toThrow(/redis down/);
+    await expect(service.get('anything')).rejects.toThrow(/redis down/);
   });
 
   it('promotion-resolves-non-terminal resolves interrupted rows and keeps live local jobs', async () => {
@@ -903,6 +1019,35 @@ describe('WeightsPlacementService', () => {
 
     await leader.service.cancel(live.id);
     await leader.service.settled(live.id);
+  });
+
+  it('promotion-read-failure-keeps-the-write-gate-closed retries instead of clobbering', async () => {
+    // Production boot shape: the election has not started, so the verdict is false at build time.
+    let verdict = false;
+    const failingGet = {
+      get: () => Promise.reject(new Error('redis down')),
+      set: (key: string, value: string) => {
+        store.set(key, value);
+        return Promise.resolve('OK');
+      },
+    } as unknown as Redis;
+    const service = buildWith(failingGet, () => verdict);
+
+    // The Lease is won, but adoption cannot read the shared ledger: the gate must stay shut.
+    verdict = true;
+    await expect(service.syncLeadership(true)).resolves.toBeUndefined();
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.objectContaining({ err: 'redis down' }),
+      expect.stringMatching(/will retry/),
+    );
+
+    // Verdict-true, epoch-unadopted: opening the gate here would let this process persist its
+    // local-only ledger over the shared history the new leader is about to own.
+    await expect(
+      service.start({ reference: REFERENCE, name: nextName(), actor: 'a' }),
+    ).rejects.toMatchObject({ statusCode: 503, code: 'NOT_LEADER' });
+    expect(store.size).toBe(0);
+    expect(await readdir(weightsDir)).toEqual([]);
   });
 
   it('demotion-blocks-queued-writes aborts local jobs without writing or publishing', async () => {
