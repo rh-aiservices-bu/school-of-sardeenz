@@ -1,10 +1,23 @@
 // @vitest-environment node
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, type MockInstance } from 'vitest';
 import { Protocol } from '@sardeenz/types';
-import { CatalogService } from '../catalog-service.js';
+import { CatalogService, type CatalogLogger } from '../catalog-service.js';
 import { ControlPlaneError } from '../../errors.js';
+import { createFakeRedis } from './fake-redis.js';
 
 const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+interface ServiceDeps {
+  fetch?: typeof fetch;
+  readFile?: (path: string) => Promise<string>;
+  allowInsecureCatalog?: boolean;
+}
+
+// A service on its own fresh fake Redis: every test starts with an empty shared snapshot, so
+// load() is a miss that fetches from the (stubbed) source exactly as the old lazy cache did.
+function makeService(source: string, log: CatalogLogger, deps: ServiceDeps = {}): CatalogService {
+  return new CatalogService(createFakeRedis().client, 'test', source, log, deps);
+}
 
 const VALID = `
 apiVersion: sardeenz.io/v1
@@ -25,7 +38,7 @@ runners:
 
 describe('CatalogService.parse (via file source)', () => {
   it('parses a valid catalog and keeps optional fields', async () => {
-    const svc = new CatalogService('/catalog.yaml', logger, {
+    const svc = makeService('/catalog.yaml', logger, {
       readFile: () => Promise.resolve(VALID),
     });
     const snap = await svc.load();
@@ -54,7 +67,7 @@ runners:
   - id: bad
     title: Missing fields
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries.map((e) => e.id)).toEqual(['good']);
   });
@@ -70,7 +83,7 @@ runners:
     image: oras://x/y:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     sifName: ../../etc/x
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries).toHaveLength(0);
   });
@@ -81,7 +94,7 @@ runners:
   - { id: dup, title: A, description: d, runnerType: vllm, version: "1", image: "oras://x:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sifName: dup, protocol: openai }
   - { id: dup, title: B, description: d, runnerType: vllm, version: "2", image: "oras://x:2@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sifName: dup, protocol: openai }
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries).toHaveLength(1);
   });
@@ -92,20 +105,20 @@ runners:
   - { id: a, title: A, description: d, runnerType: vllm, version: "1", image: "oras://x:1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sifName: shared, protocol: openai }
   - { id: b, title: B, description: d, runnerType: vllm, version: "2", image: "oras://x:2@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", sifName: shared, protocol: openai }
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries.map((e) => e.id)).toEqual(['a']);
   });
 
   it('throws when the runners array is missing', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = makeService('/c.yaml', logger, {
       readFile: () => Promise.resolve('apiVersion: x'),
     });
     await expect(svc.load()).rejects.toThrow(/runners/);
   });
 
   it('defaults maxTensorParallelism and kvCacheElasticSharing when absent', async () => {
-    const svc = new CatalogService('/catalog.yaml', logger, {
+    const svc = makeService('/catalog.yaml', logger, {
       readFile: () => Promise.resolve(VALID),
     });
     const snap = await svc.load();
@@ -135,7 +148,7 @@ runners:
       streamingInference: true
       prefixCaching: false
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries[0]).toMatchObject({
       supportedModelTypes: ['LLM'],
@@ -162,7 +175,7 @@ runners:
     kvCacheElasticSharing: "yes"
     features: [not, an, object]
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries[0].maxTensorParallelism).toBe(1);
     expect(snap.entries[0].kvCacheElasticSharing).toBe(false);
@@ -182,7 +195,7 @@ runners:
     image: oras://quay.io/x/vllm:0.21
     sifName: nodigest
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries).toHaveLength(0);
   });
@@ -199,7 +212,7 @@ runners:
     sifName: digest
     protocol: openai
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries.map((e) => e.id)).toEqual(['digest']);
   });
@@ -216,7 +229,7 @@ runners:
     sifName: local
     protocol: openai
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries.map((e) => e.id)).toEqual(['local']);
   });
@@ -226,7 +239,7 @@ describe('CatalogService http source', () => {
   it('fetches over http and caches until refresh', async () => {
     const fetchMock = vi.fn(() => Promise.resolve(new Response(VALID, { status: 200 })));
     const fetchImpl = fetchMock as unknown as typeof fetch;
-    const svc = new CatalogService('https://example.com/runners.yaml', logger, {
+    const svc = makeService('https://example.com/runners.yaml', logger, {
       fetch: fetchImpl,
     });
 
@@ -250,7 +263,7 @@ describe('CatalogService http source', () => {
     const fetchImpl = vi.fn(() =>
       Promise.resolve(new Response('nope', { status: 404, statusText: 'Not Found' })),
     ) as unknown as typeof fetch;
-    const svc = new CatalogService('https://example.com/runners.yaml', logger, {
+    const svc = makeService('https://example.com/runners.yaml', logger, {
       fetch: fetchImpl,
     });
     await expect(svc.load()).rejects.toThrow(/404/);
@@ -258,7 +271,7 @@ describe('CatalogService http source', () => {
 
   it('throws on an http:// catalog source without allowInsecureCatalog', async () => {
     const fetchImpl = vi.fn() as unknown as typeof fetch;
-    const svc = new CatalogService('http://example.com/runners.yaml', logger, {
+    const svc = makeService('http://example.com/runners.yaml', logger, {
       fetch: fetchImpl,
     });
     await expect(svc.load()).rejects.toThrow(/http:\/\//);
@@ -269,7 +282,7 @@ describe('CatalogService http source', () => {
     const fetchImpl = vi.fn(() =>
       Promise.resolve(new Response(VALID, { status: 200 })),
     ) as unknown as typeof fetch;
-    const svc = new CatalogService('http://example.com/runners.yaml', logger, {
+    const svc = makeService('http://example.com/runners.yaml', logger, {
       fetch: fetchImpl,
       allowInsecureCatalog: true,
     });
@@ -288,7 +301,7 @@ describe('CatalogService http source', () => {
         }),
       ),
     ) as unknown as typeof fetch;
-    const svc = new CatalogService('https://example.com/runners.yaml', logger, {
+    const svc = makeService('https://example.com/runners.yaml', logger, {
       fetch: fetchImpl,
     });
 
@@ -308,7 +321,7 @@ describe('CatalogService http source', () => {
     const fetchImpl = vi.fn(() =>
       Promise.resolve(new Response(stream, { status: 200 })),
     ) as unknown as typeof fetch;
-    const svc = new CatalogService('https://example.com/runners.yaml', logger, {
+    const svc = makeService('https://example.com/runners.yaml', logger, {
       fetch: fetchImpl,
     });
 
@@ -323,7 +336,7 @@ describe('CatalogService http source', () => {
         new Response('x', { status: 200, headers: { 'content-length': String(bytes) } }),
       ),
     ) as unknown as typeof fetch;
-    const svc = new CatalogService('https://example.com/runners.yaml', logger, {
+    const svc = makeService('https://example.com/runners.yaml', logger, {
       fetch: fetchImpl,
     });
 
@@ -344,7 +357,7 @@ describe('CatalogService http source', () => {
     const fetchImpl = vi.fn(() =>
       Promise.resolve(new Response(stream, { status: 500, statusText: 'Internal Server Error' })),
     ) as unknown as typeof fetch;
-    const svc = new CatalogService('https://example.com/runners.yaml', logger, {
+    const svc = makeService('https://example.com/runners.yaml', logger, {
       fetch: fetchImpl,
     });
 
@@ -366,7 +379,7 @@ runners:
     image: oras://x/y:1@sha256:${'a'.repeat(64)}
     sifName: noproto
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries).toHaveLength(0);
     expect(snap.invalidEntries).toEqual([
@@ -387,7 +400,7 @@ runners:
     sifName: badproto
     protocol: grpc
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries).toHaveLength(0);
     expect(snap.invalidEntries).toEqual([
@@ -408,7 +421,7 @@ runners:
     protocol: oip
     entrypoint: [python3, -m, sardeenz_mlserver_runner]
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries[0].entrypoint).toEqual(['python3', '-m', 'sardeenz_mlserver_runner']);
   });
@@ -426,7 +439,7 @@ runners:
     protocol: oip
     entrypoint: "not-an-array"
 `;
-    const svc = new CatalogService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
+    const svc = makeService('/c.yaml', logger, { readFile: () => Promise.resolve(yaml) });
     const snap = await svc.load();
     expect(snap.entries[0].entrypoint).toBeUndefined();
   });
@@ -455,7 +468,7 @@ runners:
 `;
 
   it('resolves protocol + entrypoint for a cataloged oip runnerType', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = makeService('/c.yaml', logger, {
       readFile: () => Promise.resolve(CATALOG),
     });
     await svc.load();
@@ -466,7 +479,7 @@ runners:
   });
 
   it('resolves protocol without entrypoint for a cataloged openai runnerType', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = makeService('/c.yaml', logger, {
       readFile: () => Promise.resolve(CATALOG),
     });
     await svc.load();
@@ -474,7 +487,7 @@ runners:
   });
 
   it('defaults to openai for an unknown runnerType', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = makeService('/c.yaml', logger, {
       readFile: () => Promise.resolve(CATALOG),
     });
     await svc.load();
@@ -482,7 +495,7 @@ runners:
   });
 
   it('defaults to openai (never throws) when the catalog source fails to load', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = makeService('/c.yaml', logger, {
       readFile: () => Promise.reject(new Error('ENOENT')),
     });
     await expect(svc.resolveRunnerMetadata('mlserver')).resolves.toEqual({
@@ -508,7 +521,7 @@ ${shimLine}
 `;
 
   it('keeps a valid 40-char lowercase shimSource', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = makeService('/c.yaml', logger, {
       readFile: () => Promise.resolve(catalog(`    shimSource: ${SHIM}`)),
     });
     const snap = await svc.load();
@@ -518,7 +531,7 @@ ${shimLine}
 
   it('skips an entry whose shimSource is not 40 lowercase hex', async () => {
     for (const bad of ['XYZ', 'a'.repeat(39), 'a'.repeat(41), 'A'.repeat(40)]) {
-      const svc = new CatalogService('/c.yaml', logger, {
+      const svc = makeService('/c.yaml', logger, {
         readFile: () => Promise.resolve(catalog(`    shimSource: ${bad}`)),
       });
       const snap = await svc.load();
@@ -528,7 +541,7 @@ ${shimLine}
   });
 
   it('skips an entry whose shimSource is not a string', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = makeService('/c.yaml', logger, {
       readFile: () => Promise.resolve(catalog('    shimSource: 123456')),
     });
     const snap = await svc.load();
@@ -537,7 +550,7 @@ ${shimLine}
   });
 
   it('accepts an entry without shimSource', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = makeService('/c.yaml', logger, {
       readFile: () => Promise.resolve(catalog('')),
     });
     const snap = await svc.load();
@@ -547,7 +560,7 @@ ${shimLine}
 
   it('truncates an oversized invalid shimSource in the reason and the log', async () => {
     const huge = 'a'.repeat(4096);
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = makeService('/c.yaml', logger, {
       readFile: () => Promise.resolve(catalog(`    shimSource: ${huge}`)),
     });
     const snap = await svc.load();
@@ -576,9 +589,163 @@ runners: []
 `;
 
   it('rejects a document whose alias expansion exceeds the cap', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = makeService('/c.yaml', logger, {
       readFile: () => Promise.resolve(ALIAS_BOMB),
     });
     await expect(svc.load()).rejects.toThrow(/alias/i);
+  });
+});
+
+// #404: the snapshot lives in Redis so two replicas over the same Redis answer identically.
+describe('CatalogService shared snapshot (#404)', () => {
+  const SNAPSHOT_KEY = 'test:catalog:snapshot';
+
+  it('load() fetches once on a miss and writes the shared snapshot', async () => {
+    const fake = createFakeRedis();
+    const readFile = vi.fn(() => Promise.resolve(VALID));
+    const svc = new CatalogService(fake.client, 'test', '/c.yaml', logger, { readFile });
+
+    const snap = await svc.load();
+
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fake.raw.get(SNAPSHOT_KEY)!.value)).toMatchObject({
+      source: '/c.yaml',
+      fetchedAt: snap.fetchedAt,
+    });
+  });
+
+  it('a second replica reads the snapshot without touching the source', async () => {
+    const fake = createFakeRedis();
+    const a = new CatalogService(fake.client, 'test', '/c.yaml', logger, {
+      readFile: () => Promise.resolve(VALID),
+    });
+    const b = new CatalogService(fake.client, 'test', '/c.yaml', logger, {
+      readFile: () => Promise.reject(new Error('must not fetch')),
+    });
+
+    const snapA = await a.load();
+    const snapB = await b.load();
+
+    expect(snapB.fetchedAt).toBe(snapA.fetchedAt);
+    expect(snapB.entries.map((e) => e.id)).toEqual(['vllm-0.21']);
+  });
+
+  it('refresh() on one replica is visible to load() on the other', async () => {
+    const fake = createFakeRedis();
+    const a = new CatalogService(fake.client, 'test', '/c.yaml', logger, {
+      readFile: () => Promise.resolve(VALID),
+    });
+    await a.load();
+    const refreshed = await a.refresh();
+
+    const b = new CatalogService(fake.client, 'test', '/c.yaml', logger, {
+      readFile: () => Promise.reject(new Error('must not fetch')),
+    });
+    expect((await b.load()).fetchedAt).toBe(refreshed.fetchedAt);
+  });
+
+  it('load() prefers Redis over the source when both could answer', async () => {
+    const fake = createFakeRedis();
+    const seeded = {
+      source: '/c.yaml',
+      fetchedAt: '2026-01-01T00:00:00.000Z',
+      entries: [],
+      invalidEntries: [],
+    };
+    await fake.client.set(SNAPSHOT_KEY, JSON.stringify(seeded));
+    const readFile = vi.fn(() => Promise.resolve(VALID));
+    const svc = new CatalogService(fake.client, 'test', '/c.yaml', logger, { readFile });
+
+    const snap = await svc.load();
+
+    expect(snap.fetchedAt).toBe(seeded.fetchedAt);
+    expect(readFile).not.toHaveBeenCalled();
+  });
+
+  it('a malformed snapshot value is refetched and rewritten', async () => {
+    const fake = createFakeRedis();
+    await fake.client.set(SNAPSHOT_KEY, '{not json');
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const svc = new CatalogService(fake.client, 'test', '/c.yaml', log, {
+      readFile: () => Promise.resolve(VALID),
+    });
+
+    const snap = await svc.load();
+
+    expect(snap.entries.map((e) => e.id)).toEqual(['vllm-0.21']);
+    const rewritten = JSON.parse(fake.raw.get(SNAPSHOT_KEY)!.value) as { entries: unknown[] };
+    expect(rewritten.entries).toHaveLength(1);
+    expect(log.warn).toHaveBeenCalledWith(
+      { key: SNAPSHOT_KEY },
+      expect.stringMatching(/malformed/i),
+    );
+  });
+
+  it('a snapshot from a different source is refetched and rewritten', async () => {
+    const fake = createFakeRedis();
+    await fake.client.set(
+      SNAPSHOT_KEY,
+      JSON.stringify({
+        source: 'https://old.example.com/runners.yaml',
+        fetchedAt: '2026-01-01T00:00:00.000Z',
+        entries: [],
+        invalidEntries: [],
+      }),
+    );
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const readFile = vi.fn(() => Promise.resolve(VALID));
+    const svc = new CatalogService(fake.client, 'test', '/c.yaml', log, { readFile });
+
+    const snap = await svc.load();
+
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(snap.source).toBe('/c.yaml');
+    expect(snap.fetchedAt).not.toBe('2026-01-01T00:00:00.000Z');
+    expect(JSON.parse(fake.raw.get(SNAPSHOT_KEY)!.value)).toMatchObject({ source: '/c.yaml' });
+    expect(log.warn).toHaveBeenCalledWith(
+      {
+        key: SNAPSHOT_KEY,
+        storedSource: 'https://old.example.com/runners.yaml',
+        source: '/c.yaml',
+      },
+      expect.stringMatching(/different source/i),
+    );
+  });
+
+  it('a Redis read error fails load()', async () => {
+    const fake = createFakeRedis();
+    (vi.spyOn(fake.client, 'get') as unknown as MockInstance).mockRejectedValue(
+      new Error('redis down'),
+    );
+    const svc = new CatalogService(fake.client, 'test', '/c.yaml', logger, {
+      readFile: () => Promise.resolve(VALID),
+    });
+
+    await expect(svc.load()).rejects.toThrow(/redis down/);
+  });
+
+  it('a Redis write error fails refresh()', async () => {
+    const fake = createFakeRedis();
+    (vi.spyOn(fake.client, 'set') as unknown as MockInstance).mockRejectedValue(
+      new Error('redis down'),
+    );
+    const svc = new CatalogService(fake.client, 'test', '/c.yaml', logger, {
+      readFile: () => Promise.resolve(VALID),
+    });
+
+    await expect(svc.refresh()).rejects.toThrow(/redis down/);
+  });
+
+  it('resolveRunnerMetadata / resolveProtocolStrict stay fail-open when the Redis read fails', async () => {
+    const fake = createFakeRedis();
+    (vi.spyOn(fake.client, 'get') as unknown as MockInstance).mockRejectedValue(
+      new Error('redis down'),
+    );
+    const svc = new CatalogService(fake.client, 'test', '/c.yaml', logger, {
+      readFile: () => Promise.resolve(VALID),
+    });
+
+    await expect(svc.resolveProtocolStrict('vllm')).resolves.toBeNull();
+    await expect(svc.resolveRunnerMetadata('vllm')).resolves.toEqual({ protocol: Protocol.openai });
   });
 });

@@ -50,7 +50,11 @@ formats, model directory layout, and `model-settings.json` examples.
   view (which entries are imported, whether an update is available, and any module-store SIFs not
   in the catalog). Manual **Refresh** bypasses HTTP and intermediary caches so a mutable catalog URL
   is re-read from its origin. The dashboard shows when that fetch completed and also refreshes live
-  via the event stream during imports.
+  via the event stream during imports. The snapshot and any in-flight import state are held in Redis
+  (`{prefix}:catalog:*`), so every control-plane replica serves the same view and a **Refresh** on
+  one replica is visible from all. A stored snapshot recorded from a different
+  `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and refetched from the configured
+  source, even though the snapshot itself has no expiry.
 - **Import** resolves the digest-pinned OCI manifest, streams its single SIF layer directly onto
   the module store with byte-level progress, verifies the layer digest and SIF signature, and
   publishes it atomically. The imported image digest — and, when the catalog entry declares a

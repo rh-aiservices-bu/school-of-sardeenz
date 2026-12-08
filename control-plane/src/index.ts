@@ -112,9 +112,13 @@ async function main(): Promise<void> {
   // Runner catalog + SIF import. The importer is pluggable so the control plane stays
   // runtime-agnostic: 'oras' streams a digest-checked OCI SIF layer (real), while 'stub' writes a
   // placeholder (dev/CI, no apptainer). Progress is published on the cluster-events channel.
-  const catalogService = new CatalogService(config.runnerCatalogUrl, notificationLogger, {
-    allowInsecureCatalog: config.allowInsecureCatalog,
-  });
+  const catalogService = new CatalogService(
+    redis,
+    config.redisKeyPrefix,
+    config.runnerCatalogUrl,
+    notificationLogger,
+    { allowInsecureCatalog: config.allowInsecureCatalog },
+  );
   const sifImporter: SifImporter =
     config.sifImporter === 'oras'
       ? new OrasImporter({ apptainerBin: config.apptainerBin, verifySif: config.verifySif })
@@ -123,6 +127,8 @@ async function main(): Promise<void> {
     clusterEvents.publish(event);
   };
   const moduleStore = new ModuleStoreService(
+    redis,
+    config.redisKeyPrefix,
     config.modulesDir,
     sifImporter,
     emitClusterEvent,

@@ -540,6 +540,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The Runner Catalog page no longer alternates between the import view and the pre-import view
+  on a two-replica control plane (#404).** The catalog snapshot and the in-flight import state
+  (including a failure) are now kept in the shared Redis store instead of per-process memory, so
+  any replica answers with the same `fetchedAt`, the same import percentage and the same
+  `FAILED`, and a **Refresh** on one replica is seen by all. An import interrupted by a leader
+  restart stops showing as in progress after five minutes instead of forever, and an import now
+  always pins the digest the catalog last published rather than one replica's stale copy. Changing
+  `SARDEENZ_RUNNER_CATALOG_URL` is picked up on the next load even though the shared snapshot has
+  no expiry: a snapshot recorded from a different source is refetched from the configured one
+  instead of being served indefinitely.
+
 - **A slow or queued model start no longer fails with `fetch failed` after about five minutes.** The
   control plane's built-in 300 s request timeout ended the wait for the worker's reply long before
   the 15-minute deploy budget, so a model still loading — or waiting behind another cold start on a

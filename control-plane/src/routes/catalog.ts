@@ -13,7 +13,7 @@ import type { CatalogSnapshot } from '../services/catalog-service.js';
 export function registerCatalogRoutes(app: FastifyInstance, deps: RouteDeps): void {
   async function view(snapshot: CatalogSnapshot) {
     const importedModules = await deps.moduleStore.listImportedModules();
-    return buildCatalogView(snapshot, importedModules, deps.moduleStore.getAllTransient());
+    return buildCatalogView(snapshot, importedModules, await deps.moduleStore.getAllTransient());
   }
 
   app.get('/api/v1/catalog', async (_request, reply) => {
@@ -55,7 +55,7 @@ export function registerCatalogRoutes(app: FastifyInstance, deps: RouteDeps): vo
       throw ControlPlaneError.proxyProtocolUnsupported(entry.protocol, supported);
     }
 
-    const status = deps.moduleStore.startImport(entry);
+    const status = await deps.moduleStore.startImport(entry);
     return reply.code(202).send(status);
   });
 

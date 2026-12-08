@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { ClusterEventType, CatalogItemState, type ControlPlaneComponents } from '@sardeenz/types';
 import type { CatalogEntry } from './catalog-service.js';
 import type { SifImporter } from './sif-importer.js';
+import { redisKey, type Redis } from '../clients/redis.js';
 
 type ClusterEvent = ControlPlaneComponents['schemas']['ClusterEvent'];
 type CatalogItemStatus = ControlPlaneComponents['schemas']['CatalogItemStatus'];
@@ -28,6 +29,13 @@ export type ImportedModules = Map<string, ImportedModuleProvenance | undefined>;
 const DIGEST_RE = /^[a-f0-9]{64}$/;
 const SHIM_SOURCE_RE = /^[a-f0-9]{40}$/;
 
+// An IMPORTING marker lives for 5 minutes, refreshed on every progress write. The ORAS importer
+// emits progress at 1 %, 5 %, then one event per integer percent to 79 %, then 80 and 100, so the
+// gap between writes is seconds: the TTL only elapses when the leader died mid-import, and the
+// marker then self-expires so the view returns to fs-derived state instead of showing a phantom
+// import forever. FAILED has no TTL and persists until a re-import or an uninstall.
+const IMPORT_TRANSIENT_TTL_SECS = 300;
+
 function imageDigest(image: string): string | undefined {
   return image.match(/@sha256:([a-fA-F0-9]{64})$/)?.[1]?.toLowerCase();
 }
@@ -50,16 +58,26 @@ export interface ModuleNotifier {
 // Manages the shared module store (SARDEENZ_MODULES_DIR): lists imported SIFs for imported-state,
 // runs imports via a pluggable SifImporter (async, event-emitting), and uninstalls SIFs.
 export class ModuleStoreService {
-  // Transient per-id states (IMPORTING / FAILED). IMPORTED / NOT_IMPORTED are derived from the fs.
-  private readonly transient = new Map<string, CatalogItemStatus>();
+  // Per-id transient states (IMPORTING / FAILED) shared through Redis so every replica answers the
+  // same view. IMPORTED / NOT_IMPORTED are derived from the (shared) filesystem.
+  // IMPORTING carries a short TTL, refreshed on every progress write: if the leader dies mid-import
+  // its marker self-expires instead of showing a phantom import forever. FAILED has no TTL and
+  // persists until a re-import or an uninstall.
+  private readonly importKeyPrefix: string;
+  private readonly importKeyPattern: string;
 
   constructor(
+    private readonly redis: Redis,
+    keyPrefix: string,
     private readonly modulesDir: string,
     private readonly importer: SifImporter,
     private readonly emit: (event: ClusterEvent) => void,
     private readonly logger: ModuleStoreLogger,
     private readonly notifier?: ModuleNotifier,
-  ) {}
+  ) {
+    this.importKeyPrefix = redisKey(keyPrefix, 'catalog', 'import');
+    this.importKeyPattern = `${this.importKeyPrefix}:*`;
+  }
 
   get importerKind(): string {
     return this.importer.kind;
@@ -149,26 +167,90 @@ export class ModuleStoreService {
     });
   }
 
-  // Transient status for an id, if an import is in flight or last failed.
-  getTransientStatus(id: string): CatalogItemStatus | undefined {
-    return this.transient.get(id);
+  // Every replica's copy of the transient states: SCAN the per-id keys, then GET each.
+  // A Redis error propagates — GET /catalog must fail loudly, never read as "nothing importing".
+  async getAllTransient(): Promise<Map<string, CatalogItemStatus>> {
+    const out = new Map<string, CatalogItemStatus>();
+    for (const key of await this.scanKeys(this.importKeyPattern)) {
+      const status = await this.readTransient(key);
+      if (status) out.set(status.id, status);
+    }
+    return out;
   }
 
-  getAllTransient(): Map<string, CatalogItemStatus> {
-    return new Map(this.transient);
+  private importKey(id: string): string {
+    return `${this.importKeyPrefix}:${id}`;
+  }
+
+  private async readTransient(key: string): Promise<CatalogItemStatus | undefined> {
+    const raw = await this.redis.get(key);
+    if (!raw) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      const status = parsed as Partial<CatalogItemStatus> | null;
+      if (status && typeof status === 'object' && typeof status.id === 'string' && status.state) {
+        return status as CatalogItemStatus;
+      }
+    } catch {
+      /* fall through */
+    }
+    this.logger.warn({ key }, 'Ignoring malformed catalog import state');
+    return undefined;
+  }
+
+  // Fire-and-forget progress persistence: ImportOptions.onProgress is synchronous. Writes are
+  // queued in call order on the one ioredis connection, so a later awaited DEL cannot overtake them.
+  private persistTransient(status: CatalogItemStatus, ttlSecs?: number): void {
+    const key = this.importKey(status.id);
+    const payload = JSON.stringify(status);
+    const write =
+      ttlSecs === undefined
+        ? this.redis.set(key, payload)
+        : this.redis.set(key, payload, 'EX', ttlSecs);
+    write.catch((err: unknown) => {
+      this.logger.warn(
+        { id: status.id, err: err instanceof Error ? err.message : String(err) },
+        'Failed to persist catalog import state',
+      );
+    });
+  }
+
+  private async scanKeys(pattern: string): Promise<string[]> {
+    const keys: string[] = [];
+    let cursor = '0';
+    do {
+      const [nextCursor, batch] = await this.redis.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+      cursor = nextCursor;
+      keys.push(...batch);
+    } while (cursor !== '0');
+    return keys;
   }
 
   // Start an async import; returns the immediate status. Idempotent while importing.
-  startImport(entry: CatalogEntry): CatalogItemStatus {
-    const existing = this.transient.get(entry.id);
+  async startImport(entry: CatalogEntry): Promise<CatalogItemStatus> {
+    const key = this.importKey(entry.id);
+    const existing = await this.readTransient(key);
     if (existing?.state === CatalogItemState.IMPORTING) return existing;
+    // A FAILED (or unreadable) marker must be cleared or the NX claim below can never succeed.
+    if (existing) await this.redis.del(key);
 
     const status: CatalogItemStatus = {
       id: entry.id,
       state: CatalogItemState.IMPORTING,
       percentComplete: 0,
     };
-    this.transient.set(entry.id, status);
+    // NX makes the claim atomic: two concurrent POSTs to the same leader launch one importer.
+    const claimed = await this.redis.set(
+      key,
+      JSON.stringify(status),
+      'EX',
+      IMPORT_TRANSIENT_TTL_SECS,
+      'NX',
+    );
+    if (claimed === null) {
+      const current = await this.readTransient(key);
+      if (current) return current;
+    }
     this.publish(
       ClusterEventType.CATALOG_IMPORT_STARTED,
       entry,
@@ -199,7 +281,7 @@ export class ModuleStoreService {
             state: CatalogItemState.IMPORTING,
             percentComplete,
           };
-          this.transient.set(entry.id, s);
+          this.persistTransient(s, IMPORT_TRANSIENT_TTL_SECS);
           this.publish(ClusterEventType.CATALOG_IMPORT_PROGRESS, entry, s);
         },
       });
@@ -215,7 +297,16 @@ export class ModuleStoreService {
       await chmod(tmpPath, 0o644).catch(() => {});
       await rename(tmpPath, destPath);
       await rename(metadataTmpPath, metadataPath);
-      this.transient.delete(entry.id); // now IMPORTED (fs-derived)
+      // The SIF is renamed into place, so every replica now derives IMPORTED from the fs.
+      // A failed DEL must not report a successful import as failed: the marker's TTL bounds it.
+      try {
+        await this.redis.del(this.importKey(entry.id));
+      } catch (err) {
+        this.logger.error(
+          { id: entry.id, err: err instanceof Error ? err.message : String(err) },
+          'Failed to clear catalog import state',
+        );
+      }
       this.publish(
         ClusterEventType.CATALOG_IMPORT_COMPLETED,
         entry,
@@ -235,7 +326,14 @@ export class ModuleStoreService {
       await unlink(metadataTmpPath).catch(() => {});
       const message = err instanceof Error ? err.message : String(err);
       const s: CatalogItemStatus = { id: entry.id, state: CatalogItemState.FAILED, error: message };
-      this.transient.set(entry.id, s);
+      try {
+        await this.redis.set(this.importKey(entry.id), JSON.stringify(s));
+      } catch (err) {
+        this.logger.error(
+          { id: entry.id, err: err instanceof Error ? err.message : String(err) },
+          'Failed to persist catalog import failure',
+        );
+      }
       this.publish(
         ClusterEventType.CATALOG_IMPORT_FAILED,
         entry,
@@ -265,7 +363,7 @@ export class ModuleStoreService {
       throw err;
     }
     await unlink(metadataPath).catch(() => {});
-    this.transient.delete(entry.id);
+    await this.redis.del(this.importKey(entry.id));
     this.publish(
       ClusterEventType.CATALOG_MODULE_REMOVED,
       entry,
