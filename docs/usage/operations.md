@@ -135,8 +135,11 @@ Leadership is informational, not a readiness condition: `/readyz` carries `check
 `sardeenz_control_plane_leader_is_leader` and
 `sardeenz_control_plane_leader_lease_failures_total{reason}`.
 
-A follower is Ready and inert. It serves every non-leader-gated route; a leader-gated route answers
-`503` with `code: "NOT_LEADER"` before doing any work, and the proxy's wake trigger and the
+A follower is Ready and serves every non-leader-gated route; it is inert only for mutations. The
+tick's read side still runs on every replica — worker discovery (the `info`-key scan that also feeds
+the vanished-worker window), heartbeat checks, read-model pruning, budget refresh and the
+departure-announcement reset — and only the leader acts on what it sees. A leader-gated route
+answers `503` with `code: "NOT_LEADER"` before doing any work, and the proxy's wake trigger and the
 dashboard BFF retry that on a fresh connection (§ [Leader loss](#leader-loss)). `/healthz` is
 liveness only — `{ "status": "ok" }` — and the `/readyz` body keeps the same `checks` map shape it
 always had, so existing scripts keep parsing it.
@@ -235,9 +238,11 @@ re-derived next tick, never dropped.
 
 ### What the operator sees
 
-- The ledger row is deleted **only on positive evidence**: the row's worker is reachable in this
-  tick's snapshot and its `GET /runners` answer does not list the instance id. A merely late or
-  unreachable worker keeps its rows.
+- Exactly two paths delete ledger rows, both evidence-gated. `reconcileInstanceTable` deletes only
+  on positive evidence: the row's worker is reachable in this tick's snapshot and its `GET /runners`
+  answer does not list the instance id. `reapVanishedWorkerInstances` deletes the instances of a
+  worker *proven* absent — in no pool and missing from N consecutive completed `info`-key scans
+  (§ [Stalled recovery](#stalled-recovery)). A merely late or unreachable worker keeps its rows.
 - `handleDeadWorkers` no longer deletes ledger rows: a dead worker's instances get the `ERROR`
   transition, the endpoint and reservation release, and the audited `worker-unreachable` record
   drop, but the Postgres row survives for re-adoption.
@@ -274,7 +279,9 @@ one automatic retirement described below. The gauge
 without a Redis record for N consecutive leader ticks, and `0` otherwise. N is
 `SARDEENZ_RECOVERY_STALLED_TICKS` (default 10, range 1–120) — about five minutes at the default 30 s
 reconciliation interval. The vanished-worker window described below is a separate knob,
-`SARDEENZ_WORKER_VANISHED_AFTER_TICKS` (default 3, range 1–60).
+`SARDEENZ_WORKER_VANISHED_AFTER_TICKS` (default 3, range 1–60). A value of `1` removes the
+confirmation margin — a single completed scan then authorizes the reap and its ledger-row deletion —
+so `1` is for debugging only, never a production setting.
 
 Once per instance per stall episode the cluster event `RECOVERY_STALLED` fires with
 `data = { reason: "recovery-stalled", instanceIds: [<one>], modelNames: [<one>], stalledTicks }`,
@@ -295,23 +302,28 @@ of timed out — plus the ERROR instances this step itself left behind: rows it 
 cleanup failed after the ERROR write. An ERROR record the step never selected is not adopted — the
 rows the dead-worker path retains (#241) are the common case, and they stay with the instance-table
 prune.
+
 Each retired instance becomes `ERROR` (`Worker <id> is no longer registered`), its endpoint and VRAM
 reservations are released and its ledger row is deleted, and one `WORKER_LEFT` event and one
-notification are published per continuous absence of a worker — only once every instance of that
-worker has been retired in the same tick, so a partially failed cleanup publishes nothing and
-retries on the next tick, and a late retry of a departure the dead-worker path already announced
-publishes nothing either. The step remembers the instances it selected, so an interrupted teardown
+notification are published per continuous absence of a worker — only once every instance the step
+admitted for that worker (ACTIVE/STARTING, plus the ERROR records it owns) has been retired, which
+can take several ticks, so a partially failed cleanup publishes nothing and retries on the next
+tick, and a late retry of a departure the dead-worker path already announced publishes nothing
+either. The step remembers the instances it selected, so an interrupted teardown
 survives a follower tick, a failed scan and a transiently unreadable instance record: an owned
 record missing from the inventory keeps its ownership for
 `max(3, SARDEENZ_WORKER_VANISHED_AFTER_TICKS)` consecutive completed reads and is retried
 immediately instead of re-earning the window, after which its ownership is dropped as retired — one
 tolerant read that skips an unreadable key is not evidence that another path retired the record.
 Two shapes are never evidence: a scan that fails or throws (a Redis outage must not retire the
-cluster) and any window short of the configured count, and because a live worker re-registers a
-lapsed key within seconds, its reappearance restarts the window instead of building toward a
-retirement — even when the instance inventory cannot be read in that same tick. A follower tick
-neither counts nor preserves a proof: a tick that observes it is not the leader restarts the
-window, while a teardown already in flight stays owned.
+cluster) and any window short of the configured count. A worker that can still reach Redis
+re-registers a lapsed key within seconds, so its reappearance restarts the window instead of
+building toward a retirement — even when the instance inventory cannot be read in that same tick.
+That is where the guarantee stops: a worker that cannot reach Redis writes nothing, so once its key
+has lapsed, a leader that never had it in its pool cannot tell it from one that vanished, and after
+the window it retires that worker's instances and deletes their rows like any other proven absence.
+A follower tick neither counts nor preserves a proof: a tick that observes it is not the leader
+restarts the window, while a teardown already in flight stays owned.
 
 This bookkeeping is held per control-plane process, not in shared storage. A leader handoff
 therefore re-arms the confirmation window and forgets which teardowns were in flight: it can only
@@ -319,11 +331,17 @@ delay a reap, never hasten one, and it may leave an in-progress `ERROR` record f
 remedy below. A departure that a handoff straddles can be announced once per replica. Both effects
 are bounded and conservative.
 
-A time-based retirement is still not the remedy for a long partition — it would destroy the record
-of live runners. The operator delete in the remedy below remains for the rows the step does not
-cover: ERROR rows retained by the dead-worker path (#241), instances in any other state, instances
-with no `workerId`, and any row whose worker cannot be *proven* vanished (still registered, but
-unreachable).
+A time-based retirement is still not the remedy for a long partition — elapsed time alone would
+destroy the record of live runners. Retention is by presumption, not by timer: a *presumed-dead*
+worker still in the pool keeps its rows (#241, `handleDeadWorkers`), and so does anything not proven
+vanished. The one exception is the vanished-worker path above, by design: a worker whose own
+registration key was absent from consecutive completed scans is treated as gone, because that key is
+the worker's liveness statement and nothing else speaks for it once it is out of every leader's
+pool. The residual case — a live worker partitioned from Redis for the whole window — is therefore
+indistinguishable from a vanished one and is retired the same way. The operator delete in the remedy
+below remains for the rows the step does not cover: ERROR rows retained by the dead-worker path
+(#241), instances in any other state, instances with no `workerId`, and any row whose worker cannot
+be *proven* vanished (still registered, but unreachable).
 
 ### The remedy
 
@@ -416,8 +434,8 @@ Stuck shapes that are **not** a stall, and repair themselves:
   `ERROR` by reconciliation; the timeouts are `SARDEENZ_DEPLOY_TIMEOUT_SECS` (default 900) and
   `SARDEENZ_SLEEP_TIMEOUT_SECS` (default 300), and each recovery counts in
   `sardeenz_control_plane_reconciliation_stuck_models_total`. The exception is an overdue
-  `STARTING` whose worker is not registered (in no pool and absent from the completed `info`-key
-  scan): its timeout is handed to the vanished-worker reap in § [Stalled
+  `STARTING` whose worker is not in the pool and which no scan this tick proves registered (the scan
+  failed or completed without it): its timeout is handed to the vanished-worker reap in § [Stalled
   recovery](#stalled-recovery), which retires it after its own confirmation window instead.
 - An ambiguous start — the worker may or may not have launched the runner — is resolved by the
   ambiguous-start recovery step rather than guessed.

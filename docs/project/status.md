@@ -745,8 +745,12 @@ M23's own boundaries (implemented on the milestone branch):
   registered but unreachable is kept until an operator deletes the model; `recovery_stalled` alerts
   and the runbook document the remedy. The one automatic retirement (M28's #403) is evidence-gated,
   not timed: it needs a worker *proven* absent from the pool and from N completed `info`-key scans,
-  and it cannot see the stalled shape at all (a stalled row has no Redis record). A time-based
-  auto-retire remains rejected: it would destroy the record of live runners after a long partition.
+  and it cannot see the stalled shape at all (a stalled row has no Redis record). Elapsed time alone
+  remains rejected as a trigger: it would destroy the record of live runners after a long partition.
+  The exception is deliberate — the registration key is the worker's own liveness statement, so a
+  worker missing from consecutive *completed* scans is treated as gone; a live worker partitioned
+  from Redis for the whole window is indistinguishable from a vanished one to a leader that never
+  had it in its pool, and is retired the same way (accepted and documented in `operations.md`).
 - ~~**Shim 500s carry no request id** — both runner shims' unhandled-exception `_error` responses
   are built before the correlation middleware can attach the id (a #342 security LOW).~~
   — closed by M25's #388: both shims render the unhandled 500 inside the middleware with the flat

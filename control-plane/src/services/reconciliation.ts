@@ -914,10 +914,11 @@ export class ReconciliationService {
    * Turn instances stuck in a transitional state past their timeout into ERROR.
    *
    * #403: the deferral below is STARTING-only — the one transitional state the vanished-worker
-   * reap admits as a candidate. When a STARTING instance's worker is in no pool and this tick's
-   * *completed* discovery scan does not list it either, the reap owns the instance and retires it
-   * after its own confirmation window, with its own worker-episode event; spending the deploy
-   * timeout here would flip it ERROR on a worker no operator was ever told about and hand the reap
+   * reap admits as a candidate. When a STARTING instance's worker is in no pool and no scan this
+   * tick proves it registered — the scan failed, or completed and did not list it — the reap owns
+   * the instance and retires it after its own confirmation window, with its own worker-episode
+   * event; spending the deploy timeout here would flip it ERROR on a worker no operator was ever
+   * told about and hand the reap
    * an already-terminal record. Anything short of proof of absence (a worker in the pool, a null
    * `workerId`, or a scan that lists the worker) keeps today's timeout.
    *

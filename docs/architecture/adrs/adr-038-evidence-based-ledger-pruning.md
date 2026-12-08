@@ -77,6 +77,12 @@ different trigger.
    tracked as `unclassified` and excluded from the episode-clear path, so a skipped row neither
    resets its stall counter nor suppresses its event.
 
+> **M28 note (#403).** Decision 1's "absent from the pool" row-retention rule and decision 8's "no
+> automatic retirement" now have one documented exception: a worker proven vanished by
+> `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive completed `info`-key scans has its instances'
+> rows deleted ([operations.md § Stalled recovery](../../usage/operations.md#stalled-recovery)); the
+> formal amendment is proposed in `/workspace/.omp/plans/m28-notes.md` for owner ratification.
+
 ## Consequences
 
 - A Redis flush with a worker one heartbeat late is invisible to users: its rows survive, its runners
