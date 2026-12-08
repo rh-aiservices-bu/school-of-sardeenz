@@ -211,7 +211,9 @@ info key answers `0`, so the worker re-registers
 ([`runners/dev-worker/src/registration.ts`](../../runners/dev-worker/src/registration.ts)).
 
 Every leader tick then re-derives runtime state from the durable ledger. Only rows with **no**
-Redis record are considered candidates; a row whose record exists is not recovery's business.
+Redis record are considered candidates; a row whose record exists is not this recovery's business
+(the vanished-worker reap in § [Stalled recovery](#stalled-recovery) covers the one such shape whose
+worker is *proven* absent).
 Verdicts are a closed set ([`control-plane/src/services/state-recovery.ts`](../../control-plane/src/services/state-recovery.ts)):
 
 | Verdict              | Meaning                                                         | What happens                            |
@@ -242,8 +244,8 @@ re-derived next tick, never dropped.
 - The runner-reaping sweep's claimed set is Redis records **∪** ledger rows, so a live runner whose
   durable row survived is treated as being recovered, never as a leak.
 - The tick's step order, so a log read makes sense:
-  `reconcileMissingRunners` → `recoverStateFromLedger` → `reconcileInstanceTable` →
-  `reapOrphanedInstances` → `reconcileUnclaimedRunners`.
+  `reconcileMissingRunners` → `reapVanishedWorkerInstances` → `recoverStateFromLedger` →
+  `reconcileInstanceTable` → `reapOrphanedInstances` → `reconcileUnclaimedRunners`.
 - Idempotent: a second flush mid-recovery re-derives the same verdicts, and a control-plane restart
   mid-recovery only resets the stall counters — the conservative direction, which can delay a stall
   alert but never skip it.
@@ -266,11 +268,12 @@ its own and the operator remedy applies.
 ## Stalled recovery
 
 This is the terminal state of the previous section, by design, and the reason this page documents a
-remedy: a worker that never returns leaves its ledger rows in place. The gauge
+remedy: a worker that never returns keeps its ledger rows in place — unless it is *proven* gone, the
+one automatic retirement described below. The gauge
 `sardeenz_control_plane_recovery_stalled` (no labels) reads `1` while any ledger row has gone
 without a Redis record for N consecutive leader ticks, and `0` otherwise. N is
 `SARDEENZ_RECOVERY_STALLED_TICKS` (default 10, range 1–120) — about five minutes at the default 30 s
-reconciliation interval. The vanished-worker window in the next paragraph is a separate knob,
+reconciliation interval. The vanished-worker window described below is a separate knob,
 `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` (default 3, range 1–60).
 
 Once per instance per stall episode the cluster event `RECOVERY_STALLED` fires with
@@ -278,16 +281,20 @@ Once per instance per stall episode the cluster event `RECOVERY_STALLED` fires w
 and its message already names the remedy. One event per instance, not a batch: several stalled
 instances mean several events.
 
-One class of stalled row is now retired automatically: the one whose worker is *proven* gone. The
-proof is the worker's own liveness statement, not a timer — a leader tick scans the `workers:*:info`
-keys, so a worker absent from both the pool and a *completed* scan of that key namespace has
+A shape the remedy below does not cover is nonetheless retired automatically: instances whose
+worker is *proven* gone. They are not stalled rows — their Redis records still exist, so the gauge
+above never counts them — but no other step can reach them either, because every pool-gated step
+requires the worker to be in the pool. The proof is the worker's own liveness statement, not a
+timer: every tick scans the `workers:*:info` keys on every replica (only the leader counts a
+proof), so a worker absent from both the pool and a *completed* scan of that key namespace has
 deregistered or let its registration key lapse. After `SARDEENZ_WORKER_VANISHED_AFTER_TICKS`
 consecutive such scans (default 3 — three consecutive scans, about 60–90 s at the default 30 s
 interval depending on where the absence starts relative to the next tick) the worker's ACTIVE and
-STARTING instances are retired, plus the ERROR instances this step itself left behind: rows it
-selected before a cleanup failed after the ERROR write, and starts an overdue timeout was deferred
-into instead of timing out. An ERROR record the step never selected is not adopted — the rows the
-dead-worker path retains (#241) are the common case, and they stay with the instance-table prune.
+STARTING instances are retired — including an overdue start whose timeout was handed over instead
+of timed out — plus the ERROR instances this step itself left behind: rows it selected before a
+cleanup failed after the ERROR write. An ERROR record the step never selected is not adopted — the
+rows the dead-worker path retains (#241) are the common case, and they stay with the instance-table
+prune.
 Each retired instance becomes `ERROR` (`Worker <id> is no longer registered`), its endpoint and VRAM
 reservations are released and its ledger row is deleted, and one `WORKER_LEFT` event and one
 notification are published per continuous absence of a worker — only once every instance of that
@@ -408,7 +415,10 @@ Stuck shapes that are **not** a stall, and repair themselves:
 - An instance left in `STARTING`, `DRAINING` or `STOPPING` past its timeout is transitioned to
   `ERROR` by reconciliation; the timeouts are `SARDEENZ_DEPLOY_TIMEOUT_SECS` (default 900) and
   `SARDEENZ_SLEEP_TIMEOUT_SECS` (default 300), and each recovery counts in
-  `sardeenz_control_plane_reconciliation_stuck_models_total`.
+  `sardeenz_control_plane_reconciliation_stuck_models_total`. The exception is an overdue
+  `STARTING` whose worker is not registered (in no pool and absent from the completed `info`-key
+  scan): its timeout is handed to the vanished-worker reap in § [Stalled
+  recovery](#stalled-recovery), which retires it after its own confirmation window instead.
 - An ambiguous start — the worker may or may not have launched the runner — is resolved by the
   ambiguous-start recovery step rather than guessed.
 - `PENDING`, `DRAINING` and `STOPPING` instances refuse a delete with an invalid-state error until

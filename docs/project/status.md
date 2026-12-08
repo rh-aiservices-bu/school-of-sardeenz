@@ -1,15 +1,15 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-07 (the 2026-12-06/07 advisory sweeps are clean — `dompurify` 3.5.1 plus a
-nested `minimatch`, then `serde_json` 1.0.157 for RUSTSEC-2026-0649/-0650 — so #347 closed; **#390**
-(service-CA empty read) and **#396** (Prometheus CA empty read) merged via #395/`edcb4d9` and
-#397/`222c5e4`; the **#356** re-triage kept the `zlib1g` accepted-risk row via #398/`9426b29`;
-#351/#352 re-checked and still upstream-blocked; #315 evaluated as cluster-only and moved to
-Backlog so **M19 closed** (10/10). M19, M23, M24 and M25 are closed and recorded below. Next: the
-cluster-gated proofs of M24/M25, #315 (Backlog), the
-vLLM/MLServer SIF republishes, and the upstream-blocked base-digest bumps — see
-[Open follow-ups](#open-follow-ups).)
+Last update: 2026-12-08 (**M28 — Backlog** is implemented on `milestone/m28-backlog`, cut from
+`dev` @ `6d25426`, and awaits the owner's push and PR: **#403** retires the instances and ledger rows
+of a worker *proven* absent from the pool and from a completed `info`-key scan, after
+`SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive scans; the other four issues are kept open with
+dated records — #351/#352 are still upstream-blocked (digests re-checked 2026-12-08), #356's
+`zlib1g` accepted risk was re-triaged from the 2026-12-07 full publish and retained, and #315 is
+still cluster-only. M19, M23, M24 and M25 are closed and recorded below. Next: the vLLM/MLServer
+SIF republishes, the upstream-blocked base-digest bumps, #315's cluster run and the next #356
+re-triage — see [Open follow-ups](#open-follow-ups).)
 
 ## Phases (complete)
 
@@ -79,6 +79,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M23       | High Availability & Operability (merged via #360 → `2b7ab65`; decisions ADR-038/ADR-039 via #361 → `e849cfd`) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                 |
 | M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373) |
 | M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
+| M28       | Backlog (implemented on `milestone/m28-backlog`, awaiting the owner's PR) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315 still cluster-only |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -308,8 +309,10 @@ blueprint → implement → 2× review → fix round(s) → verify → acceptanc
   no longer deletes rows), and a worker that never returns keeps its rows, fires the
   `RECOVERY_STALLED` cluster event and the `sardeenz_control_plane_recovery_stalled` gauge — no
   automatic retirement, by design (D1); the operator remedy is the ordinary model delete,
-  documented in the runbook. Fix round 1 repaired a real bug: rows skipped by the adoption budget
-  (50/tick) had their stall counters wiped, suppressing the stall gauge.
+  documented in the runbook. (M28's #403 later added the evidence-gated exception — a *proven*
+  vanished worker's rows retire automatically; see the M28 section.) Fix round 1 repaired a real
+  bug: rows skipped by the adoption budget (50/tick) had their stall counters wiped, suppressing
+  the stall gauge.
 - **#342** — end-to-end `x-request-id`: adopted-or-generated at the proxy (one validation rule —
   1–128 chars of `[A-Za-z0-9._:-]`, over-long **replaced** not truncated, repeated headers
   first-wins), echoed on **every** response including errors (a proxy `map_response` layer over
@@ -360,13 +363,14 @@ Next, in execution order (as of 2026-12-07):
 | Order | Milestone                    | Issues                                  | Notes                                                                                                                                                                                |
 | ----- | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | —     | M25 merge                    | #384, #385, #386, #387, #388, #389      | **Merged via #391 → `6ce5582`**, all six closed. The PR's CI proved the `promtool` half of #389; its cluster-only proofs (a real late service-CA injection for #384, a real engine crash for #388) stay owner-run — see the M25 section. |
+| —     | M28 merge                    | #403 (+ #315, #351, #352, #356 kept open) | **Implemented on `milestone/m28-backlog`** (`fd339a3`, `9f13681`, `6db3e24`, `6eefc9e`, `3ea1e84`, `16d486c`, `9ac9b33`); awaiting the owner's push and PR. Its cluster-side proofs (a real leader handoff, live `WORKER_LEFT` delivery) stay owner-run — see the M28 section. |
 | —     | M23 merge                    | #135, #241, #329, #342, #250, #341      | **Merged via #360 → `2b7ab65`**; ADR-038/ADR-039 via #361 (`e849cfd`). The cluster-gated proofs (pod-kill TTR, alert load test, a live stalled-ledger remedy) are still owner-run. |
 | —     | M24 merge                    | #369, #370, #371, #372, #373, #377      | **Merged via #374 (`54ef076`), #375 (`85c9832`), #376 (`2add8f9`), #378 (`1664d26`), #379 (`95b85d5`), #380 (`033726b`)**; ADR-041 amended, ADR-042 added. Every item's cluster-gated proofs are owner-run (see the M24 section). |
 | 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs and the recorded #334 TLS-hop narrows (the M25 test residuals and the control-plane late-CA wait are delivered by #384/#385) |
 | 2     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The remaining review-seat residuals: Fastify's `FSTDEP024` startup warning and the request-ids hop-table nit (the shim-500 id and metric-stripper gaps are closed by #388/#389) |
 | —     | Backlog                      | #315 (ex-M19)                           | Cluster-only; evaluated 2026-12-07 (needs a range; injects a default gid), handoff checklist on the issue. Also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof |
-| —     | Backlog                      | #351, #352                              | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-12-07, both digests unchanged, still blocked) |
-| —     | Backlog (CVE re-triage)      | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 and the second row was re-triaged 2026-12-07 and kept — evidence in the threat model's re-triage log. Open issues: #315, #351, #352, #356 |
+| —     | Backlog                      | #351, #352                              | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-12-07 and 2026-12-08, both digests unchanged, still blocked) |
+| —     | Backlog (CVE re-triage)      | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 and the second row was re-triaged on 2026-12-07 and again on 2026-12-08 (newest full publish, run 47925425288) and kept — evidence in the threat model's re-triage log. Open issues: #315, #351, #352, #356 |
 | —     | Parking Lot                  | —                                       | Emptied 2026-11-30: #10 via #364 (`27f89f8`), #171 via #365 (`3a44e6d`), #186 via #366 (`3e0a6a2`).                                                                                 |
 
 ### Landed on 2026-12-07
@@ -610,6 +614,73 @@ trust store) rather than failing closed — was fixed by
 `redisTlsOptions` copies plus the PostgreSQL `sslrootcert` half), and the BFF's Prometheus knob of the
 same class by `#396`. Still open: the `request-ids.md` hop-table nit and Fastify's `FSTDEP024`.
 
+## M28 — Backlog (implemented on `milestone/m28-backlog`)
+
+Planned as the five Backlog issues; only one could change code here. **#403** ran the Full pipeline
+(blueprint → implement → conformance/quality reviews plus a security seat → verify → independent
+acceptance, then five more fix/review rounds); **#351**, **#352**, **#356** and **#315** are
+probe/record issues whose correct outcome today is a dated record — both base-image tags still
+resolve to their pinned digests, the accepted-risk CVE is still unfixed upstream, and there is no
+cluster. All four stay open. Commits on `dev` `6d25426`: `fd339a3` (#356 re-triage), then
+`9f13681`, `6db3e24`, `6eefc9e`, `3ea1e84`, `16d486c`, `9ac9b33` (#403). **Not yet merged** — the
+owner pushes and opens the PR.
+
+- **#403 — instances of a worker that vanished before discovery are reaped.** A worker that
+  deregistered, or whose `info` key lapsed while no control plane was running, is in no pool, so
+  every pool-gated step skipped its ACTIVE/STARTING instances forever: stop and a non-forced delete
+  answered `worker <id> is unknown`, the stale endpoint 502'd and the ledger row never cleared. A
+  new leader-only step (after `reconcileMissingRunners`, before ledger recovery) treats a worker
+  absent from **both** the tick's pool and its *completed* `info`-key scan for
+  `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive scans (default 3, range 1–60 — about 60–90 s)
+  as gone: each selected instance becomes `ERROR` (`Worker <id> is no longer registered`), its
+  endpoint and VRAM reservations are released and its Postgres row is deleted. Scope is ACTIVE,
+  STARTING (including an overdue start `recoverStuckInstances` defers rather than times out) and the
+  ERROR records the step itself selected, e.g. a cleanup that failed after its ERROR write; an
+  unselected ERROR row is never adopted, so the #241-retained rows of the dead-worker path stay with
+  the instance-table prune, and an in-pool OFFLINE worker stays `handleDeadWorkers`'. Teardown
+  ownership is instance-scoped and claimed before any fallible step, so an interrupted cleanup
+  survives a follower tick, a failed scan and a transiently unreadable record (ownership is kept
+  for `max(3, knob)` consecutive misses, then dropped as retired); an owned ERROR is retried
+  immediately rather than re-earning the window. One `WORKER_LEFT` event and one notification are
+  published per continuous absence across both cleanup paths, only once every instance was retired.
+  A failed or thrown scan is never evidence, positive observation invalidates the proof before the
+  instance inventory is read, and the proof set comes from the scanned keys (a malformed `info`
+  payload still proves registration, #286). The existing
+  `sardeenz_control_plane_reconciliation_dead_workers_total` counter now covers vanished workers too
+  (help text updated); the knob is optional with a default and no reconciliation knob is declared in
+  `deployment/**`, so no manifest or contract change was needed. Operator guidance is rewritten in
+  [`operations.md`](../usage/operations.md#stalled-recovery), with the overdue-`STARTING` deferral
+  recorded in its stuck-shapes list and the tick order updated.
+- **#356 — the `zlib1g` row stays.** Re-triaged from the newest full publish (run `47925425288`,
+  2026-12-07T21:39Z, `:b78101d`; artifacts live to 2027-01-06 — the issue text's run id is older,
+  and the procedure says *the last* full publish): one `CVE-2023-45853` CRITICAL result per
+  dashboard/control-plane inventory SARIF on `zlib1g 1:1.2.13.dfsg-1` with no fixed version, and the
+  Debian tracker on 2026-12-08 still marks bookworm `status=open`, `nodsa_reason=ignored`, fixed
+  only at `1:1.3.dfsg-2` (trixie/sid). The threat model's re-triage log gains the dated row; the
+  accepted-risk row itself is unchanged. Commit `fd339a3`.
+- **#351 / #352 — still upstream-blocked.** `node:22-slim` still resolves to `sha256:be979e5…`
+  (equal to the byte-identical pins in `containers/control-plane/Dockerfile:1` and
+  `containers/dashboard/Dockerfile:1`) and distroless `static-debian12:nonroot` to
+  `sha256:afa5c872…` (equal to `proxy/Dockerfile:61`); no Dependabot `docker` PR was open. Dated
+  re-entry comments posted on both; no Dockerfile change.
+- **#315 — no cluster, so no manifest or SCC edit.** `kubectl cluster-info` was refused and
+  `oc whoami` unconfigured; the 2026-12-07 evaluation (the two possible SCC shapes, the required gid
+  range, the seven-step cluster checklist) is a day old and nothing in `deployment/` changed, so no
+  new comment and no change. The issue stays in Backlog for the cluster session.
+
+Verification on the integrated tree: `make lint typecheck test` green (vitest 2,523 passed + 1
+skipped across 141 files; proxy cargo 105 passed, 1 ignored), `make test-integration` with real
+Postgres/Valkey 58/58 executed — including the #403 lost/live-split case (two scans arm, the third
+reaps, a live sibling and its row survive, one `WORKER_LEFT`, no mass-divergence event) — and
+`prettier --check` on the changed TS files plus `git diff --check fd339a3..HEAD` clean. Per-round
+reports are in `.omp/reports/` (agent scratchpad, not committed).
+
+**Not provable here (owner-run):** behavior across a *real* leader handoff between two replicas
+(the window re-arm, forgotten in-flight ownership and at-most-one-announcement-per-replica are
+covered with a mocked leader election), end-to-end `WORKER_LEFT` delivery to a live dashboard, a
+real Redis partial outage at production tick cadence, and the motivating worker-pod `Recreate`
+replacement in the dev cluster.
+
 ## Limitations and deploy-only verification
 
 Several M17 and Phase 5 behaviors are structurally not provable in the dev container (no GPU, no
@@ -670,10 +741,12 @@ M23's own boundaries (implemented on the milestone branch):
 - **Untracked-overlay render** — `deployment/overlays/` is deliberately gitignored (owner decision,
   commit `4de4c77`); the README's snippet is the reference shape and cannot be rendered by CI.
   `kubectl kustomize deployment/` (the tracked root) is the render gate.
-- **No automatic retirement of stalled rows, by design** (D1) — a worker that never returns leaves
-  its ledger rows in place until an operator deletes the model; `recovery_stalled` alerts and the
-  runbook documents the remedy. A time-based auto-retire was rejected: it would destroy the record
-  of live runners after a long partition.
+- **No time-based retirement of stalled rows, by design** (D1) — a row whose worker stays
+  registered but unreachable is kept until an operator deletes the model; `recovery_stalled` alerts
+  and the runbook document the remedy. The one automatic retirement (M28's #403) is evidence-gated,
+  not timed: it needs a worker *proven* absent from the pool and from N completed `info`-key scans,
+  and it cannot see the stalled shape at all (a stalled row has no Redis record). A time-based
+  auto-retire remains rejected: it would destroy the record of live runners after a long partition.
 - ~~**Shim 500s carry no request id** — both runner shims' unhandled-exception `_error` responses
   are built before the correlation middleware can attach the id (a #342 security LOW).~~
   — closed by M25's #388: both shims render the unhandled 500 inside the middleware with the flat
@@ -689,6 +762,25 @@ M23's own boundaries (implemented on the milestone branch):
 - **Blank-worker rows after a flush** — a worker that re-registers blank (all rows `runner_absent`)
   with zero Redis records hits the #328 row guard; those rows persist with only the guard's
   mass-divergence signal and never count toward a stall (designed conservative direction, D1).
+
+M28's own boundaries (implemented on the milestone branch):
+
+- **The vanished-worker reap's bookkeeping is process-local** — the confirmation window, in-flight
+  teardown ownership and the once-per-absence announcement live in memory, not in shared storage, so
+  a leader handoff re-arms the window and forgets in-flight teardowns. It can only delay a reap,
+  never hasten one, a straddled departure can be announced once per replica, and an in-progress
+  `ERROR` record it forgets is left for the operator remedy. Persistence would need a new shared
+  store surface the issue did not ask for; documented in `operations.md` and the CHANGELOG.
+- **Two accepted review LOWs** — (a) an owned instance whose Redis record stays permanently
+  unreadable keeps its ownership and blocks that worker's departure announcement indefinitely
+  (bounded by the instance count, self-healing on the first readable read, and the conservative
+  direction — no duplicate announcement); (b) the departure claim is taken before
+  `publishClusterEvent`, whose Redis-publish failure is logged and swallowed, so that one absence
+  can go unannounced (the pre-existing swallow shape; claiming after the publish would risk
+  duplicates). Both were accepted by the final review as no-action.
+- **Pre-existing markdown-prettier emphasis markers** in `docs/usage/operations.md` (`*proven*`,
+  `*completed*` at the `#403` paragraphs) — the final review's remaining LOW; they predate the
+  milestone and are a repo-wide formatting decision, not this diff.
 
 M18's own boundaries (merged to `dev`):
 
@@ -712,6 +804,24 @@ admission and enforcement (#232), SCC/`readOnlyRootFilesystem`/`runAsNonRoot` ru
 previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpad, not committed).
 
 ## Open follow-ups
+
+From M28 (implemented on the milestone branch; the list is also in the M28 section and the
+limitations above):
+
+- **#403's cluster-side proofs** — a real two-replica leader handoff (window re-arm, forgotten
+  in-flight ownership, at most one announcement per replica), live `WORKER_LEFT` delivery to the
+  dashboard, a real Redis partial outage at production cadence, and the motivating worker-pod
+  `Recreate` replacement. Owner-run; the unit/integration suites are the implemented-behaviour
+  proof.
+- **The process-local reap bookkeeping** — accepted as the conservative direction (a handoff can
+  only delay a reap and may leave an in-progress `ERROR` row for the operator remedy). Persisting
+  it would need a new shared store surface the issue did not ask for; re-open only if a two-replica
+  deployment shows repeated handoffs delaying reaps or double announcements in practice.
+- **The two accepted review LOWs** — a permanently unreadable owned record can block its worker's
+  departure announcement, and a swallowed `publishClusterEvent` failure can lose the announcement
+  without retry. Both documented; no action taken.
+- **#351 / #352 / #356** — the dated 2026-12-08 re-checks below; all three stay open on their
+  existing re-entry conditions (upstream tag rebuilds, quarterly CVE re-triage).
 
 From M24 (recorded at the item level; none blocks the merge):
 
@@ -753,17 +863,18 @@ From M23 (review-seat residuals, none blocking the merge):
 
 From the 2026-11-28 image triage (M22 follow-ups):
 
-- **#351** — `node:22-slim` still resolves to the pinned digest (re-checked 2026-12-07; the tag was
-  last built 2026-11-24), so no published base carries `libpam 1.5.2-6+deb12u3`; the same bump also
-  clears `CVE-2026-124851` in `libzstd1`. These are the remaining code-scanning alerts, all fixable
-  HIGH. Re-entry condition on the issue.
+- **#351** — `node:22-slim` still resolves to the pinned digest (re-checked 2026-12-07 and
+  2026-12-08; the tag was last built 2026-11-24), so no published base carries
+  `libpam 1.5.2-6+deb12u3`; the same bump also clears `CVE-2026-124851` in `libzstd1`. These are the
+  remaining code-scanning alerts, all fixable HIGH. Re-entry condition on the issue.
 - **#352** — the distroless `:nonroot` tag still resolves to the pinned digest (re-checked
-  2026-12-07; tzdata `2026b`, ca-certificates `20250419~deb12u1`). Four note-severity alerts,
-  artifact-only until a rebuild.
+  2026-12-07 and 2026-12-08; tzdata `2026b`, ca-certificates `20250419~deb12u1`). Four
+  note-severity alerts, artifact-only until a rebuild.
 - **#356** — quarterly re-triage of the remaining accepted-risk CRITICAL CVE: `CVE-2023-45853`
   zlib1g in the service images. The `cyrus-sasl-lib`/`CVE-2026-129483` row was retired on 2026-11-30;
-  the `zlib1g` row was re-triaged on 2026-12-07 and kept (bookworm **and bookworm-security** still
-  vulnerable, fixed only in trixie/sid; the separate `minizip` package is not part of `zlib1g`).
+  the `zlib1g` row was re-triaged on 2026-12-07 and again on 2026-12-08 from the newest full publish
+  (run `47925425288`, `:b78101d`) and kept (bookworm **and bookworm-security** still vulnerable,
+  fixed only in trixie/sid; the separate `minizip` package is not part of `zlib1g`).
   Both outcomes and their evidence are recorded in the
   [`threat-model.md`](../architecture/threat-model.md#accepted-risks) re-triage log.
 
@@ -833,6 +944,28 @@ From M17 (reviewer-recorded, non-blocking):
   timer left armed, and a throwing `kill` rejects after clearing them.
 
 ## Notable changes
+
+M28 — Backlog (2026-12-08, on `milestone/m28-backlog` off `6d25426`; awaiting the owner's merge):
+
+- A worker that **vanished before discovery** no longer leaves immortal instances: a leader-only
+  step treats absence from both the pool and a *completed* `info`-key scan for
+  `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive ticks as proof, retires the worker's
+  ACTIVE/STARTING instances (plus the ERROR records it owns), releases their endpoints and VRAM
+  reservations and deletes their ledger rows ([#403](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/403)).
+  It never adopts the rows the dead-worker path retains (#241), a failed scan is never evidence, and
+  one `WORKER_LEFT` + one notification are published per continuous absence. Teardown ownership and
+  the once-per-absence claim are per control-plane process: a leader handoff can delay a reap and
+  may announce a straddled departure once per replica.
+- The new optional knob **`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`** (default 3, range 1–60) is
+  boot-validated; the operator runbook's stalled-recovery section now distinguishes the
+  evidence-gated reap from the stalled-row remedy, the overdue-`STARTING` deferral is recorded in
+  its stuck-shapes list, and the reconciliation step order includes `reapVanishedWorkerInstances`.
+  The existing `sardeenz_control_plane_reconciliation_dead_workers_total` counter now covers
+  vanished workers (help text updated). No manifest or contract change.
+- **#356's `zlib1g` accepted risk was re-triaged** from the newest full publish (`47925425288`,
+  `:b78101d`) and retained — still CRITICAL, no fixed version, Debian bookworm `status=open` with
+  `nodsa_reason=ignored`; #351/#352 were re-checked and remain upstream-blocked. The threat model's
+  re-triage log carries the dated evidence.
 
 M25 — Backlog Hardening (2026-12-02, merged 2026-12-03 via #391 → `6ce5582`):
 
