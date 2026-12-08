@@ -2222,6 +2222,47 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
     expect(deviceAvailable(follower, workerId)).toBe(TOTAL - HELD);
   });
 
+  it('the projection round-trips a worker id that collides with an Object prototype property', async () => {
+    const workerId = '__proto__';
+    const shared = makeSharedRedis({ [workerKey(workerId)]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+
+    await leader.refreshAll();
+    leader.reserveCapacity(workerId, 0, 'inst-a', HELD);
+    await leader.publishHolds();
+    // A plain `{}` accumulator makes this assignment set the object's prototype, so
+    // JSON.stringify silently drops the worker and the follower would serve no hold at all.
+    expect(holds(shared.store)).toEqual({ [workerId]: { '0': HELD } });
+
+    await follower.refreshAll(new Set([workerId]));
+    expect(deviceAvailable(follower, workerId)).toBe(TOTAL - HELD);
+    expect(deviceAvailable(leader, workerId)).toBe(TOTAL - HELD);
+    expect(follower.getClusterSummary()).toEqual(leader.getClusterSummary());
+  });
+
+  it('a fractional hold from an uneven tensor-parallel split reaches the follower', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+
+    await leader.refreshAll();
+    // The exact call shape routes/models.ts uses on deploy and on capacity reclamation.
+    const perDevice = 9_000_000_001 / 2;
+    leader.reserveCapacity('w1', 0, 'inst-a', perDevice);
+    await leader.publishHolds();
+    expect(holds(shared.store)).toEqual({ w1: { '0': perDevice } });
+
+    // The integer-only parser threw here, failing the follower's entire refresh for as long as
+    // the hold lived — the exact split this shared view exists to prevent.
+    await follower.refreshAll(new Set(['w1']));
+
+    expect(deviceAvailable(follower)).toBe(TOTAL - perDevice);
+    expect(deviceAvailable(leader)).toBe(TOTAL - perDevice);
+    expect(follower.getClusterSummary()).toEqual(leader.getClusterSummary());
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
   it('a missing projection means no holds, with no warning', async () => {
     const shared = makeSharedRedis({ [workerKey('w1')]: report() });
     const follower = makeService(shared.redis, () => false);
@@ -2308,7 +2349,7 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
     expect(parsed.workers[0]?.devices[0]?.memoryAvailableBytes).toBe(TOTAL - HELD);
   });
 
-  it('parseHoldsProjection rejects every non-canonical shape and accepts zeros', () => {
+  it('parseHoldsProjection rejects every non-canonical shape and accepts zeros and fractions', () => {
     const cases: Array<[string, unknown]> = [
       ['[]', null],
       ['null', null],
@@ -2316,12 +2357,20 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
       ['{"w1":[]}', null],
       ['{"w1":{"01":1}}', null],
       ['{"w1":{"1e3":1}}', null],
-      ['{"w1":{"0":1.5}}', null],
+      ['{"w1":{"0":null}}', null], // JSON's only encoding for a non-number hole
+      ['{"w1":{"0":"1"}}', null],
+      ['{"w1":{"0":true}}', null],
+      ['{"w1":{"0":1e400}}', null], // JSON.parse reads an overflowing literal as Infinity
+      ['{"w1":{"0":-1e400}}', null],
       ['{"w1":{"0":-1}}', null],
       ['{not json', null],
       ['{}', new Map()],
       ['{"w1":{"0":0}}', new Map()], // a zero total is "no hold"
       ['{"w1":{"0":1}}', new Map([['w1', new Map([[0, 1]])]])],
+      // A device total is a byte COUNT, not an integer: placement reserves
+      // requiredMemory / tensorParallel per device, so an uneven split holds a fraction.
+      ['{"w1":{"0":1.5}}', new Map([['w1', new Map([[0, 1.5]])]])],
+      ['{"w1":{"0":4500000000.5}}', new Map([['w1', new Map([[0, 4_500_000_000.5]])]])],
     ];
     for (const [raw, expected] of cases) {
       expect(parseHoldsProjection(raw), raw).toEqual(expected);

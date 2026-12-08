@@ -100,7 +100,12 @@ function workerMemoryKey(prefix: string, workerId: string): string {
 function serializeHoldsProjection(
   projection: HoldsProjection,
 ): Record<string, Record<string, number>> {
-  const out: Record<string, Record<string, number>> = {};
+  // Null-prototype outer object: a worker id is an arbitrary string (the dev-worker config and
+  // worker-pool validation accept any), so a literal `__proto__` key would set this object's
+  // prototype instead of an own property and `JSON.stringify` would silently drop that worker's
+  // holds — understating the shared value and admitting a double booking. The inner per-device
+  // objects only ever get canonical digit keys (`CANONICAL_DEVICE_KEY`), so `{}` is safe there.
+  const out = Object.create(null) as Record<string, Record<string, number>>;
   for (const [workerId, devices] of projection) {
     const perDevice: Record<string, number> = {};
     for (const [deviceIndex, bytes] of devices) perDevice[String(deviceIndex)] = bytes;
@@ -116,7 +121,14 @@ const CANONICAL_DEVICE_KEY = /^(0|[1-9][0-9]*)$/;
  * Strict parse of the replicated hold projection. Returns null (after one warning naming the
  * reason) when the value cannot be trusted: invalid JSON, a non-object, a non-object per-worker
  * value, a device key that is not a canonical non-negative integer, or a byte count that is not a
- * non-negative integer. A zero total is valid and means "no hold" (dropped).
+ * finite non-negative number. A zero total is valid and means "no hold" (dropped).
+ *
+ * A device total is a byte COUNT, not an integer: placement reserves
+ * `requiredMemory / tensorParallel` per device (`routes/models.ts:535`, `:718`), so an
+ * uneven tensor-parallel split (e.g. `9_000_000_001 / 2`) legitimately produces a fractional
+ * hold. Rejecting it would make every follower's refresh throw on the whole projection and stop
+ * refreshing budgets for as long as that hold lives — the leader serves it fine, so the two
+ * replicas would disagree, which is exactly what this shared view exists to prevent.
  *
  * Unlike `parseReport`, this is NOT telemetry-tolerant: holds are ledger data — a dropped hold
  * admits a double booking — so an unreadable projection fails the read instead of degrading.
@@ -148,9 +160,9 @@ export function parseHoldsProjection(raw: string): HoldsProjection | null {
         );
         return null;
       }
-      if (typeof bytes !== 'number' || !Number.isInteger(bytes) || bytes < 0) {
+      if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
         console.warn(
-          `[memory-budget] hold projection — worker ${workerId} device ${deviceKey} bytes must be an integer >= 0`,
+          `[memory-budget] hold projection — worker ${workerId} device ${deviceKey} bytes must be a finite number >= 0`,
         );
         return null;
       }
@@ -798,7 +810,8 @@ export class MemoryBudgetService {
    *
    * After refreshing, writes a per-device memory snapshot to
    * `{prefix}:cluster:memory` so the dashboard BFF can serve stale data
-   * when the control plane is unreachable.
+   * when the control plane is unreachable. Both replicas write the same hold-adjusted figures
+   * (#405), but the key remains last-writer-wins across ticks — see `writeClusterMemorySnapshot`.
    */
   async refreshAll(restrictToWorkerIds?: ReadonlySet<string>): Promise<void> {
     // #405: establish the holds view before any budget is computed. The write authority rebuilds
@@ -910,6 +923,11 @@ export class MemoryBudgetService {
    * Write a per-device memory breakdown to Redis for dashboard BFF fallback.
    * Key: `{prefix}:cluster:memory`
    * TTL: 300 seconds (gives BFF up to 5 minutes of stale data).
+   *
+   * Both replicas write this key with the hold-adjusted figures (#405), but the key stays
+   * last-writer-wins across ticks: a follower's snapshot built from the previous tick can still
+   * land after a newer one, exactly as before #405. The TTL bounds how long a stale write is
+   * served; agreeing on the holds only removes the figures' difference, not the write order.
    */
   private async writeClusterMemorySnapshot(): Promise<void> {
     const budgets = this.getAllBudgets();

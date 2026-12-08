@@ -1145,10 +1145,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   re-adopted running instances. Placement holds are now a shared value in Redis that the leader
   refreshes every reconciliation tick and on every reserve/release; both pods subtract the same
   holds, so the worker detail page, `/cluster/memory`, `/cluster/status` and the BFF's fallback
-  snapshot agree. A killed leader's holds stop being subtracted once that value expires (about
-  90 s) or the next leader overwrites it at promotion. Placement admission, eviction, and the
-  documented meaning of available memory (capacity net of in-flight holds) are unchanged, and the
-  API contract gains no field.
+  snapshot carry the same hold-adjusted figures (the fallback snapshot key itself remains
+  last-writer-wins across ticks, as before). A killed leader's holds stop being subtracted once
+  that value expires (about 90 s) or the next leader overwrites it at promotion. Placement
+  admission, eviction, and the documented meaning of available memory (capacity net of in-flight
+  holds) are unchanged, and the API contract gains no field.
 
 ### Security
 
