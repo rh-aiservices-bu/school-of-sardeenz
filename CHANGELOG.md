@@ -18,14 +18,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **The `zlib1g` `CVE-2023-45853` accepted risk is re-triaged and retained (#356).** The last full
-  publish's unfiltered inventory SARIF (run 46184344639, 2026-11-28) still reports it CRITICAL on
-  `zlib1g 1:1.2.13.dfsg-1` with no fixed version in both `trivy-dashboard-full-sarif` and
-  `trivy-control-plane-full-sarif`; Debian's tracker (2026-12-07) still marks bookworm and
-  bookworm-security `zlib` vulnerable — fixed only in trixie/forky/sid — while recording bookworm
-  `<ignored>` because `contrib/minizip` is not built. `node:22-slim` still resolves to the pinned
-  digest, so the scans match the shipped base. The threat model gains a dated re-triage-log entry;
-  #351/#352 were re-checked the same day and remain upstream-blocked.
+- **The `zlib1g` `CVE-2023-45853` accepted risk is re-triaged and retained (#356).** The newest full
+  publish's unfiltered inventory SARIF (run 47925425288, 2026-12-07, on `b78101d`; the 2026-11-28
+  run 46184344639 said the same) still reports it CRITICAL on `zlib1g 1:1.2.13.dfsg-1` with an empty
+  fixed version in both `trivy-dashboard-full-sarif` and `trivy-control-plane-full-sarif`; Debian's
+  tracker (2026-12-07, re-fetched 2026-12-08) still marks bookworm and bookworm-security `zlib`
+  vulnerable — fixed only in trixie/sid at `1:1.3.dfsg-2` — while recording bookworm `<ignored>`
+  because `contrib/minizip` is not built. `node:22-slim` and distroless `static-debian12:nonroot`
+  still resolve to their pinned digests, so the scans match the shipped bases. The threat model gains
+  dated re-triage-log entries; #351/#352 were re-probed on 2026-12-08 and remain upstream-blocked.
 
 - **A crash inside either runner shim now returns a 500 that keeps the request id (#388).** An
   unhandled exception in the vLLM or MLServer runner used to escape the request-id middleware, so
