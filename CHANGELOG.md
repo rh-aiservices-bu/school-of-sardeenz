@@ -540,6 +540,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A slow or queued model start no longer fails with `fetch failed` after about five minutes.** The
+  control plane's built-in 300 s request timeout ended the wait for the worker's reply long before
+  the 15-minute deploy budget, so a model still loading — or waiting behind another cold start on a
+  single GPU — was marked `ERROR` while the worker kept loading, and reconciliation later stopped the
+  engine it found running. The start request now waits for the configured deploy budget. If the reply
+  is genuinely lost, the instance's error says how long it waited and that the runner may still be
+  starting, instead of a bare `fetch failed`; reconciliation still resolves it by instance id.
+
 - **Every control-plane replica now refreshes the read models each reconciliation tick.** With two
   Ready replicas behind one Service, a read could land on the follower, whose worker pool and memory
   budgets were only populated once at boot — so the dashboard's Models placement panel and Workers

@@ -3,6 +3,7 @@ import {
   RunnerProcessState,
   type WorkerAgentComponents,
 } from '@sardeenz/types';
+import { Agent, type Dispatcher } from 'undici';
 
 export type StartRunnerRequest = WorkerAgentComponents['schemas']['StartRunnerRequest'];
 export type StartRunnerResponse = WorkerAgentComponents['schemas']['StartRunnerResponse'];
@@ -151,6 +152,38 @@ async function readBoundedErrorBody(response: Response): Promise<string> {
   }
 }
 
+/** Headroom over the start budget so the AbortSignal always fires first. */
+const START_REPLY_DISPATCHER_MARGIN_MS = 60_000;
+
+// Node's default dispatcher aborts a request whose response headers do not arrive within 300 s,
+// but POST /runners answers only when the runner is healthy (and may queue behind another cold
+// start). One dispatcher per distinct start budget — production has exactly one — lives for the
+// process; it opens no socket until used.
+//
+// This dispatcher replaces the global one for this call only. That is equivalent today: no
+// deployment sets NODE_USE_ENV_PROXY, so the global dispatcher is plain and no other call has
+// proxy routing this one would lose (ADR-031: in-namespace traffic is plaintext, no egress
+// proxy). If an env-proxy mode is ever introduced, build an EnvHttpProxyAgent here instead.
+const startReplyDispatchers = new Map<number, Dispatcher>();
+
+function startReplyDispatcher(startTimeoutMs: number): Dispatcher {
+  const headersTimeout = startTimeoutMs + START_REPLY_DISPATCHER_MARGIN_MS;
+  const existing = startReplyDispatchers.get(headersTimeout);
+  if (existing) return existing;
+  const dispatcher = new Agent({ headersTimeout, bodyTimeout: headersTimeout });
+  startReplyDispatchers.set(headersTimeout, dispatcher);
+  return dispatcher;
+}
+
+/** `TypeError: fetch failed (UND_ERR_HEADERS_TIMEOUT)`, `TimeoutError: …` — keeps the cause visible. */
+function describeTransportFailure(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const code = (err.cause as { code?: unknown } | undefined)?.code;
+  return typeof code === 'string'
+    ? `${err.name}: ${err.message} (${code})`
+    : `${err.name}: ${err.message}`;
+}
+
 export interface WorkerClientOptions {
   baseUrl: string;
   timeoutMs?: number;
@@ -177,6 +210,7 @@ export class WorkerClient {
   private readonly startTimeoutMs: number;
   private readonly token: string;
   private readonly requestId: string | undefined;
+  private startReplyDispatcher?: Dispatcher;
 
   constructor(options: WorkerClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
@@ -199,7 +233,25 @@ export class WorkerClient {
   }
 
   async startRunner(request: StartRunnerRequest): Promise<StartRunnerResponse> {
-    return this.post<StartRunnerResponse>('/runners', request, this.startTimeoutMs);
+    const startedAt = Date.now();
+    this.startReplyDispatcher ??= startReplyDispatcher(this.startTimeoutMs);
+    try {
+      return await this.post<StartRunnerResponse>(
+        '/runners',
+        request,
+        this.startTimeoutMs,
+        this.startReplyDispatcher,
+      );
+    } catch (err) {
+      // A worker-chosen status is a fact about the runner (4xx/409/5xx); keep its type and status.
+      if (err instanceof WorkerHttpError) throw err;
+      const elapsedSecs = Math.round((Date.now() - startedAt) / 1000);
+      throw new Error(
+        `Worker start reply lost after ${elapsedSecs}s (${describeTransportFailure(err)}); ` +
+          'the runner may still be starting',
+        { cause: err },
+      );
+    }
   }
 
   /**
@@ -367,6 +419,7 @@ export class WorkerClient {
     path: string,
     body: unknown,
     timeoutMs: number = this.timeoutMs,
+    dispatcher?: Dispatcher,
   ): Promise<T> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       method: 'POST',
@@ -374,6 +427,7 @@ export class WorkerClient {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
       redirect: 'error',
+      ...(dispatcher ? { dispatcher } : {}),
     });
     if (!response.ok) {
       const text = await response.text();
