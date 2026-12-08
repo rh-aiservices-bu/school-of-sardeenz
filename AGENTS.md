@@ -96,7 +96,7 @@ via #346, #337 via #348, and the Trivy triage follow-ups #350/#353 via #355 and 
 PR #360 with ADR-037; M24 via #374…#380 with ADR-041/ADR-042; M25 via #391), as are M19's Phase 5 track
 and its image/supply-chain half (#266 via #316, #267 via #318) plus the M19 docs/contracts items (#249
 via #319, #248 via #320, #268 via #273). M28 "Backlog" is implemented on `milestone/m28-backlog` and
-open as PR #407: #403 reaps the instances and ledger rows of a worker *proven* absent from the pool and
+merged to `dev` as `033a85a` (PR #407): #403 reaps the instances and ledger rows of a worker *proven* absent from the pool and
 from consecutive completed `info`-key scans (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`; ADR-043/ADR-044),
 while #351/#352 (base-digest bumps blocked upstream), #356 (accepted-risk CVE re-triage) and #315
 (cluster-only SCC evaluation) stay open. Next: the vLLM/MLServer SIF republishes and those four issues,
