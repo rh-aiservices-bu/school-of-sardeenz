@@ -159,6 +159,11 @@ const START_REPLY_DISPATCHER_MARGIN_MS = 60_000;
 // but POST /runners answers only when the runner is healthy (and may queue behind another cold
 // start). One dispatcher per distinct start budget — production has exactly one — lives for the
 // process; it opens no socket until used.
+//
+// This dispatcher replaces the global one for this call only. That is equivalent today: no
+// deployment sets NODE_USE_ENV_PROXY, so the global dispatcher is plain and no other call has
+// proxy routing this one would lose (ADR-031: in-namespace traffic is plaintext, no egress
+// proxy). If an env-proxy mode is ever introduced, build an EnvHttpProxyAgent here instead.
 const startReplyDispatchers = new Map<number, Dispatcher>();
 
 function startReplyDispatcher(startTimeoutMs: number): Dispatcher {
