@@ -547,8 +547,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   any replica answers with the same `fetchedAt`, the same import percentage and the same
   `FAILED`, and a **Refresh** on one replica is seen by all. The in-flight marker is renewed by a
   heartbeat while the importer is alive, so a slow layer pull or the 80 % → 100 %
-  signature-verification step can no longer let it lapse mid-import; an import interrupted by a
-  leader restart still stops showing as in progress after five minutes instead of forever. A
+  signature-verification step can no longer let it lapse mid-import; the heartbeat is stopped
+  before the terminal write, so a failure stays visible with no expiry instead of silently
+  lapsing after five minutes; and an import interrupted by a leader restart still stops showing
+  as in progress after five minutes instead of forever. A
   per-entry claim serializes imports across replicas: two concurrent retries after a failure can
   never launch duplicate importers, a request that loses the claim reports the running import
   instead of starting another, and an importer that lost its claim discards its download rather

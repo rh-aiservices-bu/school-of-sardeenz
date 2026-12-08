@@ -348,6 +348,9 @@ export class ModuleStoreService {
         this.logger.warn({ id: lease.id }, 'Catalog import claim lost; stopping lease renewals');
         return;
       }
+      // The importer stops the heartbeat before a terminal write; a tick already in flight must not
+      // extend the state that write is about to land (a FAILED marker would get a TTL).
+      if (lease.heartbeat === null) return;
       await this.redis.pexpire(claimKey, IMPORT_CLAIM_TTL_MS);
       await this.redis.pexpire(this.importKey(lease.id), IMPORT_CLAIM_TTL_MS);
     } catch (err) {
@@ -431,6 +434,9 @@ export class ModuleStoreService {
       }
       await rename(tmpPath, destPath);
       await rename(metadataTmpPath, metadataPath);
+      // Stop the heartbeat before the terminal write: a tick firing from here on must never re-apply
+      // a TTL to the marker this importer is about to delete.
+      this.stopHeartbeat(lease);
       // The SIF is renamed into place, so every replica now derives IMPORTED from the fs.
       // A failed DEL must not report a successful import as failed: the marker's TTL bounds it.
       try {
@@ -456,6 +462,9 @@ export class ModuleStoreService {
         })
         .catch(() => {});
     } catch (err) {
+      // Stop the heartbeat before the terminal FAILED write: the marker is deliberately non-expiring,
+      // and a tick landing inside that write's round trip would pexpire it to the lease length.
+      this.stopHeartbeat(lease);
       await unlink(tmpPath).catch(() => {});
       await unlink(metadataTmpPath).catch(() => {});
       const message = err instanceof Error ? err.message : String(err);

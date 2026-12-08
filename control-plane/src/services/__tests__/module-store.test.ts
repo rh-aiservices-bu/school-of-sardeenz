@@ -9,6 +9,7 @@ import { StubImporter, type SifImporter } from '../sif-importer.js';
 import { buildCatalogView } from '../catalog-view.js';
 import type { CatalogEntry } from '../catalog-service.js';
 import { createFakeRedis, type FakeRedis } from './fake-redis.js';
+import type { Redis } from '../../clients/redis.js';
 
 type ClusterEvent = ControlPlaneComponents['schemas']['ClusterEvent'];
 
@@ -433,6 +434,131 @@ describe('ModuleStoreService shared import state (#404)', () => {
     const status = (await b.getAllTransient()).get('vllm-0.21');
     expect(status?.state).toBe(CatalogItemState.FAILED);
     expect(status?.error).toContain('pull failed');
+  });
+
+  it('a heartbeat tick due during the FAILED write leaves the marker non-expiring', async () => {
+    // The window the round-3 review found: the terminal FAILED write is held open after it lands in
+    // Redis, a heartbeat tick comes due inside that round trip, and the write returns afterwards.
+    // Only the interval is faked (as in the silent-phase test), so the tick is driven explicitly.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      // Deferred gates: this suite's lib does not type Promise.withResolvers, and the neighbouring
+      // heartbeat test uses the same shape.
+      let releaseFailedWrite: () => void = () => {};
+      const failedWriteHeld = new Promise<void>((resolve) => {
+        releaseFailedWrite = resolve;
+      });
+      let failedWriteLanded: () => void = () => {};
+      const failedWriteStarted = new Promise<void>((resolve) => {
+        failedWriteLanded = resolve;
+      });
+      const realSet = fake.client.set.bind(fake.client) as (
+        key: string,
+        value: string,
+        ...args: unknown[]
+      ) => Promise<unknown>;
+      const heldClient = {
+        ...fake.client,
+        set: (key: string, value: string, ...args: unknown[]) => {
+          const written = realSet(key, value, ...args);
+          if (key === KEY && args.length === 0 && value.includes(CatalogItemState.FAILED)) {
+            failedWriteLanded();
+            return written.then(() => failedWriteHeld).then(() => 'OK');
+          }
+          return written;
+        },
+      } as unknown as Redis;
+      const a = new ModuleStoreService(
+        heldClient,
+        'test',
+        dirA,
+        failingImporter('pull failed'),
+        (e) => events.push(e),
+        logger,
+      );
+      const b = service(dirB);
+      await a.startImport(entry());
+      await failedWriteStarted;
+
+      // One full heartbeat interval while the FAILED write is still in flight. Pre-fix the interval
+      // is armed until `finally`, so the tick pexpires the FAILED marker it just found in Redis.
+      await vi.advanceTimersByTimeAsync(60_000);
+      releaseFailedWrite();
+      await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED));
+
+      expect(fake.raw.get(KEY)?.expiresAt).toBeUndefined();
+      fake.advance(301_000);
+      const status = (await b.getAllTransient()).get('vllm-0.21');
+      expect(status?.state).toBe(CatalogItemState.FAILED);
+      expect(status?.error).toContain('pull failed');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a heartbeat tick still in flight when the failure lands leaves the marker non-expiring', async () => {
+    // The other half of the review finding: the tick starts before the failure but its pexpire runs
+    // after the FAILED write. Stopping the interval is not enough there — the renewal itself must
+    // notice the stopped heartbeat. Only the interval is faked, as in the neighbouring test.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let releaseImporter: () => void = () => {};
+      const importerGate = new Promise<void>((resolve) => {
+        releaseImporter = resolve;
+      });
+      const stalled: SifImporter = {
+        kind: 'stub',
+        import: async () => {
+          await importerGate;
+          throw new Error('pull failed');
+        },
+      };
+      let releaseClaimRead: () => void = () => {};
+      const claimReadHeld = new Promise<void>((resolve) => {
+        releaseClaimRead = resolve;
+      });
+      let claimReadBegun: () => void = () => {};
+      const claimReadStarted = new Promise<void>((resolve) => {
+        claimReadBegun = resolve;
+      });
+      const heldClient = {
+        ...fake.client,
+        // Holds the heartbeat's ownership GET open, so its pexpire lands after the FAILED write.
+        get: (key: string) => {
+          if (key === CLAIM_KEY) {
+            claimReadBegun();
+            return fake.client.get(key).then((value) => claimReadHeld.then(() => value));
+          }
+          return fake.client.get(key);
+        },
+      } as unknown as Redis;
+      const a = new ModuleStoreService(
+        heldClient,
+        'test',
+        dirA,
+        stalled,
+        (e) => events.push(e),
+        logger,
+      );
+      const b = service(dirB);
+      await a.startImport(entry());
+      await vi.advanceTimersByTimeAsync(60_000);
+      await claimReadStarted;
+
+      releaseImporter();
+      await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED));
+      releaseClaimRead();
+      // Let the resumed renewal settle before reading the marker.
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(fake.raw.get(KEY)?.expiresAt).toBeUndefined();
+      fake.advance(301_000);
+      const status = (await b.getAllTransient()).get('vllm-0.21');
+      expect(status?.state).toBe(CatalogItemState.FAILED);
+      expect(status?.error).toContain('pull failed');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('a successful import deletes the marker and the claim', async () => {
