@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 
 import { DeviceType } from '@sardeenz/types';
@@ -55,6 +55,11 @@ describe.skipIf(!AVAILABLE)('Shared hold projection — two replicas over one Re
   const holdsKey = (): string => redisKey(harness.keyPrefix, 'memory', 'holds');
   const snapshotKey = (): string => redisKey(harness.keyPrefix, 'cluster', 'memory');
 
+  const snapshotAvailable = (raw: string | null): number | undefined =>
+    raw === null
+      ? undefined
+      : (JSON.parse(raw) as ClusterMemoryBody).workers[0]?.devices[0]?.memoryAvailableBytes;
+
   const clusterMemory = async (app: FastifyInstance): Promise<ClusterMemoryBody> => {
     const res = await app.inject({ method: 'GET', url: '/api/v1/cluster/memory' });
     expect(res.statusCode).toBe(200);
@@ -90,6 +95,7 @@ describe.skipIf(!AVAILABLE)('Shared hold projection — two replicas over one Re
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await followerApp.close();
     await leaderApp.close();
     await replica.teardown();
@@ -189,5 +195,41 @@ describe.skipIf(!AVAILABLE)('Shared hold projection — two replicas over one Re
     ]);
     expect(followerAfter).toEqual(leaderMemory);
     expect(leaderMemory.workers[0]?.devices[0]?.memoryAvailableBytes).toBe(TOTAL - HELD);
+  });
+
+  it('a follower refuses a fallback snapshot built from superseded holds (AC4)', async () => {
+    // Both replicas start from the empty projection.
+    await harness.memoryBudget.refreshAll();
+    expect(await harness.redis.get(snapshotKey())).not.toBeNull();
+
+    // Real interleaving, not a value stand-in: the follower's refresh loads the projection, and
+    // the leader publishes a hold from inside that refresh's worker-key scan — after the load,
+    // before the report fetch and the guarded snapshot write. The follower's loaded view is
+    // therefore provably superseded when its compare-and-set runs.
+    const redis = replica.redis;
+    const realScan = redis.scan.bind(redis);
+    let leaderSnapshot: string | null = null;
+    vi.spyOn(redis, 'scan').mockImplementationOnce((async (...args: unknown[]) => {
+      harness.memoryBudget.reserveCapacity(WORKER_ID, 0, 'inst-cold', HELD);
+      await harness.memoryBudget.publishHolds();
+      await harness.memoryBudget.refreshAll();
+      leaderSnapshot = await harness.redis.get(snapshotKey());
+      return (realScan as (...a: unknown[]) => Promise<unknown>)(...args);
+    }) as never);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    await replica.memoryBudget.refreshAll(new Set([WORKER_ID]));
+
+    expect(snapshotAvailable(leaderSnapshot)).toBe(TOTAL - HELD);
+    // The real Lua compare-and-set refused the stale write: the leader's snapshot is untouched.
+    expect(await harness.redis.get(snapshotKey())).toBe(leaderSnapshot);
+    expect(warn.mock.calls.filter(([msg]) => /hold view changed/.test(String(msg)))).toHaveLength(
+      1,
+    );
+
+    // With an unchanged hold view the guarded write lands: the follower still owns the key.
+    await harness.redis.del(snapshotKey());
+    await replica.memoryBudget.refreshAll(new Set([WORKER_ID]));
+    expect(snapshotAvailable(await harness.redis.get(snapshotKey()))).toBe(TOTAL - HELD);
   });
 });

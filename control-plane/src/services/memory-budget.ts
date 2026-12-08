@@ -174,6 +174,35 @@ export function parseHoldsProjection(raw: string): HoldsProjection | null {
   return projection;
 }
 
+/**
+ * Stands in for "the hold projection key did not exist when this follower loaded it". JSON text
+ * always starts with `{`, `[`, `"`, a digit, `-`, `t`, `f` or `n`, so no projection value can
+ * equal this string.
+ */
+const HOLDS_MISSING_SENTINEL = '__MISSING__';
+
+/**
+ * Compare-and-set for the BFF fallback snapshot (#405 AC4): write `KEYS[2]` only when `KEYS[1]`
+ * still holds the projection the follower's figures were computed from, so a refresh that loaded
+ * an older hold view can never overwrite a newer, hold-adjusted snapshot. A Lua script makes the
+ * compare and the write one atomic step — a separate GET and SET would leave a round-trip in
+ * which the leader's publish could slip between them.
+ *
+ * ARGV: [1] expected raw projection value, [2] snapshot JSON, [3] snapshot TTL in seconds,
+ * [4] the missing sentinel. Returns 1 when written, 0 when the hold view moved.
+ */
+const PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED = `
+local current = redis.call('GET', KEYS[1])
+local expected = ARGV[1]
+if expected == ARGV[4] then
+  if current then return 0 end
+elseif current ~= expected then
+  return 0
+end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+return 1
+`;
+
 /** Recover the worker id from a `<prefix>:workers:<workerId>:memory` key. */
 function workerIdFromMemoryKey(prefix: string, key: string): string {
   const prefixSegment = redisKey(prefix, 'workers') + ':';
@@ -321,6 +350,14 @@ export class MemoryBudgetService {
    */
   private replicatedHolds: HoldsProjection = new Map();
 
+  /**
+   * The raw value `replicatedHolds` was loaded from (follower only; `null` when the key did not
+   * exist at load time). `writeClusterMemorySnapshot` compares it with the key inside one atomic
+   * Lua step, so a fallback snapshot computed from a hold view the leader has since superseded is
+   * never published.
+   */
+  private loadedHoldsRaw: string | null = null;
+
   /** Serializes projection writes so an older snapshot can never land after a newer one. */
   private publishChain: Promise<void> = Promise.resolve();
 
@@ -409,6 +446,7 @@ export class MemoryBudgetService {
     const raw = await this.redis.get(redisKey(this.keyPrefix, 'memory', 'holds'));
     if (raw === null) {
       this.replicatedHolds = new Map();
+      this.loadedHoldsRaw = null;
       return;
     }
     const parsed = parseHoldsProjection(raw);
@@ -418,6 +456,8 @@ export class MemoryBudgetService {
       );
     }
     this.replicatedHolds = parsed;
+    // Assigned only after a successful parse so it always identifies the served view.
+    this.loadedHoldsRaw = raw;
   }
 
   /**
@@ -811,7 +851,8 @@ export class MemoryBudgetService {
    * After refreshing, writes a per-device memory snapshot to
    * `{prefix}:cluster:memory` so the dashboard BFF can serve stale data
    * when the control plane is unreachable. Both replicas write the same hold-adjusted figures
-   * (#405), but the key remains last-writer-wins across ticks — see `writeClusterMemorySnapshot`.
+   * (#405); a follower's write is a compare-and-set against the hold view it loaded, so a
+   * snapshot computed from superseded holds never lands — see `writeClusterMemorySnapshot`.
    */
   async refreshAll(restrictToWorkerIds?: ReadonlySet<string>): Promise<void> {
     // #405: establish the holds view before any budget is computed. The write authority rebuilds
@@ -924,10 +965,17 @@ export class MemoryBudgetService {
    * Key: `{prefix}:cluster:memory`
    * TTL: 300 seconds (gives BFF up to 5 minutes of stale data).
    *
-   * Both replicas write this key with the hold-adjusted figures (#405), but the key stays
-   * last-writer-wins across ticks: a follower's snapshot built from the previous tick can still
-   * land after a newer one, exactly as before #405. The TTL bounds how long a stale write is
-   * served; agreeing on the holds only removes the figures' difference, not the write order.
+   * Both replicas write this key with the hold-adjusted figures (#405). The leader writes it
+   * unconditionally (its figures come from its own ledger, the truth). A follower's figures are
+   * only as fresh as the hold view it loaded at the start of this refresh, so it writes through
+   * one atomic compare-and-set that refuses the write when the shared projection no longer holds
+   * the value the refresh loaded — the leader's or the next tick's snapshot stands instead. The
+   * fallback is therefore never published from superseded holds, while a restricted follower
+   * refresh still owns the key (an empty pool must replace a removed worker's snapshot).
+   *
+   * Residual window, inherent to last-writer-wins across ticks: a hold change published after
+   * this write commits leaves the snapshot one hold behind until the next tick — ordinary tick
+   * lag, not a write computed from a stale view.
    */
   private async writeClusterMemorySnapshot(): Promise<void> {
     const budgets = this.getAllBudgets();
@@ -950,7 +998,27 @@ export class MemoryBudgetService {
     const snapshot = { workers, summary };
 
     const key = redisKey(this.keyPrefix, 'cluster', 'memory');
-    await this.redis.set(key, JSON.stringify(snapshot), 'EX', 300);
+    if (this.isLeader()) {
+      await this.redis.set(key, JSON.stringify(snapshot), 'EX', 300);
+      return;
+    }
+    // The eval's own Redis error propagates (the tick's safeStep records it), matching the load's
+    // loud policy: a fallback that cannot be verified must not be silently written.
+    const result = await this.redis.eval(
+      PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED,
+      2,
+      redisKey(this.keyPrefix, 'memory', 'holds'),
+      key,
+      this.loadedHoldsRaw ?? HOLDS_MISSING_SENTINEL,
+      JSON.stringify(snapshot),
+      String(300),
+      HOLDS_MISSING_SENTINEL,
+    );
+    if (Number(result) === 0) {
+      console.warn(
+        '[memory-budget] the shared hold view changed during this follower refresh — skipping the cluster:memory fallback write so the newer snapshot stands',
+      );
+    }
   }
 
   /** Return the current in-memory budget for a worker, with staleness flag applied. */

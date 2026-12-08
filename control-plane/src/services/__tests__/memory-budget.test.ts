@@ -64,6 +64,7 @@ function makeSharedRedis(workerReports: Record<string, string> = {}): {
   ttls: Map<string, number>;
   get: Mock;
   set: Mock;
+  eval: Mock;
 } {
   const store = new Map<string, string>(Object.entries(workerReports));
   const ttls = new Map<string, number>();
@@ -87,8 +88,23 @@ function makeSharedRedis(workerReports: Record<string, string> = {}): {
         Promise.resolve(pending.map((k) => [null, store.get(k) ?? null] as [null, string | null])),
     };
   });
-  const redis = { get, set, scan, pipeline } as unknown as Redis;
-  return { redis, store, ttls, get, set };
+  // Lua is not executed here: this emulates PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED (GET KEYS[1],
+  // compare against ARGV[1], then SET KEYS[2] … EX ARGV[3]) with the production argument order in
+  // one synchronous step, so a unit test can observe the compare-and-set decision. The real
+  // script's atomicity is exercised against a real Redis in holds-projection.integration.test.ts.
+  const evalMock = vi.fn((_script: string, _numKeys: number, ...args: unknown[]) => {
+    const [holdsKey, snapshotKey, expected, value, ttl, sentinel] = args as string[];
+    const current = store.get(holdsKey) ?? null;
+    if (expected === sentinel) {
+      if (current !== null) return Promise.resolve(0);
+    } else if (current !== expected) {
+      return Promise.resolve(0);
+    }
+    // Delegate the write to the same `set` mock, so call recording matches the script's SET.
+    return Promise.resolve(set(snapshotKey, value, 'EX', Number(ttl))).then(() => 1);
+  });
+  const redis = { get, set, scan, pipeline, eval: evalMock } as unknown as Redis;
+  return { redis, store, ttls, get, set, eval: evalMock };
 }
 
 // Doctrine (#163 round 2): a device's memoryUsedBytes IS the NVML-measured figure — there is no
@@ -2014,6 +2030,14 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
   const deviceAvailable = (service: MemoryBudgetService, workerId = 'w1'): number | undefined =>
     service.getWorkerBudget(workerId)?.devices[0]?.availableBytes;
 
+  const snapshotAvailable = (raw: string | undefined): number | undefined => {
+    if (raw === undefined) return undefined;
+    const parsed = JSON.parse(raw) as {
+      workers: Array<{ devices: Array<{ memoryAvailableBytes: number }> }>;
+    };
+    return parsed.workers[0]?.devices[0]?.memoryAvailableBytes;
+  };
+
   let warnSpy: MockInstance;
 
   beforeEach(() => {
@@ -2347,6 +2371,94 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
       workers: Array<{ devices: Array<{ memoryAvailableBytes: number }> }>;
     };
     expect(parsed.workers[0]?.devices[0]?.memoryAvailableBytes).toBe(TOTAL - HELD);
+  });
+
+  it('a follower never publishes a fallback snapshot from a superseded hold view', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+
+    // Both replicas start from the empty projection.
+    await leader.refreshAll();
+    await follower.refreshAll(new Set(['w1']));
+
+    // The leader takes a hold: it republishes the projection and its hold-adjusted snapshot.
+    leader.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await leader.publishHolds();
+    await leader.refreshAll();
+    const leaderSnapshot = shared.store.get(SNAPSHOT_KEY);
+    expect(snapshotAvailable(leaderSnapshot)).toBe(TOTAL - HELD);
+
+    // The follower's refresh loaded before that publish: the load is served the pre-hold value (no
+    // key) while the store already holds the new projection. Modeled, not timed — the guard
+    // compares values, so this is exactly the state a slow refresh sees.
+    const readStore = shared.get.getMockImplementation()!;
+    shared.get.mockImplementationOnce((key: string) =>
+      Promise.resolve(key === HOLDS_KEY ? null : readStore(key)),
+    );
+    shared.set.mockClear();
+    shared.eval.mockClear();
+    await follower.refreshAll(new Set(['w1']));
+
+    // The atomic compare-and-set refused: the key still carries the leader's hold-adjusted string.
+    expect(shared.set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY)).toHaveLength(0);
+    expect(shared.store.get(SNAPSHOT_KEY)).toBe(leaderSnapshot);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0]?.[0]).toMatch(/hold view changed/);
+
+    // One eval: the hold and snapshot keys, the loaded raw (the missing sentinel), the refused
+    // snapshot JSON, the 300 s TTL and the sentinel.
+    expect(shared.eval).toHaveBeenCalledTimes(1);
+    const [script, numKeys, holdsKey, snapshotKey, expected, json, ttl, sentinel] =
+      shared.eval.mock.calls[0] as [string, number, ...string[]];
+    expect(script).toContain("redis.call('GET', KEYS[1])");
+    expect(numKeys).toBe(2);
+    expect(holdsKey).toBe(HOLDS_KEY);
+    expect(snapshotKey).toBe(SNAPSHOT_KEY);
+    expect(expected).toBe(sentinel);
+    expect(sentinel).toBe('__MISSING__');
+    expect(ttl).toBe('300');
+    expect(snapshotAvailable(json)).toBe(TOTAL); // the superseded figure that never landed
+
+    // The next tick loads the new projection and publishes from it — the staleness is one tick.
+    await follower.refreshAll(new Set(['w1']));
+    expect(snapshotAvailable(shared.store.get(SNAPSHOT_KEY))).toBe(TOTAL - HELD);
+  });
+
+  it('a follower writes the fallback snapshot when the hold view is unchanged', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+
+    await leader.refreshAll();
+    leader.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await leader.publishHolds();
+
+    await follower.refreshAll(new Set(['w1']));
+
+    expect(shared.eval).toHaveBeenCalledTimes(1);
+    expect(shared.ttls.get(SNAPSHOT_KEY)).toBe(300);
+    expect(snapshotAvailable(shared.store.get(SNAPSHOT_KEY))).toBe(TOTAL - HELD);
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('the leader publishes the snapshot with a plain SET and no projection read', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    await leader.refreshAll();
+    leader.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await leader.publishHolds();
+
+    shared.set.mockClear();
+    shared.get.mockClear();
+    await leader.refreshAll();
+
+    expect(shared.eval).not.toHaveBeenCalled();
+    expect(shared.get.mock.calls.filter(([key]) => key === HOLDS_KEY)).toHaveLength(0);
+    const writes = shared.set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.slice(2)).toEqual(['EX', 300]);
+    expect(snapshotAvailable(shared.store.get(SNAPSHOT_KEY))).toBe(TOTAL - HELD);
   });
 
   it('parseHoldsProjection rejects every non-canonical shape and accepts zeros and fractions', () => {
