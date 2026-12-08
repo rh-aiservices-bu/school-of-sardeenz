@@ -399,12 +399,15 @@ describe('ModuleStoreService shared import state (#404)', () => {
 
   it('an IMPORTING marker self-expires after the TTL and the view falls back to the fs', async () => {
     const b = service(dirB);
+    // Marker and claim share the lease; without the claim the marker is crash residue and is ignored
+    // by the reader rule below, so both are seeded here.
     await fake.client.set(
       KEY,
       JSON.stringify({ id: 'vllm-0.21', state: CatalogItemState.IMPORTING, percentComplete: 40 }),
       'EX',
       300,
     );
+    await fake.client.set(CLAIM_KEY, 'owner-token', 'EX', 300);
     expect((await b.getAllTransient()).size).toBe(1);
 
     fake.advance(301_000);
@@ -421,6 +424,32 @@ describe('ModuleStoreService shared import state (#404)', () => {
       transient,
     );
     expect(view.runners[0].status.state).toBe(CatalogItemState.NOT_IMPORTED);
+  });
+
+  it('ignores an IMPORTING marker with no live claim but shows FAILED regardless', async () => {
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const b = new ModuleStoreService(
+      fake.client,
+      'test',
+      dirB,
+      new StubImporter(1),
+      (e) => events.push(e),
+      log,
+    );
+    // Crash residue: a marker whose importer is gone (every write that keeps one alive is guarded by
+    // the claim) must not be shown as an import in progress.
+    await fake.client.set(
+      KEY,
+      JSON.stringify({ id: 'vllm-0.21', state: CatalogItemState.IMPORTING }),
+    );
+    expect((await b.getAllTransient()).size).toBe(0);
+
+    // A finished failure has already released its claim, so it is shown without one.
+    await fake.client.set(
+      KEY,
+      JSON.stringify({ id: 'vllm-0.21', state: CatalogItemState.FAILED, error: 'boom' }),
+    );
+    expect((await b.getAllTransient()).get('vllm-0.21')?.state).toBe(CatalogItemState.FAILED);
   });
 
   it('a FAILED marker persists with no TTL', async () => {
@@ -452,20 +481,17 @@ describe('ModuleStoreService shared import state (#404)', () => {
       const failedWriteStarted = new Promise<void>((resolve) => {
         failedWriteLanded = resolve;
       });
-      const realSet = fake.client.set.bind(fake.client) as (
-        key: string,
-        value: string,
-        ...args: unknown[]
-      ) => Promise<unknown>;
       const heldClient = {
         ...fake.client,
-        set: (key: string, value: string, ...args: unknown[]) => {
-          const written = realSet(key, value, ...args);
-          if (key === KEY && args.length === 0 && value.includes(CatalogItemState.FAILED)) {
+        // The failure script executes (FAILED lands with no TTL and the claim goes) and only its reply
+        // is held: a heartbeat due inside that round trip must not be able to add an expiry.
+        eval: (script: string, numKeys: number, ...args: (string | number)[]) => {
+          const executed = fake.client.eval(script, numKeys, ...args);
+          if (script.includes('catalog-import/fail')) {
             failedWriteLanded();
-            return written.then(() => failedWriteHeld).then(() => 'OK');
+            return executed.then(() => failedWriteHeld).then(() => 1);
           }
-          return written;
+          return executed;
         },
       } as unknown as Redis;
       const a = new ModuleStoreService(
@@ -496,10 +522,11 @@ describe('ModuleStoreService shared import state (#404)', () => {
     }
   });
 
-  it('a heartbeat tick still in flight when the failure lands leaves the marker non-expiring', async () => {
-    // The other half of the review finding: the tick starts before the failure but its pexpire runs
-    // after the FAILED write. Stopping the interval is not enough there — the renewal itself must
-    // notice the stopped heartbeat. Only the interval is faked, as in the neighbouring test.
+  it('a renewal parked before the failure leaves the marker non-expiring and is a no-op afterwards', async () => {
+    // Acceptance round 2, schedule 1: a heartbeat renewal is dispatched but parked; the importer then
+    // writes FAILED. The renewal must neither put an expiry on FAILED nor extend (or recreate) a claim
+    // it no longer owns. One script makes the check and the writes inseparable, so the parked renewal
+    // can only run before or after the failure, never inside it.
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
       let releaseImporter: () => void = () => {};
@@ -513,23 +540,24 @@ describe('ModuleStoreService shared import state (#404)', () => {
           throw new Error('pull failed');
         },
       };
-      let releaseClaimRead: () => void = () => {};
-      const claimReadHeld = new Promise<void>((resolve) => {
-        releaseClaimRead = resolve;
+      let releaseRenewal: () => void = () => {};
+      const renewalHeld = new Promise<void>((resolve) => {
+        releaseRenewal = resolve;
       });
-      let claimReadBegun: () => void = () => {};
-      const claimReadStarted = new Promise<void>((resolve) => {
-        claimReadBegun = resolve;
+      let renewalBegun: () => void = () => {};
+      const renewalStarted = new Promise<void>((resolve) => {
+        renewalBegun = resolve;
       });
+      const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
       const heldClient = {
         ...fake.client,
-        // Holds the heartbeat's ownership GET open, so its pexpire lands after the FAILED write.
-        get: (key: string) => {
-          if (key === CLAIM_KEY) {
-            claimReadBegun();
-            return fake.client.get(key).then((value) => claimReadHeld.then(() => value));
+        // Parks the whole renewal: nothing of the script has run when the failure lands.
+        eval: (script: string, numKeys: number, ...args: (string | number)[]) => {
+          if (!script.includes('catalog-import/renew')) {
+            return fake.client.eval(script, numKeys, ...args);
           }
-          return fake.client.get(key);
+          renewalBegun();
+          return renewalHeld.then(() => fake.client.eval(script, numKeys, ...args));
         },
       } as unknown as Redis;
       const a = new ModuleStoreService(
@@ -538,20 +566,25 @@ describe('ModuleStoreService shared import state (#404)', () => {
         dirA,
         stalled,
         (e) => events.push(e),
-        logger,
+        log,
       );
       const b = service(dirB);
       await a.startImport(entry());
       await vi.advanceTimersByTimeAsync(60_000);
-      await claimReadStarted;
+      await renewalStarted;
 
+      // The failure lands while the renewal is parked: FAILED without a TTL, claim gone.
       releaseImporter();
       await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED));
-      releaseClaimRead();
-      // Let the resumed renewal settle before reading the marker.
-      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.raw.get(KEY)?.expiresAt).toBeUndefined();
+      expect(fake.raw.has(CLAIM_KEY)).toBe(false);
+
+      // The parked renewal resumes with the old owner: a no-op, not an extension.
+      releaseRenewal();
+      await waitFor(() => log.warn.mock.calls.some(([, msg]) => /claim lost/i.test(String(msg))));
 
       expect(fake.raw.get(KEY)?.expiresAt).toBeUndefined();
+      expect(fake.raw.has(CLAIM_KEY)).toBe(false);
       fake.advance(301_000);
       const status = (await b.getAllTransient()).get('vllm-0.21');
       expect(status?.state).toBe(CatalogItemState.FAILED);
@@ -694,5 +727,190 @@ describe('ModuleStoreService shared import state (#404)', () => {
     await fake.client.set(KEY, 'not-json');
     expect((await b.getAllTransient()).size).toBe(0);
     expect(log.warn).toHaveBeenCalledWith({ key: KEY }, expect.stringMatching(/malformed/i));
+  });
+
+  // Acceptance round 2. Every ownership-validated mutation is one server-side script; the fake runs
+  // each handler in one step, so the check and its write cannot be interleaved in these schedules.
+  it('a stale release leaves a successor claim and status untouched', async () => {
+    // Schedule 2: the pre-publish check reads our token, a successor takes the claim and writes its
+    // marker, and this importer finishes. Nothing of the successor's may be deleted.
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const successor = JSON.stringify({
+      id: 'vllm-0.21',
+      state: CatalogItemState.IMPORTING,
+      percentComplete: 88,
+    });
+    let swapped = false;
+    const swapping = {
+      ...fake.client,
+      get: (key: string) => {
+        const read = fake.client.get(key);
+        if (key !== CLAIM_KEY || swapped) return read;
+        return read.then((value) => {
+          swapped = true;
+          void fake.client.set(CLAIM_KEY, 'successor-token', 'PX', 120_000);
+          void fake.client.set(KEY, successor, 'PX', 120_000);
+          return value;
+        });
+      },
+    } as unknown as Redis;
+    const late: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        await writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n');
+      },
+    };
+    const a = new ModuleStoreService(swapping, 'test', dirA, late, (e) => events.push(e), log);
+    await a.startImport(entry());
+    await waitFor(() =>
+      log.warn.mock.calls.some(([, msg]) => /revoked after publishing/.test(String(msg))),
+    );
+
+    expect(fake.raw.get(CLAIM_KEY)?.value).toBe('successor-token');
+    expect(fake.raw.get(CLAIM_KEY)?.expiresAt).toBe(120_000);
+    expect(fake.raw.get(KEY)?.value).toBe(successor);
+    expect(fake.raw.get(KEY)?.expiresAt).toBe(120_000);
+    expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED)).toBe(false);
+    expect((await a.listImportedStems()).size).toBe(0);
+  });
+
+  it('a revoked importer rejecting writes nothing over the successor', async () => {
+    // Schedule 3: uninstall revokes before the next heartbeat, a successor claims, then the revoked
+    // importer rejects. Its failure script is a no-op and no failure is announced.
+    await writeFile(join(dirA, 'vllm-0.21.sif'), 'x');
+    await writeFile(join(dirA, 'vllm-0.21.sif.metadata.json'), '{}');
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const rejecting: SifImporter = {
+      kind: 'stub',
+      import: async () => {
+        await gate;
+        throw new Error('pull failed');
+      },
+    };
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const a = new ModuleStoreService(
+      fake.client,
+      'test',
+      dirA,
+      rejecting,
+      (e) => events.push(e),
+      log,
+    );
+    await a.startImport(entry());
+
+    expect(await a.uninstall(entry())).toBe(true);
+    expect(fake.raw.has(CLAIM_KEY)).toBe(false);
+
+    const successor = JSON.stringify({
+      id: 'vllm-0.21',
+      state: CatalogItemState.IMPORTING,
+      percentComplete: 12,
+    });
+    await fake.client.set(CLAIM_KEY, 'successor-token', 'PX', 120_000);
+    await fake.client.set(KEY, successor, 'PX', 120_000);
+
+    release();
+    await waitFor(() =>
+      log.warn.mock.calls.some(([, msg]) => /Discarded a failed catalog import/.test(String(msg))),
+    );
+
+    expect(fake.raw.get(KEY)?.value).toBe(successor);
+    expect(fake.raw.get(KEY)?.expiresAt).toBe(120_000);
+    expect(fake.raw.get(CLAIM_KEY)?.value).toBe('successor-token');
+    expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED)).toBe(false);
+  });
+
+  it('an uninstall during the publish keeps the module uninstalled', async () => {
+    // Schedule 4: the pre-publish check has already read our token and the importer is parked before
+    // the rename; uninstall revokes and deletes; the importer resumes, renames, fails the post-publish
+    // check and rolls both files back.
+    let releasePreCheck: () => void = () => {};
+    const preCheckHeld = new Promise<void>((resolve) => {
+      releasePreCheck = resolve;
+    });
+    let preCheckBegun: () => void = () => {};
+    const preCheckStarted = new Promise<void>((resolve) => {
+      preCheckBegun = resolve;
+    });
+    let heldOnce = false;
+    const holding = {
+      ...fake.client,
+      get: (key: string) => {
+        const read = fake.client.get(key);
+        if (key !== CLAIM_KEY || heldOnce) return read;
+        heldOnce = true;
+        preCheckBegun();
+        return read.then((value) => preCheckHeld.then(() => value));
+      },
+    } as unknown as Redis;
+    const publishing: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        await writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n');
+      },
+    };
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const a = new ModuleStoreService(holding, 'test', dirA, publishing, (e) => events.push(e), log);
+    // A previously imported module the operator removes while the new import publishes.
+    await writeFile(join(dirA, 'vllm-0.21.sif'), 'old');
+    await writeFile(join(dirA, 'vllm-0.21.sif.metadata.json'), '{}');
+    await a.startImport(entry());
+    await preCheckStarted;
+
+    expect(await a.uninstall(entry())).toBe(true);
+    expect(fake.raw.has(CLAIM_KEY)).toBe(false);
+
+    releasePreCheck();
+    await waitFor(() =>
+      log.warn.mock.calls.some(([, msg]) => /revoked after publishing/.test(String(msg))),
+    );
+
+    expect((await a.listImportedStems()).size).toBe(0);
+    await expect(readFile(join(dirA, 'vllm-0.21.sif'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(join(dirA, 'vllm-0.21.sif.metadata.json'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED)).toBe(false);
+  });
+
+  it('progress from a zombie with a foreign claim never overwrites the successor status', async () => {
+    // Schedule 5: the importer is still pulling (it has not noticed the loss) and reports progress
+    // after a successor claimed and wrote its marker.
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const successor = JSON.stringify({
+      id: 'vllm-0.21',
+      state: CatalogItemState.IMPORTING,
+      percentComplete: 88,
+    });
+    const zombie: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        await gate;
+        opts.onProgress(50);
+        await writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n');
+      },
+    };
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const a = new ModuleStoreService(fake.client, 'test', dirA, zombie, (e) => events.push(e), log);
+    await a.startImport(entry());
+    await fake.client.set(CLAIM_KEY, 'successor-token', 'PX', 120_000);
+    await fake.client.set(KEY, successor, 'PX', 120_000);
+
+    release();
+    await waitFor(() =>
+      log.warn.mock.calls.some(([, msg]) =>
+        /Discarded a finished catalog import/.test(String(msg)),
+      ),
+    );
+
+    expect(fake.raw.get(KEY)?.value).toBe(successor);
+    expect(fake.raw.get(KEY)?.expiresAt).toBe(120_000);
+    expect(fake.raw.get(CLAIM_KEY)?.value).toBe('successor-token');
   });
 });

@@ -55,11 +55,15 @@ formats, model directory layout, and `model-settings.json` examples.
   one replica is visible from all. While an import runs its marker is renewed by a heartbeat, so a
   slow layer pull or the signature-verification step never lets it lapse mid-import; a per-entry
   claim makes retries single-flight, so an **Import** issued while one is running (or a retry after
-  a failure) reports the running import's progress instead of starting a second one. A stored
-  snapshot recorded from a different `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and
-  refetched from the configured source, even though the snapshot itself has no expiry — and a
-  snapshot fetched over plaintext `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is
-  rejected on every load and refresh once that opt-out is turned off.
+  a failure) reports the running import's progress instead of starting a second one. Every step that
+  validates that claim is atomic on the Redis side, so an importer whose claim was revoked — for
+  example by an **Uninstall** issued mid-import — can neither overwrite the newer state nor restore
+  the files it had just published, and a marker whose claim is gone reads as an interrupted import
+  rather than one still in progress. A stored snapshot recorded from a different
+  `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and refetched from the configured
+  source, even though the snapshot itself has no expiry — and a snapshot fetched over plaintext
+  `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is rejected on every load and refresh
+  once that opt-out is turned off.
 - **Import** resolves the digest-pinned OCI manifest, streams its single SIF layer directly onto
   the module store with byte-level progress, verifies the layer digest and SIF signature, and
   publishes it atomically. The imported image digest — and, when the catalog entry declares a

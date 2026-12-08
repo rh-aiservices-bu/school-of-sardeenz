@@ -1,5 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, rename, unlink, chmod, readFile, writeFile } from 'node:fs/promises';
+import {
+  access,
+  mkdir,
+  readdir,
+  rename,
+  unlink,
+  chmod,
+  readFile,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { ClusterEventType, CatalogItemState, type ControlPlaneComponents } from '@sardeenz/types';
 import type { CatalogEntry } from './catalog-service.js';
@@ -39,6 +48,71 @@ const SHIM_SOURCE_RE = /^[a-f0-9]{40}$/;
 const IMPORT_TRANSIENT_TTL_SECS = 300;
 const IMPORT_CLAIM_TTL_MS = IMPORT_TRANSIENT_TTL_SECS * 1000;
 const IMPORT_HEARTBEAT_INTERVAL_MS = 60_000;
+
+// Every mutation that validates ownership is one server-side script: a compare and a write issued as
+// separate commands can interleave with an operator uninstall or a lease takeover, letting a stale
+// importer delete or overwrite a successor's claim or marker. Each script runs on one connection
+// against one keyspace snapshot, so the state it checks is the state it acts on. A marker comment on
+// the first line lets the unit fake dispatch to a handler with the same semantics.
+//
+// Exported so the real-Redis integration suite can prove the Lua itself, not only the behaviour an
+// import happens to exercise.
+export const CATALOG_IMPORT_SCRIPTS = {
+  // Renew the claim while it is ours, and the marker only while it still says IMPORTING. Stopping the
+  // heartbeat before a terminal write is not enough on its own: a renewal could otherwise put a TTL
+  // on FAILED. If a renewal extends the marker first, the later no-TTL FAILED SET clears it.
+  renew: `
+-- sardeenz:catalog-import/renew
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+local raw = redis.call('GET', KEYS[2])
+if raw then
+  local ok, decoded = pcall(cjson.decode, raw)
+  if ok and type(decoded) == 'table' and decoded['state'] == 'IMPORTING' then
+    redis.call('PEXPIRE', KEYS[2], ARGV[2])
+  end
+end
+return 1
+`,
+  // Progress is display data written only by the claim holder, with a fresh lease on the marker.
+  progress: `
+-- sardeenz:catalog-import/progress
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3])
+return 1
+`,
+  // Record FAILED (deliberately without a TTL) and release the claim, but only while we still own it:
+  // a revoked or expired importer must never write over a successor's state.
+  fail: `
+-- sardeenz:catalog-import/fail
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[2], ARGV[2])
+redis.call('DEL', KEYS[1])
+return 1
+`,
+  // Completion (or plain release): drop the marker and the claim only while we still own the claim.
+  release: `
+-- sardeenz:catalog-import/release
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('DEL', KEYS[1])
+redis.call('DEL', KEYS[2])
+return 1
+`,
+  // Operator revocation: revoke the owner the caller just read, atomically. A successor that claimed
+  // in between keeps its claim and status. ARGV[1] is '' when no owner was read.
+  revoke: `
+-- sardeenz:catalog-import/revoke
+local owner = redis.call('GET', KEYS[1])
+if ARGV[1] == '' then
+  if owner then return 0 end
+elseif owner ~= ARGV[1] then
+  return 0
+end
+redis.call('DEL', KEYS[1])
+redis.call('DEL', KEYS[2])
+return 1
+`,
+} as const;
 
 // Ownership of one in-flight import. `token` identifies this importer's claim; `claimLost` latches
 // when a heartbeat or the pre-publish check finds the claim gone or owned by someone else, and
@@ -201,11 +275,21 @@ export class ModuleStoreService {
   // A Redis error propagates — GET /catalog must fail loudly, never read as "nothing importing".
   // The pattern's trailing ':' keeps the claim keys (`{prefix}:catalog:import-claim:<id>`) out of
   // the scan: only status keys are display data.
+  // An IMPORTING marker with no live claim is crash residue — every write that keeps one alive is
+  // guarded by the claim — so it is ignored and the view falls back to the fs. FAILED is shown
+  // regardless, because a finished failure has already released its claim.
   async getAllTransient(): Promise<Map<string, CatalogItemStatus>> {
     const out = new Map<string, CatalogItemStatus>();
     for (const key of await this.scanKeys(this.importKeyPattern)) {
       const status = await this.readTransient(key);
-      if (status) out.set(status.id, status);
+      if (!status) continue;
+      if (
+        status.state === CatalogItemState.IMPORTING &&
+        (await this.redis.get(this.claimKey(status.id))) === null
+      ) {
+        continue;
+      }
+      out.set(status.id, status);
     }
     return out;
   }
@@ -234,15 +318,20 @@ export class ModuleStoreService {
     return undefined;
   }
 
-  // Fire-and-forget progress persistence: ImportOptions.onProgress is synchronous. Writes are
-  // queued in call order on the one ioredis connection, so a later awaited DEL cannot overtake them.
-  private persistTransient(status: CatalogItemStatus, ttlSecs?: number): void {
-    const key = this.importKey(status.id);
-    const payload = JSON.stringify(status);
-    const write =
-      ttlSecs === undefined
-        ? this.redis.set(key, payload)
-        : this.redis.set(key, payload, 'EX', ttlSecs);
+  // Fire-and-forget progress persistence: ImportOptions.onProgress is synchronous. The script checks
+  // the claim and writes the marker in one step, so only the current holder can write display state.
+  // Writes are queued in call order on the one ioredis connection, so a later awaited write cannot
+  // overtake them.
+  private writeProgress(lease: ImportLease, status: CatalogItemStatus): void {
+    const write = this.redis.eval(
+      CATALOG_IMPORT_SCRIPTS.progress,
+      2,
+      this.claimKey(lease.id),
+      this.importKey(lease.id),
+      lease.token,
+      JSON.stringify(status),
+      IMPORT_CLAIM_TTL_MS,
+    );
     write.catch((err: unknown) => {
       this.logger.warn(
         { id: status.id, err: err instanceof Error ? err.message : String(err) },
@@ -270,14 +359,11 @@ export class ModuleStoreService {
     if (this.inFlight.has(entry.id)) {
       return importingReply(entry.id, await this.readTransient(key));
     }
-    const existing = await this.readTransient(key);
-    // Idempotent while a marker is live: an IMPORTING marker whose claim lapsed (the importer died
-    // and both keys are on the same lease) is left to expire rather than relaunched underneath it.
-    if (existing?.state === CatalogItemState.IMPORTING) return existing;
 
-    // The claim owns single-flight; the status key is display data. A stale FAILED marker is
-    // overwritten by the winner below — never deleted first, because a DEL racing another caller's
-    // claim is exactly what used to let two importers launch.
+    // The claim owns single-flight; the status key is display data. A stale IMPORTING marker is not
+    // proof of a live import (readers ignore one without a claim) and a stale FAILED marker is
+    // overwritten by the winner — never deleted first, because a DEL racing another caller's claim
+    // is exactly what used to let two importers launch.
     const token = randomUUID();
     const claimKey = this.claimKey(entry.id);
     const claimed = await this.redis.set(claimKey, token, 'PX', IMPORT_CLAIM_TTL_MS, 'NX');
@@ -294,7 +380,7 @@ export class ModuleStoreService {
       state: CatalogItemState.IMPORTING,
       percentComplete: 0,
     };
-    this.persistTransient(status, IMPORT_TRANSIENT_TTL_SECS);
+    this.writeProgress(lease, status);
     this.publish(
       ClusterEventType.CATALOG_IMPORT_STARTED,
       entry,
@@ -305,8 +391,8 @@ export class ModuleStoreService {
     return status;
   }
 
-  // Progress is display data written with a fresh TTL. A lapsed lease means the marker may already
-  // belong to a newer importer, so this one stops advertising its progress.
+  // Progress is display data written with a fresh TTL, atomically with the ownership check: a zombie
+  // that has not yet noticed it lost the claim cannot overwrite a successor's marker.
   private recordProgress(entry: CatalogEntry, lease: ImportLease, percentComplete: number): void {
     if (lease.claimLost) return;
     const status: CatalogItemStatus = {
@@ -314,7 +400,7 @@ export class ModuleStoreService {
       state: CatalogItemState.IMPORTING,
       percentComplete,
     };
-    this.persistTransient(status, IMPORT_TRANSIENT_TTL_SECS);
+    this.writeProgress(lease, status);
     this.publish(ClusterEventType.CATALOG_IMPORT_PROGRESS, entry, status);
   }
 
@@ -336,23 +422,25 @@ export class ModuleStoreService {
   }
 
   private async renewLease(lease: ImportLease): Promise<void> {
-    const claimKey = this.claimKey(lease.id);
     try {
-      // Compare the owner token before extending anything: an expired claim may already belong to a
-      // newer importer, and the previous holder must not extend it. The compare and the extend are
-      // two commands, so a claim that expires in between can be extended by this call — that only
-      // stretches the new owner's lease (its token is untouched), never revives a stale importer.
-      if ((await this.redis.get(claimKey)) !== lease.token) {
+      // One script compares the owner token and extends the claim, and extends the marker only while
+      // it still reads IMPORTING: a renewal can never put a TTL on a FAILED marker, and one that runs
+      // after a takeover only ever gets a zero back.
+      const renewed = Number(
+        await this.redis.eval(
+          CATALOG_IMPORT_SCRIPTS.renew,
+          2,
+          this.claimKey(lease.id),
+          this.importKey(lease.id),
+          lease.token,
+          IMPORT_CLAIM_TTL_MS,
+        ),
+      );
+      if (renewed === 0) {
         lease.claimLost = true;
         this.stopHeartbeat(lease);
         this.logger.warn({ id: lease.id }, 'Catalog import claim lost; stopping lease renewals');
-        return;
       }
-      // The importer stops the heartbeat before a terminal write; a tick already in flight must not
-      // extend the state that write is about to land (a FAILED marker would get a TTL).
-      if (lease.heartbeat === null) return;
-      await this.redis.pexpire(claimKey, IMPORT_CLAIM_TTL_MS);
-      await this.redis.pexpire(this.importKey(lease.id), IMPORT_CLAIM_TTL_MS);
     } catch (err) {
       // A Redis fault is not proof the claim is gone: keep importing and retry on the next tick.
       this.logger.warn(
@@ -362,14 +450,17 @@ export class ModuleStoreService {
     }
   }
 
+  // Release is a no-op when the claim was revoked or taken over: a stale releaser never deletes a
+  // successor's claim or marker.
   private async releaseClaim(lease: ImportLease): Promise<void> {
-    const claimKey = this.claimKey(lease.id);
     try {
-      // Release only a claim this importer still owns. The compare and the DEL are two commands, so
-      // a claim that expires in between could in principle be deleted just after a newer owner took
-      // it; reaching that window needs a Redis stall spanning a whole lease between two adjacent
-      // commands on the same connection.
-      if ((await this.redis.get(claimKey)) === lease.token) await this.redis.del(claimKey);
+      await this.redis.eval(
+        CATALOG_IMPORT_SCRIPTS.release,
+        2,
+        this.claimKey(lease.id),
+        this.importKey(lease.id),
+        lease.token,
+      );
     } catch (err) {
       this.logger.warn(
         { id: lease.id, err: err instanceof Error ? err.message : String(err) },
@@ -434,18 +525,52 @@ export class ModuleStoreService {
       }
       await rename(tmpPath, destPath);
       await rename(metadataTmpPath, metadataPath);
-      // Stop the heartbeat before the terminal write: a tick firing from here on must never re-apply
-      // a TTL to the marker this importer is about to delete.
+      // Re-check ownership after publishing too: an operator uninstall can revoke the claim while the
+      // renames run, and this importer must not restore a module that was just removed. Rolling the
+      // just-published files back is safe because a new owner cannot have published in this window;
+      // a new import started after the revocation legitimately installs the module again.
+      if (!(await this.ownsClaim(lease))) {
+        lease.claimLost = true;
+        await unlink(destPath).catch(() => {});
+        await unlink(metadataPath).catch(() => {});
+        this.logger.warn(
+          { id: entry.id },
+          'Discarded a finished catalog import: its claim was revoked after publishing',
+        );
+        return;
+      }
+      // Stop the heartbeat before the terminal release: nothing is being renewed after this point.
       this.stopHeartbeat(lease);
-      // The SIF is renamed into place, so every replica now derives IMPORTED from the fs.
-      // A failed DEL must not report a successful import as failed: the marker's TTL bounds it.
+      // The SIF is renamed into place, so every replica now derives IMPORTED from the fs. The marker
+      // and the claim go together, and only while this importer still owns the claim: a stale holder
+      // must never clear a successor's state.
+      // A failed release must not report a successful import as failed: the marker's TTL bounds it.
+      let stillOwner = true;
       try {
-        await this.redis.del(this.importKey(entry.id));
+        stillOwner =
+          Number(
+            await this.redis.eval(
+              CATALOG_IMPORT_SCRIPTS.release,
+              2,
+              this.claimKey(entry.id),
+              this.importKey(entry.id),
+              lease.token,
+            ),
+          ) === 1;
       } catch (err) {
         this.logger.error(
           { id: entry.id, err: err instanceof Error ? err.message : String(err) },
           'Failed to clear catalog import state',
         );
+      }
+      if (!stillOwner) {
+        // The claim was revoked in the last instant before the release: uninstall owns the outcome and
+        // already unlinked the files, so announce nothing.
+        this.logger.warn(
+          { id: entry.id },
+          'Catalog import claim lost before completion; not announcing the import',
+        );
+        return;
       }
       this.publish(
         ClusterEventType.CATALOG_IMPORT_COMPLETED,
@@ -462,29 +587,41 @@ export class ModuleStoreService {
         })
         .catch(() => {});
     } catch (err) {
-      // Stop the heartbeat before the terminal FAILED write: the marker is deliberately non-expiring,
-      // and a tick landing inside that write's round trip would pexpire it to the lease length.
+      // Stop the heartbeat before the terminal FAILED write: the marker is deliberately non-expiring.
       this.stopHeartbeat(lease);
       await unlink(tmpPath).catch(() => {});
       await unlink(metadataTmpPath).catch(() => {});
       const message = err instanceof Error ? err.message : String(err);
-      if (lease.claimLost) {
-        // The claim belongs to someone else now (or lapsed): its holder owns the display state, so
-        // this importer reports nothing rather than overwriting it with a FAILED marker.
-        this.logger.warn(
-          { id: entry.id, err: message },
-          'Discarded a failed catalog import after losing its claim',
-        );
-        return;
-      }
       const s: CatalogItemStatus = { id: entry.id, state: CatalogItemState.FAILED, error: message };
+      // One script writes FAILED (no TTL) and releases the claim, only while this importer still owns
+      // it: a revoked or expired importer cannot overwrite a successor's marker, and its rejection is
+      // not announced as a failure of the successor's import either.
+      let recorded: number | undefined;
       try {
-        await this.redis.set(this.importKey(entry.id), JSON.stringify(s));
-      } catch (err) {
+        recorded = Number(
+          await this.redis.eval(
+            CATALOG_IMPORT_SCRIPTS.fail,
+            2,
+            this.claimKey(entry.id),
+            this.importKey(entry.id),
+            lease.token,
+            JSON.stringify(s),
+          ),
+        );
+      } catch (writeErr) {
         this.logger.error(
-          { id: entry.id, err: err instanceof Error ? err.message : String(err) },
+          { id: entry.id, err: writeErr instanceof Error ? writeErr.message : String(writeErr) },
           'Failed to persist catalog import failure',
         );
+      }
+      if (recorded !== 1) {
+        if (recorded === 0) {
+          this.logger.warn(
+            { id: entry.id, err: message },
+            'Discarded a failed catalog import after losing its claim',
+          );
+        }
+        return;
       }
       this.publish(
         ClusterEventType.CATALOG_IMPORT_FAILED,
@@ -513,17 +650,19 @@ export class ModuleStoreService {
     const destPath = join(this.modulesDir, `${entry.sifName}.sif`);
     const metadataPath = join(this.modulesDir, `${entry.sifName}.sif.metadata.json`);
     try {
-      await unlink(destPath);
+      await access(destPath);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
       throw err;
     }
+    // Uninstall deliberately revokes an in-flight import (an operator cancellation), before the files
+    // go away: a still-running importer then fails its next ownership check and discards its result,
+    // so it can never rename a SIF back into place after the module was removed.
+    await this.revokeImport(entry.id);
+    await unlink(destPath).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== 'ENOENT') throw err;
+    });
     await unlink(metadataPath).catch(() => {});
-    // Uninstall revokes an import instead of taking its claim over: dropping the claim and the status
-    // makes a still-running importer fail its next ownership check and discard its result, so it can
-    // never rename a SIF back into place after the module was removed.
-    await this.redis.del(this.claimKey(entry.id));
-    await this.redis.del(this.importKey(entry.id));
     this.publish(
       ClusterEventType.CATALOG_MODULE_REMOVED,
       entry,
@@ -531,6 +670,20 @@ export class ModuleStoreService {
       `${entry.title} uninstalled`,
     );
     return true;
+  }
+
+  // Revoke whatever import is running for the id: the owner is read first and the revoke compares
+  // against it in one script, so a successor that claimed in between keeps its claim and status.
+  private async revokeImport(id: string): Promise<void> {
+    const claimKey = this.claimKey(id);
+    const owner = await this.redis.get(claimKey);
+    await this.redis.eval(
+      CATALOG_IMPORT_SCRIPTS.revoke,
+      2,
+      claimKey,
+      this.importKey(id),
+      owner ?? '',
+    );
   }
 
   private publish(

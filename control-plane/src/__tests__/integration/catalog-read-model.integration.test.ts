@@ -11,7 +11,7 @@ import {
   type TestHarness,
 } from './helpers/harness.js';
 import { CatalogService, type CatalogEntry } from '../../services/catalog-service.js';
-import { ModuleStoreService } from '../../services/module-store.js';
+import { ModuleStoreService, CATALOG_IMPORT_SCRIPTS } from '../../services/module-store.js';
 import { StubImporter, type SifImporter } from '../../services/sif-importer.js';
 import { buildCatalogView } from '../../services/catalog-view.js';
 import { redisKey } from '../../clients/redis.js';
@@ -107,12 +107,16 @@ describe.skipIf(!AVAILABLE)('shared catalog read model (#404)', () => {
 
   it('an IMPORTING marker on A is read by B and expires after its TTL', async () => {
     const key = redisKey(harness.keyPrefix, 'catalog', 'import', 'vllm-0.21');
+    const claimKey = redisKey(harness.keyPrefix, 'catalog', 'import-claim', 'vllm-0.21');
     await replica.redis.set(
       key,
       JSON.stringify({ id: 'vllm-0.21', state: CatalogItemState.IMPORTING, percentComplete: 40 }),
-      'EX',
-      1,
+      'PX',
+      1000,
     );
+    // The marker is only display state for a live import: without a claim the reader treats it as
+    // crash residue, so the lease is seeded on both keys as the importer's heartbeat would.
+    await replica.redis.set(claimKey, 'owner-token', 'PX', 1000);
     const a = moduleStore(harness, dirA);
     const b = moduleStore(replica, dirB);
     expect((await a.getAllTransient()).size).toBe(1);
@@ -164,6 +168,63 @@ describe.skipIf(!AVAILABLE)('shared catalog read model (#404)', () => {
       transient,
     );
     expect(view.runners[0].status.state).toBe(CatalogItemState.NOT_IMPORTED);
+  });
+
+  // The unit suite proves the schedules through a fake that dispatches each script to a handler in
+  // one step. This case proves the Lua itself against a real server: the comparison and the writes
+  // are one step there too, which is the property the fix depends on.
+  it('the ownership scripts hold against a real server', async () => {
+    const claimKey = redisKey(harness.keyPrefix, 'catalog', 'import-claim', 'vllm-0.21');
+    const statusKey = redisKey(harness.keyPrefix, 'catalog', 'import', 'vllm-0.21');
+    const run = (script: string, ...args: (string | number)[]) =>
+      harness.redis.eval(script, 2, claimKey, statusKey, ...args) as Promise<number>;
+    const importing = JSON.stringify({
+      id: 'vllm-0.21',
+      state: CatalogItemState.IMPORTING,
+      percentComplete: 40,
+    });
+    const failed = JSON.stringify({
+      id: 'vllm-0.21',
+      state: CatalogItemState.FAILED,
+      error: 'boom',
+    });
+
+    // renew extends the claim and an IMPORTING marker while the token matches.
+    await harness.redis.set(claimKey, 'token-a', 'PX', 60_000);
+    await harness.redis.set(statusKey, importing, 'PX', 60_000);
+    expect(await run(CATALOG_IMPORT_SCRIPTS.renew, 'token-a', 300_000)).toBe(1);
+    expect(await harness.redis.pttl(claimKey)).toBeGreaterThan(60_000);
+    expect(await harness.redis.pttl(statusKey)).toBeGreaterThan(60_000);
+
+    // renew never puts an expiry on FAILED, and a foreign token extends nothing.
+    await harness.redis.set(statusKey, failed);
+    expect(await run(CATALOG_IMPORT_SCRIPTS.renew, 'token-a', 300_000)).toBe(1);
+    expect(await harness.redis.pttl(statusKey)).toBe(-1);
+    expect(await run(CATALOG_IMPORT_SCRIPTS.renew, 'token-b', 300_000)).toBe(0);
+
+    // progress, fail and release from a foreign owner write and delete nothing.
+    expect(await run(CATALOG_IMPORT_SCRIPTS.progress, 'token-b', importing, 300_000)).toBe(0);
+    expect(await harness.redis.get(statusKey)).toBe(failed);
+    expect(
+      await run(CATALOG_IMPORT_SCRIPTS.fail, 'token-b', JSON.stringify({ error: 'zombie' })),
+    ).toBe(0);
+    expect(await harness.redis.get(statusKey)).toBe(failed);
+    expect(await harness.redis.get(claimKey)).toBe('token-a');
+    expect(await run(CATALOG_IMPORT_SCRIPTS.release, 'token-b')).toBe(0);
+    expect(await harness.redis.get(claimKey)).toBe('token-a');
+    expect(await harness.redis.get(statusKey)).toBe(failed);
+
+    // revoke with a stale owner (the claim changed after it was read) revokes nothing.
+    expect(await run(CATALOG_IMPORT_SCRIPTS.revoke, 'stale-owner')).toBe(0);
+    expect(await harness.redis.get(claimKey)).toBe('token-a');
+
+    // The owner's own failure lands without an expiry and drops the claim; revoke with no owner then
+    // clears the leftover marker (uninstall of a failed module).
+    expect(await run(CATALOG_IMPORT_SCRIPTS.fail, 'token-a', failed)).toBe(1);
+    expect(await harness.redis.pttl(statusKey)).toBe(-1);
+    expect(await harness.redis.exists(claimKey)).toBe(0);
+    expect(await run(CATALOG_IMPORT_SCRIPTS.revoke, '')).toBe(1);
+    expect(await harness.redis.exists(statusKey)).toBe(0);
   });
 
   it('a FAILED import persists across replicas and connections', async () => {
