@@ -80,12 +80,12 @@ export interface ReconciliationConfig {
    */
   readonly evictionMaxPerCycle: number;
   /**
-   * #403: consecutive completed discovery scans a worker's ACTIVE/STARTING instances must stay
-   * absent from — absent both from the worker pool and from the scan's `info` keys — before those
-   * instances are reaped as belonging to a worker that vanished before discovery ever saw it.
-   * Default 3 (≈90 s at the 30 s reconciliation interval), far above the ≤5 s a live worker needs
-   * to re-register a lapsed `info` key (registration.ts), so a transient key loss can never cost a
-   * live worker its instances. Integer 1–60.
+   * #403: consecutive completed discovery scans a worker's ACTIVE, STARTING and ERROR instances
+   * must stay absent from — absent both from the worker pool and from the scan's `info` keys —
+   * before those instances are reaped as belonging to a worker that vanished before discovery ever
+   * saw it. Default 3 (about 60–90 s at the 30 s reconciliation interval), far above the ≤5 s a
+   * live worker needs to re-register a lapsed `info` key (registration.ts), so a transient key loss
+   * can never cost a live worker its instances. Integer 1–60.
    */
   readonly workerVanishedAfterTicks: number;
 }
@@ -282,6 +282,10 @@ export class ReconciliationService {
         // therefore yields no memory at all.
         const poolIds = new Set(this.workerPool.getAllWorkers().map((w) => w.workerId));
         await this.safeStep('refreshMemoryBudgets', () => this.memoryBudget.refreshAll(poolIds));
+
+        // #403: a follower tick proves nothing, so a re-promoted leader must re-earn the whole
+        // confirmation window instead of reusing proofs collected before the leadership break.
+        this.vanishedWorkerTicks.clear();
 
         this.wasLeader = false;
         return;
@@ -1617,10 +1621,18 @@ export class ReconciliationService {
    * `handleDeadWorkers` owns workers that made it into the pool and then lost their heartbeat. A
    * worker that deregistered (or whose `info` key lapsed while no control plane was running) is in
    * no pool at all, so every other reap step — all of which require a pool member — leaves its
-   * ACTIVE/STARTING instances immortal: stop/delete answer `worker <id> is unknown`, the stale
-   * endpoint 502s, and the ledger row never clears. Proven vanished means both at once: absent
-   * from this tick's pool AND from this tick's *completed* `info` key scan, for
+   * ACTIVE, STARTING and ERROR instances immortal: stop/delete answer `worker <id> is unknown`, the
+   * stale endpoint 502s, and the ledger row never clears. ERROR is in scope on purpose (a deliberate
+   * widening of the issue's ACTIVE/STARTING scope): `recoverStuckInstances` runs earlier in the tick
+   * and turns an overdue STARTING instance of the vanished worker into ERROR, and a cleanup that
+   * fails after its ERROR write leaves the record terminal, so either shape would otherwise escape
+   * teardown forever. An instance of a proven-vanished worker is orphaned in any of those states;
+   * in-pool OFFLINE and null-worker instances stay excluded. Proven vanished means both at once:
+   * absent from this tick's pool AND from this tick's *completed* `info` key scan, for
    * `workerVanishedAfterTicks` consecutive proving ticks.
+   *
+   * A follower tick clears the counter: the reap is leader-only, so a leadership break means the
+   * proofs on either side of it cannot be chained — a re-promoted leader re-earns the whole window.
    *
    * The proof set comes from the scan's KEYS, never its parsed payloads (#286): a worker whose
    * info blob is malformed is still registered. `undefined` (the step threw) and `ok: false` (the
@@ -1661,7 +1673,8 @@ export class ReconciliationService {
       (instance) =>
         instance.workerId !== null &&
         (instance.state === ModelLifecycleState.ACTIVE ||
-          instance.state === ModelLifecycleState.STARTING) &&
+          instance.state === ModelLifecycleState.STARTING ||
+          instance.state === ModelLifecycleState.ERROR) &&
         !observed.has(instance.workerId),
     );
 
@@ -1695,12 +1708,18 @@ export class ReconciliationService {
       let cleaned = 0;
       for (const instance of instances) {
         try {
-          await this.lifecycle.transition(
-            instance.modelName,
-            instance.instanceId,
-            ModelLifecycleState.ERROR,
-            { errorMessage: `Worker ${workerId} is no longer registered` },
-          );
+          // An instance already in ERROR needs no transition — the lifecycle table allows no
+          // ERROR → ERROR edge, and re-writing the state would only add a failure mode. This is
+          // the shape left by a cleanup that failed after its ERROR write, or by a start that
+          // timed out before the window closed; the rest of the sequence finishes the teardown.
+          if (instance.state !== ModelLifecycleState.ERROR) {
+            await this.lifecycle.transition(
+              instance.modelName,
+              instance.instanceId,
+              ModelLifecycleState.ERROR,
+              { errorMessage: `Worker ${workerId} is no longer registered` },
+            );
+          }
           // Remove only this instance's endpoint — other instances of the same model on a live
           // worker must keep serving traffic. removeEndpoint no-ops if the instance never had an
           // endpoint registered (e.g. it died mid-STARTING).
@@ -1742,25 +1761,24 @@ export class ReconciliationService {
         }
       }
 
-      if (cleaned === 0) {
-        // No episode happened: keep the counter at the threshold so the next tick retries
-        // immediately, and claim nothing towards operators — a "Worker lost" notification would
-        // assert a cleanup that did not occur and make the instances wait a fresh N-tick window.
+      if (cleaned < instances.length) {
+        // Partial (or zero) success is not an episode: a candidate of this worker is still
+        // orphaned, so the absence continues rather than ending and recurring. Keep the counter at
+        // the threshold so the next tick retries at once, and claim nothing towards operators —
+        // the worker-loss event is owed to the whole absence, not to the instances that happened
+        // to clean up first (publishing here would emit a second WORKER_LEFT for one continuous
+        // absence once the survivor re-earns its window).
         this.vanishedWorkerTicks.set(workerId, this.config.workerVanishedAfterTicks);
         this.logger.warn(
-          { workerId, failedInstances: instances.length },
+          { workerId, cleanedInstances: cleaned, failedInstances: instances.length - cleaned },
           'Failed to clean up every instance of a vanished worker — retrying on the next reconciliation tick',
         );
         continue;
       }
-      if (cleaned < instances.length) {
-        this.logger.warn(
-          { workerId, cleanedInstances: cleaned, failedInstances: instances.length - cleaned },
-          'Cleaned only some instances of a vanished worker — the rest re-earn the confirmation window',
-        );
-      }
 
-      // The episode ends here: a recurrence needs N fresh proving ticks.
+      // The episode ends here — every instance of the worker was cleaned this tick — so a
+      // recurrence needs N fresh proving ticks. Exactly one WORKER_LEFT and one notification per
+      // absence.
       this.vanishedWorkerTicks.delete(workerId);
 
       await this.publishClusterEvent({

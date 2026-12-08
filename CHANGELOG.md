@@ -543,14 +543,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Instances of a worker that vanished before discovery are reaped (#403).** A worker that
   deregistered, or whose `info` key lapsed while no control plane was running, is in no pool, so
-  every pool-gated reconciliation step skipped its ACTIVE/STARTING instances forever: stop and a
-  non-forced delete answered `worker <id> is unknown` and the ledger row never cleared. A new
-  leader-only step treats a worker absent from *both* the pool and the tick's completed `info`-key
-  scan for `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive ticks (default 3, ≈90 s) as gone: the
-  instance becomes ERROR (`Worker <id> is no longer registered`), its endpoint and VRAM
-  reservations are released, and its Postgres row is deleted — one `WORKER_LEFT` and one
-  notification per worker episode. A thrown or uncompleted scan is never evidence, the proof set
-  comes from the scanned keys (a malformed info payload still proves registration), and in-pool
+  every pool-gated reconciliation step skipped its ACTIVE, STARTING and ERROR instances forever:
+  stop and a non-forced delete answered `worker <id> is unknown` and the ledger row never cleared.
+  A new leader-only step treats a worker absent from *both* the pool and the tick's completed
+  `info`-key scan for `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive ticks (default 3, about
+  60–90 s) as gone: the instance becomes ERROR (`Worker <id> is no longer registered`), its
+  endpoint and VRAM reservations are released, and its Postgres row is deleted. ERROR instances are
+  in scope because a start that timed out, or a cleanup that failed after the ERROR write, is just
+  as orphaned; one `WORKER_LEFT` and one notification are published per worker absence, and only
+  once every instance was retired — a partial failure keeps retrying without claiming an episode.
+  A thrown or uncompleted scan is never evidence, a follower tick restarts the window, the proof
+  set comes from the scanned keys (a malformed info payload still proves registration), and in-pool
   OFFLINE workers keep going through the dead-worker path with their rows retained (#241).
 
 - **A slow or queued model start no longer fails with `fetch failed` after about five minutes.** The
