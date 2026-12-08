@@ -46,11 +46,12 @@ export interface Config {
    */
   readonly recoveryStalledAfterTicks: number;
   /**
-   * #403: consecutive completed discovery scans a worker's ACTIVE, STARTING and ERROR instances
-   * must stay absent from — absent both from the worker pool and from the scan's `info` keys —
-   * before those instances are reaped as belonging to a worker that vanished before discovery.
-   * Integer 1–60, default 3 (about 60–90 s at the 30 s reconciliation interval, far above the ≤5 s
-   * a live worker needs to re-register a lapsed `info` key).
+   * #403: consecutive completed discovery scans a worker's ACTIVE and STARTING instances — plus
+   * the ERROR instances the reap already tracks for that worker — must stay absent from — absent
+   * both from the worker pool and from the scan's `info` keys — before those instances are reaped
+   * as belonging to a worker that vanished before discovery. Integer 1–60, default 3 (about 60–90 s
+   * at the 30 s reconciliation interval, far above the ≤5 s a live worker needs to re-register a
+   * lapsed `info` key).
    */
   readonly workerVanishedAfterTicks: number;
   // Runner catalog + SIF import
@@ -254,7 +255,8 @@ function recoveryStalledAfterTicksEnv(): number {
 
 /**
  * #403: consecutive completed discovery scans a worker must stay absent from (both the pool and
- * the scanned `info` keys) before its ACTIVE, STARTING and ERROR instances are reaped. Default 3 —
+ * the scanned `info` keys) before its ACTIVE and STARTING instances — and the ERROR instances the
+ * reap already tracks for it — are reaped. Default 3 —
  * three consecutive scans, about 60–90 s at the 30 s reconciliation interval depending on where the
  * absence starts relative to the next tick, far above the ≤5 s a live worker needs to re-register a
  * lapsed `info` key (registration.ts), so a transient key loss can never cost a live worker its

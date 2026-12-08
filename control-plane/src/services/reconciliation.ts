@@ -80,12 +80,13 @@ export interface ReconciliationConfig {
    */
   readonly evictionMaxPerCycle: number;
   /**
-   * #403: consecutive completed discovery scans a worker's ACTIVE, STARTING and ERROR instances
-   * must stay absent from — absent both from the worker pool and from the scan's `info` keys —
-   * before those instances are reaped as belonging to a worker that vanished before discovery ever
-   * saw it. Default 3 (about 60–90 s at the 30 s reconciliation interval), far above the ≤5 s a
-   * live worker needs to re-register a lapsed `info` key (registration.ts), so a transient key loss
-   * can never cost a live worker its instances. Integer 1–60.
+   * #403: consecutive completed discovery scans a worker's ACTIVE and STARTING instances — plus
+   * the ERROR instances the reap already tracks for that worker — must stay absent from — absent
+   * both from the worker pool and from the scan's `info` keys — before those instances are reaped
+   * as belonging to a worker that vanished before discovery ever saw it. Default 3 (about 60–90 s
+   * at the 30 s reconciliation interval), far above the ≤5 s a live worker needs to re-register a
+   * lapsed `info` key (registration.ts), so a transient key loss can never cost a live worker its
+   * instances. Integer 1–60.
    */
   readonly workerVanishedAfterTicks: number;
 }
@@ -349,7 +350,7 @@ export class ReconciliationService {
         'resumeStartupLogCapture',
         () => this.startupLogCapture?.resumeIncomplete() ?? Promise.resolve(),
       );
-      await this.safeStep('recoverStuckInstances', () => this.recoverStuckInstances());
+      await this.safeStep('recoverStuckInstances', () => this.recoverStuckInstances(discovery));
       await this.safeStep('recoverAmbiguousStarts', () => this.recoverAmbiguousStarts());
       await this.safeStep('reconcileMissingRunners', () => this.reconcileMissingRunners());
       // #403: instances of a worker that vanished before discovery ever saw it are in no pool, so
@@ -878,7 +879,18 @@ export class ReconciliationService {
     }
   }
 
-  private async recoverStuckInstances(): Promise<void> {
+  /**
+   * Turn instances stuck in a transitional state past their timeout into ERROR.
+   *
+   * #403: a timeout is only actionable while the instance's worker is ours to report on. When the
+   * worker is in no pool and this tick's *completed* discovery scan does not list it either, the
+   * vanished-worker reap owns the instance and retires it after its own confirmation window — with
+   * its own worker-episode event — so flipping it ERROR here would spend the timeout on a worker
+   * no operator was ever told about, and hand the reap an already-terminal record. Anything short
+   * of proof of absence (a worker in the pool, a null `workerId`, or a scan that lists the worker)
+   * keeps today's timeout.
+   */
+  private async recoverStuckInstances(discovery: DiscoveryOutcome | undefined): Promise<void> {
     const allInstances = await this.lifecycle.getAllInstances();
     const now = Date.now();
 
@@ -892,6 +904,24 @@ export class ReconciliationService {
 
       const stateAge = now - new Date(instance.stateChangedAt).getTime();
       if (stateAge <= timeoutMs) continue;
+
+      if (
+        instance.workerId !== null &&
+        !this.workerPool.getWorker(instance.workerId) &&
+        (discovery?.ok !== true || !discovery.workerIds.includes(instance.workerId))
+      ) {
+        this.logger.warn(
+          {
+            modelName: instance.modelName,
+            instanceId: instance.instanceId,
+            workerId: instance.workerId,
+            state: instance.state,
+            stateAgeSecs: Math.round(stateAge / 1000),
+          },
+          'Worker is not registered — deferring the stuck-instance timeout to vanished-worker reaping',
+        );
+        continue;
+      }
 
       try {
         await this.lifecycle.transition(
@@ -1621,18 +1651,21 @@ export class ReconciliationService {
    * `handleDeadWorkers` owns workers that made it into the pool and then lost their heartbeat. A
    * worker that deregistered (or whose `info` key lapsed while no control plane was running) is in
    * no pool at all, so every other reap step — all of which require a pool member — leaves its
-   * ACTIVE, STARTING and ERROR instances immortal: stop/delete answer `worker <id> is unknown`, the
-   * stale endpoint 502s, and the ledger row never clears. ERROR is in scope on purpose (a deliberate
-   * widening of the issue's ACTIVE/STARTING scope): `recoverStuckInstances` runs earlier in the tick
-   * and turns an overdue STARTING instance of the vanished worker into ERROR, and a cleanup that
-   * fails after its ERROR write leaves the record terminal, so either shape would otherwise escape
-   * teardown forever. An instance of a proven-vanished worker is orphaned in any of those states;
-   * in-pool OFFLINE and null-worker instances stay excluded. Proven vanished means both at once:
-   * absent from this tick's pool AND from this tick's *completed* `info` key scan, for
-   * `workerVanishedAfterTicks` consecutive proving ticks.
+   * ACTIVE and STARTING instances immortal: stop/delete answer `worker <id> is unknown`, the stale
+   * endpoint 502s, and the ledger row never clears. ERROR instances are retired only while this
+   * path is *already tracking that worker* — ones it transitioned itself in a cleanup that then
+   * failed after the ERROR write, and ones `recoverStuckInstances` deferred here instead of
+   * timing them out. The rows `handleDeadWorkers` retains per #241 are explicitly **not** in
+   * scope: that path always ran with the worker still in its pool, so this path never counted the
+   * worker, and its ERROR rows stay with `reconcileInstanceTable`. An instance of a
+   * proven-vanished worker is orphaned in any of those states; in-pool OFFLINE and null-worker
+   * instances stay excluded. Proven vanished means both at once: absent from this tick's pool AND
+   * from this tick's *completed* `info` key scan, for `workerVanishedAfterTicks` consecutive
+   * proving ticks.
    *
-   * A follower tick clears the counter: the reap is leader-only, so a leadership break means the
-   * proofs on either side of it cannot be chained — a re-promoted leader re-earns the whole window.
+   * A follower tick clears the counter: the reap is leader-only, so a follower tick restarts the
+   * window — the proofs on either side of it cannot be chained, and a re-promoted leader re-earns
+   * the whole window.
    *
    * The proof set comes from the scan's KEYS, never its parsed payloads (#286): a worker whose
    * info blob is malformed is still registered. `undefined` (the step threw) and `ok: false` (the
@@ -1672,10 +1705,17 @@ export class ReconciliationService {
     const candidates = allInstances.filter(
       (instance) =>
         instance.workerId !== null &&
+        !observed.has(instance.workerId) &&
         (instance.state === ModelLifecycleState.ACTIVE ||
           instance.state === ModelLifecycleState.STARTING ||
-          instance.state === ModelLifecycleState.ERROR) &&
-        !observed.has(instance.workerId),
+          // An ERROR instance joins only a worker this path is already tracking: a cleanup that
+          // failed after its own ERROR write keeps the counter at the threshold, and
+          // `recoverStuckInstances` defers an overdue start here instead of writing ERROR. A
+          // pre-existing ERROR row of a worker that died while pooled was never tracked — its
+          // worker was in the pool every time `handleDeadWorkers` ran, so this path never counted
+          // it — and that row is #241's to keep (see the docblock).
+          (instance.state === ModelLifecycleState.ERROR &&
+            this.vanishedWorkerTicks.has(instance.workerId))),
     );
 
     // Counter hygiene (mirrors the unclaimed-runner sweep): a worker with no candidate this tick

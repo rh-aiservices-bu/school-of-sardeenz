@@ -283,23 +283,26 @@ proof is the worker's own liveness statement, not a timer — a leader tick scan
 keys, so a worker absent from both the pool and a *completed* scan of that key namespace has
 deregistered or let its registration key lapse. After `SARDEENZ_WORKER_VANISHED_AFTER_TICKS`
 consecutive such scans (default 3 — three consecutive scans, about 60–90 s at the default 30 s
-interval depending on where the absence starts relative to the next tick) the worker's ACTIVE,
-STARTING and ERROR instances are retired: each becomes `ERROR` (`Worker <id> is no longer
+interval depending on where the absence starts relative to the next tick) the worker's ACTIVE and
+STARTING instances are retired — plus the ERROR instances the step already tracks for that worker,
+meaning ones it transitioned itself before a cleanup failed and ones an overdue start was deferred
+into instead of timing out. Each becomes `ERROR` (`Worker <id> is no longer
 registered`), its endpoint and VRAM reservations are released and its ledger row is deleted, and
 one `WORKER_LEFT` event and one notification are published per worker episode — only once every
 instance of that worker has been retired in the same tick, so a partially failed cleanup publishes
-nothing and retries on the next tick. ERROR instances are in scope on purpose: an instance whose
-start timed out after its worker vanished, or whose cleanup failed after the ERROR write, is
-orphaned by the same absence and would otherwise never be retired. Two shapes are never evidence: a
+nothing and retries on the next tick. ERROR rows the dead-worker path retains (#241) are **not**
+adopted: that path ran while the worker was still in the pool, so this one never counted it, and
+those rows stay with the instance-table prune. Two shapes are never evidence: a
 scan that fails or throws (a Redis outage must not retire the cluster) and any window short of the
 configured count, and because a live worker re-registers a lapsed key within seconds, its
 reappearance restarts the window instead of building toward a retirement. A follower tick neither
-counts nor preserves a proof: a leadership break restarts the window.
+counts nor preserves a proof: a tick that observes it is not the leader restarts the window.
 
 A time-based retirement is still not the remedy for a long partition — it would destroy the record
 of live runners. The operator delete in the remedy below remains for the rows the step does not
-cover: non-ACTIVE/STARTING/ERROR instances, instances with no `workerId`, and any row whose worker
-cannot be *proven* vanished (still registered, but unreachable).
+cover: ERROR rows retained by the dead-worker path (#241), instances in any other state, instances
+with no `workerId`, and any row whose worker cannot be *proven* vanished (still registered, but
+unreachable).
 
 ### The remedy
 

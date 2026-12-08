@@ -549,8 +549,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `info`-key scan for `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive ticks (default 3, about
   60–90 s) as gone: the instance becomes ERROR (`Worker <id> is no longer registered`), its
   endpoint and VRAM reservations are released, and its Postgres row is deleted. ERROR instances are
-  in scope because a start that timed out, or a cleanup that failed after the ERROR write, is just
-  as orphaned; one `WORKER_LEFT` and one notification are published per worker absence, and only
+  retired only while the step is already tracking their worker — one it transitioned before a
+  cleanup failed, or an overdue start deferred into the step instead of timed out — and never the
+  rows the dead-worker path retains (#241), so a dead pooled worker still produces its single
+  dead-worker event and message. One `WORKER_LEFT` and one notification are published per worker
+  absence, and only
   once every instance was retired — a partial failure keeps retrying without claiming an episode.
   A thrown or uncompleted scan is never evidence, a follower tick restarts the window, the proof
   set comes from the scanned keys (a malformed info payload still proves registration), and in-pool
