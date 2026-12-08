@@ -18,14 +18,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **The `zlib1g` `CVE-2023-45853` accepted risk is re-triaged and retained (#356).** The last full
-  publish's unfiltered inventory SARIF (run 46184344639, 2026-11-28) still reports it CRITICAL on
-  `zlib1g 1:1.2.13.dfsg-1` with no fixed version in both `trivy-dashboard-full-sarif` and
-  `trivy-control-plane-full-sarif`; Debian's tracker (2026-12-07) still marks bookworm and
-  bookworm-security `zlib` vulnerable — fixed only in trixie/forky/sid — while recording bookworm
-  `<ignored>` because `contrib/minizip` is not built. `node:22-slim` still resolves to the pinned
-  digest, so the scans match the shipped base. The threat model gains a dated re-triage-log entry;
-  #351/#352 were re-checked the same day and remain upstream-blocked.
+- **The `zlib1g` `CVE-2023-45853` accepted risk is re-triaged and retained (#356).** The newest full
+  publish's unfiltered inventory SARIF (run 47925425288, 2026-12-07, on `b78101d`; the 2026-11-28
+  run 46184344639 said the same) still reports it CRITICAL on `zlib1g 1:1.2.13.dfsg-1` with an empty
+  fixed version in both `trivy-dashboard-full-sarif` and `trivy-control-plane-full-sarif`; Debian's
+  tracker (2026-12-07, re-fetched 2026-12-08) still marks bookworm and bookworm-security `zlib`
+  vulnerable — fixed only in trixie/sid at `1:1.3.dfsg-2` — while recording bookworm `<ignored>`
+  because `contrib/minizip` is not built. `node:22-slim` and distroless `static-debian12:nonroot`
+  still resolve to their pinned digests, so the scans match the shipped bases. The threat model gains
+  dated re-triage-log entries; #351/#352 were re-probed on 2026-12-08 and remain upstream-blocked.
 
 - **A crash inside either runner shim now returns a 500 that keeps the request id (#388).** An
   unhandled exception in the vLLM or MLServer runner used to escape the request-id middleware, so
@@ -539,6 +540,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   user-workload-monitoring load test.
 
 ### Fixed
+
+- **Instances of a worker that vanished before discovery are reaped (#403).** A worker that
+  deregistered, or whose `info` key lapsed while no control plane was running, is in no pool, so
+  every pool-gated reconciliation step skipped its ACTIVE, STARTING and ERROR instances forever:
+  stop and a non-forced delete answered `worker <id> is unknown` and the ledger row never cleared.
+  A new leader-only step treats a worker absent from *both* the pool and the tick's completed
+  `info`-key scan for `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive ticks (default 3, about
+  60–90 s) as gone: the instance becomes ERROR (`Worker <id> is no longer registered`), its
+  endpoint and VRAM reservations are released, and its Postgres row is deleted. ERROR instances are
+  retired only when the step itself selected them — one it transitioned before a cleanup failed, or
+  an overdue start deferred into the step instead of timed out — and never a pre-existing ERROR row
+  such as the ones the dead-worker path retains (#241). Ownership travels with the teardown: a
+  retry interrupted by a follower tick, a failed scan or a transiently unreadable instance record
+  resumes immediately instead of re-earning the window — an owned record missing from an inventory
+  read keeps its ownership for up to `max(3, SARDEENZ_WORKER_VANISHED_AFTER_TICKS)` consecutive
+  reads, because a tolerant read that skips an unreadable key is not evidence that another path
+  retired it — and a worker the tick can see registered invalidates the proof before the instance
+  inventory is read. The confirmation window, the in-flight teardown ownership and the
+  once-per-absence announcement are held per control-plane process, so a leader handoff re-arms the
+  window (it can only delay a reap, never hasten one) and a departure the handoff straddles can be
+  announced once per replica. One `WORKER_LEFT` and one notification are published per continuous
+  absence across both cleanup paths, and only once every instance was retired — a partial failure
+  keeps retrying without claiming an episode, and an instance the dead-worker path failed to retire
+  and this step finishes later adds no second event.
+  A thrown or uncompleted scan is never evidence, the proof set comes from the scanned keys (a
+  malformed info payload still proves registration), and in-pool OFFLINE workers keep going through
+  the dead-worker path with their rows retained (#241).
 
 - **A slow or queued model start no longer fails with `fetch failed` after about five minutes.** The
   control plane's built-in 300 s request timeout ended the wait for the worker's reply long before

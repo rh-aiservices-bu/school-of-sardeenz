@@ -65,6 +65,7 @@ const CONFIG: ReconciliationConfig = {
   poolPressureReleaseTargetPercent: 75,
   poolPressureDebounceTicks: 3,
   evictionMaxPerCycle: 3,
+  workerVanishedAfterTicks: 3,
 };
 
 /**

@@ -500,6 +500,7 @@ const HARNESS_API_CONFIG: Config = {
   deployTimeoutSecs: 5000,
   reconciliationIntervalSecs: 30,
   recoveryStalledAfterTicks: 10,
+  workerVanishedAfterTicks: 3,
   runnerCatalogUrl: 'http://catalog.test/runners.yaml',
   allowInsecureCatalog: true,
   modulesDir: '/modules',

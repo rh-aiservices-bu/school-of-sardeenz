@@ -39,7 +39,15 @@ on workers).
   `services/memory-budget.ts` before touching budget math.
 - **Long-running ops hold a claim** (delete / stop / instance ops). Conflicts answer `409` with
   `details.reason` (`delete-in-progress`, `stop-in-progress`, …) as documented in the contract.
-- **Leader election:** background loops (reconciliation, eviction, health) only run on the leader.
+- **Leader election:** reconciliation, eviction and health **mutations** only run on the leader; the
+  read-model refresh (worker discovery, heartbeat checks, memory budgets) runs on every replica so a
+  follower never answers from a boot-time snapshot (#401). A follower tick proves nothing — it clears
+  the vanished-worker confirmation window.
+- **Ledger-row deletion is evidence-gated (ADR-043/ADR-044):** a row is deleted only by the
+  reachable-worker prune (`reconcileInstanceTable`), or by the vanished-worker reap after the worker is
+  absent from the pool **and** from `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive completed
+  `info`-key scans. `handleDeadWorkers` never deletes rows (#241), and a failed vanished-path delete
+  must leave the #241/#328 guards refusing to prune — never force that prune from the new path.
 - **Path params validate before Redis:** every route taking `:modelName` calls
   `assertValidModelName`, and every route taking `:instanceId` calls `assertValidInstanceId`,
   before any Redis key or Postgres query — both params flow into keys by plain string join.

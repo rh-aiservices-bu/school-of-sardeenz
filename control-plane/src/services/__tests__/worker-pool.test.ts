@@ -318,6 +318,42 @@ describe('WorkerPoolService — parseWorkerInfo (via discoverWorkers)', () => {
 
     expect(service.getWorker(workerId)?.managementUrl).toBe('https://worker1.example:9100');
   });
+
+  it('reports a completed empty scan as an empty proof set (#403)', async () => {
+    const { redis } = makeMockRedis({});
+    const service = makeService(redis);
+
+    await expect(service.discoverWorkers()).resolves.toEqual({ ok: true, workerIds: [] });
+  });
+
+  it('reports a failed batch read as no evidence (#403)', async () => {
+    const scan = vi.fn().mockResolvedValue(['0', [infoKey('w1')]]);
+    const pipeline = vi.fn(() => {
+      const pipe = {
+        get: vi.fn(() => pipe),
+        exec: vi.fn().mockResolvedValue(null),
+      };
+      return pipe;
+    });
+    const service = makeService({ scan, pipeline } as unknown as Redis);
+
+    await expect(service.discoverWorkers()).resolves.toEqual({ ok: false });
+  });
+
+  it('lists a worker whose info payload is rejected in the completed scan (#286/#403)', async () => {
+    const workerId = 'w1';
+    const { redis } = makeMockRedis({
+      [infoKey(workerId)]: validPayload({ managementUrl: 'not-a-url' }),
+    });
+    const service = makeService(redis);
+
+    // The key proves the worker is registered even though its payload cannot populate the pool.
+    await expect(service.discoverWorkers()).resolves.toEqual({
+      ok: true,
+      workerIds: [workerId],
+    });
+    expect(service.getWorker(workerId)).toBeNull();
+  });
 });
 
 describe('WorkerPoolService — deleteWorkerState (#240)', () => {

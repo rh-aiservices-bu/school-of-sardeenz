@@ -37,8 +37,10 @@
 - [ADR-035](adr-035-audit-asserted-actor.md) — The Audit Line Records an Asserted Actor, Never an Authenticated One _(extends ADR-022)_
 - [ADR-036](adr-036-fixable-only-code-scanning.md) — Code Scanning Reports Only Findings With an Upstream Fix _(amends ADR-030)_
 - [ADR-037](adr-037-standby-mutation-routing.md) — Standby Mutations Route by Retry, Not by a Leader-Only Service _(implements ADR-007)_
-- [ADR-038](adr-038-evidence-based-ledger-pruning.md) — The Instance Ledger Is Pruned and Reaped Only on Positive Evidence _(refines ADR-009)_
+- [ADR-038](adr-038-evidence-based-ledger-pruning.md) — The Instance Ledger Is Pruned and Reaped Only on Positive Evidence _(refines ADR-009; amended by ADR-043)_
 - [ADR-039](adr-039-one-request-id-rule.md) — One Request-ID Rule, Echoed by a Response Layer at Every Hop _(applies ADR-005)_
 - [ADR-040](adr-040-librarian-source-image-verification.md) — The Librarian Verifies a Source Image's Signature Before It Signs the SIF _(extends ADR-017; reuses ADR-030 decision 5)_
 - [ADR-041](adr-041-native-tls-service-hops.md) — The Control Plane Serves a Service-Serving Certificate and Its Two Clients Trust the Service CA _(amends ADR-031; refines ADR-022)_
 - [ADR-042](adr-042-weights-placement.md) — The Control Plane Is the Only Writer of the Weights Claim, Through a Digest-Pinned Single-Layer Tar _(amends ADR-022; extends ADR-032)_
+- [ADR-043](adr-043-proven-vanished-worker-row-retirement.md) — A Proven-Vanished Worker Retires Its Instances' Ledger Rows _(amends ADR-038; applied by ADR-044)_
+- [ADR-044](adr-044-owned-error-teardown-scope.md) — Vanished-Worker Teardown Admits Only the ERROR Records It Owns; Ownership Is Instance-Scoped _(refines ADR-019; applies ADR-043)_

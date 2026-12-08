@@ -18,6 +18,7 @@ describe('loadConfig', () => {
     'SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT',
     'SARDEENZ_POOL_PRESSURE_RELEASE_TARGET_PERCENT',
     'SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS',
+    'SARDEENZ_WORKER_VANISHED_AFTER_TICKS',
     'SARDEENZ_SLEEP_TIMEOUT_SECS',
     'SARDEENZ_SIF_IMPORTER',
     'SARDEENZ_API_TOKEN',
@@ -251,6 +252,25 @@ describe('loadConfig', () => {
       process.env['SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS'] = raw;
       expect(() => loadConfig()).toThrow(
         'SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS must be an integer between 1 and 60',
+      );
+    },
+  );
+
+  it('defaults the vanished-worker confirmation window to 3 ticks (#403)', () => {
+    expect(loadConfig().workerVanishedAfterTicks).toBe(3);
+  });
+
+  it('reads SARDEENZ_WORKER_VANISHED_AFTER_TICKS (#403)', () => {
+    process.env['SARDEENZ_WORKER_VANISHED_AFTER_TICKS'] = '7';
+    expect(loadConfig().workerVanishedAfterTicks).toBe(7);
+  });
+
+  it.each(['0', '-1', '0.5', 'fifty', ''])(
+    'rejects SARDEENZ_WORKER_VANISHED_AFTER_TICKS=%s instead of reaping on bad evidence (#403)',
+    (raw) => {
+      process.env['SARDEENZ_WORKER_VANISHED_AFTER_TICKS'] = raw;
+      expect(() => loadConfig()).toThrow(
+        'SARDEENZ_WORKER_VANISHED_AFTER_TICKS must be an integer between 1 and 60',
       );
     },
   );
