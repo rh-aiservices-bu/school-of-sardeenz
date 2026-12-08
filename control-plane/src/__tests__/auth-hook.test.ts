@@ -32,6 +32,7 @@ function makeConfig(apiToken: string, weightsApiToken = ''): Config {
     deployTimeoutSecs: 900,
     reconciliationIntervalSecs: 30,
     recoveryStalledAfterTicks: 10,
+    workerVanishedAfterTicks: 3,
     runnerCatalogUrl: 'http://catalog.test/runners.yaml',
     modulesDir: '/modules',
     weightsDir: '/weights',

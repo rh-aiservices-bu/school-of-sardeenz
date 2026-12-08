@@ -21,6 +21,15 @@ export interface WorkerRecord {
   managementUrl: string;
 }
 
+/**
+ * Result of one discovery scan (#403). `ok: true` means the scan completed and `workerIds` is the
+ * complete set of worker ids whose `info` keys were present — empty when the cluster genuinely
+ * holds no registered workers. `ok: false` means the scan could not complete (the batch read
+ * failed), so its answer carries no evidence: a caller must never read it as "no workers
+ * registered" (#286).
+ */
+export type DiscoveryOutcome = { ok: true; workerIds: string[] } | { ok: false };
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -295,12 +304,24 @@ export class WorkerPoolService {
   /**
    * Scan Redis for all `sardeenz:workers:*:info` keys and populate the
    * in-memory registry. Existing records are replaced on re-discovery.
+   *
+   * Returns this scan's outcome (#403): the complete set of registered worker ids read from the
+   * KEYS, or `ok: false` when the batch read could not complete. Other callers may ignore it.
    */
-  async discoverWorkers(): Promise<void> {
+  async discoverWorkers(): Promise<DiscoveryOutcome> {
     const pattern = this.infoScanPattern();
     const infoKeys = await this.scanKeys(pattern);
 
-    if (infoKeys.length === 0) return;
+    // An empty scan is a completed scan: the cluster legitimately holds no registered workers.
+    if (infoKeys.length === 0) return { ok: true, workerIds: [] };
+
+    // The proof set comes from the KEYS, never the parsed payloads: a worker whose info blob is
+    // malformed or unreadable is still registered. Only pool population skips on parse failure.
+    const registeredWorkerIds = new Set<string>();
+    for (const key of infoKeys) {
+      const workerId = extractWorkerIdFromInfoKey(key);
+      if (workerId) registeredWorkerIds.add(workerId);
+    }
 
     // Batch-fetch all info blobs.
     const infoPipeline = this.redis.pipeline();
@@ -308,7 +329,8 @@ export class WorkerPoolService {
       infoPipeline.get(key);
     }
     const infoResults = await infoPipeline.exec();
-    if (!infoResults) return;
+    // A failed batch read is "could not ask", never evidence that the workers are gone (#286).
+    if (!infoResults) return { ok: false };
 
     const now = new Date().toISOString();
     const discoveredWorkerIds: string[] = [];
@@ -360,6 +382,8 @@ export class WorkerPoolService {
         }
       }
     }
+
+    return { ok: true, workerIds: [...registeredWorkerIds] };
   }
 
   /**

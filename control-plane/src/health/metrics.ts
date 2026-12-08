@@ -154,7 +154,7 @@ export const reconciliationTicksTotal = new Counter({
 
 export const reconciliationDeadWorkersTotal = new Counter({
   name: 'sardeenz_control_plane_reconciliation_dead_workers_total',
-  help: 'Dead workers cleaned up by reconciliation',
+  help: 'Instances of dead or vanished workers cleaned up by reconciliation',
   registers: [registry],
 });
 

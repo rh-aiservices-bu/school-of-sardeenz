@@ -287,6 +287,9 @@ async function main(): Promise<void> {
       // Bounds one tick's total pressure-eviction victims (all fired devices share it; the
       // engine's maxPerCycle caps each selectVictims call).
       evictionMaxPerCycle: config.evictionMaxPerCycle,
+      // #403: consecutive completed discovery scans a worker must stay absent from before its
+      // instances are reaped; also bounds how fast a Redis blip could act (a failed scan resets).
+      workerVanishedAfterTicks: config.workerVanishedAfterTicks,
     },
     app.log,
     redis,

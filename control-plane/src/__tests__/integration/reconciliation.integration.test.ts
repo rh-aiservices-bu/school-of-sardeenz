@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ClusterEventType, DeviceType, RunnerProcessState } from '@sardeenz/types';
+import {
+  ClusterEventType,
+  DeviceType,
+  ModelLifecycleState,
+  RunnerProcessState,
+} from '@sardeenz/types';
 
 import { canConnect, createHarness, type TestHarness } from './helpers/harness.js';
 import { createMockRunner, type MockRunnerServer } from './helpers/mock-runner.js';
@@ -38,6 +43,7 @@ const CONFIG: ReconciliationConfig = {
   poolPressureReleaseTargetPercent: 75,
   poolPressureDebounceTicks: 3,
   evictionMaxPerCycle: 3,
+  workerVanishedAfterTicks: 3,
 };
 
 /**
@@ -336,6 +342,68 @@ describe.skipIf(!AVAILABLE)('Reconciliation — unclaimed runner sweep integrati
 
     const rows = await harness.instanceRepository.findAll();
     expect(rows.map((r) => r.instanceId)).toEqual([LIVE_INSTANCE]);
+  });
+
+  it('reaps the instances of a worker that vanished before discovery (#403)', async () => {
+    // The #403 shape: a worker whose registration keys are gone while a control plane was down.
+    // Its instances are ACTIVE, so every pool-gated step skips them forever; the live worker's
+    // identical instance must survive untouched.
+    const GONE_WORKER = 'w-gone';
+    const GONE_INSTANCE = 'inst-vanished-gone';
+
+    await seedInstances([LIVE_INSTANCE]);
+    for (const [instanceId, workerId] of [
+      [LIVE_INSTANCE, WORKER_ID],
+      [GONE_INSTANCE, GONE_WORKER],
+    ] as const) {
+      if (instanceId === GONE_INSTANCE) {
+        await harness.lifecycle.createInstance(MODEL, instanceId, workerId);
+      }
+      await harness.lifecycle.transition(MODEL, instanceId, ModelLifecycleState.STARTING);
+      await harness.lifecycle.transition(MODEL, instanceId, ModelLifecycleState.ACTIVE);
+      await harness.instanceRepository.create({
+        instanceId,
+        modelName: MODEL,
+        workerId,
+        deviceIndices: [0],
+      });
+    }
+
+    const events: ClusterEvent[] = [];
+    const unsubscribe = await harness.subscribeClusterEvents((event) => events.push(event));
+    try {
+      const service = buildService();
+
+      // The knob is 3: two completed scans arm the window, the third reaps.
+      await service.tick();
+      await service.tick();
+      expect(await harness.lifecycle.getInstance(MODEL, GONE_INSTANCE)).not.toBeNull();
+
+      await service.tick();
+
+      expect(await harness.lifecycle.getInstance(MODEL, GONE_INSTANCE)).toBeNull();
+      expect(await harness.lifecycle.getInstance(MODEL, LIVE_INSTANCE)).not.toBeNull();
+
+      const rows = (await harness.instanceRepository.findAll()).map((r) => r.instanceId);
+      expect(rows).toContain(LIVE_INSTANCE);
+      expect(rows).not.toContain(GONE_INSTANCE);
+
+      await vi.waitFor(() => {
+        expect(events.filter((e) => e.type === ClusterEventType.WORKER_LEFT)).toHaveLength(1);
+      });
+      const left = events.find((e) => e.type === ClusterEventType.WORKER_LEFT)!;
+      expect(left.workerId).toBe(GONE_WORKER);
+      expect(left.message).toBe(`Worker ${GONE_WORKER} is no longer registered`);
+
+      // A vanished worker's rows are retired deliberately — this is never the mass-divergence
+      // refusal (the live worker's record and row keep the cluster from looking empty).
+      const massDivergence = events.filter(
+        (e) => e.type === ClusterEventType.RUNNER_ORPHANED && e.data?.reason === 'mass-divergence',
+      );
+      expect(massDivergence).toHaveLength(0);
+    } finally {
+      await unsubscribe();
+    }
   });
 });
 
