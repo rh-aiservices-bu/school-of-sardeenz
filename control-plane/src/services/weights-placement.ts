@@ -17,8 +17,7 @@ import {
   type ControlPlaneComponents,
 } from '@sardeenz/types';
 
-import type { Redis } from '../clients/redis.js';
-import { redisKey } from '../clients/redis.js';
+import { redisKey, type Redis } from '../clients/redis.js';
 import { ControlPlaneError } from '../errors.js';
 import { isContainedIn } from '../utils/path-containment.js';
 import type { ClusterEvent } from './cluster-events.js';
@@ -241,6 +240,10 @@ export class WeightsPlacementService {
       await this.writeShared(true);
     } catch (error) {
       this.rollbackStart(id, name);
+      // A gate that closed between the route's check and this SET is the retryable NOT_LEADER
+      // every other leader-gated route answers with: the placement never ran, and the dashboard
+      // retries it against the new leader instead of showing a permanent-looking failure.
+      if (!this.canWrite()) throw ControlPlaneError.notLeader();
       throw ControlPlaneError.weightsPlacementFailed(errorMessage(error));
     }
     this.publish(ClusterEventType.WEIGHTS_PLACEMENT_STARTED, status, `Placing weights ${name}`);
@@ -270,6 +273,9 @@ export class WeightsPlacementService {
     // Write before publish, like every other transition. The local ledger is authoritative for a
     // cancel (a new leader adopted the shared rows, so a terminal id answers 409 above).
     await this.persistOrWarn('cancelled');
+    // Published unconditionally: the shared value is authoritative, and if this process already
+    // lost the Lease the write above is suppressed and the new leader's adoption resolves the row
+    // FAILED — a later resolution wins over this event (cosmetic race, accepted).
     this.publish(
       ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED,
       status,
@@ -282,15 +288,21 @@ export class WeightsPlacementService {
   /**
    * Reconcile this replica's leadership verdict (#406). Promotion adopts the shared ledger as
    * truth and resolves the previous leader's non-terminal rows to FAILED; demotion aborts the
-   * local jobs so a stale process cannot overwrite the new leader's view. Idempotent, never throws.
+   * local jobs so a stale process cannot overwrite the new leader's view. Once adopted, every
+   * leader tick repairs a shared value a stale leader clobbered after adoption. Idempotent, never
+   * throws.
    */
   async syncLeadership(isLeader: boolean): Promise<void> {
     if (isLeader) {
       // Idempotent: a leader must never re-adopt on a later tick — that would replace the live
       // ledger of its own in-flight jobs with the serialized copy. `leader` flips only after a
       // successful adoption, so a failed adoption keeps the write gate closed and retries next
-      // tick instead of letting an unadopted process clobber the shared history.
-      if (this.leader && this.adopted) return;
+      // tick instead of letting an unadopted process clobber the shared history. Instead it
+      // repairs a shared value a stale leader clobbered after adoption.
+      if (this.leader && this.adopted) {
+        await this.reconcileSharedLedger();
+        return;
+      }
       if (await this.adoptSharedLedger()) {
         this.leader = true;
         this.adopted = true;
@@ -730,6 +742,37 @@ export class WeightsPlacementService {
       );
     }
     return true;
+  }
+
+  /**
+   * Repair a shared value a stale leader clobbered after adoption (review MEDIUM). A process that
+   * lost the Lease keeps its own `isLeader()` verdict for up to one renewal interval, so a SET
+   * enqueued in that blindness window lands after this leader's adoption; `adopted` then makes
+   * every later tick skip adoption, leaving the resurrection to the 24 h TTL. Once adoption
+   * succeeded the local ledger is the sole truth, so one cheap GET per tick bounds the repair to a
+   * tick (<= 30 s). Nothing is published here: the row was resolved and published at adoption, and
+   * republishing would duplicate that event. Never throws — the next tick retries.
+   */
+  private async reconcileSharedLedger(): Promise<void> {
+    let shared: WeightsPlacementStatus[];
+    try {
+      shared = await this.readShared();
+    } catch (error) {
+      this.logger.warn(
+        { err: errorMessage(error) },
+        'Failed to read the shared weights placement status; will retry',
+      );
+      return;
+    }
+    // Byte comparison: every shared value this epoch wrote came from snapshot(), and an adopted
+    // ledger was parsed from one, so property order round-trips. A false positive only costs one
+    // redundant SET; a missed divergence costs the whole TTL.
+    if (JSON.stringify(shared) === JSON.stringify(this.snapshot())) return;
+    this.logger.warn(
+      { what: 'reconcile' },
+      'The shared weights placement status diverged from the leader ledger; repairing',
+    );
+    await this.persistOrWarn('reconcile');
   }
 
   private publish(type: ClusterEventType, status: WeightsPlacementStatus, message?: string): void {

@@ -751,7 +751,8 @@ describe('WeightsPlacementService', () => {
             opts.signal.addEventListener('abort', fail, { once: true });
           });
         }
-        if (opts.stagingDir.includes('/boom.')) return Promise.reject(new Error('registry said no'));
+        if (opts.stagingDir.includes('/boom.'))
+          return Promise.reject(new Error('registry said no'));
         return succeeding.place(opts);
       },
     };
@@ -840,6 +841,29 @@ describe('WeightsPlacementService', () => {
     await service.settled(retried.id);
     expect(retried.state).toBe(WeightsPlacementState.PLACED);
     expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_STARTED, retried.id)).toHaveLength(1);
+  });
+
+  it('start-gate-closed-mid-flight answers the retryable NOT_LEADER', async () => {
+    // The Lease flips between the route's check and the chained SET: the SET observes the flip.
+    const closingRedis = {
+      get: (key: string) => Promise.resolve(store.get(key) ?? null),
+      set: () => {
+        leaderValue = false;
+        return Promise.reject(new Error('not the leader'));
+      },
+    } as unknown as Redis;
+    const service = buildWith(closingRedis, isLeader);
+
+    await expect(
+      service.start({ reference: REFERENCE, name: nextName(), actor: 'a' }),
+    ).rejects.toMatchObject({ statusCode: 503, code: 'NOT_LEADER' });
+
+    // Nothing registered, shared or published: the placement never ran, so the dashboard retries
+    // it against the new leader instead of showing a permanent-looking failure.
+    expect(store.size).toBe(0);
+    expect(await service.list()).toEqual([]);
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_STARTED)).toHaveLength(0);
+    expect(await readdir(join(weightsDir, STAGING_DIR))).toEqual([]);
   });
 
   it('start-on-follower-503 refuses before touching the weights claim', async () => {
@@ -1048,6 +1072,79 @@ describe('WeightsPlacementService', () => {
     ).rejects.toMatchObject({ statusCode: 503, code: 'NOT_LEADER' });
     expect(store.size).toBe(0);
     expect(await readdir(weightsDir)).toEqual([]);
+  });
+
+  it('adopted-leader-repairs-a-clobbered-shared-row without republishing', async () => {
+    const clobbered: WeightsPlacementStatus = {
+      id: 'interrupted-2',
+      name: 'stale',
+      reference: REFERENCE,
+      state: WeightsPlacementState.PULLING,
+      percentComplete: 42,
+      startedAt: '2026-12-01T00:00:00.000Z',
+    };
+    store.set(sharedKey(), JSON.stringify([clobbered]));
+
+    const leader = build();
+    await leader.service.syncLeadership(true);
+    expect(sharedRows()[0]).toMatchObject({
+      id: 'interrupted-2',
+      state: WeightsPlacementState.FAILED,
+      error: LEADER_CHANGE_ERROR,
+    });
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_FAILED, 'interrupted-2')).toHaveLength(
+      1,
+    );
+
+    // A stale leader's in-flight SET lands after the adoption (its lease-renew blindness window).
+    store.set(sharedKey(), JSON.stringify([clobbered]));
+    await leader.service.syncLeadership(true);
+
+    expect(sharedRows()).toEqual([
+      expect.objectContaining({
+        id: 'interrupted-2',
+        state: WeightsPlacementState.FAILED,
+        error: LEADER_CHANGE_ERROR,
+        finishedAt: expect.any(String) as string,
+      }),
+    ]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ what: 'reconcile' }),
+      expect.stringMatching(/diverged from the leader ledger; repairing/),
+    );
+    // Resolved and published at adoption: the repair must not duplicate that FAILED event.
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_FAILED, 'interrupted-2')).toHaveLength(
+      1,
+    );
+  });
+
+  it('adopted-leader-reconcile-read-failure-warns instead of throwing', async () => {
+    let readsFail = false;
+    const flakyRedis = {
+      get: (key: string) =>
+        readsFail
+          ? Promise.reject(new Error('redis down'))
+          : Promise.resolve(store.get(key) ?? null),
+      set: (key: string, value: string) => {
+        store.set(key, value);
+        return Promise.resolve('OK');
+      },
+    } as unknown as Redis;
+    const service = buildWith(flakyRedis, isLeader);
+    await service.syncLeadership(true); // adopts the empty ledger
+
+    readsFail = true;
+    await expect(service.syncLeadership(true)).resolves.toBeUndefined();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: 'redis down' }),
+      expect.stringMatching(/will retry/),
+    );
+
+    // The outage healed: the next tick compares again and leaves the converged value untouched.
+    readsFail = false;
+    const before = store.get(sharedKey());
+    await expect(service.syncLeadership(true)).resolves.toBeUndefined();
+    expect(store.get(sharedKey())).toBe(before);
   });
 
   it('demotion-blocks-queued-writes aborts local jobs without writing or publishing', async () => {
