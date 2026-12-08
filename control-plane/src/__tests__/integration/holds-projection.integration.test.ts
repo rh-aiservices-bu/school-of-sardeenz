@@ -197,6 +197,22 @@ describe.skipIf(!AVAILABLE)('Shared hold projection — two replicas over one Re
     expect(leaderMemory.workers[0]?.devices[0]?.memoryAvailableBytes).toBe(TOTAL - HELD);
   });
 
+  it('the leader publishes the projection and the snapshot as one atomic pair (AC4)', async () => {
+    await raiseHold();
+    // A mutation's own publish may still be queued; a leader refresh writes the pair itself.
+    await harness.memoryBudget.refreshAll();
+
+    const [holdsRaw, snapshotRaw] = await Promise.all([
+      harness.redis.get(holdsKey()),
+      harness.redis.get(snapshotKey()),
+    ]);
+    const projection = JSON.parse(holdsRaw!) as Record<string, Record<string, number>>;
+    // Both keys carry the same hold total: the snapshot's figure is the one the projection it
+    // was written with describes.
+    expect(projection[WORKER_ID]?.['0']).toBe(HELD);
+    expect(snapshotAvailable(snapshotRaw)).toBe(TOTAL - HELD);
+  });
+
   it('a follower refuses a fallback snapshot built from superseded holds (AC4)', async () => {
     // Both replicas start from the empty projection.
     await harness.memoryBudget.refreshAll();

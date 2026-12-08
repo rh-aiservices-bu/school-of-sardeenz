@@ -5,6 +5,8 @@ import {
   HOLDS_PROJECTION_TTL_SECS,
   MemoryBudgetService,
   parseHoldsProjection,
+  PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED,
+  SET_PROJECTION_AND_SNAPSHOT,
   sumInstanceMeasurementsByInstance,
 } from '../memory-budget.js';
 import type { Redis } from '../../clients/redis.js';
@@ -15,11 +17,12 @@ import type { Redis } from '../../clients/redis.js';
 
 function makeMockRedis(workerReports: Record<string, string> = {}): {
   redis: Redis;
-  get: ReturnType<typeof vi.fn>;
-  scan: ReturnType<typeof vi.fn>;
-  set: ReturnType<typeof vi.fn>;
-  pipeline: ReturnType<typeof vi.fn>;
-  pipelineGet: ReturnType<typeof vi.fn>;
+  get: Mock;
+  scan: Mock;
+  set: Mock;
+  pipeline: Mock;
+  pipelineGet: Mock;
+  eval: Mock;
 } {
   // Build a scan result that lists all known worker memory keys
   const allKeys = Object.keys(workerReports);
@@ -48,9 +51,24 @@ function makeMockRedis(workerReports: Record<string, string> = {}): {
 
   const pipeline = vi.fn().mockReturnValue({ get: pipelineGet, exec });
 
-  const redis = { get, scan, set, pipeline } as unknown as Redis;
+  // Emulates both Lua scripts by delegating each of their SETs to the `set` mock, so a test sees
+  // the cluster:memory write whichever script produced it. The scripts' atomicity is exercised
+  // against a real Redis in holds-projection.integration.test.ts; this fake has no projection
+  // store, so the compare-and-set reports a write.
+  const evalFn = vi.fn(async (script: string, _numKeys: number, ...args: unknown[]) => {
+    if (script === SET_PROJECTION_AND_SNAPSHOT) {
+      const [holdsKey, snapshotKey, holdsJson, holdsTtl, snapshotJson, snapshotTtl] =
+        args as string[];
+      await set(holdsKey, holdsJson, 'EX', Number(holdsTtl));
+      await set(snapshotKey, snapshotJson, 'EX', Number(snapshotTtl));
+      return 1;
+    }
+    return 1;
+  });
 
-  return { redis, get, scan, set, pipeline, pipelineGet };
+  const redis = { get, scan, set, pipeline, eval: evalFn } as unknown as Redis;
+
+  return { redis, get, scan, set, pipeline, pipelineGet, eval: evalFn };
 }
 
 /**
@@ -65,6 +83,8 @@ function makeSharedRedis(workerReports: Record<string, string> = {}): {
   get: Mock;
   set: Mock;
   eval: Mock;
+  scan: Mock;
+  pipeline: Mock;
 } {
   const store = new Map<string, string>(Object.entries(workerReports));
   const ttls = new Map<string, number>();
@@ -88,23 +108,33 @@ function makeSharedRedis(workerReports: Record<string, string> = {}): {
         Promise.resolve(pending.map((k) => [null, store.get(k) ?? null] as [null, string | null])),
     };
   });
-  // Lua is not executed here: this emulates PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED (GET KEYS[1],
-  // compare against ARGV[1], then SET KEYS[2] … EX ARGV[3]) with the production argument order in
-  // one synchronous step, so a unit test can observe the compare-and-set decision. The real
-  // script's atomicity is exercised against a real Redis in holds-projection.integration.test.ts.
-  const evalMock = vi.fn((_script: string, _numKeys: number, ...args: unknown[]) => {
+  // Lua is not executed here: this emulates each script faithfully, dispatching on the exported
+  // constant. PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED is GET KEYS[1], compare against ARGV[1], then
+  // SET KEYS[2] … EX ARGV[3] with the production argument order, in one synchronous step, so a
+  // unit test can observe the compare-and-set decision; SET_PROJECTION_AND_SNAPSHOT is the two
+  // SETs of the atomic pair. The real scripts' atomicity is exercised against a real Redis in
+  // holds-projection.integration.test.ts.
+  const evalMock = vi.fn(async (script: string, _numKeys: number, ...args: unknown[]) => {
+    if (script === SET_PROJECTION_AND_SNAPSHOT) {
+      const [holdsKey, snapshotKey, holdsJson, holdsTtl, snapshotJson, snapshotTtl] =
+        args as string[];
+      await set(holdsKey, holdsJson, 'EX', Number(holdsTtl));
+      await set(snapshotKey, snapshotJson, 'EX', Number(snapshotTtl));
+      return 1;
+    }
     const [holdsKey, snapshotKey, expected, value, ttl, sentinel] = args as string[];
     const current = store.get(holdsKey) ?? null;
     if (expected === sentinel) {
-      if (current !== null) return Promise.resolve(0);
+      if (current !== null) return 0;
     } else if (current !== expected) {
-      return Promise.resolve(0);
+      return 0;
     }
     // Delegate the write to the same `set` mock, so call recording matches the script's SET.
-    return Promise.resolve(set(snapshotKey, value, 'EX', Number(ttl))).then(() => 1);
+    await set(snapshotKey, value, 'EX', Number(ttl));
+    return 1;
   });
   const redis = { get, set, scan, pipeline, eval: evalMock } as unknown as Redis;
-  return { redis, store, ttls, get, set, eval: evalMock };
+  return { redis, store, ttls, get, set, eval: evalMock, scan, pipeline };
 }
 
 // Doctrine (#163 round 2): a device's memoryUsedBytes IS the NVML-measured figure — there is no
@@ -155,6 +185,16 @@ function workerKey(workerId: string): string {
 
 const HOLDS_KEY = `${KEY_PREFIX}:memory:holds`;
 const SNAPSHOT_KEY = `${KEY_PREFIX}:cluster:memory`;
+
+/**
+ * The recorded `cluster:memory` payloads of a fake's `set` mock, in write order — whichever Lua
+ * script (atomic pair or compare-and-set) produced the write.
+ */
+function clusterMemoryWrites(setMock: Mock): string[] {
+  return (setMock.mock.calls as Array<[string, string]>)
+    .filter(([key]) => key === SNAPSHOT_KEY)
+    .map(([, value]) => value);
+}
 
 // ---------------------------------------------------------------------------
 // Issue #87 / #163 doctrine: internal placement holds survive refreshAll/refreshWorkerBudget
@@ -690,9 +730,9 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
     // A follower with an empty pool must overwrite the last snapshot, or the BFF serves a
     // removed worker until its TTL expires.
     await service.refreshAll(new Set());
-    expect(set).toHaveBeenCalledTimes(1);
-    const [key, payload] = set.mock.calls[0] as [string, string];
-    expect(key).toBe(`${KEY_PREFIX}:cluster:memory`);
+    const snapshots = clusterMemoryWrites(set);
+    expect(snapshots).toHaveLength(1);
+    const payload = snapshots[0];
     expect(JSON.parse(payload) as unknown).toEqual({
       workers: [],
       summary: { totalBytes: 0, usedBytes: 0, availableBytes: 0 },
@@ -1898,9 +1938,9 @@ describe('MemoryBudgetService — writeClusterMemorySnapshot content (measured-o
 
     await service.refreshAll();
 
-    expect(set).toHaveBeenCalledTimes(1);
-    const [key, payload] = set.mock.calls[0] as [string, string];
-    expect(key).toBe(`${KEY_PREFIX}:cluster:memory`);
+    const snapshots = clusterMemoryWrites(set);
+    expect(snapshots).toHaveLength(1);
+    const payload = snapshots[0];
     const snapshot = JSON.parse(payload) as {
       workers: Array<{
         devices: Array<Record<string, unknown>>;
@@ -1941,7 +1981,7 @@ describe('MemoryBudgetService — writeClusterMemorySnapshot content (measured-o
 
     await service.refreshAll();
 
-    const [, payload] = set.mock.calls[0] as [string, string];
+    const payload = clusterMemoryWrites(set)[0];
     const snapshot = JSON.parse(payload) as {
       workers: Array<{ devices: Array<Record<string, unknown>> }>;
     };
@@ -2409,8 +2449,8 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
     // One eval: the hold and snapshot keys, the loaded raw (the missing sentinel), the refused
     // snapshot JSON, the 300 s TTL and the sentinel.
     expect(shared.eval).toHaveBeenCalledTimes(1);
-    const [script, numKeys, holdsKey, snapshotKey, expected, json, ttl, sentinel] =
-      shared.eval.mock.calls[0] as [string, number, ...string[]];
+    const [script, numKeys, holdsKey, snapshotKey, expected, json, ttl, sentinel] = shared.eval.mock
+      .calls[0] as [string, number, ...string[]];
     expect(script).toContain("redis.call('GET', KEYS[1])");
     expect(numKeys).toBe(2);
     expect(holdsKey).toBe(HOLDS_KEY);
@@ -2434,6 +2474,7 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
     leader.reserveCapacity('w1', 0, 'inst-a', HELD);
     await leader.publishHolds();
 
+    shared.eval.mockClear();
     await follower.refreshAll(new Set(['w1']));
 
     expect(shared.eval).toHaveBeenCalledTimes(1);
@@ -2442,23 +2483,219 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it('the leader publishes the snapshot with a plain SET and no projection read', async () => {
+  it('the leader publishes the projection and the snapshot as one atomic pair', async () => {
     const shared = makeSharedRedis({ [workerKey('w1')]: report() });
     const leader = makeService(shared.redis, () => true);
     await leader.refreshAll();
     leader.reserveCapacity('w1', 0, 'inst-a', HELD);
     await leader.publishHolds();
 
-    shared.set.mockClear();
     shared.get.mockClear();
+    shared.eval.mockClear();
     await leader.refreshAll();
 
-    expect(shared.eval).not.toHaveBeenCalled();
+    // One Lua step, one frozen view: the hold projection and the figures it produced.
+    expect(shared.eval).toHaveBeenCalledTimes(1);
+    const [script, numKeys, holdsKey, snapshotKey, holdsJson, holdsTtl, snapshotJson, snapshotTtl] =
+      shared.eval.mock.calls[0] as [string, number, ...string[]];
+    expect(script).toBe(SET_PROJECTION_AND_SNAPSHOT);
+    expect(numKeys).toBe(2);
+    expect(holdsKey).toBe(HOLDS_KEY);
+    expect(snapshotKey).toBe(SNAPSHOT_KEY);
+    expect(JSON.parse(holdsJson)).toEqual({ w1: { '0': HELD } });
+    expect(holdsTtl).toBe(String(HOLDS_PROJECTION_TTL_SECS));
+    expect(snapshotTtl).toBe('300');
+    expect(snapshotAvailable(snapshotJson)).toBe(TOTAL - HELD);
+    expect(shared.ttls.get(HOLDS_KEY)).toBe(HOLDS_PROJECTION_TTL_SECS);
+    expect(shared.ttls.get(SNAPSHOT_KEY)).toBe(300);
+    // The leader never reads the projection it owns.
     expect(shared.get.mock.calls.filter(([key]) => key === HOLDS_KEY)).toHaveLength(0);
-    const writes = shared.set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY);
-    expect(writes).toHaveLength(1);
-    expect(writes[0]?.slice(2)).toEqual(['EX', 300]);
-    expect(snapshotAvailable(shared.store.get(SNAPSHOT_KEY))).toBe(TOTAL - HELD);
+  });
+
+  it('a hold landing while the leader write is in flight cannot mismatch the frozen pair', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    leader.reserveCapacity('w1', 0, 'inst-a', 4_000_000_000);
+    await leader.publishHolds();
+
+    // Gate the atomic pair write: it stays in flight while a second hold lands.
+    // (`Promise.withResolvers` is ES2024; this workspace targets ES2022.)
+    const writePair = shared.eval.getMockImplementation()! as (
+      ...callArgs: unknown[]
+    ) => Promise<unknown>;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    shared.eval.mockImplementationOnce(async (...args: unknown[]) => {
+      await gate;
+      return writePair(...args);
+    });
+
+    const refreshing = leader.refreshAll();
+    await vi.waitFor(() => expect(shared.eval).toHaveBeenCalledTimes(1));
+    leader.reserveCapacity('w1', 0, 'inst-b', 4_000_000_000);
+    await leader.publishHolds(); // the mutation's own publish carries the 8 GB view
+    release();
+    await refreshing;
+
+    // Both keys are written from the hold view the refresh froze — the published pair can never
+    // disagree, whichever mutation lands during the round trip.
+    const [, , , , holdsJson, , snapshotJson] = shared.eval.mock.calls[0] as [
+      string,
+      number,
+      ...string[],
+    ];
+    expect(JSON.parse(holdsJson)).toEqual({ w1: { '0': 4_000_000_000 } });
+    expect(snapshotAvailable(snapshotJson)).toBe(TOTAL - 4_000_000_000);
+    expect(holds(shared.store)).toEqual({ w1: { '0': 4_000_000_000 } });
+    expect(snapshotAvailable(shared.store.get(SNAPSHOT_KEY))).toBe(TOTAL - 4_000_000_000);
+    // The in-flight mutation's own publish then moved the projection to the newer total.
+    expect(
+      shared.set.mock.calls
+        .filter(([key]) => key === HOLDS_KEY)
+        .map(([, value]) => JSON.parse(String(value)) as unknown),
+    ).toContainEqual({ w1: { '0': 8_000_000_000 } });
+  });
+
+  it('a leader demoted before its snapshot write publishes nothing', async () => {
+    const cell = { value: true };
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const service = makeService(shared.redis, () => cell.value);
+
+    // The tick starts as the leader (empty ledger, absent projection key); the demotion lands
+    // after the start and before the snapshot write.
+    const scan = shared.scan;
+    scan.mockImplementationOnce(() => {
+      cell.value = false;
+      return Promise.resolve(['0', [workerKey('w1')]] as [string, string[]]);
+    });
+    shared.set.mockClear();
+
+    await service.refreshAll();
+
+    // A demoted replica must not publish a ledger view it no longer owns, and it must not fall
+    // back to a follower write either: its figures never came from a loaded projection.
+    expect(shared.eval).not.toHaveBeenCalled();
+    expect(shared.set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY)).toHaveLength(0);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('stopped being the leader'));
+  });
+
+  it('a follower promoted mid-refresh never publishes its superseded hold view', async () => {
+    const cell = { value: false };
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const service = makeService(shared.redis, () => cell.value);
+
+    await leader.refreshAll();
+    await service.refreshAll(new Set(['w1']));
+
+    leader.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await leader.publishHolds();
+    await leader.refreshAll();
+    const leaderSnapshot = shared.store.get(SNAPSHOT_KEY);
+    expect(snapshotAvailable(leaderSnapshot)).toBe(TOTAL - HELD);
+
+    // The refresh starts as a follower, so it loads the pre-hold projection (the exact state a
+    // slow refresh sees), and is promoted before its snapshot write.
+    const readStore = shared.get.getMockImplementation()! as (
+      key: string,
+    ) => Promise<string | null>;
+    shared.get.mockImplementationOnce((key: string) => {
+      if (key === HOLDS_KEY) {
+        cell.value = true; // promotion, after the load of a superseded view
+        return Promise.resolve(null);
+      }
+      return readStore(key);
+    });
+    shared.set.mockClear();
+
+    await service.refreshAll(new Set(['w1']));
+
+    // Promotion does not license the stale view: the compare-and-set refused it and the leader's
+    // hold-adjusted snapshot stands. Reading the live verdict alone would have published it.
+    expect(shared.set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY)).toHaveLength(0);
+    expect(shared.store.get(SNAPSHOT_KEY)).toBe(leaderSnapshot);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('hold view changed'));
+  });
+
+  it("the leader snapshot's figures come from the frozen ledger view, not a baked field", async () => {
+    const cell = { value: true };
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const service = makeService(shared.redis, () => cell.value);
+
+    service.reserveCapacity('w1', 0, 'inst-a', 4_000_000_000);
+    await service.publishHolds();
+    // A projection left by another leader, carrying twice this replica's ledger.
+    shared.store.set(HOLDS_KEY, JSON.stringify({ w1: { '0': 8_000_000_000 } }));
+
+    const pipeline = shared.pipeline;
+    pipeline.mockImplementationOnce(() => {
+      const pending: string[] = [];
+      return {
+        get: (key: string): void => {
+          pending.push(key);
+        },
+        exec: async () => {
+          // While the reports are being fetched the replica loses and regains leadership, so its
+          // budgets are parsed from the interim leader's projection.
+          cell.value = false;
+          await service.refreshAll(new Set(['w1']));
+          cell.value = true;
+          return pending.map((k) => [null, shared.store.get(k) ?? null] as [null, string | null]);
+        },
+      };
+    });
+
+    await service.refreshAll();
+
+    // The pair is built from this replica's own ledger, not from the availableBytes the parse
+    // baked out of the interim leader's projection.
+    expect(holds(shared.store)).toEqual({ w1: { '0': 4_000_000_000 } });
+    expect(snapshotAvailable(shared.store.get(SNAPSHOT_KEY))).toBe(TOTAL - 4_000_000_000);
+    const written = JSON.parse(shared.store.get(SNAPSHOT_KEY)!) as {
+      summary: { availableBytes: number };
+    };
+    expect(written.summary.availableBytes).toBe(TOTAL - 4_000_000_000);
+    // The API still serves the shared read model's baked figure — only the fallback is
+    // view-derived.
+    expect(service.getWorkerBudget('w1')?.devices[0]?.availableBytes).toBe(TOTAL - 8_000_000_000);
+  });
+
+  it("a follower's guarded snapshot is built from the view it loaded, not a baked field", async () => {
+    const cell = { value: false };
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const service = makeService(shared.redis, () => cell.value);
+    const loaded = JSON.stringify({ w1: { '0': HELD } });
+    shared.store.set(HOLDS_KEY, loaded);
+
+    const pipeline = shared.pipeline;
+    pipeline.mockImplementationOnce(() => {
+      const pending: string[] = [];
+      return {
+        get: (key: string): void => {
+          pending.push(key);
+        },
+        exec: async () => {
+          // The replica leads just long enough to re-parse its budgets from its own empty ledger,
+          // then leaves again: the baked figures and the loaded view now disagree.
+          cell.value = true;
+          await service.refreshAll();
+          cell.value = false;
+          return pending.map((k) => [null, shared.store.get(k) ?? null] as [null, string | null]);
+        },
+      };
+    });
+
+    await service.refreshAll(new Set(['w1']));
+
+    // The refused compare-and-set still carries the loaded view's raw value and figures.
+    const cas = shared.eval.mock.calls.find(
+      ([script]) => script === PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED,
+    )!;
+    const [, , , , expectedRaw, snapshotJson] = cas as [string, number, ...string[]];
+    expect(expectedRaw).toBe(loaded);
+    expect(snapshotAvailable(snapshotJson)).toBe(TOTAL - HELD);
   });
 
   it('parseHoldsProjection rejects every non-canonical shape and accepts zeros and fractions', () => {

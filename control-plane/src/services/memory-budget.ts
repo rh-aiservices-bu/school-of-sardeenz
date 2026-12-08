@@ -86,12 +86,23 @@ const WORKER_MEMORY_SUBKEY = 'memory';
  */
 export const HOLDS_PROJECTION_TTL_SECS = 90;
 
+/** TTL of the BFF's `{prefix}:cluster:memory` fallback snapshot: 5 minutes of stale data. */
+const SNAPSHOT_TTL_SECS = 300;
+
 /**
  * The shared holds view `availableBytes` is computed from (#405): workerId → deviceIndex → the
  * device's total held bytes. A per-device total is enough for `availableBytes`; per-instance ids
  * stay in the leader's ledger (co-location, wake accounting, `getReservationHolders`).
  */
 export type HoldsProjection = Map<string, Map<number, number>>;
+
+/**
+ * What one refresh call's figures are computed from (#405 AC4): `null` for the write authority,
+ * whose figures come from its own ledger (reprojected at write time), or the shared projection a
+ * follower loaded at the start of the refresh together with the raw value it was read from — the
+ * value its compare-and-set pins, so the snapshot is only published while that view still stands.
+ */
+type HoldsProvenance = { raw: string | null; view: HoldsProjection } | null;
 
 function workerMemoryKey(prefix: string, workerId: string): string {
   return redisKey(prefix, 'workers', workerId, WORKER_MEMORY_SUBKEY);
@@ -191,7 +202,7 @@ const HOLDS_MISSING_SENTINEL = '__MISSING__';
  * ARGV: [1] expected raw projection value, [2] snapshot JSON, [3] snapshot TTL in seconds,
  * [4] the missing sentinel. Returns 1 when written, 0 when the hold view moved.
  */
-const PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED = `
+export const PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED = `
 local current = redis.call('GET', KEYS[1])
 local expected = ARGV[1]
 if expected == ARGV[4] then
@@ -200,6 +211,21 @@ elseif current ~= expected then
   return 0
 end
 redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+return 1
+`;
+
+/**
+ * Atomic SET of the hold projection and the BFF fallback snapshot (#405 AC4). The write authority
+ * freezes one hold view and the figures derived from it, then writes both keys in one Lua step, so
+ * the published pair can never disagree: a follower that loads the projection afterwards computes
+ * from exactly the view the snapshot was built from, and its compare-and-set pins that value.
+ *
+ * KEYS: [1] projection, [2] snapshot. ARGV: [1] projection JSON, [2] projection TTL in seconds,
+ * [3] snapshot JSON, [4] snapshot TTL in seconds.
+ */
+export const SET_PROJECTION_AND_SNAPSHOT = `
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[4])
 return 1
 `;
 
@@ -350,14 +376,6 @@ export class MemoryBudgetService {
    */
   private replicatedHolds: HoldsProjection = new Map();
 
-  /**
-   * The raw value `replicatedHolds` was loaded from (follower only; `null` when the key did not
-   * exist at load time). `writeClusterMemorySnapshot` compares it with the key inside one atomic
-   * Lua step, so a fallback snapshot computed from a hold view the leader has since superseded is
-   * never published.
-   */
-  private loadedHoldsRaw: string | null = null;
-
   /** Serializes projection writes so an older snapshot can never land after a newer one. */
   private publishChain: Promise<void> = Promise.resolve();
 
@@ -437,17 +455,20 @@ export class MemoryBudgetService {
   }
 
   /**
-   * GET + strict parse of the shared projection (a follower's view source). Throws on a Redis
-   * error or an unreadable value — a shared-state read failure must fail loudly, never read as
-   * "no holds", because degrading to no holds would overstate `availableBytes` on every replica
-   * at once. A missing key is a legitimate empty view (no leader has published yet).
+   * GET + strict parse of the shared projection (a follower's view source), returned as this
+   * refresh call's provenance: `{ raw, view }` — `raw` is `null` when the key did not exist, and
+   * `view` is also assigned to `replicatedHolds` so the budgets of this refresh are computed from
+   * it. Throws on a Redis error or an unreadable value — a shared-state read failure must fail
+   * loudly, never read as "no holds", because degrading to no holds would overstate
+   * `availableBytes` on every replica at once. A missing key is a legitimate empty view (no leader
+   * has published yet).
    */
-  private async loadReplicatedHolds(): Promise<void> {
+  private async loadReplicatedHolds(): Promise<{ raw: string | null; view: HoldsProjection }> {
     const raw = await this.redis.get(redisKey(this.keyPrefix, 'memory', 'holds'));
     if (raw === null) {
-      this.replicatedHolds = new Map();
-      this.loadedHoldsRaw = null;
-      return;
+      const view: HoldsProjection = new Map();
+      this.replicatedHolds = view;
+      return { raw: null, view };
     }
     const parsed = parseHoldsProjection(raw);
     if (!parsed) {
@@ -456,8 +477,7 @@ export class MemoryBudgetService {
       );
     }
     this.replicatedHolds = parsed;
-    // Assigned only after a successful parse so it always identifies the served view.
-    this.loadedHoldsRaw = raw;
+    return { raw, view: parsed };
   }
 
   /**
@@ -851,17 +871,24 @@ export class MemoryBudgetService {
    * After refreshing, writes a per-device memory snapshot to
    * `{prefix}:cluster:memory` so the dashboard BFF can serve stale data
    * when the control plane is unreachable. Both replicas write the same hold-adjusted figures
-   * (#405); a follower's write is a compare-and-set against the hold view it loaded, so a
-   * snapshot computed from superseded holds never lands — see `writeClusterMemorySnapshot`.
+   * (#405), each from the hold view captured at the start of its own refresh: the leader writes
+   * the projection and the snapshot as one atomic pair, a follower's write is a compare-and-set
+   * against the hold view it loaded, so a snapshot computed from superseded holds never lands —
+   * see `writeClusterMemorySnapshot`.
    */
   async refreshAll(restrictToWorkerIds?: ReadonlySet<string>): Promise<void> {
-    // #405: establish the holds view before any budget is computed. The write authority rebuilds
-    // it from its own ledger (the ledger is the truth and this replica is its only writer); every
-    // other replica loads the shared projection. A Redis error or an unreadable projection throws
-    // — the tick's safeStep records it and both replicas keep serving the previous, still-
-    // consistent tick rather than silently degrading to "no holds".
+    // #405: establish the holds view before any budget is computed, and keep this call's
+    // provenance. The write authority rebuilds the view from its own ledger (the ledger is the
+    // truth and this replica is its only writer) — `null`, reprojected at write time; every other
+    // replica loads the shared projection and keeps the raw value it read, which its
+    // compare-and-set pins. A concurrent refreshAll may overwrite `replicatedHolds` or `budgets`
+    // afterwards (routes/models.ts calls this too); the snapshot write never reads them, it
+    // publishes from the provenance captured here. A Redis error or an unreadable projection
+    // throws — the tick's safeStep records it and both replicas keep serving the previous,
+    // still-consistent tick rather than silently degrading to "no holds".
+    let holdsProvenance: HoldsProvenance = null;
     if (this.isLeader()) this.replicatedHolds = this.projectHolds();
-    else await this.loadReplicatedHolds();
+    else holdsProvenance = await this.loadReplicatedHolds();
 
     if (restrictToWorkerIds) {
       // Drop every budget outside the restriction. Holds are dropped by their own key below,
@@ -907,7 +934,7 @@ export class MemoryBudgetService {
         // A restricted refresh owns the fallback snapshot: an empty pool must replace the last
         // one, or the BFF keeps serving a removed worker until its TTL expires. The leader's
         // no-argument refresh keeps its historical write-free behavior on an empty scan.
-        await this.writeClusterMemorySnapshot();
+        await this.writeClusterMemorySnapshot(holdsProvenance);
       } else {
         this.reservations.clear();
         // No publish here: the leader's empty-scan refresh stays write-free, and the next tick's
@@ -957,7 +984,7 @@ export class MemoryBudgetService {
     }
 
     // Persist a per-device memory snapshot for BFF fallback reads.
-    await this.writeClusterMemorySnapshot();
+    await this.writeClusterMemorySnapshot(holdsProvenance);
   }
 
   /**
@@ -965,60 +992,121 @@ export class MemoryBudgetService {
    * Key: `{prefix}:cluster:memory`
    * TTL: 300 seconds (gives BFF up to 5 minutes of stale data).
    *
-   * Both replicas write this key with the hold-adjusted figures (#405). The leader writes it
-   * unconditionally (its figures come from its own ledger, the truth). A follower's figures are
-   * only as fresh as the hold view it loaded at the start of this refresh, so it writes through
-   * one atomic compare-and-set that refuses the write when the shared projection no longer holds
-   * the value the refresh loaded — the leader's or the next tick's snapshot stands instead. The
-   * fallback is therefore never published from superseded holds, while a restricted follower
-   * refresh still owns the key (an empty pool must replace a removed worker's snapshot).
+   * #405 AC4: the figures and the hold projection they were computed from are published as ONE
+   * pair, built from ONE hold view. Which pair is impossible to know from the live leader verdict
+   * alone — a refresh can be promoted or demoted after it started — so the write mode comes from
+   * the provenance captured at the start of `refreshAll`:
    *
-   * Residual window, inherent to last-writer-wins across ticks: a hold change published after
-   * this write commits leaves the snapshot one hold behind until the next tick — ordinary tick
-   * lag, not a write computed from a stale view.
+   * - Ledger provenance (`provenance === null`): these figures are the write authority's own
+   *   ledger, so they may be published only while it still is the authority; a demotion during the
+   *   refresh skips the write and leaves both keys to the new leader's tick. While still leader it
+   *   freezes `projectHolds()` and the snapshot built from that same view in one synchronous
+   *   section and writes both keys with the atomic SET-pair script — no await sits between the
+   *   freeze and the eval, so a hold landing during the eval's round trip cannot make the
+   *   published pair disagree (its mutation schedules its own publish, and the key moves to the
+   *   newer pair on that write).
+   * - Follower provenance: the figures are only as fresh as the projection loaded at the start of
+   *   this refresh, so the write is a compare-and-set against that exact raw value; when the
+   *   shared projection no longer holds it, the leader's or the next tick's snapshot stands. A
+   *   restricted follower refresh still owns the key (an empty pool must replace a removed
+   *   worker's snapshot).
+   *
+   * Residual limitation, inherent to the fallback key: total/used come from the last completed
+   * report parse by any concurrent refresh call, so a snapshot can be one measurement behind —
+   * pre-existing cross-tick lag, not a holds mismatch (AC4 is about holds vs raw figures).
    */
-  private async writeClusterMemorySnapshot(): Promise<void> {
-    const budgets = this.getAllBudgets();
-    const workers = budgets.map((b) => ({
-      workerId: b.workerId,
-      devices: b.devices.map((d) => ({
-        deviceIndex: d.deviceIndex,
-        deviceType: d.deviceType,
-        memoryTotalBytes: d.totalBytes,
-        memoryUsedBytes: d.usedBytes,
-        memoryAvailableBytes: d.availableBytes,
-        ...(d.deviceName !== undefined ? { deviceName: d.deviceName } : {}),
-        ...(d.utilizationPercent !== undefined ? { utilizationPercent: d.utilizationPercent } : {}),
-        ...(d.temperatureC !== undefined ? { temperatureC: d.temperatureC } : {}),
-        ...(d.kvCache !== undefined ? { kvCache: d.kvCache } : {}),
-      })),
-    }));
-
-    const summary = this.getClusterSummary();
-    const snapshot = { workers, summary };
-
+  private async writeClusterMemorySnapshot(provenance: HoldsProvenance): Promise<void> {
+    const holdsKey = redisKey(this.keyPrefix, 'memory', 'holds');
     const key = redisKey(this.keyPrefix, 'cluster', 'memory');
-    if (this.isLeader()) {
-      await this.redis.set(key, JSON.stringify(snapshot), 'EX', 300);
+
+    if (provenance === null) {
+      // Demoted since the refresh started: this replica is no longer the authority for a
+      // ledger-derived view, so the new leader's tick owns both keys.
+      if (!this.isLeader()) {
+        console.warn(
+          '[memory-budget] this replica stopped being the leader during its refresh — skipping the cluster:memory write so the new leader publishes it',
+        );
+        return;
+      }
+      // One synchronous freeze, then one atomic write: the projection and the snapshot it fed
+      // cannot disagree, whatever lands during the eval's round trip.
+      const view = this.projectHolds();
+      this.replicatedHolds = view;
+      const holdsJson = JSON.stringify(serializeHoldsProjection(view));
+      const snapshotJson = this.buildClusterMemorySnapshot(view);
+      await this.redis.eval(
+        SET_PROJECTION_AND_SNAPSHOT,
+        2,
+        holdsKey,
+        key,
+        holdsJson,
+        String(this.holdsTtlSecs),
+        snapshotJson,
+        String(SNAPSHOT_TTL_SECS),
+      );
       return;
     }
+
     // The eval's own Redis error propagates (the tick's safeStep records it), matching the load's
     // loud policy: a fallback that cannot be verified must not be silently written.
     const result = await this.redis.eval(
       PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED,
       2,
-      redisKey(this.keyPrefix, 'memory', 'holds'),
+      holdsKey,
       key,
-      this.loadedHoldsRaw ?? HOLDS_MISSING_SENTINEL,
-      JSON.stringify(snapshot),
-      String(300),
+      provenance.raw ?? HOLDS_MISSING_SENTINEL,
+      this.buildClusterMemorySnapshot(provenance.view),
+      String(SNAPSHOT_TTL_SECS),
       HOLDS_MISSING_SENTINEL,
     );
     if (Number(result) === 0) {
       console.warn(
-        '[memory-budget] the shared hold view changed during this follower refresh — skipping the cluster:memory fallback write so the newer snapshot stands',
+        '[memory-budget] the shared hold view changed during this refresh — skipping the cluster:memory write so the newer snapshot stands',
       );
     }
+  }
+
+  /**
+   * The BFF fallback snapshot's JSON, derived from ONE hold view (#405 AC4). Each device's
+   * `memoryAvailableBytes` is recomputed as `total - used - view hold` rather than reusing
+   * `d.availableBytes`, which was baked by whichever refresh last parsed that budget and may
+   * belong to another call's view. The summary applies `getClusterSummary`'s rule (stale budgets
+   * excluded) to the same formula. The API's served figures still come from `d.availableBytes`
+   * (the shared read model); only the fallback snapshot is view-derived. Total/used keep coming
+   * from the last completed report parse — measurement lag across ticks is pre-existing.
+   */
+  private buildClusterMemorySnapshot(view: HoldsProjection): string {
+    let totalBytes = 0;
+    let usedBytes = 0;
+    let availableBytes = 0;
+    const workers = this.getAllBudgets().map((b) => ({
+      workerId: b.workerId,
+      devices: b.devices.map((d) => {
+        const available = Math.max(
+          0,
+          d.totalBytes - d.usedBytes - (view.get(b.workerId)?.get(d.deviceIndex) ?? 0),
+        );
+        if (!b.stale) {
+          totalBytes += d.totalBytes;
+          usedBytes += d.usedBytes;
+          availableBytes += available;
+        }
+        return {
+          deviceIndex: d.deviceIndex,
+          deviceType: d.deviceType,
+          memoryTotalBytes: d.totalBytes,
+          memoryUsedBytes: d.usedBytes,
+          memoryAvailableBytes: available,
+          ...(d.deviceName !== undefined ? { deviceName: d.deviceName } : {}),
+          ...(d.utilizationPercent !== undefined
+            ? { utilizationPercent: d.utilizationPercent }
+            : {}),
+          ...(d.temperatureC !== undefined ? { temperatureC: d.temperatureC } : {}),
+          ...(d.kvCache !== undefined ? { kvCache: d.kvCache } : {}),
+        };
+      }),
+    }));
+    return JSON.stringify({ workers, summary: { totalBytes, usedBytes, availableBytes } });
   }
 
   /** Return the current in-memory budget for a worker, with staleness flag applied. */
