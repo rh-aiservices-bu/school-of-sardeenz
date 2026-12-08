@@ -3,10 +3,24 @@ import { DeviceType } from '@sardeenz/types';
 
 import { WorkerClient, WorkerHttpError, WorkerResponseError } from '../worker.js';
 
+const recorded = vi.hoisted(() => [] as { agent: unknown; options: Record<string, unknown> }[]);
+
+vi.mock('undici', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('undici')>();
+  class RecordingAgent extends actual.Agent {
+    constructor(options?: ConstructorParameters<typeof actual.Agent>[0]) {
+      super(options);
+      recorded.push({ agent: this, options: (options ?? {}) as Record<string, unknown> });
+    }
+  }
+  return { ...actual, Agent: RecordingAgent };
+});
+
 const mockFetch = vi.fn();
 
 beforeEach(() => {
   mockFetch.mockReset();
+  recorded.length = 0;
   vi.stubGlobal('fetch', mockFetch);
 });
 
@@ -21,6 +35,11 @@ function jsonResponse(body: unknown, status = 200): Response {
     json: () => Promise.resolve(body),
     text: () => Promise.resolve(JSON.stringify(body)),
   } as unknown as Response;
+}
+
+/** Options of the Agent that `init.dispatcher` holds — undefined if it was cached by an earlier test. */
+function recordedOptions(init: Record<string, unknown>): Record<string, unknown> | undefined {
+  return recorded.find((entry) => entry.agent === init.dispatcher)?.options;
 }
 
 describe('WorkerClient', () => {
@@ -91,6 +110,113 @@ describe('WorkerClient', () => {
           devices: [],
         }),
       ).rejects.toBeInstanceOf(WorkerHttpError);
+    });
+
+    it('startRunner uses a dispatcher whose timeouts clear the start budget', async () => {
+      mockFetch.mockResolvedValue(jsonResponse({ runnerId: 'r-1', host: 'h', port: 1 }));
+
+      const client = new WorkerClient({ baseUrl: 'http://worker-1:8080', startTimeoutMs: 960_000 });
+      await client.startRunner({
+        modelName: 'm',
+        runnerType: 'vllm',
+        modelPath: '/p',
+        requiredMemory: 1,
+        tensorParallel: 1,
+        devices: [],
+      });
+
+      const init = mockFetch.mock.calls[0][1] as Record<string, unknown>;
+      const options = recordedOptions(init);
+      expect(init.dispatcher).toBeDefined();
+      expect(options).toBeDefined();
+      expect(options!.headersTimeout).toBeGreaterThan(960_000);
+      expect(options!.bodyTimeout).toBeGreaterThan(960_000);
+    });
+
+    it('caches one dispatcher per start budget and reuses it for the same budget', async () => {
+      mockFetch.mockResolvedValue(jsonResponse({ runnerId: 'r-1', host: 'h', port: 1 }));
+      const startRequest = {
+        modelName: 'm',
+        runnerType: 'vllm',
+        modelPath: '/p',
+        requiredMemory: 1,
+        tensorParallel: 1,
+        devices: [],
+      };
+
+      const sameBudgetA = new WorkerClient({
+        baseUrl: 'http://worker-1:8080',
+        startTimeoutMs: 720_000,
+      });
+      const sameBudgetB = new WorkerClient({
+        baseUrl: 'http://worker-1:8080',
+        startTimeoutMs: 720_000,
+      });
+      const otherBudget = new WorkerClient({
+        baseUrl: 'http://worker-1:8080',
+        startTimeoutMs: 360_000,
+      });
+      await sameBudgetA.startRunner(startRequest);
+      await sameBudgetB.startRunner(startRequest);
+      await otherBudget.startRunner(startRequest);
+
+      const [first, second, other] = mockFetch.mock.calls.map(
+        (call) => call[1] as Record<string, unknown>,
+      );
+      expect(first.dispatcher).toBe(second.dispatcher);
+      expect(other.dispatcher).not.toBe(first.dispatcher);
+      expect(recordedOptions(first)!.headersTimeout).toBe(780_000);
+      expect(recordedOptions(other)!.headersTimeout).toBe(420_000);
+    });
+
+    it('wraps a lost start reply with the socket cause and the may-still-start hint', async () => {
+      const failure = new TypeError('fetch failed', {
+        cause: Object.assign(new Error('Headers Timeout Error'), {
+          code: 'UND_ERR_HEADERS_TIMEOUT',
+        }),
+      });
+      mockFetch.mockRejectedValue(failure);
+
+      const client = new WorkerClient({ baseUrl: 'http://worker-1:8080' });
+      const error: unknown = await client
+        .startRunner({
+          modelName: 'm',
+          runnerType: 'vllm',
+          modelPath: '/p',
+          requiredMemory: 1,
+          tensorParallel: 1,
+          devices: [],
+        })
+        .catch((err: unknown) => err);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(WorkerHttpError);
+      expect((error as Error).message).toMatch(
+        /^Worker start reply lost after \d+s \(TypeError: fetch failed \(UND_ERR_HEADERS_TIMEOUT\)\); the runner may still be starting$/,
+      );
+      expect((error as Error).cause).toBe(failure);
+    });
+
+    it('reports an abort without a socket code by its DOMException name and message', async () => {
+      mockFetch.mockRejectedValue(
+        new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+      );
+
+      const client = new WorkerClient({ baseUrl: 'http://worker-1:8080' });
+      const error: unknown = await client
+        .startRunner({
+          modelName: 'm',
+          runnerType: 'vllm',
+          modelPath: '/p',
+          requiredMemory: 1,
+          tensorParallel: 1,
+          devices: [],
+        })
+        .catch((err: unknown) => err);
+
+      expect((error as Error).message).toMatch(
+        /^Worker start reply lost after \d+s \(TimeoutError: The operation was aborted due to timeout\); the runner may still be starting$/,
+      );
     });
   });
 
@@ -380,6 +506,38 @@ describe('WorkerClient', () => {
           'error',
         );
       }
+    });
+  });
+
+  describe('start reply dispatcher boundary', () => {
+    it('attaches the dispatcher only to POST /runners', async () => {
+      const body = JSON.stringify({
+        runners: [],
+        state: 'READY',
+        runnerId: 'r-1',
+        host: '10.0.0.1',
+        port: 8000,
+      });
+      mockFetch.mockImplementation(() => Promise.resolve(new Response(body, { status: 200 })));
+
+      const client = new WorkerClient({ baseUrl: 'http://worker-1:8080' });
+      await client.getRunner('r-1');
+      await client.getRunnerByInstance('inst-1');
+      await client.listRunners();
+      await client.stopRunner('r-1');
+      await client.startRunner({
+        modelName: 'm',
+        runnerType: 'vllm',
+        modelPath: '/p',
+        requiredMemory: 1,
+        tensorParallel: 1,
+        devices: [],
+      });
+
+      const inits = mockFetch.mock.calls.map((call) => call[1] as Record<string, unknown>);
+      expect(inits).toHaveLength(5);
+      expect(inits.slice(0, 4).every((init) => init.dispatcher === undefined)).toBe(true);
+      expect(inits[4].dispatcher).toBeDefined();
     });
   });
 

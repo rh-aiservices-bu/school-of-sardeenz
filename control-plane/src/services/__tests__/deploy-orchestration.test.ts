@@ -522,6 +522,29 @@ describe('DeployOrchestrationService', () => {
       expect(mocks.memoryBudget.releaseInstanceReservations).not.toHaveBeenCalled();
     });
 
+    it('records the lost-reply message and retains capacity when the start reply is lost', async () => {
+      const lostReply = new Error(
+        'Worker start reply lost after 960s (TypeError: fetch failed (UND_ERR_HEADERS_TIMEOUT)); ' +
+          'the runner may still be starting',
+      );
+      mocks.workerClient.startRunner.mockRejectedValue(lostReply);
+
+      await expect(service.deployModel(makeParams())).rejects.toThrow(
+        /^Worker start reply lost after /,
+      );
+
+      expect(mocks.lifecycle.transition).toHaveBeenCalledWith(
+        'test-model',
+        INSTANCE_ID,
+        ModelLifecycleState.ERROR,
+        expect.objectContaining({
+          errorMessage: lostReply.message,
+          runnerStartAmbiguous: true,
+        }),
+      );
+      expect(mocks.memoryBudget.releaseInstanceReservations).not.toHaveBeenCalled();
+    });
+
     it.each([409, 500, 503])(
       'retains capacity when an HTTP %i response cannot prove that no runner exists',
       async (status) => {
