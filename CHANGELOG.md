@@ -553,11 +553,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   an overdue start deferred into the step instead of timed out — and never a pre-existing ERROR row
   such as the ones the dead-worker path retains (#241). Ownership travels with the teardown: a
   retry interrupted by a follower tick, a failed scan or a transiently unreadable instance record
-  resumes immediately instead of re-earning the window, and a worker the tick can see registered
-  invalidates the proof before the instance inventory is read. One `WORKER_LEFT` and one
-  notification are published per continuous absence across both cleanup paths, and only once every
-  instance was retired — a partial failure keeps retrying without claiming an episode, and an
-  instance the dead-worker path failed to retire and this step finishes later adds no second event.
+  resumes immediately instead of re-earning the window — an owned record missing from an inventory
+  read keeps its ownership for up to `max(3, SARDEENZ_WORKER_VANISHED_AFTER_TICKS)` consecutive
+  reads, because a tolerant read that skips an unreadable key is not evidence that another path
+  retired it — and a worker the tick can see registered invalidates the proof before the instance
+  inventory is read. The confirmation window, the in-flight teardown ownership and the
+  once-per-absence announcement are held per control-plane process, so a leader handoff re-arms the
+  window (it can only delay a reap, never hasten one) and a departure the handoff straddles can be
+  announced once per replica. One `WORKER_LEFT` and one notification are published per continuous
+  absence across both cleanup paths, and only once every instance was retired — a partial failure
+  keeps retrying without claiming an episode, and an instance the dead-worker path failed to retire
+  and this step finishes later adds no second event.
   A thrown or uncompleted scan is never evidence, the proof set comes from the scanned keys (a
   malformed info payload still proves registration), and in-pool OFFLINE workers keep going through
   the dead-worker path with their rows retained (#241).

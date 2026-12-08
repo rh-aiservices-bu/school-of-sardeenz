@@ -169,8 +169,18 @@ export class ReconciliationService {
    * a follower tick or a failed scan breaks the proof counter but must not forget a cleanup that
    * was already started, or an instance left in ERROR by a failed attempt could never be retried
    * without re-earning the whole window. Removed when the cleanup completes, when its worker is
-   * observed again (it is not vanished) and when the inventory no longer contains it. */
+   * observed again (it is not vanished) and, after the bounded miss grace, when the inventory no
+   * longer contains it. */
   private readonly vanishedInstanceOwners = new Map<string, string>();
+  /** Vanished-worker reap (#403): instanceId → consecutive completed inventory reads in which an
+   * owned instance of an unobserved worker was absent from the returned records. `getAllInstances`
+   * is tolerant — a failed per-key GET is skipped and a null pipeline batch yields `[]` — so a
+   * single miss is not evidence that another path retired the record (#286's "absence of
+   * knowledge" rule). Ownership survives a bounded grace of `MAX(3, workerVanishedAfterTicks)`
+   * consecutive misses so a transiently unreadable record can reappear and retry. Entries exist
+   * only for owned instances and are dropped whenever the instance is read again, its worker is
+   * observed, its ownership is dropped or its cleanup completes. */
+  private readonly vanishedOwnerMissTicks = new Map<string, number>();
   /** One departure announcement per continuous absence (#403): workerIds whose WORKER_LEFT event
    * and "Worker lost" notification were already published, by either cleanup path. Dropped for any
    * worker a tick observes registered again, so a genuine re-departure is announced anew. */
@@ -1691,8 +1701,12 @@ export class ReconciliationService {
    * Every instance this path selects as a candidate — ACTIVE or STARTING, non-null `workerId`,
    * worker unobserved — is claimed in `vanishedInstanceOwners` before any fallible or destructive
    * step, and stays claimed through later state changes, through a follower tick (which clears
-   * only the proof counter) and through a failed scan or inventory read. An owned instance that is
-   * in ERROR is retried immediately instead of re-earning a window the absence already proved: that
+   * only the proof counter), through a failed scan and through a transiently unreadable inventory
+   * read. The last is bounded: `getAllInstances` is tolerant, so an owned instance missing from a
+   * read is retried for `MAX(3, workerVanishedAfterTicks)` consecutive misses before ownership is
+   * dropped — one tolerant miss is not evidence another path retired the record (#286). An owned
+   * instance that is in ERROR is retried immediately instead of re-earning a window the absence
+   * already proved: that
    * is the shape a cleanup failing after its own ERROR write leaves. An ERROR instance is retired
    * **only** when this path owns it — one it selected earlier, one it wrote that ERROR for, or one
    * `recoverStuckInstances` deferred here instead of timing it out. A pre-existing ERROR row is
@@ -1754,7 +1768,10 @@ export class ReconciliationService {
       if (observed.has(workerId)) this.vanishedWorkerTicks.delete(workerId);
     }
     for (const [instanceId, workerId] of [...this.vanishedInstanceOwners]) {
-      if (observed.has(workerId)) this.vanishedInstanceOwners.delete(instanceId);
+      if (observed.has(workerId)) {
+        this.vanishedInstanceOwners.delete(instanceId);
+        this.vanishedOwnerMissTicks.delete(instanceId);
+      }
     }
 
     const instanceRepository = this.instanceRepository;
@@ -1791,14 +1808,41 @@ export class ReconciliationService {
     }
 
     // Counter and ownership hygiene (mirrors the unclaimed-runner sweep): a worker with no candidate
-    // this tick must re-earn its confirmation window, and an owned instance no level of the
-    // inventory returns any more no longer exists — another path retired its record.
+    // this tick must re-earn its confirmation window. An owned instance the read does not return is
+    // *not* immediately evidence that another path retired it: `getAllInstances` is tolerant (a
+    // failed per-key GET is skipped and a null pipeline batch yields `[]`), so one miss can be an
+    // unreadable record whose next read would retry (#286's "absence of knowledge" rule). Keep the
+    // ownership over a bounded grace and drop it only once the instance has been absent from that
+    // many consecutive completed reads; the floor of 3 keeps the retry window at least as wide as
+    // the proof window even when an operator lowers `workerVanishedAfterTicks` to 1 or 2.
     const candidateWorkers = new Set(candidates.map((instance) => instance.workerId!));
+    const readableWorkerByInstance = new Map<string, string | null>();
+    for (const instance of allInstances) {
+      readableWorkerByInstance.set(instance.instanceId, instance.workerId);
+    }
+    const ownerMissGrace = Math.max(3, this.config.workerVanishedAfterTicks);
     for (const workerId of [...this.vanishedWorkerTicks.keys()]) {
       if (!candidateWorkers.has(workerId)) this.vanishedWorkerTicks.delete(workerId);
     }
     for (const [instanceId, workerId] of [...this.vanishedInstanceOwners]) {
-      if (!candidateWorkers.has(workerId)) this.vanishedInstanceOwners.delete(instanceId);
+      const readableWorker = readableWorkerByInstance.get(instanceId);
+      if (readableWorker !== undefined) {
+        // Readable this tick. Under the same vanished worker it is a candidate and the ownership
+        // stands; under another worker the record was re-adopted elsewhere, so it is no longer
+        // this teardown's residue.
+        if (readableWorker !== workerId) this.vanishedInstanceOwners.delete(instanceId);
+        this.vanishedOwnerMissTicks.delete(instanceId);
+        continue;
+      }
+      const misses = (this.vanishedOwnerMissTicks.get(instanceId) ?? 0) + 1;
+      if (misses >= ownerMissGrace) {
+        // Absent from that many consecutive completed reads: another path retired the record (or it
+        // never existed), so there is nothing left for this teardown to finish.
+        this.vanishedInstanceOwners.delete(instanceId);
+        this.vanishedOwnerMissTicks.delete(instanceId);
+        continue;
+      }
+      this.vanishedOwnerMissTicks.set(instanceId, misses);
     }
     if (candidates.length === 0) return;
 
@@ -1863,6 +1907,7 @@ export class ReconciliationService {
           reconciliationDeadWorkersTotal.inc();
           // The teardown is complete for this instance: nothing is left to retry.
           this.vanishedInstanceOwners.delete(instance.instanceId);
+          this.vanishedOwnerMissTicks.delete(instance.instanceId);
           cleaned += 1;
           this.logger.info(
             { modelName: instance.modelName, instanceId: instance.instanceId, workerId },

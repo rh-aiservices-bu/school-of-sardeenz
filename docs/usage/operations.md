@@ -294,13 +294,23 @@ notification are published per continuous absence of a worker — only once ever
 worker has been retired in the same tick, so a partially failed cleanup publishes nothing and
 retries on the next tick, and a late retry of a departure the dead-worker path already announced
 publishes nothing either. The step remembers the instances it selected, so an interrupted teardown
-survives a follower tick, a failed scan or a transiently unreadable instance record and is retried
-immediately instead of re-earning the window. Two shapes are never evidence: a scan that fails or
-throws (a Redis outage must not retire the cluster) and any window short of the configured count,
-and because a live worker re-registers a lapsed key within seconds, its reappearance restarts the
-window instead of building toward a retirement — even when the instance inventory cannot be read in
-that same tick. A follower tick neither counts nor preserves a proof: a tick that observes it is not
-the leader restarts the window, while a teardown already in flight stays owned.
+survives a follower tick, a failed scan and a transiently unreadable instance record: an owned
+record missing from the inventory keeps its ownership for
+`max(3, SARDEENZ_WORKER_VANISHED_AFTER_TICKS)` consecutive completed reads and is retried
+immediately instead of re-earning the window, after which its ownership is dropped as retired — one
+tolerant read that skips an unreadable key is not evidence that another path retired the record.
+Two shapes are never evidence: a scan that fails or throws (a Redis outage must not retire the
+cluster) and any window short of the configured count, and because a live worker re-registers a
+lapsed key within seconds, its reappearance restarts the window instead of building toward a
+retirement — even when the instance inventory cannot be read in that same tick. A follower tick
+neither counts nor preserves a proof: a tick that observes it is not the leader restarts the
+window, while a teardown already in flight stays owned.
+
+This bookkeeping is held per control-plane process, not in shared storage. A leader handoff
+therefore re-arms the confirmation window and forgets which teardowns were in flight: it can only
+delay a reap, never hasten one, and it may leave an in-progress `ERROR` record for the operator
+remedy below. A departure that a handoff straddles can be announced once per replica. Both effects
+are bounded and conservative.
 
 A time-based retirement is still not the remedy for a long partition — it would destroy the record
 of live runners. The operator delete in the remedy below remains for the rows the step does not
