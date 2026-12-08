@@ -142,7 +142,6 @@ describe.skipIf(!AVAILABLE)('Shared hold projection — two replicas over one Re
 
     expect(leaderMemory.workers[0]?.devices[0]?.memoryAvailableBytes).toBe(TOTAL - HELD);
     expect(followerMemory).toEqual(leaderMemory);
-    expect(followerMemory.summary).toEqual(leaderMemory.summary);
   });
 
   it('a handover clears the old leader holds on both replicas (AC3, AC4)', async () => {

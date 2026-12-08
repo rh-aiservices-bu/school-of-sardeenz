@@ -445,9 +445,10 @@ export class MemoryBudgetService {
   /**
    * Publish the projection now: rebuild the served view from this replica's ledger and SET it
    * with the TTL. Called by the leader at boot and at the start and after the budget refresh of
-   * every leader tick. A no-op when this replica is not the leader (a demotion mid-tick must not
-   * write). Resolves only when the write has completed, so callers (and tests) can use it as the
-   * sync point.
+   * every leader tick. A no-op when this replica is not the leader at call time; a write already
+   * enqueued before a demotion can still land one SET afterwards (no fencing token) — accepted,
+   * because the new leader's next tick overwrites the whole value. Resolves only when the write
+   * has completed, so callers (and tests) can use it as the sync point.
    *
    * A re-promoted replica keeps stale holds in its ledger for instances whose releases went to
    * the intervening leader; this rebuild would republish them. Accepted for #405 — today's
@@ -756,6 +757,9 @@ export class MemoryBudgetService {
    * budget. Reservations are preserved across refreshes — they are only cleared
    * explicitly via releaseModelReservations or clearWorkerReservations.
    * Returns the refreshed WorkerBudget, or null if no report exists.
+   *
+   * #405: neither loads nor publishes the shared holds projection — no production caller, and a
+   * real one must establish the view first (via refreshAll, or loadReplicatedHolds directly).
    */
   async refreshWorkerBudget(workerId: string): Promise<WorkerBudget | null> {
     const key = workerMemoryKey(this.keyPrefix, workerId);

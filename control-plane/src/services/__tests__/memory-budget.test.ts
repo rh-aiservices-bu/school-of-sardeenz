@@ -2031,9 +2031,56 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
 
     service.reserveCapacity('w1', 0, 'inst-a', HELD);
 
+    // No explicit publishHolds(): the reserve path must write through on its own.
     await vi.waitFor(() => expect(shared.store.has(HOLDS_KEY)).toBe(true));
     expect(holds(shared.store)).toEqual({ w1: { '0': HELD } });
-    expect(shared.ttls.get(HOLDS_KEY)).toBe(HOLDS_PROJECTION_TTL_SECS);
+    // The literal pins the constant's value (3 × the 30 s default reconciliation interval) and
+    // the SET arguments pin that the write carries it as EX.
+    expect(HOLDS_PROJECTION_TTL_SECS).toBe(90);
+    expect(shared.ttls.get(HOLDS_KEY)).toBe(90);
+    expect(shared.set.mock.calls.find(([key]) => key === HOLDS_KEY)?.slice(2)).toEqual(['EX', 90]);
+  });
+
+  it('a release on the leader publishes without an explicit publishHolds', async () => {
+    const shared = makeSharedRedis();
+    const service = makeService(shared.redis);
+
+    service.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await vi.waitFor(() => expect(holds(shared.store)).toEqual({ w1: { '0': HELD } }));
+
+    service.releaseInstanceReservations('inst-a');
+
+    // No explicit publishHolds(): dropping the release path's write-through fails here.
+    await vi.waitFor(() => expect(holds(shared.store)).toEqual({}));
+  });
+
+  it('clearWorkerReservations on the leader publishes without an explicit publishHolds', async () => {
+    const shared = makeSharedRedis();
+    const service = makeService(shared.redis);
+
+    service.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await vi.waitFor(() => expect(holds(shared.store)).toEqual({ w1: { '0': HELD } }));
+
+    service.clearWorkerReservations('w1');
+
+    // No explicit publishHolds(): dropping the clear path's write-through fails here.
+    await vi.waitFor(() => expect(holds(shared.store)).toEqual({}));
+  });
+
+  it('the projection write uses the TTL the service was constructed with', async () => {
+    const shared = makeSharedRedis();
+    const service = new MemoryBudgetService(
+      shared.redis,
+      KEY_PREFIX,
+      HEARTBEAT_TIMEOUT_SECS,
+      () => true,
+      5,
+    );
+
+    service.reserveCapacity('w1', 0, 'inst-a', HELD);
+
+    await vi.waitFor(() => expect(shared.ttls.get(HOLDS_KEY)).toBe(5));
+    expect(shared.set.mock.calls.find(([key]) => key === HOLDS_KEY)?.slice(2)).toEqual(['EX', 5]);
   });
 
   it('accumulates per-device totals and a release removes only the released bytes', async () => {
