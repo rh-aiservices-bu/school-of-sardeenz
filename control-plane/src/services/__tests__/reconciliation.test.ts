@@ -434,15 +434,153 @@ describe('ReconciliationService', () => {
   });
 
   describe('tick — leader guard', () => {
-    it('skips all work when not leader', async () => {
+    it('refreshes the read models when not leader', async () => {
       mocks.leaderElection.isLeader = false;
 
       await service.tick();
 
-      expect(mocks.workerPool.discoverWorkers).not.toHaveBeenCalled();
-      expect(mocks.workerPool.checkHeartbeats).not.toHaveBeenCalled();
-      expect(mocks.memoryBudget.refreshAll).not.toHaveBeenCalled();
+      expect(mocks.workerPool.discoverWorkers).toHaveBeenCalledOnce();
+      expect(mocks.workerPool.checkHeartbeats).toHaveBeenCalledOnce();
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+    });
+
+    it('runs no leader-only step when not leader', async () => {
+      mocks.leaderElection.isLeader = false;
+
+      await service.tick();
+
       expect(mocks.lifecycle.getAllInstances).not.toHaveBeenCalled();
+      expect(mocks.redis.publish).not.toHaveBeenCalled();
+      expect(mocks.workerPool.deleteWorkerState).not.toHaveBeenCalled();
+      expect(mocks.workerClient.listRunners).not.toHaveBeenCalled();
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+      expect(mocks.logger.info).not.toHaveBeenCalledWith(
+        {},
+        'Leader promotion detected — running full state rebuild',
+      );
+    });
+
+    it('does not publish WORKER_JOINED when a follower discovers a new worker', async () => {
+      mocks.leaderElection.isLeader = false;
+      mocks.workerPool.getAllWorkers.mockReturnValue([
+        makeWorker({ workerId: 'new-w1', status: WorkerStatus.ONLINE }),
+      ]);
+
+      await service.tick();
+
+      const joinCalls = (mocks.redis.publish.mock.calls as unknown as [string, string][]).filter(
+        ([, payload]) => payload.includes(ClusterEventType.WORKER_JOINED),
+      );
+      expect(joinCalls).toHaveLength(0);
+    });
+
+    it('does not re-announce a worker discovered before promotion', async () => {
+      // Follower tick first: discovery populates the read model with the worker.
+      const worker = makeWorker({ workerId: 'carried-w1', status: WorkerStatus.ONLINE });
+      const pool: WorkerRecord[] = [];
+      mocks.workerPool.getAllWorkers.mockImplementation(() => [...pool]);
+      mocks.workerPool.discoverWorkers.mockImplementation(() => {
+        pool.length = 0;
+        pool.push(worker);
+      });
+      mocks.leaderElection.isLeader = false;
+      await service.tick();
+
+      // Promotion: the worker is already in the pool, so the first leader tick is silent about it.
+      mocks.leaderElection.isLeader = true;
+      await service.tick();
+
+      const joinCalls = (mocks.redis.publish.mock.calls as unknown as [string, string][]).filter(
+        ([, payload]) => payload.includes(ClusterEventType.WORKER_JOINED),
+      );
+      expect(joinCalls).toHaveLength(0);
+    });
+
+    it('prunes dead workers from the read model without leader effects', async () => {
+      mocks.leaderElection.isLeader = false;
+      const live = makeWorker({ workerId: 'live-w1', status: WorkerStatus.ONLINE });
+      const dead = makeWorker({ workerId: 'dead-w1', status: WorkerStatus.OFFLINE });
+      let pool: WorkerRecord[] = [live, dead];
+      mocks.workerPool.getAllWorkers.mockImplementation(() => [...pool]);
+      mocks.workerPool.getDeadWorkers.mockReturnValue([dead]);
+      mocks.workerPool.removeWorker.mockImplementation((id: string) => {
+        pool = pool.filter((w) => w.workerId !== id);
+      });
+
+      await service.tick();
+
+      expect(mocks.workerPool.removeWorker).toHaveBeenCalledOnce();
+      expect(mocks.workerPool.removeWorker).toHaveBeenCalledWith('dead-w1');
+      // The refresh is restricted to the pool the replica still lists: a
+      // `workers:<id>:memory` key that outlives the worker's pool record must not re-add the
+      // budget or reach the snapshot.
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+      const restricted = mocks.memoryBudget.refreshAll.mock.calls[0][0] as ReadonlySet<string>;
+      expect(restricted).toBeInstanceOf(Set);
+      expect([...restricted]).toEqual(['live-w1']);
+      // …and the prune precedes the refresh it feeds.
+      expect(mocks.memoryBudget.refreshAll.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mocks.workerPool.getDeadWorkers.mock.invocationCallOrder[0],
+      );
+      expect(mocks.redis.publish).not.toHaveBeenCalled();
+      expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
+      expect(mocks.workerPool.deleteWorkerState).not.toHaveBeenCalled();
+    });
+
+    it('restricts each tick to the current pool, so a lingering memory key cannot resurrect a pruned worker', async () => {
+      mocks.leaderElection.isLeader = false;
+      const live = makeWorker({ workerId: 'live-w1', status: WorkerStatus.ONLINE });
+      const dead = makeWorker({ workerId: 'dead-w1', status: WorkerStatus.OFFLINE });
+      let pool: WorkerRecord[] = [live, dead];
+      mocks.workerPool.getAllWorkers.mockImplementation(() => [...pool]);
+      mocks.workerPool.getDeadWorkers.mockReturnValue([dead]);
+      mocks.workerPool.removeWorker.mockImplementation((id: string) => {
+        pool = pool.filter((w) => w.workerId !== id);
+      });
+
+      await service.tick();
+      expect(mocks.workerPool.removeWorker).toHaveBeenCalledWith('dead-w1');
+      expect([...(mocks.memoryBudget.refreshAll.mock.calls[0][0] as ReadonlySet<string>)]).toEqual([
+        'live-w1',
+      ]);
+
+      // Next tick: the dead worker's `info` key has expired, so discovery adds nothing and
+      // `getDeadWorkers` has no pool record to prune — only its `memory` key still lingers.
+      mocks.workerPool.getDeadWorkers.mockReturnValue([]);
+      await service.tick();
+
+      // The restriction, not the prune, is what keeps the dead worker's budget absent.
+      expect(mocks.workerPool.removeWorker).toHaveBeenCalledTimes(1);
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledTimes(2);
+      const restricted = mocks.memoryBudget.refreshAll.mock.calls[1][0] as ReadonlySet<string>;
+      expect(restricted).toBeInstanceOf(Set);
+      expect([...restricted]).toEqual(['live-w1']);
+    });
+
+    it('restricts the refresh to an empty set when the follower lists no workers', async () => {
+      mocks.leaderElection.isLeader = false;
+
+      await service.tick();
+
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+      const restricted = mocks.memoryBudget.refreshAll.mock.calls[0][0] as ReadonlySet<string>;
+      expect(restricted.size).toBe(0);
+    });
+
+    it('isolates a failing refresh and resets the running guard', async () => {
+      mocks.leaderElection.isLeader = false;
+      mocks.memoryBudget.refreshAll.mockRejectedValueOnce(new Error('redis down'));
+
+      await expect(service.tick()).resolves.toBeUndefined();
+
+      expect(mocks.logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ step: 'refreshMemoryBudgets' }),
+        'Reconciliation step failed',
+      );
+
+      await service.tick();
+
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledTimes(2);
     });
 
     it('runs all steps when leader', async () => {
@@ -452,6 +590,8 @@ describe('ReconciliationService', () => {
       expect(mocks.workerPool.checkHeartbeats).toHaveBeenCalledOnce();
       expect(mocks.workerPool.getDeadWorkers).toHaveBeenCalledOnce();
       expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+      // The leader refreshes every reporting worker — no restriction argument.
+      expect(mocks.memoryBudget.refreshAll.mock.calls[0]).toEqual([]);
       expect(mocks.lifecycle.getAllInstances).toHaveBeenCalled();
     });
   });
@@ -1541,6 +1681,26 @@ describe('ReconciliationService', () => {
         c[1].includes(ClusterEventType.WORKER_JOINED),
       );
       expect(joinCalls).toHaveLength(0);
+    });
+
+    it('does not publish WORKER_JOINED for a dead worker rediscovered on promotion', async () => {
+      // A promoted leader re-discovers a pruned dead worker from its lingering `info` key; the
+      // same tick's handleDeadWorkers publishes WORKER_LEFT for it, so a join would be noise.
+      const dead = makeWorker({ workerId: 'ghost-w1', status: WorkerStatus.OFFLINE });
+      const live = makeWorker({ workerId: 'fresh-w1', status: WorkerStatus.ONLINE });
+      const pool: WorkerRecord[] = [];
+      mocks.workerPool.getAllWorkers.mockImplementation(() => [...pool]);
+      mocks.workerPool.discoverWorkers.mockImplementation(() => {
+        pool.push(dead, live);
+        return Promise.resolve();
+      });
+      mocks.workerPool.getDeadWorkers.mockReturnValue([dead]);
+
+      await service.tick();
+
+      const joins = publishedEvents(mocks, ClusterEventType.WORKER_JOINED);
+      expect(joins).toHaveLength(1);
+      expect(joins[0].workerId).toBe('fresh-w1');
     });
 
     it('publishes WORKER_LEFT before removing a dead worker', async () => {
