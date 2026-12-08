@@ -2558,13 +2558,13 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
     ).toContainEqual({ w1: { '0': 8_000_000_000 } });
   });
 
-  it('a leader demoted before its snapshot write publishes nothing', async () => {
+  it('a leader refresh demoted mid-flight is discarded without applying budgets or a snapshot', async () => {
     const cell = { value: true };
     const shared = makeSharedRedis({ [workerKey('w1')]: report() });
     const service = makeService(shared.redis, () => cell.value);
 
     // The tick starts as the leader (empty ledger, absent projection key); the demotion lands
-    // after the start and before the snapshot write.
+    // after the start and before any budget or snapshot is applied.
     const scan = shared.scan;
     scan.mockImplementationOnce(() => {
       cell.value = false;
@@ -2574,14 +2574,15 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
 
     await service.refreshAll();
 
-    // A demoted replica must not publish a ledger view it no longer owns, and it must not fall
-    // back to a follower write either: its figures never came from a loaded projection.
+    // Discarded on the role flip: nothing parsed under the wrong role reaches the read model, and
+    // no ledger view is published by a replica that no longer owns it.
+    expect(service.getWorkerBudget('w1')).toBeNull();
     expect(shared.eval).not.toHaveBeenCalled();
     expect(shared.set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY)).toHaveLength(0);
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('stopped being the leader'));
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it('a follower promoted mid-refresh never publishes its superseded hold view', async () => {
+  it('a follower refresh promoted mid-load is discarded, leaving the leader snapshot alone', async () => {
     const cell = { value: false };
     const shared = makeSharedRedis({ [workerKey('w1')]: report() });
     const leader = makeService(shared.redis, () => true);
@@ -2589,6 +2590,7 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
 
     await leader.refreshAll();
     await service.refreshAll(new Set(['w1']));
+    expect(deviceAvailable(service)).toBe(TOTAL); // no holds yet
 
     leader.reserveCapacity('w1', 0, 'inst-a', HELD);
     await leader.publishHolds();
@@ -2597,7 +2599,7 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
     expect(snapshotAvailable(leaderSnapshot)).toBe(TOTAL - HELD);
 
     // The refresh starts as a follower, so it loads the pre-hold projection (the exact state a
-    // slow refresh sees), and is promoted before its snapshot write.
+    // slow refresh sees), and is promoted before it can apply anything.
     const readStore = shared.get.getMockImplementation()! as (
       key: string,
     ) => Promise<string | null>;
@@ -2609,25 +2611,85 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
       return readStore(key);
     });
     shared.set.mockClear();
+    shared.eval.mockClear();
 
     await service.refreshAll(new Set(['w1']));
 
-    // Promotion does not license the stale view: the compare-and-set refused it and the leader's
-    // hold-adjusted snapshot stands. Reading the live verdict alone would have published it.
+    // Discarded on the role flip: its superseded view reaches neither the budgets nor the
+    // snapshot, so the leader's hold-adjusted figures stand until the next tick.
+    expect(deviceAvailable(service)).toBe(TOTAL);
     expect(shared.set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY)).toHaveLength(0);
+    expect(shared.eval).not.toHaveBeenCalled();
     expect(shared.store.get(SNAPSHOT_KEY)).toBe(leaderSnapshot);
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('hold view changed'));
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it("the leader snapshot's figures come from the frozen ledger view, not a baked field", async () => {
+  it('a follower refresh whose gated GET resolves after its promotion is discarded, never shaping the leader budget', async () => {
     const cell = { value: true };
     const shared = makeSharedRedis({ [workerKey('w1')]: report() });
     const service = makeService(shared.redis, () => cell.value);
 
-    service.reserveCapacity('w1', 0, 'inst-a', 4_000_000_000);
+    // The replica is the leader long enough to own an 8 GB ledger hold.
+    service.reserveCapacity('w1', 0, 'inst-a', HELD);
     await service.publishHolds();
-    // A projection left by another leader, carrying twice this replica's ledger.
-    shared.store.set(HOLDS_KEY, JSON.stringify({ w1: { '0': 8_000_000_000 } }));
+    await service.refreshAll();
+    expect(deviceAvailable(service)).toBe(TOTAL - HELD);
+
+    // It becomes a follower of a leader whose projection holds only 4 GB — the view its pending
+    // GET replies with.
+    cell.value = false;
+    shared.store.set(HOLDS_KEY, JSON.stringify({ w1: { '0': 4_000_000_000 } }));
+
+    // The follower refresh issues its GET now (capturing that value) but the reply is delayed.
+    const readStore = shared.get.getMockImplementation()! as (
+      key: string,
+    ) => Promise<string | null>;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    shared.get.mockImplementationOnce((key: string) => {
+      const value = readStore(key); // the reply's value, read before the promotion
+      return gate.then(() => value);
+    });
+
+    const followerRefresh = service.refreshAll(new Set(['w1']));
+    await vi.waitFor(() =>
+      expect(shared.get.mock.calls.filter(([key]) => key === HOLDS_KEY)).toHaveLength(1),
+    );
+
+    // Promoted meanwhile: a leader refresh rebuilds the served view from its ledger and completes
+    // while the follower's GET is still in flight.
+    cell.value = true;
+    await service.refreshAll();
+    const leaderSnapshot = shared.store.get(SNAPSHOT_KEY);
+    expect(snapshotAvailable(leaderSnapshot)).toBe(TOTAL - HELD);
+    shared.set.mockClear();
+    shared.eval.mockClear();
+
+    release();
+    await followerRefresh;
+
+    // The follower-started refresh was discarded on the role flip: it applied no budget and wrote
+    // no snapshot, so the leader's ledger-derived figures stand. Had its stale 4 GB view shaped
+    // the parse, the live budget would read TOTAL - 4 GB — more than the leader's policy admits.
+    expect(deviceAvailable(service)).toBe(TOTAL - HELD);
+    expect(deviceAvailable(service)).not.toBe(TOTAL - 4_000_000_000);
+    expect(shared.set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY)).toHaveLength(0);
+    expect(shared.eval).not.toHaveBeenCalled();
+    expect(shared.store.get(SNAPSHOT_KEY)).toBe(leaderSnapshot);
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it("the leader's live budgets and snapshot both come from its own ledger view, not a field a load replaced", async () => {
+    const cell = { value: true };
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const service = makeService(shared.redis, () => cell.value);
+
+    service.reserveCapacity('w1', 0, 'inst-a', HELD); // own ledger: 8 GB
+    await service.publishHolds();
+    // A projection left by another leader, holding only half this replica's policy.
+    shared.store.set(HOLDS_KEY, JSON.stringify({ w1: { '0': 4_000_000_000 } }));
 
     const pipeline = shared.pipeline;
     pipeline.mockImplementationOnce(() => {
@@ -2637,8 +2699,8 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
           pending.push(key);
         },
         exec: async () => {
-          // While the reports are being fetched the replica loses and regains leadership, so its
-          // budgets are parsed from the interim leader's projection.
+          // While the reports are being fetched the replica loses and regains leadership, so a
+          // follower refresh loads the interim leader's 4 GB projection.
           cell.value = false;
           await service.refreshAll(new Set(['w1']));
           cell.value = true;
@@ -2649,47 +2711,84 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
 
     await service.refreshAll();
 
-    // The pair is built from this replica's own ledger, not from the availableBytes the parse
-    // baked out of the interim leader's projection.
-    expect(holds(shared.store)).toEqual({ w1: { '0': 4_000_000_000 } });
-    expect(snapshotAvailable(shared.store.get(SNAPSHOT_KEY))).toBe(TOTAL - 4_000_000_000);
+    // The pair is built from this replica's own ledger, not from a field the interim load
+    // replaced.
+    expect(holds(shared.store)).toEqual({ w1: { '0': HELD } });
+    expect(snapshotAvailable(shared.store.get(SNAPSHOT_KEY))).toBe(TOTAL - HELD);
     const written = JSON.parse(shared.store.get(SNAPSHOT_KEY)!) as {
       summary: { availableBytes: number };
     };
-    expect(written.summary.availableBytes).toBe(TOTAL - 4_000_000_000);
-    // The API still serves the shared read model's baked figure — only the fallback is
-    // view-derived.
-    expect(service.getWorkerBudget('w1')?.devices[0]?.availableBytes).toBe(TOTAL - 8_000_000_000);
+    expect(written.summary.availableBytes).toBe(TOTAL - HELD);
+    // The live budget too: the interim leader's smaller hold would have admitted 4 GB more than
+    // this replica's own ledger allows — the dangerous direction.
+    expect(service.getWorkerBudget('w1')?.devices[0]?.availableBytes).toBe(TOTAL - HELD);
+    expect(service.getWorkerBudget('w1')?.devices[0]?.availableBytes).not.toBe(
+      TOTAL - 4_000_000_000,
+    );
   });
 
-  it("a follower's guarded snapshot is built from the view it loaded, not a baked field", async () => {
-    const cell = { value: false };
+  it('a leader refresh parses against the ledger re-read after the report pipeline, not a snapshot taken at its start', async () => {
     const shared = makeSharedRedis({ [workerKey('w1')]: report() });
-    const service = makeService(shared.redis, () => cell.value);
-    const loaded = JSON.stringify({ w1: { '0': HELD } });
-    shared.store.set(HOLDS_KEY, loaded);
+    const service = makeService(shared.redis, () => true);
+    await service.refreshAll();
+    expect(deviceAvailable(service)).toBe(TOTAL);
 
-    const pipeline = shared.pipeline;
-    pipeline.mockImplementationOnce(() => {
+    // Gate the report pipeline; a hold lands on this replica while it is in flight.
+    // (`Promise.withResolvers` is ES2024; this workspace targets ES2022.)
+    let started!: () => void;
+    const execStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    shared.pipeline.mockImplementationOnce(() => {
       const pending: string[] = [];
       return {
         get: (key: string): void => {
           pending.push(key);
         },
         exec: async () => {
-          // The replica leads just long enough to re-parse its budgets from its own empty ledger,
-          // then leaves again: the baked figures and the loaded view now disagree.
-          cell.value = true;
-          await service.refreshAll();
-          cell.value = false;
+          started();
+          await gate;
           return pending.map((k) => [null, shared.store.get(k) ?? null] as [null, string | null]);
         },
       };
     });
 
-    await service.refreshAll(new Set(['w1']));
+    const refreshing = service.refreshAll();
+    await execStarted;
+    service.reserveCapacity('w1', 0, 'inst-a', HELD);
+    release();
+    await refreshing;
 
-    // The refused compare-and-set still carries the loaded view's raw value and figures.
+    // The budgets were parsed from the ledger as it stood at parse time, so the hold that landed
+    // while the reports were being fetched is honoured.
+    expect(deviceAvailable(service)).toBe(TOTAL - HELD);
+  });
+
+  it("a follower's parse and guarded snapshot both use the view it loaded, not its own ledger", async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+
+    leader.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await leader.publishHolds();
+    await leader.refreshAll();
+    const loaded = JSON.stringify({ w1: { '0': HELD } });
+    expect(shared.store.get(HOLDS_KEY)).toBe(loaded);
+
+    shared.eval.mockClear();
+    await follower.refreshAll(new Set(['w1']));
+
+    // The parse subtracts the loaded view's hold even though the follower's ledger is empty, so
+    // both replicas serve one figure.
+    expect(deviceAvailable(follower)).toBe(TOTAL - HELD);
+    expect(deviceAvailable(leader)).toBe(TOTAL - HELD);
+    expect(follower.getReservationHolders('w1', 0).size).toBe(0);
+
+    // The guarded write pins the raw value it loaded and carries figures from the same view.
     const cas = shared.eval.mock.calls.find(
       ([script]) => script === PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED,
     )!;

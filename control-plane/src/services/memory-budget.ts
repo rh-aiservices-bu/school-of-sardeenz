@@ -369,10 +369,13 @@ export class MemoryBudgetService {
   private readonly reservations: Map<string, Map<string, ReservationEntry>> = new Map();
 
   /**
-   * The holds view `availableBytes` is computed from (#405). Two writers exist and never both:
-   * the leader mirrors its own ledger into it (it is the projection's only writer), a follower
-   * replaces it wholesale with the loaded projection. Keeping the leader's own view
-   * ledger-derived means its served figure can never be clobbered by a stale projection.
+   * The write authority's served holds view (#405): its own ledger mirrored for the mutation
+   * paths (`recomputeDeviceBudget`'s default) and the value it publishes. Only a replica that is
+   * the leader at write time may assign it — a rebuild from its ledger, a per-device mirror on a
+   * reserve/release, or the freeze of a publish. A follower never assigns it: its view is per
+   * call (see `refreshAll`), so a load that resolves after a promotion can never shape another
+   * call's figures. The budgets of a refresh are parsed against that call's own view, never this
+   * field; only the caller-less `refreshWorkerBudget` falls back to it.
    */
   private replicatedHolds: HoldsProjection = new Map();
 
@@ -389,7 +392,8 @@ export class MemoryBudgetService {
     /**
      * Write-authority predicate — `() => leaderElection.isLeader`, read live on every call so a
      * demotion stops writes immediately. Only the leader may publish the projection or mirror its
-     * ledger into `replicatedHolds`; every other replica serves the loaded projection.
+     * ledger into `replicatedHolds`; every other replica computes from a per-call loaded
+     * projection and never assigns the field.
      */
     private readonly isLeader: () => boolean,
     /** TTL of the projection; production passes 3 × the reconciliation interval. */
@@ -456,27 +460,22 @@ export class MemoryBudgetService {
 
   /**
    * GET + strict parse of the shared projection (a follower's view source), returned as this
-   * refresh call's provenance: `{ raw, view }` — `raw` is `null` when the key did not exist, and
-   * `view` is also assigned to `replicatedHolds` so the budgets of this refresh are computed from
-   * it. Throws on a Redis error or an unreadable value — a shared-state read failure must fail
-   * loudly, never read as "no holds", because degrading to no holds would overstate
-   * `availableBytes` on every replica at once. A missing key is a legitimate empty view (no leader
-   * has published yet).
+   * refresh call's provenance: `{ raw, view }` — `raw` is `null` when the key did not exist.
+   * It never assigns `replicatedHolds`: the field belongs to the write authority, and a load
+   * that resolves after a promotion must not overwrite a leader's served view. Throws on a Redis
+   * error or an unreadable value — a shared-state read failure must fail loudly, never read as
+   * "no holds", because degrading to no holds would overstate `availableBytes` on every replica
+   * at once. A missing key is a legitimate empty view (no leader has published yet).
    */
   private async loadReplicatedHolds(): Promise<{ raw: string | null; view: HoldsProjection }> {
     const raw = await this.redis.get(redisKey(this.keyPrefix, 'memory', 'holds'));
-    if (raw === null) {
-      const view: HoldsProjection = new Map();
-      this.replicatedHolds = view;
-      return { raw: null, view };
-    }
+    if (raw === null) return { raw: null, view: new Map() };
     const parsed = parseHoldsProjection(raw);
     if (!parsed) {
       throw new Error(
         'the replicated hold projection is unreadable — keeping the previous holds view',
       );
     }
-    this.replicatedHolds = parsed;
     return { raw, view: parsed };
   }
 
@@ -725,7 +724,7 @@ export class MemoryBudgetService {
     };
   }
 
-  private parseReport(raw: string, workerId: string): WorkerBudget | null {
+  private parseReport(raw: string, workerId: string, view: HoldsProjection): WorkerBudget | null {
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -784,9 +783,11 @@ export class MemoryBudgetService {
     const devices: DeviceBudget[] = validatedDevices.map((d) => {
       // "reservedBytes" here is the internal placement hold (see the doctrine note at the top of
       // the file) — it shifts availableBytes but is never exposed as a field. #405: the hold is
-      // read from the shared projection view, not this process's ledger, so every replica serves
-      // the same figure.
-      const heldBytes = this.replicatedHolds.get(workerId)?.get(d.deviceIndex) ?? 0;
+      // read from `view`, the hold view of the refresh call doing this parse (the write
+      // authority's ledger, or the projection a follower loaded) — never the shared
+      // `replicatedHolds` field, which a concurrent call or a late load could replace between
+      // this call's awaits.
+      const heldBytes = view.get(workerId)?.get(d.deviceIndex) ?? 0;
       const availableBytes = d.memoryTotalBytes - d.memoryUsedBytes - heldBytes;
       return {
         deviceIndex: d.deviceIndex,
@@ -830,8 +831,9 @@ export class MemoryBudgetService {
    * explicitly via releaseModelReservations or clearWorkerReservations.
    * Returns the refreshed WorkerBudget, or null if no report exists.
    *
-   * #405: neither loads nor publishes the shared holds projection — no production caller, and a
-   * real one must establish the view first (via refreshAll, or loadReplicatedHolds directly).
+   * #405: neither loads nor publishes the shared holds projection — no production caller. It
+   * parses against `replicatedHolds`, the write authority's served view; a real caller must
+   * obtain its own view (via `refreshAll`, or `loadReplicatedHolds`) and parse against that.
    */
   async refreshWorkerBudget(workerId: string): Promise<WorkerBudget | null> {
     const key = workerMemoryKey(this.keyPrefix, workerId);
@@ -842,7 +844,7 @@ export class MemoryBudgetService {
       return null;
     }
 
-    const budget = this.parseReport(raw, workerId);
+    const budget = this.parseReport(raw, workerId, this.replicatedHolds);
     if (!budget) {
       this.budgets.delete(workerId);
       return null;
@@ -871,24 +873,32 @@ export class MemoryBudgetService {
    * After refreshing, writes a per-device memory snapshot to
    * `{prefix}:cluster:memory` so the dashboard BFF can serve stale data
    * when the control plane is unreachable. Both replicas write the same hold-adjusted figures
-   * (#405), each from the hold view captured at the start of its own refresh: the leader writes
-   * the projection and the snapshot as one atomic pair, a follower's write is a compare-and-set
-   * against the hold view it loaded, so a snapshot computed from superseded holds never lands —
-   * see `writeClusterMemorySnapshot`.
+   * (#405), each from its own call-local hold view: the leader writes the projection and the
+   * snapshot as one atomic pair, a follower's write is a compare-and-set against the hold view it
+   * loaded, so a snapshot computed from superseded holds never lands — see
+   * `writeClusterMemorySnapshot`.
    */
   async refreshAll(restrictToWorkerIds?: ReadonlySet<string>): Promise<void> {
-    // #405: establish the holds view before any budget is computed, and keep this call's
-    // provenance. The write authority rebuilds the view from its own ledger (the ledger is the
-    // truth and this replica is its only writer) — `null`, reprojected at write time; every other
-    // replica loads the shared projection and keeps the raw value it read, which its
-    // compare-and-set pins. A concurrent refreshAll may overwrite `replicatedHolds` or `budgets`
-    // afterwards (routes/models.ts calls this too); the snapshot write never reads them, it
-    // publishes from the provenance captured here. A Redis error or an unreadable projection
-    // throws — the tick's safeStep records it and both replicas keep serving the previous,
-    // still-consistent tick rather than silently degrading to "no holds".
+    // #405: the budgets this call applies are computed from ONE hold view — the write authority's
+    // ledger, or the shared projection a follower loaded — and never from the shared
+    // `replicatedHolds` field, which a concurrent call, or a load that resolves late, may have
+    // replaced. A refresh whose role flips mid-flight applies nothing: its view and its role no
+    // longer match, so the next tick redoes it under the correct role.
+    const startedAsLeader = this.isLeader();
+
+    // The write authority mirrors its ledger into the served field (the mutation paths' default
+    // view) and keeps `null` provenance; its budgets are parsed from a view re-read after the
+    // report pipeline. Every other replica loads the shared projection and keeps the raw value it
+    // read, which its compare-and-set pins — and never assigns the field. A Redis error or an
+    // unreadable projection throws — the tick's safeStep records it and both replicas keep
+    // serving the previous, still-consistent tick rather than silently degrading to "no holds".
     let holdsProvenance: HoldsProvenance = null;
-    if (this.isLeader()) this.replicatedHolds = this.projectHolds();
-    else holdsProvenance = await this.loadReplicatedHolds();
+    if (startedAsLeader) {
+      this.replicatedHolds = this.projectHolds();
+    } else {
+      holdsProvenance = await this.loadReplicatedHolds();
+      if (this.isLeader() !== startedAsLeader) return;
+    }
 
     if (restrictToWorkerIds) {
       // Drop every budget outside the restriction. Holds are dropped by their own key below,
@@ -913,6 +923,8 @@ export class MemoryBudgetService {
 
     const pattern = redisKey(this.keyPrefix, 'workers', '*', WORKER_MEMORY_SUBKEY);
     const scannedKeys = await this.scanKeys(pattern);
+    // Nothing below this line may run under a role the refresh did not start with.
+    if (this.isLeader() !== startedAsLeader) return;
     // Filter before fetching: a follower must not read (or transfer) a lingering report for a
     // worker outside its pool.
     const keys = restrictToWorkerIds
@@ -949,7 +961,15 @@ export class MemoryBudgetService {
       pipeline.get(key);
     }
     const results = await pipeline.exec();
+    if (this.isLeader() !== startedAsLeader) return;
     if (!results) return;
+
+    // The hold view these budgets are parsed from: a follower's loaded projection, or the write
+    // authority's ledger re-read HERE — after the scan and the report pipeline, so a reserve or
+    // release that landed while they were pending is honoured (pre-#405 parsed the live ledger).
+    // Never the shared field: a stale load resolving mid-refresh could otherwise bake its view.
+    const parseView = holdsProvenance ? holdsProvenance.view : this.projectHolds();
+    if (!holdsProvenance) this.replicatedHolds = parseView;
 
     const seenWorkers = new Set<string>();
 
@@ -959,7 +979,7 @@ export class MemoryBudgetService {
 
       const workerId = workerIdFromMemoryKey(this.keyPrefix, keys[i]);
 
-      const budget = this.parseReport(raw, workerId);
+      const budget = this.parseReport(raw, workerId, parseView);
       if (budget) {
         this.budgets.set(workerId, budget);
         seenWorkers.add(workerId);
@@ -993,18 +1013,18 @@ export class MemoryBudgetService {
    * TTL: 300 seconds (gives BFF up to 5 minutes of stale data).
    *
    * #405 AC4: the figures and the hold projection they were computed from are published as ONE
-   * pair, built from ONE hold view. Which pair is impossible to know from the live leader verdict
-   * alone — a refresh can be promoted or demoted after it started — so the write mode comes from
-   * the provenance captured at the start of `refreshAll`:
+   * pair, built from ONE hold view. The write mode comes from the provenance captured at the
+   * start of `refreshAll`, not from the live leader verdict — though `refreshAll` discards a
+   * refresh whose role flipped, so a pair is only ever written by the role that started the
+   * refresh:
    *
    * - Ledger provenance (`provenance === null`): these figures are the write authority's own
-   *   ledger, so they may be published only while it still is the authority; a demotion during the
-   *   refresh skips the write and leaves both keys to the new leader's tick. While still leader it
-   *   freezes `projectHolds()` and the snapshot built from that same view in one synchronous
-   *   section and writes both keys with the atomic SET-pair script — no await sits between the
-   *   freeze and the eval, so a hold landing during the eval's round trip cannot make the
-   *   published pair disagree (its mutation schedules its own publish, and the key moves to the
-   *   newer pair on that write).
+   *   ledger, so they may only be published while it still is the authority. It freezes
+   *   `projectHolds()` and the snapshot built from that same view in one synchronous section and
+   *   writes both keys with the atomic SET-pair script — no await sits between the freeze and the
+   *   eval, so a hold landing during the eval's round trip cannot make the published pair
+   *   disagree (its mutation schedules its own publish, and the key moves to the newer pair on
+   *   that write).
    * - Follower provenance: the figures are only as fresh as the projection loaded at the start of
    *   this refresh, so the write is a compare-and-set against that exact raw value; when the
    *   shared projection no longer holds it, the leader's or the next tick's snapshot stands. A
@@ -1020,8 +1040,9 @@ export class MemoryBudgetService {
     const key = redisKey(this.keyPrefix, 'cluster', 'memory');
 
     if (provenance === null) {
-      // Demoted since the refresh started: this replica is no longer the authority for a
-      // ledger-derived view, so the new leader's tick owns both keys.
+      // Invariant: a ledger-derived view belongs to the write authority, and `refreshAll`
+      // discards a refresh whose role flipped before it reaches this write. The new leader's
+      // tick owns both keys if this replica is no longer the leader.
       if (!this.isLeader()) {
         console.warn(
           '[memory-budget] this replica stopped being the leader during its refresh — skipping the cluster:memory write so the new leader publishes it',

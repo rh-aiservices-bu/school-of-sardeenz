@@ -1149,8 +1149,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   fallback snapshot as one atomic pair built from one hold view, and a follower whose refresh finds
   the shared hold view changed under it skips the fallback snapshot write instead of overwriting a
   newer one, so the fallback is never published from superseded holds, nor does a replica that lost
-  leadership publish its former ledger view. A killed leader's holds stop being
-  subtracted once that value expires (about 90 s) or the next leader overwrites it at promotion.
+  leadership publish its former ledger view. A refresh whose role changes while it is running applies
+  nothing — no budget figures, no snapshot — and the next tick redoes it under the correct role; and
+  each refresh computes its figures from the hold view it read or rebuilt itself, so a delayed
+  follower read landing after a promotion can never shift the serving pod's available-memory figure.
+  A killed leader's holds stop being subtracted once that value expires (about 90 s) or the next
+  leader overwrites it at promotion.
   Placement admission, eviction, and the documented meaning of available memory (capacity net of
   in-flight holds) are unchanged, and the API contract gains no field.
 
