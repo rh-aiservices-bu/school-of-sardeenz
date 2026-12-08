@@ -77,6 +77,16 @@ function workerMemoryKey(prefix: string, workerId: string): string {
   return redisKey(prefix, 'workers', workerId, WORKER_MEMORY_SUBKEY);
 }
 
+/** Recover the worker id from a `<prefix>:workers:<workerId>:memory` key. */
+function workerIdFromMemoryKey(prefix: string, key: string): string {
+  const prefixSegment = redisKey(prefix, 'workers') + ':';
+  const suffixSegment = ':' + WORKER_MEMORY_SUBKEY;
+  const inner = key.startsWith(prefixSegment) ? key.slice(prefixSegment.length) : key;
+  return inner.endsWith(suffixSegment)
+    ? inner.slice(0, inner.length - suffixSegment.length)
+    : inner;
+}
+
 /** One non-negative-integer field of a kvCache block. */
 function nonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
@@ -221,6 +231,12 @@ export class MemoryBudgetService {
 
   private reservationKey(workerId: string, deviceIndex: number): string {
     return `${workerId}:${deviceIndex}`;
+  }
+
+  /** Split a `<workerId>:<deviceIndex>` reservation key — the worker id itself may contain colons. */
+  private splitReservationKey(rk: string): { workerId: string; deviceIndex: number } {
+    const sepIndex = rk.lastIndexOf(':');
+    return { workerId: rk.slice(0, sepIndex), deviceIndex: Number(rk.slice(sepIndex + 1)) };
   }
 
   private getReservation(workerId: string, deviceIndex: number): number {
@@ -553,16 +569,68 @@ export class MemoryBudgetService {
    * pipeline round-trip. Reservations are preserved across refreshes — they are
    * only cleared explicitly via releaseModelReservations or clearWorkerReservations.
    *
+   * `restrictToWorkerIds` is the caller's read-model parity set — a read replica passes the
+   * worker ids it currently lists (its pool), so no budget can outlive the pool record: every
+   * budget outside the set is dropped and its holds released (holds of included workers are
+   * kept, even when their report is momentarily missing), and excluded report keys are filtered
+   * out before the scan's results are fetched, so an excluded worker is never read.
+   * Restricting to the pool, rather than excluding only the workers pruned this tick, also
+   * covers the next tick, when a dead worker's `info` key is already gone (so there is nothing
+   * to prune) while its `workers:<id>:memory` key lingers. An empty set therefore clears every
+   * budget and writes the empty snapshot. Omit the argument (leader) to refresh every reporting
+   * worker.
+   *
    * After refreshing, writes a per-device memory snapshot to
    * `{prefix}:cluster:memory` so the dashboard BFF can serve stale data
    * when the control plane is unreachable.
    */
-  async refreshAll(): Promise<void> {
+  async refreshAll(restrictToWorkerIds?: ReadonlySet<string>): Promise<void> {
+    if (restrictToWorkerIds) {
+      // Drop every budget outside the restriction. Holds are dropped by their own key below,
+      // matched on the exact worker id: ids may contain colons, so a prefix match would also
+      // delete the holds of an included worker that merely starts with an excluded one (`rack`
+      // must not clear `rack:gpu:0`). Kept inline rather than delegated to
+      // clearWorkerReservations because excluded budgets are already gone here, so releasing
+      // their holds needs no device recompute.
+      for (const workerId of this.budgets.keys()) {
+        if (restrictToWorkerIds.has(workerId)) continue;
+        this.budgets.delete(workerId);
+      }
+      // A hold can outlive its budget (state recovery can adopt runner state before the worker
+      // reports again), so drop reservations by their own key too, not only via the budget map.
+      for (const rk of this.reservations.keys()) {
+        const { workerId } = this.splitReservationKey(rk);
+        if (restrictToWorkerIds.has(workerId)) continue;
+        this.reservations.delete(rk);
+      }
+    }
+
     const pattern = redisKey(this.keyPrefix, 'workers', '*', WORKER_MEMORY_SUBKEY);
-    const keys = await this.scanKeys(pattern);
+    const scannedKeys = await this.scanKeys(pattern);
+    // Filter before fetching: a follower must not read (or transfer) a lingering report for a
+    // worker outside its pool.
+    const keys = restrictToWorkerIds
+      ? scannedKeys.filter((key) =>
+          restrictToWorkerIds.has(workerIdFromMemoryKey(this.keyPrefix, key)),
+        )
+      : scannedKeys;
     if (keys.length === 0) {
       this.budgets.clear();
-      this.reservations.clear();
+      if (restrictToWorkerIds) {
+        // Only the excluded workers' holds go: an included worker with no report key is still in
+        // this replica's pool, and its hold can outlive a momentarily missing budget.
+        for (const rk of this.reservations.keys()) {
+          if (!restrictToWorkerIds.has(this.splitReservationKey(rk).workerId)) {
+            this.reservations.delete(rk);
+          }
+        }
+        // A restricted refresh owns the fallback snapshot: an empty pool must replace the last
+        // one, or the BFF keeps serving a removed worker until its TTL expires. The leader's
+        // no-argument refresh keeps its historical write-free behavior on an empty scan.
+        await this.writeClusterMemorySnapshot();
+      } else {
+        this.reservations.clear();
+      }
       return;
     }
 
@@ -573,23 +641,13 @@ export class MemoryBudgetService {
     const results = await pipeline.exec();
     if (!results) return;
 
-    // Extract workerIds from the key pattern:
-    // <prefix>:workers:<workerId>:memory
-    const prefixSegment = redisKey(this.keyPrefix, 'workers') + ':';
-    const suffixSegment = ':' + WORKER_MEMORY_SUBKEY;
-
     const seenWorkers = new Set<string>();
 
     for (let i = 0; i < results.length; i++) {
       const [err, raw] = results[i];
       if (err || typeof raw !== 'string') continue;
 
-      const key = keys[i];
-      // Strip known prefix and suffix to recover workerId
-      const inner = key.startsWith(prefixSegment) ? key.slice(prefixSegment.length) : key;
-      const workerId = inner.endsWith(suffixSegment)
-        ? inner.slice(0, inner.length - suffixSegment.length)
-        : inner;
+      const workerId = workerIdFromMemoryKey(this.keyPrefix, keys[i]);
 
       const budget = this.parseReport(raw, workerId);
       if (budget) {
@@ -599,10 +657,16 @@ export class MemoryBudgetService {
     }
 
     // Remove budgets for workers no longer present in Redis, and clear their reservations —
-    // a vanished worker can no longer report usage that would ever satisfy them.
+    // a vanished worker can no longer report usage that would ever satisfy them. Under a
+    // restriction, an included worker whose report is momentarily missing is still alive, so
+    // its holds survive the budget going away. This sweep also re-removes an excluded budget a
+    // concurrent no-argument refresh may have reinserted between the pre-scan sweep and here
+    // (the scan/fetch awaits are not serialized); clearing matches the exact id, so an included
+    // colon sibling (`rack:gpu:0` beside `rack`) keeps its holds either way.
     for (const workerId of this.budgets.keys()) {
-      if (!seenWorkers.has(workerId)) {
-        this.budgets.delete(workerId);
+      if (seenWorkers.has(workerId)) continue;
+      this.budgets.delete(workerId);
+      if (!restrictToWorkerIds || !restrictToWorkerIds.has(workerId)) {
         this.clearWorkerReservations(workerId);
       }
     }
@@ -782,15 +846,19 @@ export class MemoryBudgetService {
    * Clear every reservation held on any device for the given worker. Called when a
    * worker is removed (heartbeat lost, report vanished) so its reservations don't
    * linger and block placement forever.
+   *
+   * Matches the exact worker id, never a prefix. Reservation keys are
+   * `<workerId>:<deviceIndex>` and a worker id may itself contain colons
+   * (`rack:gpu:0`), so prefix matching would also clear a colon-extended sibling's holds
+   * (`rack` must not clear `rack:gpu:0`). The device index is always the numeric suffix, so
+   * splitting at the last colon recovers the full id to compare.
    */
   clearWorkerReservations(workerId: string): void {
-    const prefix = `${workerId}:`;
     for (const key of this.reservations.keys()) {
-      if (!key.startsWith(prefix)) continue;
+      const holder = this.splitReservationKey(key);
+      if (holder.workerId !== workerId) continue;
       this.reservations.delete(key);
-
-      const deviceIndex = Number(key.slice(prefix.length));
-      this.recomputeDeviceBudget(workerId, deviceIndex);
+      this.recomputeDeviceBudget(workerId, holder.deviceIndex);
     }
   }
 

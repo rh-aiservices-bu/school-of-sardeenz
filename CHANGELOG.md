@@ -548,6 +548,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is genuinely lost, the instance's error says how long it waited and that the runner may still be
   starting, instead of a bare `fetch failed`; reconciliation still resolves it by instance id.
 
+- **Every control-plane replica now refreshes the read models each reconciliation tick.** With two
+  Ready replicas behind one Service, a read could land on the follower, whose worker pool and memory
+  budgets were only populated once at boot — so the dashboard's Models placement panel and Workers
+  panel alternated between populated and "No GPU reported yet" / "No workers registered" despite
+  `200` responses. The follower now runs `discoverWorkers`, `checkHeartbeats` and
+  `refreshMemoryBudgets` every tick and prunes dead workers from its own read model (its budget
+  refresh is restricted to the workers it currently lists, so a lingering memory report for a worker
+  it no longer lists neither re-adds its budget nor reaches the BFF fallback snapshot), while every
+  mutating step, cluster event, instance transition and the reconciliation-tick metrics stay
+  leader-only. Leader step order is unchanged.
+
 - **The Weights directory table now shows the `Config` hint for a directory whose
   `manifestHints.hasConfig` is true (#385).** The listing column previously rendered only format,
   sharded and tokenizer, so config presence was visible only after opening Details; the hint order
