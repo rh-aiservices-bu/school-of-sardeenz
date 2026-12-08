@@ -1465,6 +1465,59 @@ describe('ReconciliationService', () => {
       expect(publishedEvents(mocks, ClusterEventType.WORKER_LEFT)).toHaveLength(1);
     });
 
+    it('times out a stuck DRAINING instance of an unregistered worker instead of deferring it', async () => {
+      // The deferral is STARTING-only: the reap's candidate set never admits DRAINING/STOPPING, so
+      // deferring one would leave an immortal transitional record. These keep the old timeout.
+      const svc = createService(mocks, {
+        withInstanceRepository: true,
+        config: { ...DEFAULT_CONFIG, workerVanishedAfterTicks: 2 },
+      });
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan(['w-live']));
+      const instances = [
+        makeModelState({
+          modelName: 'stuck-draining',
+          instanceId: 'inst-stuck-draining',
+          workerId: 'gone-w1',
+          state: ModelLifecycleState.DRAINING,
+          stateChangedAt: new Date(Date.now() - 400_000).toISOString(),
+        }),
+      ];
+      mocks.lifecycle.getAllInstances.mockResolvedValue(instances);
+      mocks.lifecycle.transition.mockImplementation(
+        (_modelName: string, instanceId: string, to: ModelLifecycleState) => {
+          const record = instances.find((i) => i.instanceId === instanceId);
+          if (record) record.state = to;
+          return Promise.resolve({});
+        },
+      );
+
+      // Same worker proof as the STARTING deferral case (no pool member, scan omits it) — but the
+      // timeout fires anyway, with the stuck-recovery message.
+      await svc.tick();
+      expect(mocks.lifecycle.transition).toHaveBeenCalledWith(
+        'stuck-draining',
+        'inst-stuck-draining',
+        ModelLifecycleState.ERROR,
+        expect.objectContaining({
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+          errorMessage: expect.stringContaining('Stuck in DRAINING'),
+        }),
+      );
+      expect(mocks.logger.warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringContaining('deferring the stuck-instance timeout'),
+      );
+
+      // The vanished path never tracked this worker (it only counts ACTIVE/STARTING and the ERROR
+      // rows it writes itself), so the record stays ERROR rather than being reaped — the #241
+      // residue, never a record stuck in a transitional state.
+      await svc.tick();
+      expect(instances[0].state).toBe(ModelLifecycleState.ERROR);
+      expect(mocks.lifecycle.transition).toHaveBeenCalledOnce();
+      expect(mocks.lifecycle.removeInstance).not.toHaveBeenCalled();
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+    });
+
     it('still times out an overdue start whose worker is in the pool', async () => {
       mocks.workerPool.getWorker.mockReturnValue(
         makeWorker({ workerId: 'w1', status: WorkerStatus.ONLINE }),

@@ -882,13 +882,19 @@ export class ReconciliationService {
   /**
    * Turn instances stuck in a transitional state past their timeout into ERROR.
    *
-   * #403: a timeout is only actionable while the instance's worker is ours to report on. When the
-   * worker is in no pool and this tick's *completed* discovery scan does not list it either, the
-   * vanished-worker reap owns the instance and retires it after its own confirmation window — with
-   * its own worker-episode event — so flipping it ERROR here would spend the timeout on a worker
-   * no operator was ever told about, and hand the reap an already-terminal record. Anything short
-   * of proof of absence (a worker in the pool, a null `workerId`, or a scan that lists the worker)
-   * keeps today's timeout.
+   * #403: the deferral below is STARTING-only — the one transitional state the vanished-worker
+   * reap admits as a candidate. When a STARTING instance's worker is in no pool and this tick's
+   * *completed* discovery scan does not list it either, the reap owns the instance and retires it
+   * after its own confirmation window, with its own worker-episode event; spending the deploy
+   * timeout here would flip it ERROR on a worker no operator was ever told about and hand the reap
+   * an already-terminal record. Anything short of proof of absence (a worker in the pool, a null
+   * `workerId`, or a scan that lists the worker) keeps today's timeout.
+   *
+   * Every other transitional state is unaffected: the reap never admits DRAINING or STOPPING
+   * (candidates are ACTIVE, STARTING and the tracked ERROR it wrote itself), so deferring one
+   * would leave an immortal transitional record — no other step owns a vanished worker — with its
+   * VRAM reservation and ledger row never released, plus a warn every tick. They keep the plain
+   * timeout → ERROR.
    */
   private async recoverStuckInstances(discovery: DiscoveryOutcome | undefined): Promise<void> {
     const allInstances = await this.lifecycle.getAllInstances();
@@ -905,7 +911,10 @@ export class ReconciliationService {
       const stateAge = now - new Date(instance.stateChangedAt).getTime();
       if (stateAge <= timeoutMs) continue;
 
+      // STARTING-only: it is the sole transitional state the vanished-worker reap admits, so it is
+      // the only one whose timeout can be safely handed over. See the method docblock.
       if (
+        instance.state === ModelLifecycleState.STARTING &&
         instance.workerId !== null &&
         !this.workerPool.getWorker(instance.workerId) &&
         (discovery?.ok !== true || !discovery.workerIds.includes(instance.workerId))
