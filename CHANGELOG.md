@@ -544,12 +544,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   on a two-replica control plane (#404).** The catalog snapshot and the in-flight import state
   (including a failure) are now kept in the shared Redis store instead of per-process memory, so
   any replica answers with the same `fetchedAt`, the same import percentage and the same
-  `FAILED`, and a **Refresh** on one replica is seen by all. An import interrupted by a leader
-  restart stops showing as in progress after five minutes instead of forever, and an import now
-  always pins the digest the catalog last published rather than one replica's stale copy. Changing
-  `SARDEENZ_RUNNER_CATALOG_URL` is picked up on the next load even though the shared snapshot has
-  no expiry: a snapshot recorded from a different source is refetched from the configured one
-  instead of being served indefinitely.
+  `FAILED`, and a **Refresh** on one replica is seen by all. The in-flight marker is renewed by a
+  heartbeat while the importer is alive, so a slow layer pull or the 80 % → 100 %
+  signature-verification step can no longer let it lapse mid-import; an import interrupted by a
+  leader restart still stops showing as in progress after five minutes instead of forever. A
+  per-entry claim serializes imports across replicas: two concurrent retries after a failure can
+  never launch duplicate importers, a request that loses the claim reports the running import
+  instead of starting another, and an importer that lost its claim discards its download rather
+  than publishing over the new owner. An import now always pins the digest the catalog last
+  published rather than one replica's stale copy. Changing `SARDEENZ_RUNNER_CATALOG_URL` is picked
+  up on the next load even though the shared snapshot has no expiry: a snapshot recorded from a
+  different source is refetched from the configured one instead of being served indefinitely, and a
+  snapshot fetched over plaintext `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is
+  rejected on every load and refresh once that opt-out is turned off.
 
 - **A slow or queued model start no longer fails with `fetch failed` after about five minutes.** The
   control plane's built-in 300 s request timeout ended the wait for the worker's reply long before

@@ -37,6 +37,8 @@ export function createFakeRedis(): FakeRedis {
         const arg = String(args[i]).toUpperCase();
         if (arg === 'EX') {
           expiresAt = now + Number(args[++i]) * 1000;
+        } else if (arg === 'PX') {
+          expiresAt = now + Number(args[++i]);
         } else if (arg === 'NX') {
           nx = true;
         }
@@ -51,6 +53,12 @@ export function createFakeRedis(): FakeRedis {
         if (live(key) && store.delete(key)) removed++;
       }
       return Promise.resolve(removed);
+    },
+    pexpire: (key: string, ms: number) => {
+      const e = live(key);
+      if (!e) return Promise.resolve(0);
+      e.expiresAt = now + Number(ms);
+      return Promise.resolve(1);
     },
     scan: (_cursor: string, _match: string, pattern: string) => {
       const re = new RegExp(

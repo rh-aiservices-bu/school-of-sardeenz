@@ -712,6 +712,36 @@ describe('CatalogService shared snapshot (#404)', () => {
     );
   });
 
+  it('a warm http:// snapshot cannot bypass the opt-out on load() or refresh()', async () => {
+    const fake = createFakeRedis();
+    const fetchImpl = vi.fn(() => Promise.resolve(new Response(VALID, { status: 200 })));
+    // The snapshot was published while the operator explicitly opted in to plaintext http.
+    const optedIn = new CatalogService(
+      fake.client,
+      'test',
+      'http://example.com/runners.yaml',
+      logger,
+      { fetch: fetchImpl as unknown as typeof fetch, allowInsecureCatalog: true },
+    );
+    expect((await optedIn.load()).entries).toHaveLength(1);
+
+    // The same URL after a restart with the opt-out gone must reject on every entry point: the
+    // shared snapshot has no TTL, so serving it would outlive the opt-out indefinitely.
+    const cold = new CatalogService(
+      fake.client,
+      'test',
+      'http://example.com/runners.yaml',
+      logger,
+      {
+        fetch: fetchImpl as unknown as typeof fetch,
+      },
+    );
+    await expect(cold.load()).rejects.toThrow(/http:\/\//);
+    await expect(cold.refresh()).rejects.toThrow(/http:\/\//);
+    // Neither path reached the network: the policy is enforced before the snapshot is even read.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it('a Redis read error fails load()', async () => {
     const fake = createFakeRedis();
     (vi.spyOn(fake.client, 'get') as unknown as MockInstance).mockRejectedValue(

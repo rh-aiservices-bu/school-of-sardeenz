@@ -52,9 +52,14 @@ formats, model directory layout, and `model-settings.json` examples.
   is re-read from its origin. The dashboard shows when that fetch completed and also refreshes live
   via the event stream during imports. The snapshot and any in-flight import state are held in Redis
   (`{prefix}:catalog:*`), so every control-plane replica serves the same view and a **Refresh** on
-  one replica is visible from all. A stored snapshot recorded from a different
-  `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and refetched from the configured
-  source, even though the snapshot itself has no expiry.
+  one replica is visible from all. While an import runs its marker is renewed by a heartbeat, so a
+  slow layer pull or the signature-verification step never lets it lapse mid-import; a per-entry
+  claim makes retries single-flight, so an **Import** issued while one is running (or a retry after
+  a failure) reports the running import's progress instead of starting a second one. A stored
+  snapshot recorded from a different `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and
+  refetched from the configured source, even though the snapshot itself has no expiry — and a
+  snapshot fetched over plaintext `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is
+  rejected on every load and refresh once that opt-out is turned off.
 - **Import** resolves the digest-pinned OCI manifest, streams its single SIF layer directly onto
   the module store with byte-level progress, verifies the layer digest and SIF signature, and
   publishes it atomically. The imported image digest — and, when the catalog entry declares a

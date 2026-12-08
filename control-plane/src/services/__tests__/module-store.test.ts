@@ -90,9 +90,10 @@ describe('ModuleStoreService with StubImporter', () => {
     expect(metadata.schemaVersion).toBe(2);
     expect(metadata.imageDigest).toBe(DIGEST);
     expect(metadata.image).toBe(`oras://quay.io/x/vllm:0.21@sha256:${DIGEST}`);
-    // No transient status once completed (state is fs-derived).
+    // No transient status once completed (state is fs-derived), and no lingering claim.
     expect((await store.getAllTransient()).size).toBe(0);
     expect(fake.raw.has('test:catalog:import:vllm-0.21')).toBe(false);
+    expect(fake.raw.has('test:catalog:import-claim:vllm-0.21')).toBe(false);
     // The temp file was renamed away, not left behind.
     expect((await readdir(dir)).filter((f) => f.startsWith('.'))).toHaveLength(0);
   });
@@ -106,7 +107,7 @@ describe('ModuleStoreService with StubImporter', () => {
       (e) => events.push(e),
       logger,
     );
-    // Two concurrent claims on one leader: SET NX lets exactly one launch the importer.
+    // Two concurrent requests on one leader: the per-entry claim (SET NX) lets exactly one launch.
     const [first, second] = await Promise.all([
       slow.startImport(entry()),
       slow.startImport(entry()),
@@ -259,6 +260,7 @@ describe('ModuleStoreService with StubImporter', () => {
 // Redis reads it. B's module dir stays empty: anything B reports came from Redis, not the fs.
 describe('ModuleStoreService shared import state (#404)', () => {
   const KEY = 'test:catalog:import:vllm-0.21';
+  const CLAIM_KEY = 'test:catalog:import-claim:vllm-0.21';
   let dirA: string;
   let dirB: string;
   let events: ClusterEvent[];
@@ -322,6 +324,78 @@ describe('ModuleStoreService shared import state (#404)', () => {
     expect(refreshed).toBeGreaterThan(initial!);
   });
 
+  it('a silent phase longer than the lease keeps the marker IMPORTING for every replica', async () => {
+    // Only the interval is faked: the heartbeat is the sole thing renewing the lease here, because
+    // the importer emits no progress callbacks at all.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const silent: SifImporter = {
+        kind: 'stub',
+        import: async (_entry, opts) => {
+          await gate;
+          await writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n');
+        },
+      };
+      const a = service(dirA, silent);
+      const b = service(dirB);
+      await a.startImport(entry());
+      expect((await b.getAllTransient()).get('vllm-0.21')?.state).toBe(CatalogItemState.IMPORTING);
+
+      // 6 × 60 s = 360 s of silence: more than the 300 s lease, so progress-only renewal would have
+      // let both keys lapse and exposed the pre-import view on B.
+      for (let i = 0; i < 6; i++) {
+        fake.advance(60_000);
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      expect(fake.raw.get(KEY)).toBeDefined();
+      expect(fake.raw.get(CLAIM_KEY)).toBeDefined();
+      expect((await b.getAllTransient()).get('vllm-0.21')?.state).toBe(CatalogItemState.IMPORTING);
+
+      release();
+      await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
+      expect((await b.getAllTransient()).size).toBe(0);
+      expect(fake.raw.has(CLAIM_KEY)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('an importer that lost its claim never publishes over the new owner', async () => {
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const late: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        await gate;
+        await writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n');
+      },
+    };
+    const a = new ModuleStoreService(fake.client, 'test', dirA, late, (e) => events.push(e), log);
+    await a.startImport(entry());
+    // A takeover: the lease lapsed for a whole length and another replica claimed the import.
+    await fake.client.set(CLAIM_KEY, 'new-owner', 'PX', 300_000);
+
+    release();
+    await waitFor(() =>
+      log.warn.mock.calls.some(([, msg]) =>
+        /Discarded a finished catalog import/.test(String(msg)),
+      ),
+    );
+
+    // The finished temp file was discarded, nothing was renamed into place, and the previous holder
+    // neither deleted the new owner's claim nor announced a completion.
+    expect((await a.listImportedStems()).size).toBe(0);
+    expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED)).toBe(false);
+    expect(fake.raw.get(CLAIM_KEY)?.value).toBe('new-owner');
+  });
+
   it('an IMPORTING marker self-expires after the TTL and the view falls back to the fs', async () => {
     const b = service(dirB);
     await fake.client.set(
@@ -361,7 +435,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
     expect(status?.error).toContain('pull failed');
   });
 
-  it('a successful import deletes the marker', async () => {
+  it('a successful import deletes the marker and the claim', async () => {
     const a = service(dirA);
     const b = service(dirB);
     await a.startImport(entry());
@@ -370,17 +444,20 @@ describe('ModuleStoreService shared import state (#404)', () => {
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
     expect((await b.getAllTransient()).size).toBe(0);
     expect(fake.raw.has(KEY)).toBe(false);
+    expect(fake.raw.has(CLAIM_KEY)).toBe(false);
   });
 
-  it('uninstall deletes the marker', async () => {
+  it('uninstall deletes the marker and revokes the claim', async () => {
     await writeFile(join(dirA, 'vllm-0.21.sif'), 'x');
     await fake.client.set(
       KEY,
       JSON.stringify({ id: 'vllm-0.21', state: CatalogItemState.FAILED, error: 'x' }),
     );
+    await fake.client.set(CLAIM_KEY, 'another-holder', 'PX', 300_000);
     const a = service(dirA);
     expect(await a.uninstall(entry())).toBe(true);
     expect(fake.raw.has(KEY)).toBe(false);
+    expect(fake.raw.has(CLAIM_KEY)).toBe(false);
     expect(events.at(-1)?.type).toBe(ClusterEventType.CATALOG_MODULE_REMOVED);
   });
 
@@ -396,6 +473,78 @@ describe('ModuleStoreService shared import state (#404)', () => {
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
     expect((await honest.getAllTransient()).size).toBe(0);
     expect((await honest.listImportedStems()).has('vllm-0.21')).toBe(true);
+  });
+
+  it('two concurrent retries after FAILED launch exactly one importer', async () => {
+    // A persistent FAILED marker from a previous attempt: both callers read it before either claims.
+    await fake.client.set(
+      KEY,
+      JSON.stringify({ id: 'vllm-0.21', state: CatalogItemState.FAILED, error: 'boom' }),
+    );
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let launches = 0;
+    const counting: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        launches++;
+        await gate;
+        await writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n');
+      },
+    };
+    // Two service instances = two replicas over one Redis, so the process-local guard is not what
+    // makes this single-flight.
+    const a = service(dirA, counting);
+    const b = service(dirB, counting);
+
+    const [first, second] = await Promise.all([a.startImport(entry()), b.startImport(entry())]);
+
+    // One STARTED event per launch, published synchronously by startImport: a second launcher would
+    // announce itself here before either importer body even starts.
+    expect(events.filter((e) => e.type === ClusterEventType.CATALOG_IMPORT_STARTED)).toHaveLength(
+      1,
+    );
+    expect(first.state).toBe(CatalogItemState.IMPORTING);
+    expect(second.state).toBe(CatalogItemState.IMPORTING);
+    // Exactly one claim and one status marker survive the race.
+    expect([...fake.raw.keys()].filter((k) => k.startsWith('test:catalog:import-claim:'))).toEqual([
+      CLAIM_KEY,
+    ]);
+    expect([...fake.raw.keys()].filter((k) => k.startsWith('test:catalog:import:'))).toEqual([KEY]);
+
+    release();
+    await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
+    // Both imports (had there been two) run their importer body before this point, so the count is
+    // final: exactly one importer was ever launched.
+    expect(launches).toBe(1);
+  });
+
+  it('a corrupt status value never yields a launch without the claim', async () => {
+    await fake.client.set(KEY, 'not-json');
+    await fake.client.set(CLAIM_KEY, 'another-holder', 'PX', 300_000);
+    let launches = 0;
+    const counting: SifImporter = {
+      kind: 'stub',
+      import: () => {
+        launches++;
+        return Promise.resolve();
+      },
+    };
+    const a = service(dirA, counting);
+
+    const status = await a.startImport(entry());
+
+    // A launch announces itself synchronously with a STARTED event before the importer body runs,
+    // so an empty event list proves nothing was launched — the corrupt value must not be a free pass.
+    expect(events).toHaveLength(0);
+    expect(launches).toBe(0);
+    expect(status.state).toBe(CatalogItemState.IMPORTING);
+    expect(status.percentComplete).toBe(0);
+    // The holder's claim is untouched: no path deletes another holder's claim.
+    expect(fake.raw.get(CLAIM_KEY)?.value).toBe('another-holder');
+    expect(fake.raw.get(CLAIM_KEY)?.expiresAt).toBe(300_000);
   });
 
   it('a Redis read error rejects getAllTransient()', async () => {

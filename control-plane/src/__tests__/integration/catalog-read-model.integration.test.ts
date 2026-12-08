@@ -125,15 +125,30 @@ describe.skipIf(!AVAILABLE)('shared catalog read model (#404)', () => {
     expect((await b.getAllTransient()).size).toBe(0);
   });
 
+  it('a claim key is not display data: getAllTransient ignores it', async () => {
+    // Real Redis glob semantics: `{prefix}:catalog:import:*` must not match the claim key segment.
+    await harness.redis.set(
+      redisKey(harness.keyPrefix, 'catalog', 'import-claim', 'vllm-0.21'),
+      'owner-token',
+      'PX',
+      30_000,
+    );
+    const a = moduleStore(harness, dirA);
+    expect((await a.getAllTransient()).size).toBe(0);
+  });
+
   it('a real import on A is visible from B mid-flight and gone after completion', async () => {
     const a = moduleStore(harness, dirA, new StubImporter(1500));
     const b = moduleStore(replica, dirB);
+    const claimKey = redisKey(harness.keyPrefix, 'catalog', 'import-claim', 'vllm-0.21');
 
     await a.startImport(entry());
     await waitFor(async () => (await b.getAllTransient()).has('vllm-0.21'));
+    expect(await replica.redis.exists(claimKey)).toBe(1);
     // Wait for the marker to be gone from B (the success DEL), not for the file to appear on A:
     // the rename and the DEL are two steps, and observing the SIF says nothing about the DEL.
     await waitFor(async () => (await b.getAllTransient()).size === 0);
+    await waitFor(async () => (await replica.redis.exists(claimKey)) === 0);
 
     const transient = await b.getAllTransient();
     expect(transient.size).toBe(0);
@@ -166,6 +181,9 @@ describe.skipIf(!AVAILABLE)('shared catalog read model (#404)', () => {
     const failed = (await b.getAllTransient()).get('vllm-0.21');
     expect(failed?.state).toBe(CatalogItemState.FAILED);
     expect(failed?.error).toContain('pull failed');
+    // FAILED persists, but the single-flight claim is released so a retry can claim it.
+    const claimKey = redisKey(harness.keyPrefix, 'catalog', 'import-claim', 'vllm-0.21');
+    await waitFor(async () => (await replica.redis.exists(claimKey)) === 0);
 
     // A fresh connection over the same Redis still sees it: the state is durable, not memoized.
     await replica.teardown();

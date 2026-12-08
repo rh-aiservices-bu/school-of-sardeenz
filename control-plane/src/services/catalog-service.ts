@@ -78,6 +78,7 @@ export class CatalogService {
   // Read the shared snapshot; fetch from the source only on a miss (first boot / wiped cluster).
   // Never memoized per process — two replicas must serve the same snapshot (#404).
   async load(): Promise<CatalogSnapshot> {
+    this.assertSourceAllowed();
     const stored = await this.readSnapshot();
     if (stored) return stored;
     return this.refresh();
@@ -85,6 +86,7 @@ export class CatalogService {
 
   // Fetch from the source, publish the snapshot for every replica, then return it.
   async refresh(): Promise<CatalogSnapshot> {
+    this.assertSourceAllowed();
     const raw = await this.fetchRaw();
     const { entries, invalidEntries } = this.parse(raw);
     const snapshot: CatalogSnapshot = {
@@ -174,16 +176,24 @@ export class CatalogService {
     return (entry.protocol as string) === 'oip' ? Protocol.oip : Protocol.openai;
   }
 
+  // The insecure-source opt-out is a policy on the source, not on one code path: the shared snapshot
+  // has no TTL, so a snapshot stored while `SARDEENZ_ALLOW_INSECURE_CATALOG=true` was set must not be
+  // served (nor its digests pinned by an import) after the opt-out is turned off. Enforced on every
+  // load()/refresh() entry and again in fetchRaw().
+  private assertSourceAllowed(): void {
+    // Plaintext http:// lets a network attacker rewrite the catalog in transit (spoofed images,
+    // rewritten ORAS refs). Require https unless the operator explicitly opts in.
+    if (/^http:\/\//i.test(this.source) && !this.deps.allowInsecureCatalog) {
+      throw new Error(
+        `Refusing to fetch catalog over http:// (${this.source}) — use https:// or set ` +
+          'SARDEENZ_ALLOW_INSECURE_CATALOG=true to opt in',
+      );
+    }
+  }
+
   private async fetchRaw(): Promise<string> {
     if (/^https?:\/\//i.test(this.source)) {
-      // Plaintext http:// lets a network attacker rewrite the catalog in transit (spoofed images,
-      // rewritten ORAS refs). Require https unless the operator explicitly opts in.
-      if (/^http:\/\//i.test(this.source) && !this.deps.allowInsecureCatalog) {
-        throw new Error(
-          `Refusing to fetch catalog over http:// (${this.source}) — use https:// or set ` +
-            'SARDEENZ_ALLOW_INSECURE_CATALOG=true to opt in',
-        );
-      }
+      this.assertSourceAllowed();
       const fetchImpl = this.deps.fetch ?? fetch;
       // A refresh must reach the origin even when the catalog is hosted behind a CDN (the
       // official raw GitHub URL is one such source). The unique query parameter defeats shared
