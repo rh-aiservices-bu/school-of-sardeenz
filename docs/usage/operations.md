@@ -138,7 +138,10 @@ Leadership is informational, not a readiness condition: `/readyz` carries `check
 A follower is Ready and serves every non-leader-gated route; it is inert only for mutations. The
 tick's read side still runs on every replica — worker discovery (the `info`-key scan that also feeds
 the vanished-worker window), heartbeat checks, read-model pruning, budget refresh and the
-departure-announcement reset — and only the leader acts on what it sees. A leader-gated route
+departure-announcement reset — and only the leader acts on what it sees. The leader also publishes
+its placement holds to `{prefix}:memory:holds` on every reserve/release and at the start and after
+the budget refresh of each tick, so a follower subtracts the same in-flight holds and both replicas
+answer the same available memory. A leader-gated route
 answers `503` with `code: "NOT_LEADER"` before doing any work, and the proxy's wake trigger and the
 dashboard BFF retry that on a fresh connection (§ [Leader loss](#leader-loss)). `/healthz` is
 liveness only — `{ "status": "ok" }` — and the `/readyz` body keeps the same `checks` map shape it
@@ -181,6 +184,10 @@ plus up to one 10 s renew tick before the survivor acquires the Lease. The last 
 at 37 s and is still in flight past 42 s, which is why it exists. Inference to an `ACTIVE` model
 does not go through the control plane and is unaffected. If the leaderless gap exceeds the retry
 window, the parked herd fast-fails with `model_unavailable` and the caller's next request retries.
+
+A killed leader's placement holds stop being subtracted from the available-memory figures once
+`{prefix}:memory:holds` expires (three reconciliation intervals, about 90 s) or the next leader
+overwrites it at promotion — whichever comes first.
 
 **The parking floor.** `SARDEENZ_PARKING_TIMEOUT_SECS` (default 120,
 [`proxy/src/config.rs`](../../proxy/src/config.rs)) must stay at or above ≈42 s for the last attempt

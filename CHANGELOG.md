@@ -1138,6 +1138,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   is reported as FAILED ("interrupted by leader change") instead of vanishing. Start and cancel stay
   leader-only.
 
+- **A worker's available memory is one number, whichever control-plane pod answers (#405).** While a
+  model was cold-starting, the pod that placed it served "available" net of that in-flight placement
+  while the other pod served raw measured memory, so the Workers page figure changed by the model's
+  size on every refetch that landed on the other pod — and stayed split after a Redis loss
+  re-adopted running instances. Placement holds are now a shared value in Redis that the leader
+  refreshes every reconciliation tick and on every reserve/release; both pods subtract the same
+  holds, so the worker detail page, `/cluster/memory`, `/cluster/status` and the BFF's fallback
+  snapshot agree. A killed leader's holds stop being subtracted once that value expires (about
+  90 s) or the next leader overwrites it at promotion. Placement admission, eviction, and the
+  documented meaning of available memory (capacity net of in-flight holds) are unchanged, and the
+  API contract gains no field.
+
 ### Security
 
 - **The dashboard BFF's Prometheus CA read now rejects an empty bundle instead of trusting Node's

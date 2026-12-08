@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { MockInstance } from 'vitest';
+import type { Mock, MockInstance } from 'vitest';
 
-import { MemoryBudgetService, sumInstanceMeasurementsByInstance } from '../memory-budget.js';
+import {
+  HOLDS_PROJECTION_TTL_SECS,
+  MemoryBudgetService,
+  parseHoldsProjection,
+  sumInstanceMeasurementsByInstance,
+} from '../memory-budget.js';
 import type { Redis } from '../../clients/redis.js';
 
 // ---------------------------------------------------------------------------
@@ -48,6 +53,44 @@ function makeMockRedis(workerReports: Record<string, string> = {}): {
   return { redis, get, scan, set, pipeline, pipelineGet };
 }
 
+/**
+ * A small stateful fake so two service instances really share one store (#405), including TTL
+ * bookkeeping: the holds key and everything else live in `store`, `ttls` records the EX of the
+ * last write, and the pipeline mirrors `makeMockRedis`. Worker reports are fixed at construction.
+ */
+function makeSharedRedis(workerReports: Record<string, string> = {}): {
+  redis: Redis;
+  store: Map<string, string>;
+  ttls: Map<string, number>;
+  get: Mock;
+  set: Mock;
+} {
+  const store = new Map<string, string>(Object.entries(workerReports));
+  const ttls = new Map<string, number>();
+  const get = vi.fn((key: string) => Promise.resolve(store.get(key) ?? null));
+  const set = vi.fn((key: string, value: string, ...args: unknown[]) => {
+    store.set(key, value);
+    const at = args.indexOf('EX');
+    if (at >= 0) ttls.set(key, Number(args[at + 1]));
+    return Promise.resolve('OK');
+  });
+  const scan = vi.fn(() =>
+    Promise.resolve(['0', Object.keys(workerReports)] as [string, string[]]),
+  );
+  const pipeline = vi.fn(() => {
+    const pending: string[] = [];
+    return {
+      get: (key: string): void => {
+        pending.push(key);
+      },
+      exec: () =>
+        Promise.resolve(pending.map((k) => [null, store.get(k) ?? null] as [null, string | null])),
+    };
+  });
+  const redis = { get, set, scan, pipeline } as unknown as Redis;
+  return { redis, store, ttls, get, set };
+}
+
 // Doctrine (#163 round 2): a device's memoryUsedBytes IS the NVML-measured figure — there is no
 // separate ledger vs. measured split anymore. deviceName/utilizationPercent/temperatureC are new
 // optional NVML extras. instances[] entries carry `memoryUsedBytes` (renamed from
@@ -86,13 +129,16 @@ function workerMemoryReport(
 const KEY_PREFIX = 'sardeenz';
 const HEARTBEAT_TIMEOUT_SECS = 60;
 
-function makeService(redis: Redis): MemoryBudgetService {
-  return new MemoryBudgetService(redis, KEY_PREFIX, HEARTBEAT_TIMEOUT_SECS);
+function makeService(redis: Redis, isLeader: () => boolean = () => true): MemoryBudgetService {
+  return new MemoryBudgetService(redis, KEY_PREFIX, HEARTBEAT_TIMEOUT_SECS, isLeader);
 }
 
 function workerKey(workerId: string): string {
   return `${KEY_PREFIX}:workers:${workerId}:memory`;
 }
+
+const HOLDS_KEY = `${KEY_PREFIX}:memory:holds`;
+const SNAPSHOT_KEY = `${KEY_PREFIX}:cluster:memory`;
 
 // ---------------------------------------------------------------------------
 // Issue #87 / #163 doctrine: internal placement holds survive refreshAll/refreshWorkerBudget
@@ -157,7 +203,7 @@ describe('MemoryBudgetService — internal placement holds survive refreshes', (
           },
         ]),
       );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -187,7 +233,7 @@ describe('MemoryBudgetService — internal placement holds survive refreshes', (
       }
       return Promise.resolve(null); // dead worker has no key
     });
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(liveWorker);
@@ -261,7 +307,7 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
           { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
         ]),
       );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -285,7 +331,7 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
           { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
         ]),
       );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -312,7 +358,7 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
           { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
         ]),
       );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -338,7 +384,7 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
           { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
         ]),
       );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -363,7 +409,7 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
         { deviceIndex: 1, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
       ]),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -390,7 +436,7 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
           { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
         ]),
       );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -415,7 +461,7 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
         { deviceIndex: 1, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
       ]),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -523,10 +569,11 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
     expect(service.getWorkerBudget(liveId)).not.toBeNull();
     expect(service.getClusterSummary().totalBytes).toBe(liveTotalBytes);
 
-    // The BFF fallback snapshot is written from the surviving budgets only.
-    const snapshot = JSON.parse(set.mock.calls.at(-1)![1] as string) as {
-      workers: Array<{ workerId: string }>;
-    };
+    // The BFF fallback snapshot is written from the surviving budgets only. Read the last
+    // cluster:memory write, not the last SET — a mutation also publishes the hold projection.
+    const snapshot = JSON.parse(
+      set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY).at(-1)![1] as string,
+    ) as { workers: Array<{ workerId: string }> };
     expect(snapshot.workers.map((w) => w.workerId)).toEqual([liveId]);
   });
 
@@ -557,9 +604,9 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
     expect(service.getReservationHolders('w1', deviceIndex).size).toBe(0);
     expect(service.getReservationHolders('w2', deviceIndex).size).toBe(0);
     expect(service.getClusterSummary().totalBytes).toBe(0);
-    const snapshot = JSON.parse(set.mock.calls.at(-1)![1] as string) as {
-      workers: Array<{ workerId: string }>;
-    };
+    const snapshot = JSON.parse(
+      set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY).at(-1)![1] as string,
+    ) as { workers: Array<{ workerId: string }> };
     expect(snapshot.workers).toEqual([]);
   });
 
@@ -809,15 +856,16 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
     const service = makeService(redis);
     await service.refreshAll();
     service.reserveCapacity(workerId, deviceIndex, 'model-a', heldBytes);
-    const setsBefore = set.mock.calls.length;
+    const snapshotsBefore = set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY).length;
 
     scan.mockResolvedValue(['0', []]);
     await service.refreshAll();
 
     // The leader's no-argument empty-scan path is unchanged: state cleared, no snapshot write.
+    // (A mutation publishes the hold projection, so count the cluster:memory writes only.)
     expect(service.getWorkerBudget(workerId)).toBeNull();
     expect(service.getReservationHolders(workerId, deviceIndex).size).toBe(0);
-    expect(set.mock.calls.length).toBe(setsBefore);
+    expect(set.mock.calls.filter(([key]) => key === SNAPSHOT_KEY)).toHaveLength(snapshotsBefore);
   });
 
   it("getClusterSummary's availableBytes nets out internal placement holds (holds are not a separate field)", async () => {
@@ -833,7 +881,7 @@ describe('MemoryBudgetService — placement hold mechanics', () => {
           { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: totalBytes },
         ]),
       );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -861,7 +909,7 @@ describe('MemoryBudgetService — availableBytes formula', () => {
       { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: usedBytes, memoryTotalBytes: totalBytes },
     ]);
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -885,7 +933,7 @@ describe('MemoryBudgetService — availableBytes formula', () => {
       { deviceIndex, deviceType: 'CUDA', memoryUsedBytes: usedBytes, memoryTotalBytes: totalBytes },
     ]);
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -918,7 +966,7 @@ describe('MemoryBudgetService — parseReport validation', () => {
       { deviceIndex: 0, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: 16_000_000_000 },
     ]);
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -930,7 +978,7 @@ describe('MemoryBudgetService — parseReport validation', () => {
   it('rejects a report with non-array devices', async () => {
     const workerId = 'w1';
     const get = vi.fn().mockResolvedValue(JSON.stringify({ devices: 'not-an-array' }));
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -946,7 +994,7 @@ describe('MemoryBudgetService — parseReport validation', () => {
         devices: [{ deviceIndex: 0, deviceType: 'CUDA', memoryTotalBytes: 16_000_000_000 }],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -969,7 +1017,7 @@ describe('MemoryBudgetService — parseReport validation', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -992,7 +1040,7 @@ describe('MemoryBudgetService — parseReport validation', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1015,7 +1063,7 @@ describe('MemoryBudgetService — parseReport validation', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1039,7 +1087,7 @@ describe('MemoryBudgetService — parseReport validation', () => {
       reportedAt,
     );
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1079,7 +1127,7 @@ describe('MemoryBudgetService — optional NVML device fields', () => {
       },
     ]);
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1095,7 +1143,7 @@ describe('MemoryBudgetService — optional NVML device fields', () => {
       { deviceIndex: 0, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: 16_000_000_000 },
     ]);
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1120,7 +1168,7 @@ describe('MemoryBudgetService — optional NVML device fields', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1145,7 +1193,7 @@ describe('MemoryBudgetService — optional NVML device fields', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1170,7 +1218,7 @@ describe('MemoryBudgetService — optional NVML device fields', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1217,7 +1265,7 @@ describe('MemoryBudgetService — kvcached pool block (issue #165)', () => {
       },
     ]);
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1236,7 +1284,7 @@ describe('MemoryBudgetService — kvcached pool block (issue #165)', () => {
       { deviceIndex: 0, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: 16_000_000_000 },
     ]);
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1259,7 +1307,7 @@ describe('MemoryBudgetService — kvcached pool block (issue #165)', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1285,7 +1333,7 @@ describe('MemoryBudgetService — kvcached pool block (issue #165)', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1310,7 +1358,7 @@ describe('MemoryBudgetService — kvcached pool block (issue #165)', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1367,7 +1415,7 @@ describe('MemoryBudgetService — instances[] measured attribution', () => {
       ],
     );
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1413,7 +1461,7 @@ describe('MemoryBudgetService — instances[] measured attribution', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1443,7 +1491,7 @@ describe('MemoryBudgetService — instances[] measured attribution', () => {
         ],
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1470,7 +1518,7 @@ describe('MemoryBudgetService — instances[] measured attribution', () => {
         instances: 'not-an-array',
       }),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     const budget = await service.refreshWorkerBudget(workerId);
@@ -1531,8 +1579,8 @@ describe('MemoryBudgetService — getClusterSummary (measured-only)', () => {
       '2000-01-01T00:00:00.000Z', // long stale
     );
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
-    const service = new MemoryBudgetService(redis, KEY_PREFIX, 1); // 1s heartbeat timeout
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
+    const service = new MemoryBudgetService(redis, KEY_PREFIX, 1, () => true); // 1s heartbeat timeout
 
     await service.refreshWorkerBudget(workerId);
 
@@ -1551,7 +1599,7 @@ describe('MemoryBudgetService — getClusterSummary (measured-only)', () => {
         },
       ]),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -1682,7 +1730,7 @@ describe('MemoryBudgetService — getMeasuredByInstance', () => {
       ],
     );
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -1740,8 +1788,8 @@ describe('MemoryBudgetService — getMeasuredByInstance', () => {
       [{ instanceId: 'inst-a', modelName: 'model-a', deviceIndex: 0, memoryUsedBytes: 4e9 }],
     );
     const get = vi.fn().mockResolvedValue(report);
-    const redis = { get } as unknown as Redis;
-    const service = new MemoryBudgetService(redis, KEY_PREFIX, 1); // 1s heartbeat timeout
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
+    const service = new MemoryBudgetService(redis, KEY_PREFIX, 1, () => true); // 1s heartbeat timeout
 
     await service.refreshWorkerBudget(workerId);
 
@@ -1800,7 +1848,7 @@ describe('MemoryBudgetService — getMeasuredByInstance', () => {
         },
       ]),
     );
-    const redis = { get } as unknown as Redis;
+    const redis = { get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis;
     const service = makeService(redis);
 
     await service.refreshWorkerBudget(workerId);
@@ -1900,7 +1948,7 @@ describe('MemoryBudgetService — reservation holders accessor (#276)', () => {
       },
     ]);
     const get = vi.fn().mockResolvedValue(report);
-    return makeService({ get } as unknown as Redis);
+    return makeService({ get, set: vi.fn().mockResolvedValue('OK') } as unknown as Redis);
   }
 
   it('returns per-instance entries with the coLocated flag', async () => {
@@ -1941,5 +1989,295 @@ describe('MemoryBudgetService — reservation holders accessor (#276)', () => {
     const holders = service.getReservationHolders('w1', 0);
     expect(holders.size).toBe(1);
     expect(holders.get('inst-a')).toEqual({ bytes: 1000, coLocated: true });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #405: the placement-hold ledger is a shared read model. `{prefix}:memory:holds` carries
+// workerId -> deviceIndex -> held bytes; the leader writes it from its ledger (at every mutation
+// and every tick), and every other replica loads it before computing budgets. `availableBytes`
+// keeps its documented meaning (measured capacity net of in-flight holds).
+// ---------------------------------------------------------------------------
+
+describe('MemoryBudgetService — shared hold projection (#405)', () => {
+  const TOTAL = 16_000_000_000;
+  const HELD = 8_000_000_000;
+
+  const report = (): string =>
+    workerMemoryReport([
+      { deviceIndex: 0, deviceType: 'CUDA', memoryUsedBytes: 0, memoryTotalBytes: TOTAL },
+    ]);
+
+  const holds = (store: Map<string, string>): unknown =>
+    store.has(HOLDS_KEY) ? (JSON.parse(store.get(HOLDS_KEY)!) as unknown) : undefined;
+
+  const deviceAvailable = (service: MemoryBudgetService, workerId = 'w1'): number | undefined =>
+    service.getWorkerBudget(workerId)?.devices[0]?.availableBytes;
+
+  let warnSpy: MockInstance;
+
+  beforeEach(() => {
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('the leader publishes worker→device→bytes on reserve with the projection TTL', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const service = makeService(shared.redis);
+    await service.refreshAll();
+
+    service.reserveCapacity('w1', 0, 'inst-a', HELD);
+
+    await vi.waitFor(() => expect(shared.store.has(HOLDS_KEY)).toBe(true));
+    expect(holds(shared.store)).toEqual({ w1: { '0': HELD } });
+    expect(shared.ttls.get(HOLDS_KEY)).toBe(HOLDS_PROJECTION_TTL_SECS);
+  });
+
+  it('accumulates per-device totals and a release removes only the released bytes', async () => {
+    const shared = makeSharedRedis();
+    const service = makeService(shared.redis);
+
+    service.reserveCapacity('w1', 0, 'inst-a', HELD);
+    service.reserveCapacity('w1', 0, 'inst-a', HELD); // idempotent: same instance, same bytes
+    service.reserveCapacity('w1', 0, 'inst-b', 4_000_000_000);
+    await service.publishHolds();
+    expect(holds(shared.store)).toEqual({ w1: { '0': HELD + 4_000_000_000 } });
+
+    service.releaseInstanceReservations('inst-b');
+    await service.publishHolds();
+    expect(holds(shared.store)).toEqual({ w1: { '0': HELD } });
+
+    service.releaseInstanceReservations('inst-a');
+    await service.publishHolds();
+    expect(holds(shared.store)).toEqual({});
+  });
+
+  it('a follower refresh applies the leader hold and serves the same summary', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+
+    await leader.refreshAll();
+    leader.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await leader.publishHolds();
+    await follower.refreshAll(new Set(['w1']));
+
+    expect(deviceAvailable(follower)).toBe(TOTAL - HELD);
+    expect(deviceAvailable(leader)).toBe(TOTAL - HELD);
+    expect(follower.getClusterSummary()).toEqual(leader.getClusterSummary());
+  });
+
+  it('a co-located (state-recovery shaped) reserve reaches the follower', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+
+    await leader.refreshAll();
+    // The exact call shape state recovery makes for an adopted instance.
+    leader.reserveCapacity('w1', 0, 'inst-adopted', HELD, { coLocated: true });
+    await leader.publishHolds();
+    await follower.refreshAll(new Set(['w1']));
+
+    expect(deviceAvailable(follower)).toBe(TOTAL - HELD);
+    expect(follower.getClusterSummary()).toEqual(leader.getClusterSummary());
+  });
+
+  it('a release on the leader clears the follower figure', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+
+    await leader.refreshAll();
+    leader.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await leader.publishHolds();
+    await follower.refreshAll(new Set(['w1']));
+    expect(deviceAvailable(follower)).toBe(TOTAL - HELD);
+
+    leader.releaseInstanceReservations('inst-a');
+    await leader.publishHolds();
+    await follower.refreshAll(new Set(['w1']));
+
+    expect(deviceAvailable(leader)).toBe(TOTAL);
+    expect(deviceAvailable(follower)).toBe(TOTAL);
+    expect(holds(shared.store)).toEqual({});
+  });
+
+  it('a projection that expired (key deleted) drops a dead leader holds', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+
+    await leader.refreshAll();
+    leader.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await leader.publishHolds();
+    await follower.refreshAll(new Set(['w1']));
+    expect(deviceAvailable(follower)).toBe(TOTAL - HELD);
+
+    // The in-process stand-in for the 90 s TTL firing with no surviving leader.
+    shared.store.delete(HOLDS_KEY);
+    await follower.refreshAll(new Set(['w1']));
+
+    expect(deviceAvailable(follower)).toBe(TOTAL);
+  });
+
+  it('promotion overwrites the projection from the local ledger', async () => {
+    const cell = { value: false };
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    // The previous leader's hold is in the shared key, but this replica's ledger is empty.
+    shared.store.set(HOLDS_KEY, JSON.stringify({ w1: { '0': HELD } }));
+    const service = makeService(shared.redis, () => cell.value);
+
+    await service.refreshAll(new Set(['w1']));
+    expect(deviceAvailable(service)).toBe(TOTAL - HELD); // as a follower it serves the shared hold
+
+    cell.value = true; // promotion
+    await service.publishHolds();
+    await service.refreshAll();
+
+    expect(deviceAvailable(service)).toBe(TOTAL); // no hold leaks from the previous leader
+    expect(holds(shared.store)).toEqual({});
+  });
+
+  it('a follower never writes the projection', async () => {
+    const cell = { value: true };
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const service = makeService(shared.redis, () => cell.value);
+
+    await service.refreshAll();
+    service.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await service.publishHolds();
+    shared.set.mockClear();
+
+    cell.value = false; // demotion: mutations and sweeps must stop writing
+    service.clearWorkerReservations('w1');
+    service.releaseInstanceReservations('inst-a');
+    service.reserveCapacity('w1', 0, 'inst-b', HELD);
+    await service.refreshAll(new Set(['w1']));
+
+    expect(shared.set.mock.calls.filter(([key]) => key === HOLDS_KEY)).toHaveLength(0);
+  });
+
+  it('the projection round-trips a colon-bearing worker id', async () => {
+    const workerId = 'rack:gpu:0';
+    const shared = makeSharedRedis({ [workerKey(workerId)]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+
+    await leader.refreshAll();
+    leader.reserveCapacity(workerId, 0, 'inst-a', HELD);
+    await leader.publishHolds();
+    expect(holds(shared.store)).toEqual({ [workerId]: { '0': HELD } });
+
+    await follower.refreshAll(new Set([workerId]));
+    expect(deviceAvailable(follower, workerId)).toBe(TOTAL - HELD);
+  });
+
+  it('a missing projection means no holds, with no warning', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const follower = makeService(shared.redis, () => false);
+
+    await follower.refreshAll(new Set(['w1']));
+
+    expect(deviceAvailable(follower)).toBe(TOTAL);
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('placement admission and the ledger accessor are unchanged', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+    await leader.refreshAll();
+
+    leader.reserveCapacity('w1', 0, 'inst-a', 6_000_000_000, { coLocated: true });
+    leader.reserveCapacity('w1', 0, 'inst-b', 2_000_000_000);
+    await leader.publishHolds();
+    await follower.refreshAll(new Set(['w1']));
+
+    // Per-instance entries (ids, sizes, the co-location annotation) stay leader-side.
+    const holders = leader.getReservationHolders('w1', 0);
+    expect(holders.size).toBe(2);
+    expect(holders.get('inst-a')).toEqual({ bytes: 6_000_000_000, coLocated: true });
+    expect(holders.get('inst-b')).toEqual({ bytes: 2_000_000_000, coLocated: false });
+
+    // A reservation is still never refused, and the device figure still clamps at zero.
+    leader.reserveCapacity('w1', 0, 'inst-c', 20_000_000_000);
+    expect(leader.getReservationHolders('w1', 0).size).toBe(3);
+    expect(deviceAvailable(leader)).toBe(0);
+    expect(deviceAvailable(follower)).toBe(TOTAL - HELD);
+  });
+
+  it('an unreadable projection fails the refresh and keeps the last good view', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+    await leader.refreshAll();
+    leader.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await leader.publishHolds();
+    await follower.refreshAll(new Set(['w1']));
+    expect(deviceAvailable(follower)).toBe(TOTAL - HELD);
+
+    shared.store.set(HOLDS_KEY, '{not json');
+    await expect(follower.refreshAll(new Set(['w1']))).rejects.toThrow(/unreadable/);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('invalid JSON'));
+    expect(deviceAvailable(follower)).toBe(TOTAL - HELD); // previous view kept
+
+    shared.store.set(HOLDS_KEY, '{"w1":{"0":-1}}');
+    await expect(follower.refreshAll(new Set(['w1']))).rejects.toThrow(/unreadable/);
+    expect(deviceAvailable(follower)).toBe(TOTAL - HELD);
+  });
+
+  it('a Redis read error on the projection fails the refresh and keeps the view', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const follower = makeService(shared.redis, () => false);
+    await follower.refreshAll(new Set(['w1']));
+    expect(deviceAvailable(follower)).toBe(TOTAL);
+
+    shared.get.mockRejectedValueOnce(new Error('redis down'));
+    await expect(follower.refreshAll(new Set(['w1']))).rejects.toThrow('redis down');
+
+    expect(deviceAvailable(follower)).toBe(TOTAL);
+  });
+
+  it('both replicas write an identical cluster:memory snapshot', async () => {
+    const shared = makeSharedRedis({ [workerKey('w1')]: report() });
+    const leader = makeService(shared.redis, () => true);
+    const follower = makeService(shared.redis, () => false);
+    await leader.refreshAll();
+    leader.reserveCapacity('w1', 0, 'inst-a', HELD);
+    await leader.publishHolds();
+
+    await leader.refreshAll();
+    const leaderSnapshot = shared.store.get(SNAPSHOT_KEY);
+    await follower.refreshAll(new Set(['w1']));
+    const followerSnapshot = shared.store.get(SNAPSHOT_KEY);
+
+    expect(JSON.parse(followerSnapshot!)).toEqual(JSON.parse(leaderSnapshot!));
+    const parsed = JSON.parse(followerSnapshot!) as {
+      workers: Array<{ devices: Array<{ memoryAvailableBytes: number }> }>;
+    };
+    expect(parsed.workers[0]?.devices[0]?.memoryAvailableBytes).toBe(TOTAL - HELD);
+  });
+
+  it('parseHoldsProjection rejects every non-canonical shape and accepts zeros', () => {
+    const cases: Array<[string, unknown]> = [
+      ['[]', null],
+      ['null', null],
+      ['"x"', null],
+      ['{"w1":[]}', null],
+      ['{"w1":{"01":1}}', null],
+      ['{"w1":{"1e3":1}}', null],
+      ['{"w1":{"0":1.5}}', null],
+      ['{"w1":{"0":-1}}', null],
+      ['{not json', null],
+      ['{}', new Map()],
+      ['{"w1":{"0":0}}', new Map()], // a zero total is "no hold"
+      ['{"w1":{"0":1}}', new Map([['w1', new Map([[0, 1]])]])],
+    ];
+    for (const [raw, expected] of cases) {
+      expect(parseHoldsProjection(raw), raw).toEqual(expected);
+    }
   });
 });

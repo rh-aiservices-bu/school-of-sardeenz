@@ -284,6 +284,11 @@ export class ReconciliationService {
         this.wasLeader = true;
         reconciliationTicksTotal.inc();
         workerIdsBefore = new Set(this.workerPool.getAllWorkers().map((w) => w.workerId));
+        // #405: a promotion overwrites the projection from this replica's ledger (empty at boot),
+        // so the previous leader's holds cannot leak, and the TTL is refreshed every leader tick
+        // so a dead leader's holds expire. Before the read-model refresh: followers must never
+        // load a projection older than this tick.
+        await this.safeStep('publishMemoryHolds', () => this.memoryBudget.publishHolds());
       }
 
       // Read-model refresh — every replica. These steps only read shared Redis into the
@@ -365,6 +370,10 @@ export class ReconciliationService {
         this.legacyPruneDone = true;
       }
       await this.safeStep('refreshMemoryBudgets', () => this.memoryBudget.refreshAll());
+      // #405: the refresh just swept a vanished worker's holds out of the ledger; republish so a
+      // follower's next tick sees exactly what this leader serves (and the value the tick's
+      // budget snapshot was built from).
+      await this.safeStep('publishMemoryHolds', () => this.memoryBudget.publishHolds());
 
       // Phase 5 (#277): the pool-pressure evaluator reads the budgets refreshed above, so it
       // runs directly after refreshMemoryBudgets and before the update event publishes them.
