@@ -7,12 +7,16 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 import type { Response } from 'undici';
 
 import { ControlPlaneError } from '../../errors.js';
+import type { Redis } from '../../clients/redis.js';
+import { redisKey } from '../../clients/redis.js';
 import type { ClusterEvent } from '../cluster-events.js';
 import { ClusterEventType, WeightsPlacementState } from '@sardeenz/types';
 import { RegistryClient, type FetchFn } from '../oci-registry.js';
 import { WeightsArtifactService } from '../weights-artifact.js';
 import {
+  LEADER_CHANGE_ERROR,
   MAX_ERROR_LENGTH,
+  PLACEMENTS_TTL_SECS,
   SIDECAR,
   STAGING_DIR,
   WeightsPlacementService,
@@ -57,7 +61,28 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 const DIGEST = `sha256:${'a'.repeat(64)}`;
 const REFERENCE = `oras://registry.example/org/repo:tag@sha256:${'b'.repeat(64)}`;
-const PROVENANCE = { reference: REFERENCE, digest: DIGEST, actor: 'alice', placedAt: new Date().toISOString() };
+const PROVENANCE = {
+  reference: REFERENCE,
+  digest: DIGEST,
+  actor: 'alice',
+  placedAt: new Date().toISOString(),
+};
+
+/** Shared-value key prefix: the service's key is `<prefix>:weights:placements`. */
+const KEY_PREFIX = 'test';
+
+/**
+ * The two Redis commands the service uses. A fresh store per test is what lets services built in
+ * one `it` act as replicas over one shared value — and a fresh map simulate a never-seen placement.
+ */
+const fakeRedis = (store: Map<string, string>): Redis =>
+  ({
+    get: (key: string) => Promise.resolve(store.get(key) ?? null),
+    set: (key: string, value: string) => {
+      store.set(key, value);
+      return Promise.resolve('OK');
+    },
+  }) as unknown as Redis;
 
 interface Harness {
   service: WeightsPlacementService;
@@ -72,6 +97,11 @@ describe('WeightsPlacementService', () => {
   let weightsDir: string;
   let events: ClusterEvent[];
   let logger: { [K in keyof WeightsPlacementLogger]: Mock };
+  /** The shared placements value every service in one test reads and writes. */
+  let store: Map<string, string>;
+  /** This replica's live leadership verdict; `syncLeadership` transitions are driven explicitly. */
+  let leaderValue: boolean;
+  const isLeader = (): boolean => leaderValue;
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'sardeenz-weights-placement-'));
@@ -79,6 +109,8 @@ describe('WeightsPlacementService', () => {
     await mkdir(weightsDir);
     events = [];
     logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    store = new Map<string, string>();
+    leaderValue = true;
   });
 
   afterEach(async () => {
@@ -130,6 +162,9 @@ describe('WeightsPlacementService', () => {
       placer,
       (event) => events.push(event),
       logger,
+      fakeRedis(store),
+      KEY_PREFIX,
+      isLeader,
       hooks,
     ),
     weightsDir,
@@ -137,6 +172,26 @@ describe('WeightsPlacementService', () => {
     logger,
     placer,
   });
+
+  /** A service over an arbitrary store/verdict, for replica and leadership scenarios. */
+  const buildWith = (
+    redis: Redis,
+    verdict: () => boolean,
+    placer: WeightsArtifactPlacer = succeedingPlacer(),
+  ): WeightsPlacementService =>
+    new WeightsPlacementService(
+      { weightsDir, timeoutSecs: 60 },
+      placer,
+      (event) => events.push(event),
+      logger,
+      redis,
+      KEY_PREFIX,
+      verdict,
+    );
+
+  const sharedKey = (): string => redisKey(KEY_PREFIX, 'weights', 'placements');
+  const sharedRows = (): WeightsPlacementStatus[] =>
+    JSON.parse(store.get(sharedKey()) ?? '[]') as WeightsPlacementStatus[];
 
   const eventsOfType = (type: ClusterEventType, id?: string): ClusterEvent[] =>
     events.filter(
@@ -149,7 +204,11 @@ describe('WeightsPlacementService', () => {
     const { service } = build();
 
     await expect(
-      service.start({ reference: 'oras://registry.example/org/repo:latest', name: 'm', actor: 'a' }),
+      service.start({
+        reference: 'oras://registry.example/org/repo:latest',
+        name: 'm',
+        actor: 'a',
+      }),
     ).rejects.toThrow(ControlPlaneError);
     expect(await readdir(weightsDir)).toEqual([]);
   });
@@ -183,7 +242,11 @@ describe('WeightsPlacementService', () => {
     const { service } = build();
 
     await expect(
-      service.start({ reference: 'oras://registry.example/org/repo:latest', name: 'm', actor: 'a' }),
+      service.start({
+        reference: 'oras://registry.example/org/repo:latest',
+        name: 'm',
+        actor: 'a',
+      }),
     ).rejects.toThrow(/^Weights reference is not a digest-pinned ORAS reference/);
   });
 
@@ -244,7 +307,7 @@ describe('WeightsPlacementService', () => {
       details: { name, reason: 'placement-in-progress' },
     });
 
-    service.cancel(status.id);
+    await service.cancel(status.id);
     await service.settled(status.id);
   });
 
@@ -272,7 +335,7 @@ describe('WeightsPlacementService', () => {
     });
 
     const status = accepted[0] as WeightsPlacementStatus;
-    service.cancel(status.id);
+    await service.cancel(status.id);
     await service.settled(status.id);
   });
 
@@ -318,7 +381,7 @@ describe('WeightsPlacementService', () => {
     const name = nextName();
     const status = await service.start({ reference: REFERENCE, name, actor: 'a' });
 
-    const cancelled = service.cancel(status.id);
+    const cancelled = await service.cancel(status.id);
     expect(cancelled.state).toBe(WeightsPlacementState.CANCELLED);
     await service.settled(status.id);
 
@@ -333,8 +396,8 @@ describe('WeightsPlacementService', () => {
     const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
     await service.settled(status.id);
 
-    expect(() => service.cancel(status.id)).toThrow(/placement-terminal/);
-    expect(() => service.cancel('missing-id')).toThrow(/not found/);
+    await expect(service.cancel(status.id)).rejects.toThrow(/placement-terminal/);
+    await expect(service.cancel('missing-id')).rejects.toThrow(/not found/);
   });
 
   it('timeout-maps-to-FAILED reports the deadline as FAILED, not CANCELLED', async () => {
@@ -485,7 +548,7 @@ describe('WeightsPlacementService', () => {
       await service.settled(status.id);
     }
 
-    const terminal = service.list();
+    const terminal = await service.list();
     expect(terminal).toHaveLength(20);
     expect(terminal[0]?.name).toBe(`model-${seq}`);
 
@@ -495,8 +558,8 @@ describe('WeightsPlacementService', () => {
       name: nextName(),
       actor: 'a',
     });
-    expect(hanging.service.list()[0]?.id).toBe(inflight.id);
-    hanging.service.cancel(inflight.id);
+    expect((await hanging.service.list())[0]?.id).toBe(inflight.id);
+    await hanging.service.cancel(inflight.id);
     await hanging.service.settled(inflight.id);
   });
 
@@ -529,9 +592,13 @@ describe('WeightsPlacementService', () => {
 
     // Contract: "in-flight placements plus the last 20 terminal ones, newest first" — a single
     // newest-first order, not a partition.
-    expect(service.list().map((status) => status.name)).toEqual(['second', 'first', 'slow']);
+    expect((await service.list()).map((status) => status.name)).toEqual([
+      'second',
+      'first',
+      'slow',
+    ]);
 
-    service.cancel(slow.id);
+    await service.cancel(slow.id);
     await service.settled(slow.id);
   });
 
@@ -575,17 +642,21 @@ describe('WeightsPlacementService', () => {
       name: nextName(),
       actor: 'a',
     });
-    hanging.service.cancel(cancelled.id);
+    await hanging.service.cancel(cancelled.id);
     await hanging.service.settled(cancelled.id);
 
     expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_STARTED, placed.id)).toHaveLength(1);
-    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS, placed.id).length).toBeGreaterThan(0);
+    expect(
+      eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS, placed.id).length,
+    ).toBeGreaterThan(0);
     expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_COMPLETED, placed.id)).toHaveLength(1);
     expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_STARTED, failed.id)).toHaveLength(1);
     expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_FAILED, failed.id)).toHaveLength(1);
     expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_COMPLETED, failed.id)).toHaveLength(0);
     expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_STARTED, cancelled.id)).toHaveLength(1);
-    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED, cancelled.id)).toHaveLength(1);
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED, cancelled.id)).toHaveLength(
+      1,
+    );
     // A capability event carries the documented data shape.
     const started = eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_STARTED, placed.id)[0];
     expect(started?.data).toMatchObject({
@@ -595,5 +666,345 @@ describe('WeightsPlacementService', () => {
       state: 'PULLING',
       percentComplete: 1,
     });
+  });
+
+  it('shared-list-visible-to-second-instance serves one value to every replica', async () => {
+    const first = build();
+    const placed = await first.service.start({
+      reference: REFERENCE,
+      name: nextName(),
+      actor: 'a',
+    });
+    await first.service.settled(placed.id);
+
+    const second = build();
+    expect(await second.service.get(placed.id)).toEqual(placed);
+    expect(await second.service.list()).toEqual(await first.service.list());
+    expect((await second.service.list())[0]?.id).toBe(placed.id);
+
+    // A replica that has never seen a placement answers empty — never another pod's boot copy.
+    const cold = new Map<string, string>();
+    const neverSeen = buildWith(fakeRedis(cold), isLeader);
+    expect(await neverSeen.list()).toEqual([]);
+    expect(await neverSeen.get(placed.id)).toBeUndefined();
+    expect(cold.size).toBe(0);
+  });
+
+  it('shared-progress-writes-ordered keeps rapid progress snapshots ordered without blocking', async () => {
+    const recorded: number[] = [];
+    const recordingRedis = {
+      get: (key: string) => Promise.resolve(store.get(key) ?? null),
+      set: (key: string, value: string) => {
+        store.set(key, value);
+        recorded.push((JSON.parse(value) as WeightsPlacementStatus[])[0]?.percentComplete ?? -1);
+        return Promise.resolve('OK');
+      },
+    } as unknown as Redis;
+    let reportedSynchronously = false;
+    const placer: WeightsArtifactPlacer = {
+      place: (opts) =>
+        new Promise((_resolve, reject) => {
+          for (const percent of [10, 40, 60, 85]) opts.onProgress(percent);
+          // Reaching this line proves no progress callback awaited Redis (queueWrite is async).
+          reportedSynchronously = true;
+          const fail = (): void =>
+            reject(
+              opts.signal.reason instanceof Error ? opts.signal.reason : new Error('cancelled'),
+            );
+          if (opts.signal.aborted) {
+            fail();
+            return;
+          }
+          opts.signal.addEventListener('abort', fail, { once: true });
+        }),
+    };
+    const service = buildWith(recordingRedis, isLeader, placer);
+
+    const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await vi.waitFor(() => expect(recorded.length).toBeGreaterThanOrEqual(5));
+    await service.cancel(status.id);
+    await service.settled(status.id);
+
+    expect(reportedSynchronously).toBe(true);
+    // STARTED (1), the four reports, then cancel's write: a snapshot always serializes the live
+    // state inside the chain, so concurrent reports may coalesce to the newest percent — but the
+    // written history never regresses and ends at the last reported value.
+    expect(recorded.length).toBeGreaterThanOrEqual(6);
+    expect(recorded).toEqual([...recorded].sort((a, b) => a - b));
+    expect(recorded[0]).toBe(1);
+    expect(recorded.at(-1)).toBe(85);
+  });
+
+  it('start-write-failure-rolls-back leaks no status and leaves no job running', async () => {
+    let failNext = true;
+    const flakyRedis = {
+      get: (key: string) => Promise.resolve(store.get(key) ?? null),
+      set: (key: string, value: string) => {
+        if (failNext) {
+          failNext = false;
+          return Promise.reject(new Error('redis down'));
+        }
+        store.set(key, value);
+        return Promise.resolve('OK');
+      },
+    } as unknown as Redis;
+    const service = buildWith(flakyRedis, isLeader);
+    const name = nextName();
+
+    await expect(service.start({ reference: REFERENCE, name, actor: 'a' })).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'PLACEMENT_FAILED',
+    });
+
+    expect(await service.list()).toEqual([]);
+    expect(await readdir(join(weightsDir, STAGING_DIR))).toEqual([]);
+    // No STARTED event: the failed attempt published nothing, so the dashboard never saw a job.
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_STARTED)).toHaveLength(0);
+
+    // The name is free again — no leaked in-flight entry refused the retry.
+    const retried = await service.start({ reference: REFERENCE, name, actor: 'a' });
+    await service.settled(retried.id);
+    expect(retried.state).toBe(WeightsPlacementState.PLACED);
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_STARTED, retried.id)).toHaveLength(1);
+  });
+
+  it('start-on-follower-503 refuses before touching the weights claim', async () => {
+    leaderValue = false;
+    const { service } = build();
+
+    await expect(
+      service.start({ reference: REFERENCE, name: nextName(), actor: 'a' }),
+    ).rejects.toMatchObject({ statusCode: 503, code: 'NOT_LEADER' });
+    expect(await readdir(weightsDir)).toEqual([]);
+    expect(store.size).toBe(0);
+  });
+
+  it('retention-keeps-in-flight-rows trims only terminal rows', async () => {
+    const succeeding = succeedingPlacer();
+    const placer: WeightsArtifactPlacer = {
+      place: (opts) =>
+        opts.stagingDir.includes('/slow-')
+          ? new Promise((_resolve, reject) => {
+              const fail = (): void =>
+                reject(
+                  opts.signal.reason instanceof Error ? opts.signal.reason : new Error('cancelled'),
+                );
+              if (opts.signal.aborted) {
+                fail();
+                return;
+              }
+              opts.signal.addEventListener('abort', fail, { once: true });
+            })
+          : succeeding.place(opts),
+    };
+    const { service } = build(placer);
+    for (let index = 0; index < 22; index++) {
+      const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+      await service.settled(status.id);
+    }
+
+    const slowA = await service.start({ reference: REFERENCE, name: 'slow-a', actor: 'a' });
+    const slowB = await service.start({ reference: REFERENCE, name: 'slow-b', actor: 'a' });
+
+    const rows = await service.list();
+    expect(rows).toHaveLength(22);
+    expect(rows.slice(0, 2).map((status) => status.name)).toEqual(['slow-b', 'slow-a']);
+    expect(rows.filter((status) => status.state === WeightsPlacementState.PLACED)).toHaveLength(20);
+    expect(sharedRows()).toHaveLength(22);
+
+    await service.cancel(slowA.id);
+    await service.cancel(slowB.id);
+    await service.settled(slowA.id);
+    await service.settled(slowB.id);
+  });
+
+  it('malformed-shared-value-reads-empty never 500s and is rewritten by the next write', async () => {
+    const { service } = build();
+    for (const raw of ['{not json', '{}', '[{"id":1}]']) {
+      store.set(sharedKey(), raw);
+      await expect(service.list()).resolves.toEqual([]);
+      await expect(service.get('anything')).resolves.toBeUndefined();
+    }
+
+    const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await service.settled(status.id);
+
+    expect(sharedRows()).toEqual([status]);
+  });
+
+  it('promotion-resolves-non-terminal resolves interrupted rows and keeps live local jobs', async () => {
+    const stale: WeightsPlacementStatus = {
+      id: 'interrupted-1',
+      name: 'stale',
+      reference: REFERENCE,
+      state: WeightsPlacementState.PULLING,
+      percentComplete: 42,
+      startedAt: '2026-12-01T00:00:00.000Z',
+    };
+    store.set(sharedKey(), JSON.stringify([stale]));
+
+    const promoted = build();
+    await promoted.service.syncLeadership(true);
+
+    expect(await promoted.service.get('interrupted-1')).toMatchObject({
+      state: WeightsPlacementState.FAILED,
+      error: LEADER_CHANGE_ERROR,
+      percentComplete: 42,
+    });
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_FAILED, 'interrupted-1')).toHaveLength(
+      1,
+    );
+    const rewritten = sharedRows();
+    expect(rewritten[0]).toMatchObject({
+      id: 'interrupted-1',
+      state: WeightsPlacementState.FAILED,
+      error: LEADER_CHANGE_ERROR,
+    });
+    expect(rewritten[0]?.finishedAt).toEqual(expect.any(String));
+    // The resolution is shared: any replica reads FAILED afterwards.
+    const replica = build();
+    expect(await replica.service.list()).toEqual(rewritten);
+
+    // Promotion over an empty value: nothing to resolve, nothing published, not a throw.
+    store.clear();
+    const beforeEmpty = events.length;
+    const empty = build();
+    await expect(empty.service.syncLeadership(true)).resolves.toBeUndefined();
+    expect(events.slice(beforeEmpty)).toEqual([]);
+    expect(await empty.service.list()).toEqual([]);
+
+    // Terminal history is adopted verbatim (it survives a restart / leader change).
+    const done: WeightsPlacementStatus = {
+      id: 'done-1',
+      name: 'done',
+      reference: REFERENCE,
+      state: WeightsPlacementState.PLACED,
+      percentComplete: 100,
+      startedAt: '2026-12-01T00:00:00.000Z',
+      finishedAt: '2026-12-01T00:01:00.000Z',
+    };
+    store.set(sharedKey(), JSON.stringify([done]));
+    const terminalOnly = build();
+    await terminalOnly.service.syncLeadership(true);
+    expect(await terminalOnly.service.get('done-1')).toEqual(done);
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_FAILED, 'done-1')).toHaveLength(0);
+
+    // A job this leader itself started is never resolved by its own adoption.
+    store.clear();
+    const leader = build(hangingPlacer());
+    const live = await leader.service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    const beforeAdoption = events.length;
+    await leader.service.syncLeadership(true);
+    expect(await leader.service.get(live.id)).toMatchObject({
+      id: live.id,
+      state: WeightsPlacementState.PULLING,
+    });
+    expect(events.slice(beforeAdoption)).toEqual([]);
+
+    await leader.service.cancel(live.id);
+    await leader.service.settled(live.id);
+  });
+
+  it('demotion-blocks-queued-writes aborts local jobs without writing or publishing', async () => {
+    let reportProgress: ((percent: number) => void) | undefined;
+    const placer: WeightsArtifactPlacer = {
+      place: (opts) =>
+        new Promise((_resolve, reject) => {
+          reportProgress = (percent) => opts.onProgress(percent);
+          const fail = (): void =>
+            reject(
+              opts.signal.reason instanceof Error ? opts.signal.reason : new Error('cancelled'),
+            );
+          if (opts.signal.aborted) {
+            fail();
+            return;
+          }
+          opts.signal.addEventListener('abort', fail, { once: true });
+        }),
+    };
+    let releaseGate: () => void = () => {};
+    const gate = new Promise<void>((resolveGate) => {
+      releaseGate = resolveGate;
+    });
+    let holding = false;
+    const setValues: string[] = [];
+    const gatedRedis = {
+      get: (key: string) => Promise.resolve(store.get(key) ?? null),
+      set: async (key: string, value: string) => {
+        setValues.push(value);
+        if (holding) await gate;
+        store.set(key, value);
+        return 'OK';
+      },
+    } as unknown as Redis;
+    const service = buildWith(gatedRedis, isLeader, placer);
+
+    const status = await service.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await vi.waitFor(() => expect(reportProgress).toBeDefined());
+
+    // Park a progress write on the fake's gate and queue another behind it.
+    holding = true;
+    reportProgress?.(10);
+    reportProgress?.(40);
+    await vi.waitFor(() => expect(setValues).toHaveLength(2));
+    const setsBeforeDemotion = setValues.length;
+
+    leaderValue = false;
+    const sync = service.syncLeadership(false);
+    releaseGate();
+    await sync;
+    await service.settled(status.id);
+
+    // The queued write observed the flipped gate: nothing reached Redis after the demotion.
+    expect(setValues).toHaveLength(setsBeforeDemotion);
+    expect(status).toMatchObject({
+      state: WeightsPlacementState.FAILED,
+      error: LEADER_CHANGE_ERROR,
+    });
+    expect(eventsOfType(ClusterEventType.WEIGHTS_PLACEMENT_FAILED, status.id)).toEqual([]);
+    // The shared row keeps whatever the new leader owns: this process never wrote its FAILED view.
+    expect(sharedRows()[0]).toMatchObject({
+      id: status.id,
+      state: WeightsPlacementState.PULLING,
+    });
+  });
+
+  it('shared-payload-matches-contract-shape stores the contract objects with the 24 h TTL', async () => {
+    const setCalls: { key: string; value: string; args: unknown[] }[] = [];
+    const recordingRedis = {
+      get: (key: string) => Promise.resolve(store.get(key) ?? null),
+      set: (key: string, value: string, ...args: unknown[]) => {
+        store.set(key, value);
+        setCalls.push({ key, value, args });
+        return Promise.resolve('OK');
+      },
+    } as unknown as Redis;
+
+    // An in-flight row carries exactly the six required fields; optionals appear only when set.
+    const hanging = buildWith(recordingRedis, isLeader, hangingPlacer());
+    const inflight = await hanging.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    const inflightRows = sharedRows();
+    expect(inflightRows).toEqual([inflight]);
+    expect(Object.keys(inflightRows[0] ?? {}).sort()).toEqual([
+      'id',
+      'name',
+      'percentComplete',
+      'reference',
+      'startedAt',
+      'state',
+    ]);
+    await hanging.cancel(inflight.id);
+    await hanging.settled(inflight.id);
+
+    const placing = buildWith(recordingRedis, isLeader);
+    const placed = await placing.start({ reference: REFERENCE, name: nextName(), actor: 'a' });
+    await placing.settled(placed.id);
+    expect(sharedRows()).toEqual([placed]);
+
+    expect(setCalls.length).toBeGreaterThan(0);
+    for (const call of setCalls) {
+      expect(call.key).toBe(sharedKey());
+      expect(call.args).toEqual(['EX', PLACEMENTS_TTL_SECS]);
+    }
   });
 });

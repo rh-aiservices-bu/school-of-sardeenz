@@ -1,8 +1,24 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { ClusterEventType, WeightsPlacementState, type ControlPlaneComponents } from '@sardeenz/types';
+import {
+  ClusterEventType,
+  WeightsPlacementState,
+  type ControlPlaneComponents,
+} from '@sardeenz/types';
 
+import type { Redis } from '../clients/redis.js';
+import { redisKey } from '../clients/redis.js';
 import { ControlPlaneError } from '../errors.js';
 import { isContainedIn } from '../utils/path-containment.js';
 import type { ClusterEvent } from './cluster-events.js';
@@ -13,7 +29,9 @@ import type { WeightsArtifactPlacer } from './weights-artifact.js';
 // `<weights>/.staging/<name>.<uuid>`, write the provenance sidecar inside it, then promote the
 // directory into `<weights>/<name>` with exactly one rename(2). A failed, timed-out or cancelled
 // job removes only its staging directory, so a partially extracted tree is never visible; the
-// status store is process-local (a leader change makes every id a 404).
+// status store is a shared Redis value (in-flight rows plus the last 20 terminal ones), so every
+// replica serves the same list and a leader change resolves an interrupted row to FAILED instead
+// of losing it.
 
 export type WeightsPlacementStatus = ControlPlaneComponents['schemas']['WeightsPlacementStatus'];
 export type WeightsProvenance = ControlPlaneComponents['schemas']['WeightsProvenance'];
@@ -49,6 +67,14 @@ export const SIDECAR = '.sardeenz-weights.json';
 export const STAGING_DIR = '.staging';
 /** Terminal statuses retained (newest entries win; older ones are evicted). */
 export const MAX_TERMINAL = 20;
+/**
+ * Shared placements value: 24 h, refreshed by every write (progress is the in-flight heartbeat).
+ * Long enough that the retained history survives idle periods and a 24 h-job's worst case; progress
+ * events keep an in-flight value alive well inside the default 3600 s placement timeout.
+ */
+export const PLACEMENTS_TTL_SECS = 86_400;
+/** Wording used for a job an adopted ledger resolves, and for its run-loop abort. */
+export const LEADER_CHANGE_ERROR = 'interrupted by leader change';
 /** A placement can only ever create a direct child of the weights root. */
 export const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Contract `maxLength` of `WeightsPlacementRequest.reference`. */
@@ -67,6 +93,14 @@ export class WeightsPlacementCancelled extends Error {
   constructor() {
     super('weights placement cancelled');
     this.name = 'WeightsPlacementCancelled';
+  }
+}
+
+/** Abort reason of a demotion: the job is resolved locally, never written or published. */
+export class WeightsPlacementLeaderChanged extends Error {
+  constructor() {
+    super(LEADER_CHANGE_ERROR);
+    this.name = 'WeightsPlacementLeaderChanged';
   }
 }
 
@@ -102,16 +136,31 @@ export class WeightsPlacementService {
   private readonly settlementResolvers = new Map<string, () => void>();
   private readonly weightsDir: string;
   private readonly stagingRoot: string;
+  /** `{prefix}:weights:placements`: the shared status value every replica reads. */
+  private readonly key: string;
+  /** Last verdict processed by syncLeadership. Transition detection only; the write gate is canWrite(). */
+  private leader: boolean;
+  /** The shared ledger has been adopted for this leadership epoch. */
+  private adopted = false;
+  /** Serializes shared writes so rapid PROGRESS snapshots cannot land out of order. */
+  private writeChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly config: WeightsPlacementConfig,
     private readonly placer: WeightsArtifactPlacer,
     private readonly emit: (event: ClusterEvent) => void,
     private readonly logger: WeightsPlacementLogger,
+    private readonly redis: Redis,
+    keyPrefix: string,
+    private readonly isLeader: () => boolean,
     private readonly hooks?: WeightsPlacementHooks,
   ) {
     this.weightsDir = resolve(config.weightsDir);
     this.stagingRoot = join(this.weightsDir, STAGING_DIR);
+    this.key = redisKey(keyPrefix, 'weights', 'placements');
+    // Optimistic only where the live verdict already says so: in production the election has not
+    // started when the service is built, so this is false and the boot sync adopts the ledger.
+    this.leader = this.isLeader();
   }
 
   async start(input: StartWeightsPlacement): Promise<WeightsPlacementStatus> {
@@ -134,6 +183,10 @@ export class WeightsPlacementService {
         `name must match ${NAME_RE.source} (a single directory name under the weights root)`,
       );
     }
+
+    // Promotion window: a POST that lands before this process adopted its epoch answers the
+    // retryable 503 (ADR-037) instead of starting a job it could not share.
+    if (!this.canWrite()) throw ControlPlaneError.notLeader();
 
     try {
       await mkdir(this.stagingRoot, { recursive: true, mode: 0o755 });
@@ -182,26 +235,29 @@ export class WeightsPlacementService {
         this.settlementResolvers.set(id, resolveSettled);
       }),
     );
+    // Shared before published: the re-fetch the STARTED event triggers must already see the row.
+    // A failed write rolls the local registration back, so no job runs with an unshared status.
+    try {
+      await this.writeShared(true);
+    } catch (error) {
+      this.rollbackStart(id, name);
+      throw ControlPlaneError.weightsPlacementFailed(errorMessage(error));
+    }
     this.publish(ClusterEventType.WEIGHTS_PLACEMENT_STARTED, status, `Placing weights ${name}`);
     void this.run(job, status);
     return status;
   }
 
-  get(id: string): WeightsPlacementStatus | undefined {
-    return this.statuses.get(id);
+  async get(id: string): Promise<WeightsPlacementStatus | undefined> {
+    return (await this.readShared()).find((status) => status.id === id);
   }
 
   /** In-flight placements plus the last 20 terminal ones, newest first (contract wording). */
-  list(): WeightsPlacementStatus[] {
-    const statuses: WeightsPlacementStatus[] = [];
-    for (const id of this.order) {
-      const status = this.statuses.get(id);
-      if (status) statuses.push(status);
-    }
-    return statuses.reverse();
+  async list(): Promise<WeightsPlacementStatus[]> {
+    return this.readShared();
   }
 
-  cancel(id: string): WeightsPlacementStatus {
+  async cancel(id: string): Promise<WeightsPlacementStatus> {
     const status = this.statuses.get(id);
     if (!status) throw ControlPlaneError.weightsPlacementNotFound(id);
     if (TERMINAL_STATES.has(status.state)) {
@@ -211,9 +267,43 @@ export class WeightsPlacementService {
     status.state = WeightsPlacementState.CANCELLED;
     status.finishedAt = new Date().toISOString();
     if (job) job.cancelPublished = true;
-    this.publish(ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED, status, `Placement of ${status.name} cancelled`);
+    // Write before publish, like every other transition. The local ledger is authoritative for a
+    // cancel (a new leader adopted the shared rows, so a terminal id answers 409 above).
+    await this.persistOrWarn('cancelled');
+    this.publish(
+      ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED,
+      status,
+      `Placement of ${status.name} cancelled`,
+    );
     job?.controller.abort(new WeightsPlacementCancelled());
     return status;
+  }
+
+  /**
+   * Reconcile this replica's leadership verdict (#406). Promotion adopts the shared ledger as
+   * truth and resolves the previous leader's non-terminal rows to FAILED; demotion aborts the
+   * local jobs so a stale process cannot overwrite the new leader's view. Idempotent, never throws.
+   */
+  async syncLeadership(isLeader: boolean): Promise<void> {
+    if (isLeader) {
+      // Idempotent: a leader must never re-adopt on a later tick — that would replace the live
+      // ledger of its own in-flight jobs with the serialized copy. `leader` flips only after a
+      // successful adoption, so a failed adoption keeps the write gate closed and retries next
+      // tick instead of letting an unadopted process clobber the shared history.
+      if (this.leader && this.adopted) return;
+      if (await this.adoptSharedLedger()) {
+        this.leader = true;
+        this.adopted = true;
+      }
+      return;
+    }
+    if (!this.leader) return; // already a follower: idempotent
+    this.leader = false;
+    this.adopted = false;
+    // Let every queued write observe the flipped flag before jobs are aborted (edge case 7): a
+    // snapshot enqueued before the demotion must not land after the new leader's FAILED row.
+    await this.writeChain.catch(() => {});
+    for (const job of this.jobs.values()) job.controller.abort(new WeightsPlacementLeaderChanged());
   }
 
   /** Resolves when the job leaves the in-flight map (or immediately for an unknown id). */
@@ -393,18 +483,51 @@ export class WeightsPlacementService {
       status.digest = placed.digest;
       status.path = destDir;
       status.finishedAt = new Date().toISOString();
-      this.publish(ClusterEventType.WEIGHTS_PLACEMENT_COMPLETED, status, `Weights ${job.name} placed`);
+      // Shared before published, and never throwing here: an error would fall into the catch
+      // below and mislabel a placed result as FAILED.
+      await this.persistOrWarn('completed');
+      this.publish(
+        ClusterEventType.WEIGHTS_PLACEMENT_COMPLETED,
+        status,
+        `Weights ${job.name} placed`,
+      );
       this.logger.info(
-        { id: job.id, name: job.name, digest: placed.digest, entries: placed.entries, bytes: placed.bytes },
+        {
+          id: job.id,
+          name: job.name,
+          digest: placed.digest,
+          entries: placed.entries,
+          bytes: placed.bytes,
+        },
         'Weights placement completed',
       );
     } catch (error) {
       const reason: unknown = job.controller.signal.aborted
         ? job.controller.signal.reason
         : undefined;
-      if (reason instanceof WeightsPlacementCancelled || error instanceof WeightsPlacementCancelled) {
+      if (
+        reason instanceof WeightsPlacementLeaderChanged ||
+        error instanceof WeightsPlacementLeaderChanged
+      ) {
+        // Demotion: resolve locally only. The new leader adopted the shared ledger and is the sole
+        // writer, so this process neither writes (that could clobber the new leader's FAILED row
+        // with its own epoch's view) nor publishes a second failure.
+        status.state = WeightsPlacementState.FAILED;
+        status.error = LEADER_CHANGE_ERROR;
+        status.finishedAt = new Date().toISOString();
+        this.logger.warn(
+          { id: job.id, name: job.name },
+          'Weights placement stopped by a leader change',
+        );
+      } else if (
+        reason instanceof WeightsPlacementCancelled ||
+        error instanceof WeightsPlacementCancelled
+      ) {
         status.state = WeightsPlacementState.CANCELLED;
         status.finishedAt = new Date().toISOString();
+        // Unconditional: if cancel()'s own write failed, this repairs the shared row instead of
+        // leaving it PULLING until the TTL; the extra SET per cancellation is harmless.
+        await this.persistOrWarn('cancelled');
         if (!job.cancelPublished) {
           this.publish(
             ClusterEventType.WEIGHTS_PLACEMENT_CANCELLED,
@@ -419,6 +542,7 @@ export class WeightsPlacementService {
         status.state = WeightsPlacementState.FAILED;
         status.error = message;
         status.finishedAt = new Date().toISOString();
+        await this.persistOrWarn('failed');
         this.publish(
           ClusterEventType.WEIGHTS_PLACEMENT_FAILED,
           status,
@@ -443,16 +567,174 @@ export class WeightsPlacementService {
     const percent = Math.max(0, Math.min(100, Math.floor(percentComplete)));
     if (percent <= status.percentComplete) return;
     status.percentComplete = percent;
-    status.state =
-      percent < 80 ? WeightsPlacementState.PULLING : WeightsPlacementState.EXTRACTING;
+    status.state = percent < 80 ? WeightsPlacementState.PULLING : WeightsPlacementState.EXTRACTING;
+    // Fire-and-forget: the placer's callback must never block on Redis (edge case 2). The write
+    // chain keeps successive snapshots in order; a failure only logs.
+    this.queueWrite('progress');
     this.publish(ClusterEventType.WEIGHTS_PLACEMENT_PROGRESS, status);
   }
 
-  private publish(
-    type: ClusterEventType,
-    status: WeightsPlacementStatus,
-    message?: string,
-  ): void {
+  /** The write gate: this epoch is lead, and the live verdict still says so. */
+  private canWrite(): boolean {
+    // The live verdict is the gate: a demoted process's closure flips with the Lease, so a queued
+    // write enqueued before demotion cannot land after it. `leader` closes the promotion window.
+    return this.leader && this.isLeader();
+  }
+
+  /**
+   * The local ledger as the shared payload: retention applied, newest first. Order is the local
+   * insertion order (oldest first), reversed here to the contract's newest-first list.
+   */
+  private snapshot(): WeightsPlacementStatus[] {
+    this.trimTerminal();
+    const out: WeightsPlacementStatus[] = [];
+    for (const id of this.order) {
+      const status = this.statuses.get(id);
+      if (status) out.push(status);
+    }
+    return out.reverse();
+  }
+
+  private async persist(): Promise<void> {
+    await this.redis.set(this.key, JSON.stringify(this.snapshot()), 'EX', PLACEMENTS_TTL_SECS);
+  }
+
+  /**
+   * Enqueue one shared write on the chain. Rejects when the SET fails (so `start()` can roll
+   * back). `required` makes a closed gate reject instead of resolving silently.
+   */
+  private writeShared(required = false): Promise<void> {
+    const run = this.writeChain.then(async () => {
+      if (!this.canWrite()) {
+        if (required) throw new Error('not the leader');
+        return;
+      }
+      await this.persist();
+    });
+    this.writeChain = run.catch(() => {});
+    return run;
+  }
+
+  /** Fire-and-forget write (PROGRESS): the placer's callback never awaits Redis. */
+  private queueWrite(what: string): void {
+    void this.writeShared().catch((error) => {
+      this.logger.warn(
+        { what, err: errorMessage(error) },
+        'Failed to write the shared weights placement status',
+      );
+    });
+  }
+
+  /** Awaited write whose failure is logged, never thrown (terminal transitions, cancel, adoption). */
+  private async persistOrWarn(what: string): Promise<boolean> {
+    try {
+      await this.writeShared();
+      return true;
+    } catch (error) {
+      this.logger.warn(
+        { what, err: errorMessage(error) },
+        'Failed to write the shared weights placement status',
+      );
+      return false;
+    }
+  }
+
+  /** A malformed or absent value is "no placements", never a 500; a Redis error propagates. */
+  private async readShared(): Promise<WeightsPlacementStatus[]> {
+    const raw = await this.redis.get(this.key);
+    if (raw === null) return [];
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map(asStatus).filter((s): s is WeightsPlacementStatus => s !== undefined);
+  }
+
+  /** Undo the local registration of a start whose shared write failed: no leak, no running job. */
+  private rollbackStart(id: string, name: string): void {
+    this.statuses.delete(id);
+    this.jobs.delete(id);
+    this.inflight.delete(name);
+    const index = this.order.indexOf(id);
+    if (index >= 0) this.order.splice(index, 1);
+    this.settlements.delete(id);
+    this.settlementResolvers.delete(id);
+  }
+
+  /**
+   * Promotion: adopt the shared ledger as truth. Order is read → merge → resolve → install →
+   * persist → publish; publishing only after a successful write means a retry cannot duplicate
+   * events. Returns false (leaving the write gate closed) when Redis could not be read or written,
+   * so the next tick retries instead of leaving PULLING rows forever.
+   */
+  private async adoptSharedLedger(): Promise<boolean> {
+    let shared: WeightsPlacementStatus[];
+    try {
+      shared = await this.readShared();
+    } catch (error) {
+      this.logger.error(
+        { err: errorMessage(error) },
+        'Failed to read the shared weights placement status; will retry',
+      );
+      return false;
+    }
+
+    // Local jobs of this epoch are newer than anything the shared value holds and win.
+    const localInflight = this.order.filter((id) => this.jobs.has(id));
+    const nextStatuses = new Map<string, WeightsPlacementStatus>();
+    for (const id of localInflight) nextStatuses.set(id, this.statuses.get(id)!);
+
+    const sharedOldestFirst: string[] = [];
+    const resolved: WeightsPlacementStatus[] = [];
+    // `order` stays oldest-first (trimTerminal evicts from its front, snapshot() reverses it), so
+    // the newest-first shared rows are appended in reverse.
+    for (const entry of [...shared].reverse()) {
+      if (this.jobs.has(entry.id)) continue; // a live local job wins
+      if (!TERMINAL_STATES.has(entry.state)) {
+        entry.state = WeightsPlacementState.FAILED;
+        entry.error = LEADER_CHANGE_ERROR;
+        entry.finishedAt = new Date().toISOString();
+        resolved.push(entry);
+      }
+      sharedOldestFirst.push(entry.id);
+      nextStatuses.set(entry.id, entry);
+    }
+
+    // Replace the local ledger with truth: the shared rows, then this epoch's in-flight jobs.
+    this.statuses.clear();
+    for (const [id, status] of nextStatuses) this.statuses.set(id, status);
+    this.order.splice(0, this.order.length, ...sharedOldestFirst, ...localInflight);
+    for (const id of [...this.settlements.keys()]) {
+      if (!nextStatuses.has(id)) {
+        this.settlements.delete(id);
+        this.settlementResolvers.delete(id);
+      }
+    }
+
+    try {
+      await this.persist(); // trims to MAX_TERMINAL and refreshes the TTL
+    } catch (error) {
+      this.logger.error(
+        { err: errorMessage(error) },
+        'Failed to rewrite the shared weights placement status after a leader change; will retry',
+      );
+      return false;
+    }
+
+    for (const status of resolved) {
+      this.publish(
+        ClusterEventType.WEIGHTS_PLACEMENT_FAILED,
+        status,
+        `Placement of ${status.name} failed: ${LEADER_CHANGE_ERROR}`,
+      );
+    }
+    return true;
+  }
+
+  private publish(type: ClusterEventType, status: WeightsPlacementStatus, message?: string): void {
     this.emit({
       type,
       timestamp: new Date().toISOString(),
@@ -481,6 +763,18 @@ export class WeightsPlacementService {
       if (index >= 0) this.order.splice(index, 1);
     }
   }
+}
+
+/** Shape-check one shared row: the six required contract fields, nothing invented. */
+function asStatus(value: unknown): WeightsPlacementStatus | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  const { id, name, reference, state, percentComplete, startedAt } = record;
+  if (typeof id !== 'string' || typeof name !== 'string') return undefined;
+  if (typeof reference !== 'string' || typeof state !== 'string') return undefined;
+  if (typeof percentComplete !== 'number' || typeof startedAt !== 'string') return undefined;
+  // Optional digest/path/error/finishedAt pass through untouched.
+  return value as WeightsPlacementStatus;
 }
 
 /** Shape-check a sidecar payload: four fields, nothing trusted beyond their types. */

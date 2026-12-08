@@ -63,19 +63,17 @@ export function registerWeightsRoutes(app: FastifyInstance, deps: RouteDeps): vo
 
   // GET /api/v1/weights/placements — in-flight plus the last 20 terminal entries, newest first.
   app.get('/api/v1/weights/placements', async (_request, reply) => {
-    return reply.code(200).send(deps.weightsPlacement.list());
+    return reply.code(200).send(await deps.weightsPlacement.list());
   });
 
-  // GET /api/v1/weights/placements/:id — status of one placement (process-local: 404 after a
-  // leader change).
-  app.get<{ Params: { id: string } }>(
-    '/api/v1/weights/placements/:id',
-    async (request, reply) => {
-      const status = deps.weightsPlacement.get(request.params.id);
-      if (!status) throw ControlPlaneError.weightsPlacementNotFound(request.params.id);
-      return reply.code(200).send(status);
-    },
-  );
+  // GET /api/v1/weights/placements/:id — status of one placement from the shared ledger: any
+  // replica answers, and an id a previous leader left in flight has already been resolved FAILED
+  // by the new leader.
+  app.get<{ Params: { id: string } }>('/api/v1/weights/placements/:id', async (request, reply) => {
+    const status = await deps.weightsPlacement.get(request.params.id);
+    if (!status) throw ControlPlaneError.weightsPlacementNotFound(request.params.id);
+    return reply.code(200).send(status);
+  });
 
   // DELETE /api/v1/weights/placements/:id — cancel an in-flight placement.
   app.delete<{ Params: { id: string } }>(
@@ -83,7 +81,7 @@ export function registerWeightsRoutes(app: FastifyInstance, deps: RouteDeps): vo
     { preHandler: requireWeightsToken },
     async (request, reply) => {
       if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
-      return reply.code(202).send(deps.weightsPlacement.cancel(request.params.id));
+      return reply.code(202).send(await deps.weightsPlacement.cancel(request.params.id));
     },
   );
 

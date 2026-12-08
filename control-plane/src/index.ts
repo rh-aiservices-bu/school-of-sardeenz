@@ -134,18 +134,6 @@ async function main(): Promise<void> {
   // ADR-042: the control plane is the only writer of the weights claim. Placement pulls a
   // digest-pinned single-layer tar, extracts it in `<weights>/.staging`, and renames it into place.
   const weightsArtifact = new WeightsArtifactService(new RegistryClient());
-  const weightsPlacement = new WeightsPlacementService(
-    {
-      weightsDir: config.weightsDir,
-      timeoutSecs: config.weightsPlacementTimeoutSecs,
-      ...(config.weightsMaxUncompressedBytes !== undefined
-        ? { maxUncompressedBytes: config.weightsMaxUncompressedBytes }
-        : {}),
-    },
-    weightsArtifact,
-    emitClusterEvent,
-    notificationLogger,
-  );
   const createWorkerClient = (baseUrl: string, requestId?: string) =>
     new WorkerClient({
       baseUrl,
@@ -186,6 +174,23 @@ async function main(): Promise<void> {
     leaseDurationMs: 30_000,
     logger: notificationLogger,
   });
+  // #406: built after the election so the service can read the live verdict, and before anything
+  // that reads its status, because the shared ledger is adopted at boot below.
+  const weightsPlacement = new WeightsPlacementService(
+    {
+      weightsDir: config.weightsDir,
+      timeoutSecs: config.weightsPlacementTimeoutSecs,
+      ...(config.weightsMaxUncompressedBytes !== undefined
+        ? { maxUncompressedBytes: config.weightsMaxUncompressedBytes }
+        : {}),
+    },
+    weightsArtifact,
+    emitClusterEvent,
+    notificationLogger,
+    redis,
+    config.redisKeyPrefix,
+    () => leaderElection.isLeader,
+  );
   const moveOrchestration = new MoveOrchestrationService(
     lifecycle,
     routingMap,
@@ -299,11 +304,17 @@ async function main(): Promise<void> {
     eviction,
     sleepWake,
     stateRecovery,
+    // #406: placements adoption/abort on leadership change.
+    weightsPlacement,
   );
 
   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects
   // whether this instance may do leader-gated work at boot.
   await leaderElection.start();
+  // ADR-042: adopt the shared placements ledger (and resolve a dead leader's in-flight rows)
+  // before the staging sweep and before the listener serves a single request. Never throws;
+  // any failure is logged and retried by the reconciliation tick.
+  await weightsPlacement.syncLeadership(leaderElection.isLeader);
   // Only the leader imports (the import route is leader-gated), so only the leader creates temp
   // files — and only the leader should sweep them. A non-leader sweeping the shared RWX module
   // store could unlink the leader's in-flight import temp file mid-download.
