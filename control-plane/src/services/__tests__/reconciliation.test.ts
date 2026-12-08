@@ -170,6 +170,7 @@ interface MockDeps {
     clearWorkerReservations: Mock;
     releaseInstanceReservations: Mock;
     getReservationHolders: Mock;
+    publishHolds: Mock;
   };
   routingMap: {
     removeModel: Mock;
@@ -298,6 +299,9 @@ function createMocks(): MockDeps {
       // Empty hold ledger by default — the #277 group builder calls this per device; only a
       // hold-membership test overrides it.
       getReservationHolders: vi.fn().mockReturnValue(new Map()),
+      // #405: the tick publishes the shared hold projection at its start and after the budget
+      // refresh; no test asserts the write itself through this mock.
+      publishHolds: vi.fn().mockResolvedValue(undefined),
     },
     routingMap: {
       removeModel: vi.fn().mockResolvedValue(undefined),
@@ -594,6 +598,48 @@ describe('ReconciliationService', () => {
       // The leader refreshes every reporting worker — no restriction argument.
       expect(mocks.memoryBudget.refreshAll.mock.calls[0]).toEqual([]);
       expect(mocks.lifecycle.getAllInstances).toHaveBeenCalled();
+    });
+  });
+
+  describe('tick — hold projection publishing (#405)', () => {
+    it('publishes before the read-model refresh on a leader tick', async () => {
+      await service.tick();
+
+      expect(mocks.memoryBudget.publishHolds).toHaveBeenCalled();
+      expect(mocks.memoryBudget.publishHolds.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.memoryBudget.refreshAll.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('publishes again after the budget refresh', async () => {
+      await service.tick();
+
+      expect(mocks.memoryBudget.publishHolds).toHaveBeenCalledTimes(2);
+      expect(mocks.memoryBudget.publishHolds.mock.invocationCallOrder[1]).toBeGreaterThan(
+        mocks.memoryBudget.refreshAll.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('never publishes on a follower tick', async () => {
+      mocks.leaderElection.isLeader = false;
+
+      await service.tick();
+
+      expect(mocks.memoryBudget.publishHolds).not.toHaveBeenCalled();
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+    });
+
+    it('isolates a failing publish', async () => {
+      mocks.memoryBudget.publishHolds.mockRejectedValue(new Error('redis down'));
+
+      await expect(service.tick()).resolves.toBeUndefined();
+
+      expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+      expect(mocks.workerPool.discoverWorkers).toHaveBeenCalledOnce();
+      expect(mocks.logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ step: 'publishMemoryHolds' }),
+        'Reconciliation step failed',
+      );
     });
   });
 
