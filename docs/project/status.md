@@ -1,9 +1,9 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-08 (**M28 — Backlog** is implemented on `milestone/m28-backlog`, cut from
-`dev` @ `6d25426`, and open as [PR #407](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/407)
-to `dev` with every CI check green; decisions [ADR-043](../architecture/adrs/adr-043-proven-vanished-worker-row-retirement.md)
+Last update: 2026-12-08 (**M28 — Backlog** was merged to `dev` as `033a85a` via
+[PR #407](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/407), every CI check green;
+decisions [ADR-043](../architecture/adrs/adr-043-proven-vanished-worker-row-retirement.md)
 and [ADR-044](../architecture/adrs/adr-044-owned-error-teardown-scope.md) are accepted. **#403** retires the instances and ledger rows
 of a worker *proven* absent from the pool and from a completed `info`-key scan, after
 `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive scans; the other four issues are kept open with
@@ -81,7 +81,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M23       | High Availability & Operability (merged via #360 → `2b7ab65`; decisions ADR-038/ADR-039 via #361 → `e849cfd`) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                 |
 | M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373) |
 | M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
-| M28       | Backlog (open as PR #407 to `dev`) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315 still cluster-only |
+| M28       | Backlog (merged to `dev` as `033a85a` via PR #407) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315 still cluster-only |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -365,7 +365,7 @@ Next, in execution order (as of 2026-12-07):
 | Order | Milestone                    | Issues                                  | Notes                                                                                                                                                                                |
 | ----- | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | —     | M25 merge                    | #384, #385, #386, #387, #388, #389      | **Merged via #391 → `6ce5582`**, all six closed. The PR's CI proved the `promtool` half of #389; its cluster-only proofs (a real late service-CA injection for #384, a real engine crash for #388) stay owner-run — see the M25 section. |
-| —     | M28 merge                    | #403 (+ #315, #351, #352, #356 kept open) | **Implemented on `milestone/m28-backlog`** (`fd339a3`, `9f13681`, `6db3e24`, `6eefc9e`, `3ea1e84`, `16d486c`, `9ac9b33`); awaiting the owner's push and PR. Its cluster-side proofs (a real leader handoff, live `WORKER_LEFT` delivery) stay owner-run — see the M28 section. |
+| —     | M28 merge                    | #403 (+ #315, #351, #352, #356 kept open) | **Merged to `dev` as `033a85a` (PR #407)** (`fd339a3`, `9f13681`, `6db3e24`, `6eefc9e`, `3ea1e84`, `16d486c`, `9ac9b33`, `3d3492c`, `04f80b4`, `73155da`). Its cluster-side proofs (a real leader handoff, live `WORKER_LEFT` delivery) stay owner-run — see the M28 section. |
 | —     | M23 merge                    | #135, #241, #329, #342, #250, #341      | **Merged via #360 → `2b7ab65`**; ADR-038/ADR-039 via #361 (`e849cfd`). The cluster-gated proofs (pod-kill TTR, alert load test, a live stalled-ledger remedy) are still owner-run. |
 | —     | M24 merge                    | #369, #370, #371, #372, #373, #377      | **Merged via #374 (`54ef076`), #375 (`85c9832`), #376 (`2add8f9`), #378 (`1664d26`), #379 (`95b85d5`), #380 (`033726b`)**; ADR-041 amended, ADR-042 added. Every item's cluster-gated proofs are owner-run (see the M24 section). |
 | 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs and the recorded #334 TLS-hop narrows (the M25 test residuals and the control-plane late-CA wait are delivered by #384/#385) |
@@ -628,9 +628,9 @@ probe/record issues whose correct outcome today is a dated record — both base-
 resolve to their pinned digests, the accepted-risk CVE is still unfixed upstream, and there is no
 cluster. All four stay open. Commits off `dev` `6d25426`: `fd339a3` (#356 re-triage), then
 `9f13681`, `6db3e24`, `6eefc9e`, `3ea1e84`, `16d486c`, `9ac9b33` (#403), `3d3492c` (docs sync) and
-`04f80b4` (drift fix), with the ADR and context-file ratification commits after them. **Open as
-[PR #407](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/407) to `dev`** — every CI check
-green; not yet merged.
+`04f80b4` (drift fix) and `73155da` (ADR/context ratification). **Merged to `dev` as `033a85a` via
+[PR #407](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/407)** — every CI check green on
+the final head.
 
 - **#403 — instances of a worker that vanished before discovery are reaped.** A worker that
   deregistered, or whose `info` key lapsed while no control plane was running, is in no pool, so
@@ -816,7 +816,7 @@ previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpa
 
 ## Open follow-ups
 
-From M28 (open as PR #407; the list is also in the M28 section and the
+From M28 (merged to `dev` as `033a85a`; the list is also in the M28 section and the
 limitations above):
 
 - **#403's cluster-side proofs** — a real two-replica leader handoff (window re-arm, forgotten
@@ -956,7 +956,7 @@ From M17 (reviewer-recorded, non-blocking):
 
 ## Notable changes
 
-M28 — Backlog (2026-12-08, `milestone/m28-backlog` off `6d25426`, open as PR #407; awaiting merge):
+M28 — Backlog (2026-12-08, merged to `dev` as `033a85a` via PR #407):
 
 - A worker that **vanished before discovery** no longer leaves immortal instances: a leader-only
   step treats absence from both the pool and a *completed* `info`-key scan for
