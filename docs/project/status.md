@@ -2,7 +2,9 @@
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
 Last update: 2026-12-08 (**M28 — Backlog** is implemented on `milestone/m28-backlog`, cut from
-`dev` @ `6d25426`, and awaits the owner's push and PR: **#403** retires the instances and ledger rows
+`dev` @ `6d25426`, and open as [PR #407](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/407)
+to `dev` with every CI check green; decisions [ADR-043](../architecture/adrs/adr-043-proven-vanished-worker-row-retirement.md)
+and [ADR-044](../architecture/adrs/adr-044-owned-error-teardown-scope.md) are accepted. **#403** retires the instances and ledger rows
 of a worker *proven* absent from the pool and from a completed `info`-key scan, after
 `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive scans; the other four issues are kept open with
 dated records — #351/#352 are still upstream-blocked (digests re-checked 2026-12-08), #356's
@@ -79,7 +81,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M23       | High Availability & Operability (merged via #360 → `2b7ab65`; decisions ADR-038/ADR-039 via #361 → `e849cfd`) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                 |
 | M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373) |
 | M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
-| M28       | Backlog (implemented on `milestone/m28-backlog`, awaiting the owner's PR) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315 still cluster-only |
+| M28       | Backlog (open as PR #407 to `dev`) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315 still cluster-only |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -618,12 +620,17 @@ same class by `#396`. Still open: the `request-ids.md` hop-table nit and Fastify
 
 Planned as the five Backlog issues; only one could change code here. **#403** ran the Full pipeline
 (blueprint → implement → conformance/quality reviews plus a security seat → verify → independent
-acceptance, then five more fix/review rounds); **#351**, **#352**, **#356** and **#315** are
+acceptance, then five more fix/review rounds); its decisions are
+[ADR-043](../architecture/adrs/adr-043-proven-vanished-worker-row-retirement.md) (proven-vanished
+row retirement, amending ADR-038) and
+[ADR-044](../architecture/adrs/adr-044-owned-error-teardown-scope.md) (owned-ERROR teardown scope); **#351**, **#352**, **#356** and **#315** are
 probe/record issues whose correct outcome today is a dated record — both base-image tags still
 resolve to their pinned digests, the accepted-risk CVE is still unfixed upstream, and there is no
-cluster. All four stay open. Commits on `dev` `6d25426`: `fd339a3` (#356 re-triage), then
-`9f13681`, `6db3e24`, `6eefc9e`, `3ea1e84`, `16d486c`, `9ac9b33` (#403). **Not yet merged** — the
-owner pushes and opens the PR.
+cluster. All four stay open. Commits off `dev` `6d25426`: `fd339a3` (#356 re-triage), then
+`9f13681`, `6db3e24`, `6eefc9e`, `3ea1e84`, `16d486c`, `9ac9b33` (#403), `3d3492c` (docs sync) and
+`04f80b4` (drift fix), with the ADR and context-file ratification commits after them. **Open as
+[PR #407](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/407) to `dev`** — every CI check
+green; not yet merged.
 
 - **#403 — instances of a worker that vanished before discovery are reaped.** A worker that
   deregistered, or whose `info` key lapsed while no control plane was running, is in no pool, so
@@ -809,7 +816,7 @@ previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpa
 
 ## Open follow-ups
 
-From M28 (implemented on the milestone branch; the list is also in the M28 section and the
+From M28 (open as PR #407; the list is also in the M28 section and the
 limitations above):
 
 - **#403's cluster-side proofs** — a real two-replica leader handoff (window re-arm, forgotten
@@ -949,7 +956,7 @@ From M17 (reviewer-recorded, non-blocking):
 
 ## Notable changes
 
-M28 — Backlog (2026-12-08, on `milestone/m28-backlog` off `6d25426`; awaiting the owner's merge):
+M28 — Backlog (2026-12-08, `milestone/m28-backlog` off `6d25426`, open as PR #407; awaiting merge):
 
 - A worker that **vanished before discovery** no longer leaves immortal instances: a leader-only
   step treats absence from both the pool and a *completed* `info`-key scan for

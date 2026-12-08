@@ -90,15 +90,18 @@ sardeenz/
 
 ## Project Status
 
-Phases 0–5 and milestones M2–M18, M20, M21, M22 and M23 are complete and merged to `dev` (M18 via
+Phases 0–5 and milestones M2–M18, M20–M25 are complete and merged to `dev` (M18 via
 #324 after #325 fixed the #322 cutover barrier; M20 via #326; M21 via #345; M22 via #344, ADR-032…035
 via #346, #337 via #348, and the Trivy triage follow-ups #350/#353 via #355 and #354 via #358; M23 via
-PR #360 with ADR-037), as are M19's Phase 5 track and its image/supply-chain half (#266 via #316, #267
-via #318) plus the M19 docs/contracts items (#249 via #319, #248 via #320, #268 via #273). Next: M19's
-remaining #315 (cluster-only), the vLLM/MLServer SIF republishes, and the Backlog items (#351/#352
-base-digest bumps blocked upstream, #356 CVE re-triage, #334, #284, #138), plus the M23 follow-ups
-recorded in [`docs/project/status.md`](docs/project/status.md) (cluster-gated failover TTR and UWM
-alert load test, the accepted-CVE re-triage).
+PR #360 with ADR-037; M24 via #374…#380 with ADR-041/ADR-042; M25 via #391), as are M19's Phase 5 track
+and its image/supply-chain half (#266 via #316, #267 via #318) plus the M19 docs/contracts items (#249
+via #319, #248 via #320, #268 via #273). M28 "Backlog" is implemented on `milestone/m28-backlog` and
+open as PR #407: #403 reaps the instances and ledger rows of a worker *proven* absent from the pool and
+from consecutive completed `info`-key scans (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`; ADR-043/ADR-044),
+while #351/#352 (base-digest bumps blocked upstream), #356 (accepted-risk CVE re-triage) and #315
+(cluster-only SCC evaluation) stay open. Next: the vLLM/MLServer SIF republishes and those four issues,
+plus the M23 follow-ups recorded in [`docs/project/status.md`](docs/project/status.md) (cluster-gated
+failover TTR and UWM alert load test, the accepted-CVE re-triage).
 Details and history: [`docs/project/status.md`](docs/project/status.md); full plan:
 [`docs/project/overall-plan.md`](docs/project/overall-plan.md).
 

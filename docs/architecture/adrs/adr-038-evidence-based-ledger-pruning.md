@@ -4,7 +4,9 @@
 
 Accepted. Implements [#241](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/241)
 (M23). Refines [ADR-009](adr-009-state-and-persistence.md)'s "who owns shared state" rule for the
-instance ledger and the runner registry.
+instance ledger and the runner registry. Amended by
+[ADR-043](adr-043-proven-vanished-worker-row-retirement.md): decisions 2 and 8 (row lifetime, "no
+automatic retirement") gain one evidence-gated exception, the proven-vanished worker reap.
 
 ## Context
 
@@ -80,8 +82,9 @@ different trigger.
 > **M28 note (#403).** Decision 1's "absent from the pool" row-retention rule and decision 8's "no
 > automatic retirement" now have one documented exception: a worker proven vanished by
 > `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive completed `info`-key scans has its instances'
-> rows deleted ([operations.md § Stalled recovery](../../usage/operations.md#stalled-recovery)); the
-> formal amendment is proposed in `/workspace/.omp/plans/m28-notes.md` for owner ratification.
+> rows deleted ([operations.md § Stalled recovery](../../usage/operations.md#stalled-recovery)).
+> [ADR-043](adr-043-proven-vanished-worker-row-retirement.md) records the amendment;
+> [ADR-044](adr-044-owned-error-teardown-scope.md) fixes which instances that path may admit.
 
 ## Consequences
 
