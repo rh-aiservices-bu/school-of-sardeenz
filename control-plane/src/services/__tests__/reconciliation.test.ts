@@ -246,6 +246,7 @@ const DEFAULT_CONFIG: ReconciliationConfig = {
   poolPressureReleaseTargetPercent: 75,
   poolPressureDebounceTicks: 3,
   evictionMaxPerCycle: 3,
+  workerVanishedAfterTicks: 3,
 };
 
 const KEY_PREFIX = 'sardeenz';
@@ -836,6 +837,312 @@ describe('ReconciliationService', () => {
       expect(mocks.workerPool.deleteWorkerState.mock.invocationCallOrder[0]).toBeLessThan(
         mocks.workerPool.removeWorker.mock.invocationCallOrder[0],
       );
+    });
+  });
+
+  describe('tick — vanished worker reaping (#403)', () => {
+    /** A completed (proving) scan that lists no workers. */
+    function provingScan(workerIds: string[] = []) {
+      return { ok: true, workerIds };
+    }
+
+    it('reaps the instances of a worker absent from both pool and scan only after N ticks', async () => {
+      const svc = createService(mocks, { withInstanceRepository: true });
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({
+          modelName: 'ghost',
+          instanceId: 'inst-ghost',
+          workerId: 'gone-w1',
+          state: ModelLifecycleState.ACTIVE,
+          runnerHost: '10.0.0.1',
+          runnerPort: 8000,
+          runnerEnginePort: 8001,
+        }),
+      ]);
+
+      await svc.tick();
+      await svc.tick();
+      expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+
+      await svc.tick();
+      expect(mocks.lifecycle.transition).toHaveBeenCalledWith(
+        'ghost',
+        'inst-ghost',
+        ModelLifecycleState.ERROR,
+        { errorMessage: 'Worker gone-w1 is no longer registered' },
+      );
+      // Only the instance's engine endpoint goes; removeEndpoint receives the engine port.
+      expect(mocks.routingMap.removeEndpoint).toHaveBeenCalledWith('ghost', '10.0.0.1', 8001);
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledWith(
+        'ghost',
+        'inst-ghost',
+        'worker-unreachable',
+      );
+      expect(mocks.instanceRepository.delete).toHaveBeenCalledWith('inst-ghost');
+    });
+
+    it('resets the confirmation window when the worker reappears in the scan', async () => {
+      const svc = createService(mocks, { withInstanceRepository: true });
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({ modelName: 'ghost', workerId: 'gone-w1' }),
+      ]);
+
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      await svc.tick();
+      await svc.tick();
+
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan(['gone-w1']));
+      await svc.tick();
+
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      await svc.tick();
+      await svc.tick();
+      expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
+
+      // The third consecutive proving tick after the reappearance is the first action.
+      await svc.tick();
+      expect(mocks.lifecycle.transition).toHaveBeenCalledTimes(1);
+    });
+
+    it('never counts a worker held in the pool as vanished, even when the scan omits it', async () => {
+      const svc = createService(mocks, { withInstanceRepository: true });
+      mocks.workerPool.getAllWorkers.mockReturnValue([
+        makeWorker({ workerId: 'w1', status: WorkerStatus.ONLINE }),
+      ]);
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({ modelName: 'model-a', workerId: 'w1' }),
+      ]);
+
+      await svc.tick();
+      await svc.tick();
+      await svc.tick();
+
+      expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+      expect(publishedEvents(mocks, ClusterEventType.WORKER_LEFT)).toHaveLength(0);
+    });
+
+    it('treats a thrown discovery step as no evidence', async () => {
+      const svc = createService(mocks, { withInstanceRepository: true });
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({ modelName: 'ghost', workerId: 'gone-w1' }),
+      ]);
+
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      await svc.tick();
+      await svc.tick();
+
+      mocks.workerPool.discoverWorkers.mockRejectedValue(new Error('redis down'));
+      await svc.tick();
+
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      await svc.tick();
+      await svc.tick();
+      expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
+
+      await svc.tick();
+      expect(mocks.lifecycle.transition).toHaveBeenCalledTimes(1);
+    });
+
+    it('treats a failed (ok:false) discovery scan as no evidence', async () => {
+      const svc = createService(mocks, { withInstanceRepository: true });
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({ modelName: 'ghost', workerId: 'gone-w1' }),
+      ]);
+
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      await svc.tick();
+      await svc.tick();
+
+      mocks.workerPool.discoverWorkers.mockResolvedValue({ ok: false });
+      await svc.tick();
+
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      await svc.tick();
+      await svc.tick();
+      expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
+
+      await svc.tick();
+      expect(mocks.lifecycle.transition).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves an in-pool OFFLINE worker to handleDeadWorkers, cleaning once with the dead message', async () => {
+      const svc = createService(mocks, { withInstanceRepository: true });
+      const offline = makeWorker({ workerId: 'w1', status: WorkerStatus.OFFLINE });
+      let pool: WorkerRecord[] = [offline];
+      mocks.workerPool.getAllWorkers.mockImplementation(() => [...pool]);
+      mocks.workerPool.getDeadWorkers.mockImplementation(() =>
+        pool.filter((w) => w.status === WorkerStatus.OFFLINE),
+      );
+      mocks.workerPool.removeWorker.mockImplementation((workerId: string) => {
+        pool = pool.filter((w) => w.workerId !== workerId);
+      });
+      // The scan still lists the worker: it is registered, only its heartbeat is stale.
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan(['w1']));
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({
+          modelName: 'model-a',
+          instanceId: 'inst-model-a',
+          workerId: 'w1',
+          state: ModelLifecycleState.ACTIVE,
+        }),
+      ]);
+
+      await svc.tick();
+      await svc.tick();
+      await svc.tick();
+
+      expect(mocks.lifecycle.transition).toHaveBeenCalledOnce();
+      expect(mocks.lifecycle.transition).toHaveBeenCalledWith(
+        'model-a',
+        'inst-model-a',
+        ModelLifecycleState.ERROR,
+        { errorMessage: 'Worker w1 is dead' },
+      );
+      const lefts = publishedEvents(mocks, ClusterEventType.WORKER_LEFT);
+      expect(lefts).toHaveLength(1);
+      expect(lefts[0].message).toBe('Worker w1 left the cluster (dead)');
+    });
+
+    it('deletes the ledger row, releases reservations and removes the endpoint together', async () => {
+      const svc = createService(mocks, {
+        withInstanceRepository: true,
+        config: { ...DEFAULT_CONFIG, workerVanishedAfterTicks: 1 },
+      });
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({
+          modelName: 'ghost',
+          instanceId: 'inst-ghost',
+          workerId: 'gone-w1',
+          runnerHost: '10.0.0.1',
+          runnerPort: 8000,
+          runnerEnginePort: null,
+        }),
+      ]);
+
+      await svc.tick();
+
+      expect(mocks.lifecycle.removeInstance).toHaveBeenCalledWith(
+        'ghost',
+        'inst-ghost',
+        'worker-unreachable',
+      );
+      expect(mocks.memoryBudget.releaseInstanceReservations).toHaveBeenCalledWith('inst-ghost');
+      expect(mocks.routingMap.removeEndpoint).toHaveBeenCalledWith('ghost', '10.0.0.1', 8000);
+      expect(mocks.instanceRepository.delete).toHaveBeenCalledWith('inst-ghost');
+    });
+
+    it('publishes one WORKER_LEFT and one notification per worker episode, not per instance', async () => {
+      const svc = createService(mocks, {
+        withInstanceRepository: true,
+        withNotifications: true,
+        config: { ...DEFAULT_CONFIG, workerVanishedAfterTicks: 1 },
+      });
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      let instances = [
+        makeModelState({ modelName: 'a', instanceId: 'inst-a', workerId: 'gone-w1' }),
+        makeModelState({ modelName: 'b', instanceId: 'inst-b', workerId: 'gone-w1' }),
+      ];
+      mocks.lifecycle.getAllInstances.mockImplementation(() => Promise.resolve([...instances]));
+      mocks.lifecycle.removeInstance.mockImplementation((_model: string, instanceId: string) => {
+        instances = instances.filter((i) => i.instanceId !== instanceId);
+        return Promise.resolve();
+      });
+
+      await svc.tick();
+      await svc.tick();
+      await svc.tick();
+
+      expect(mocks.lifecycle.transition).toHaveBeenCalledTimes(2);
+      expect(mocks.instanceRepository.delete).toHaveBeenCalledTimes(2);
+      const lefts = publishedEvents(mocks, ClusterEventType.WORKER_LEFT);
+      expect(lefts).toHaveLength(1);
+      expect(lefts[0].workerId).toBe('gone-w1');
+      expect(lefts[0].message).toBe('Worker gone-w1 is no longer registered');
+      const lostNotifications = mocks.notifications.createNotification.mock.calls.filter((call) => {
+        const payload: unknown = call[0];
+        return (
+          typeof payload === 'object' &&
+          payload !== null &&
+          'title' in payload &&
+          payload.title === 'Worker lost'
+        );
+      });
+      expect(lostNotifications).toHaveLength(1);
+    });
+
+    it('claims no episode and keeps retrying while every per-instance cleanup fails (#403 LOW-1)', async () => {
+      const svc = createService(mocks, {
+        withInstanceRepository: true,
+        withNotifications: true,
+      });
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({ modelName: 'ghost', instanceId: 'inst-ghost', workerId: 'gone-w1' }),
+      ]);
+      mocks.lifecycle.transition.mockRejectedValue(new Error('postgres down'));
+
+      // Tick 3 is the first proving tick; its cleanup fails like every other one.
+      await svc.tick();
+      await svc.tick();
+      await svc.tick();
+
+      expect(mocks.lifecycle.transition).toHaveBeenCalledTimes(1);
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+      // Nothing was cleaned, so no episode is claimed towards operators.
+      expect(publishedEvents(mocks, ClusterEventType.WORKER_LEFT)).toHaveLength(0);
+      const lostTitles = mocks.notifications.createNotification.mock.calls.filter((call) => {
+        const payload: unknown = call[0];
+        return (
+          typeof payload === 'object' &&
+          payload !== null &&
+          'title' in payload &&
+          payload.title === 'Worker lost'
+        );
+      });
+      expect(lostTitles).toHaveLength(0);
+      expect(mocks.logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ workerId: 'gone-w1', failedInstances: 1 }),
+        expect.stringContaining('Failed to clean up every instance'),
+      );
+
+      // The counter stayed at the threshold, so the next tick retries at once instead of waiting a
+      // fresh N-tick window.
+      await svc.tick();
+      expect(mocks.lifecycle.transition).toHaveBeenCalledTimes(2);
+      expect(publishedEvents(mocks, ClusterEventType.WORKER_LEFT)).toHaveLength(0);
+    });
+
+    it('never reaps a null-worker or non-ACTIVE/STARTING instance', async () => {
+      const svc = createService(mocks, {
+        withInstanceRepository: true,
+        config: { ...DEFAULT_CONFIG, workerVanishedAfterTicks: 1 },
+      });
+      mocks.workerPool.discoverWorkers.mockResolvedValue(provingScan());
+      mocks.lifecycle.getAllInstances.mockResolvedValue([
+        makeModelState({ modelName: 'no-worker', workerId: null }),
+        makeModelState({
+          modelName: 'errored',
+          workerId: 'gone-w1',
+          state: ModelLifecycleState.ERROR,
+        }),
+        makeModelState({
+          modelName: 'stopped',
+          workerId: 'gone-w1',
+          state: ModelLifecycleState.STOPPED,
+        }),
+      ]);
+
+      await svc.tick();
+
+      expect(mocks.lifecycle.transition).not.toHaveBeenCalled();
+      expect(mocks.lifecycle.removeInstance).not.toHaveBeenCalled();
+      expect(mocks.instanceRepository.delete).not.toHaveBeenCalled();
+      expect(publishedEvents(mocks, ClusterEventType.WORKER_LEFT)).toHaveLength(0);
     });
   });
 

@@ -270,17 +270,30 @@ remedy: a worker that never returns leaves its ledger rows in place. The gauge
 `sardeenz_control_plane_recovery_stalled` (no labels) reads `1` while any ledger row has gone
 without a Redis record for N consecutive leader ticks, and `0` otherwise. N is
 `SARDEENZ_RECOVERY_STALLED_TICKS` (default 10, range 1–120) — about five minutes at the default 30 s
-reconciliation interval.
+reconciliation interval. The vanished-worker window in the next paragraph is a separate knob,
+`SARDEENZ_WORKER_VANISHED_AFTER_TICKS` (default 3, range 1–60).
 
 Once per instance per stall episode the cluster event `RECOVERY_STALLED` fires with
 `data = { reason: "recovery-stalled", instanceIds: [<one>], modelNames: [<one>], stalledTicks }`,
 and its message already names the remedy. One event per instance, not a batch: several stalled
 instances mean several events.
 
-Nothing retires a stalled row automatically. The only safe signal — "this worker is confirmed gone"
-— is not available to the control plane, whose Kubernetes permissions cover the Lease only, and a
-time-based retirement would destroy the record of live runners after a long partition. The leak is
-deliberate; the exit is an operator action.
+One class of stalled row is now retired automatically: the one whose worker is *proven* gone. The
+proof is the worker's own liveness statement, not a timer — a leader tick scans the `workers:*:info`
+keys, so a worker absent from both the pool and a *completed* scan of that key namespace has
+deregistered or let its registration key lapse. After `SARDEENZ_WORKER_VANISHED_AFTER_TICKS`
+consecutive such scans (default 3 — about 90 s at the default interval) the worker's ACTIVE and
+STARTING instances are retired: each becomes `ERROR` (`Worker <id> is no longer registered`), its
+endpoint and VRAM reservations are released and its ledger row is deleted, and one `WORKER_LEFT`
+event and one notification are published per worker episode. Two shapes are never evidence: a scan
+that fails or throws (a Redis outage must not retire the cluster) and any window short of the
+configured count, and because a live worker re-registers a lapsed key within seconds, its
+reappearance restarts the window instead of building toward a retirement.
+
+A time-based retirement is still not the remedy for a long partition — it would destroy the record
+of live runners. The operator delete in the remedy below remains for the rows the step does not
+cover: non-ACTIVE/STARTING instances, instances with no `workerId`, and any row whose worker cannot
+be *proven* vanished (still registered, but unreachable).
 
 ### The remedy
 

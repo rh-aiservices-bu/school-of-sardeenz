@@ -6,7 +6,7 @@ import type { ModelLifecycleService, RunnerDisposition } from './model-lifecycle
 import type { EvictionEngine } from './eviction.js';
 import type { SleepWakeService } from './sleep-wake.js';
 import { coLocationGroup } from './placement.js';
-import type { WorkerPoolService } from './worker-pool.js';
+import type { DiscoveryOutcome, WorkerPoolService } from './worker-pool.js';
 import type { DeviceBudget, MemoryBudgetService } from './memory-budget.js';
 import type { RoutingMapService } from './routing-map.js';
 import type { NotificationService } from './notification.js';
@@ -79,6 +79,15 @@ export interface ReconciliationConfig {
    * evaluator threads the remaining budget across the tick's fired devices.
    */
   readonly evictionMaxPerCycle: number;
+  /**
+   * #403: consecutive completed discovery scans a worker's ACTIVE/STARTING instances must stay
+   * absent from — absent both from the worker pool and from the scan's `info` keys — before those
+   * instances are reaped as belonging to a worker that vanished before discovery ever saw it.
+   * Default 3 (≈90 s at the 30 s reconciliation interval), far above the ≤5 s a live worker needs
+   * to re-register a lapsed `info` key (registration.ts), so a transient key loss can never cost a
+   * live worker its instances. Integer 1–60.
+   */
+  readonly workerVanishedAfterTicks: number;
 }
 
 type ClusterEvent = ControlPlaneComponents['schemas']['ClusterEvent'];
@@ -148,6 +157,11 @@ export class ReconciliationService {
    * Leader failover re-creates the service and re-arms every counter — the conservative direction:
    * it can only delay a reap, never skip the second confirmation. */
   private readonly unclaimedRunnerTicks = new Map<string, number>();
+  /** Vanished-worker reap (#403): workerId → consecutive completed discovery scans in which the
+   * worker was absent from both the pool and the scan. Cleared the moment the worker reappears or a
+   * scan fails, and deleted when the episode is reaped. Leader failover re-arms it — the
+   * conservative direction. */
+  private readonly vanishedWorkerTicks = new Map<string, number>();
   /** Mass-divergence refusal (#286 review): workerIds already reported during the current
    * divergence episode — plus, since #328, the reserved `'instance-table'` key for the row-side
    * guard's cluster-wide episode. Publishing once per worker (and once for the instance table) per
@@ -247,7 +261,9 @@ export class ReconciliationService {
       // Read-model refresh — every replica. These steps only read shared Redis into the
       // in-memory maps the read routes serve, so a follower must run them each tick, or it
       // answers from its boot-time snapshot forever.
-      await this.safeStep('discoverWorkers', () => this.workerPool.discoverWorkers());
+      const discovery = await this.safeStep('discoverWorkers', () =>
+        this.workerPool.discoverWorkers(),
+      );
       await this.safeStep('checkHeartbeats', () => this.workerPool.checkHeartbeats());
 
       if (!isLeader) {
@@ -332,6 +348,12 @@ export class ReconciliationService {
       await this.safeStep('recoverStuckInstances', () => this.recoverStuckInstances());
       await this.safeStep('recoverAmbiguousStarts', () => this.recoverAmbiguousStarts());
       await this.safeStep('reconcileMissingRunners', () => this.reconcileMissingRunners());
+      // #403: instances of a worker that vanished before discovery ever saw it are in no pool, so
+      // every step above (all pool-gated) leaves them immortal. Proof is this tick's scan, so the
+      // reap runs before recovery could re-adopt the very rows it must retire.
+      await this.safeStep('reapVanishedWorkerInstances', () =>
+        this.reapVanishedWorkerInstances(discovery),
+      );
       // #241: recovery runs after the missing-runner probe (which may already drop records) and
       // before the instance-table prune, so the prune acts on this tick's evidence snapshot and
       // adoptions upstream are what let the #328 guard clear itself.
@@ -1586,6 +1608,175 @@ export class ReconciliationService {
           'Failed to handle instance with missing runner',
         );
       }
+    }
+  }
+
+  /**
+   * Reap instances of a worker that vanished before discovery ever saw it (#403).
+   *
+   * `handleDeadWorkers` owns workers that made it into the pool and then lost their heartbeat. A
+   * worker that deregistered (or whose `info` key lapsed while no control plane was running) is in
+   * no pool at all, so every other reap step — all of which require a pool member — leaves its
+   * ACTIVE/STARTING instances immortal: stop/delete answer `worker <id> is unknown`, the stale
+   * endpoint 502s, and the ledger row never clears. Proven vanished means both at once: absent
+   * from this tick's pool AND from this tick's *completed* `info` key scan, for
+   * `workerVanishedAfterTicks` consecutive proving ticks.
+   *
+   * The proof set comes from the scan's KEYS, never its parsed payloads (#286): a worker whose
+   * info blob is malformed is still registered. `undefined` (the step threw) and `ok: false` (the
+   * scan could not complete) are "no evidence" and break the chain — a Redis outage must never
+   * reap the cluster. In-pool OFFLINE workers stay `handleDeadWorkers`' case, so the two cleanup
+   * paths never touch the same instance.
+   *
+   * The cleanup mirrors handleDeadWorkers and additionally deletes the Postgres ledger row. That
+   * is a deliberate departure from the `No instanceRepository.delete here (#241)` rule there (which
+   * stays intact for the dead-worker path): that rule protects a *presumptively* dead worker — a
+   * missing heartbeat has no grace and a flush empties every key at once, so its rows must survive
+   * for re-adoption — while this path only acts on a worker whose own registration key has been
+   * absent for N consecutive completed scans. A failed delete leaves the Redis record gone and the
+   * row present; the row is then kept by whichever guard owns the shape: the #328 mass-divergence
+   * guard when Redis holds no instance records at all, otherwise the #241 inconclusive rule in
+   * `reconcileInstanceTable` (the worker is in no pool, so no snapshot entry proves it absent).
+   * Both are the conservative direction — this path never forces that prune.
+   */
+  private async reapVanishedWorkerInstances(
+    discovery: DiscoveryOutcome | undefined,
+  ): Promise<void> {
+    const instanceRepository = this.instanceRepository;
+    if (discovery?.ok !== true || !instanceRepository) {
+      // A thrown (undefined) or uncompleted scan is no evidence: break every proof chain.
+      // An unwired ledger repository disables the path outright: the cleanup must delete the row,
+      // and without that it would only leave behind the immortal row this step exists to retire.
+      this.vanishedWorkerTicks.clear();
+      return;
+    }
+
+    // Observed = this tick's pool (any status: an OFFLINE member belongs to handleDeadWorkers)
+    // ∪ the completed scan's key-derived worker ids.
+    const observed = new Set<string>(discovery.workerIds);
+    for (const worker of this.workerPool.getAllWorkers()) observed.add(worker.workerId);
+
+    const allInstances = await this.lifecycle.getAllInstances();
+    const candidates = allInstances.filter(
+      (instance) =>
+        instance.workerId !== null &&
+        (instance.state === ModelLifecycleState.ACTIVE ||
+          instance.state === ModelLifecycleState.STARTING) &&
+        !observed.has(instance.workerId),
+    );
+
+    // Counter hygiene (mirrors the unclaimed-runner sweep): a worker with no candidate this tick
+    // must re-earn its confirmation window.
+    const candidateWorkers = new Set(candidates.map((instance) => instance.workerId!));
+    for (const workerId of [...this.vanishedWorkerTicks.keys()]) {
+      if (!candidateWorkers.has(workerId)) this.vanishedWorkerTicks.delete(workerId);
+    }
+    if (candidates.length === 0) return;
+
+    const byWorker = new Map<string, typeof candidates>();
+    for (const instance of candidates) {
+      const workerId = instance.workerId!;
+      const list = byWorker.get(workerId);
+      if (list) list.push(instance);
+      else byWorker.set(workerId, [instance]);
+    }
+
+    for (const [workerId, instances] of byWorker) {
+      const ticks = (this.vanishedWorkerTicks.get(workerId) ?? 0) + 1;
+      this.vanishedWorkerTicks.set(workerId, ticks);
+      if (ticks < this.config.workerVanishedAfterTicks) {
+        this.logger.info(
+          { workerId, instanceIds: instances.map((i) => i.instanceId), ticks },
+          'Worker absent from a completed discovery scan — awaiting confirmation before reaping its instances',
+        );
+        continue;
+      }
+
+      let cleaned = 0;
+      for (const instance of instances) {
+        try {
+          await this.lifecycle.transition(
+            instance.modelName,
+            instance.instanceId,
+            ModelLifecycleState.ERROR,
+            { errorMessage: `Worker ${workerId} is no longer registered` },
+          );
+          // Remove only this instance's endpoint — other instances of the same model on a live
+          // worker must keep serving traffic. removeEndpoint no-ops if the instance never had an
+          // endpoint registered (e.g. it died mid-STARTING).
+          if (instance.runnerHost && instance.runnerPort) {
+            await this.routingMap.removeEndpoint(
+              instance.modelName,
+              instance.runnerHost,
+              instance.runnerEnginePort ?? instance.runnerPort,
+            );
+          }
+          await refreshModelRoutingState(this.lifecycle, this.routingMap, instance.modelName);
+          await this.lifecycle.removeInstance(
+            instance.modelName,
+            instance.instanceId,
+            'worker-unreachable',
+          );
+          this.memoryBudget.releaseInstanceReservations(instance.instanceId);
+          // Deliberate #241 departure — see the method docblock. Optional-chain-free because the
+          // repository was narrowed at the top of this method.
+          await instanceRepository.delete(instance.instanceId);
+          reconciliationDeadWorkersTotal.inc();
+          cleaned += 1;
+          this.logger.info(
+            { modelName: instance.modelName, instanceId: instance.instanceId, workerId },
+            'Removed instance of a vanished worker',
+          );
+        } catch (err) {
+          // Per-instance isolation: one failed cleanup must not stop the rest of the tick, and
+          // the instance stays for the next tick, so a transient store error is self-healing.
+          this.logger.error(
+            {
+              modelName: instance.modelName,
+              instanceId: instance.instanceId,
+              workerId,
+              err: err instanceof Error ? err.message : String(err),
+            },
+            'Failed to handle instance of a vanished worker',
+          );
+        }
+      }
+
+      if (cleaned === 0) {
+        // No episode happened: keep the counter at the threshold so the next tick retries
+        // immediately, and claim nothing towards operators — a "Worker lost" notification would
+        // assert a cleanup that did not occur and make the instances wait a fresh N-tick window.
+        this.vanishedWorkerTicks.set(workerId, this.config.workerVanishedAfterTicks);
+        this.logger.warn(
+          { workerId, failedInstances: instances.length },
+          'Failed to clean up every instance of a vanished worker — retrying on the next reconciliation tick',
+        );
+        continue;
+      }
+      if (cleaned < instances.length) {
+        this.logger.warn(
+          { workerId, cleanedInstances: cleaned, failedInstances: instances.length - cleaned },
+          'Cleaned only some instances of a vanished worker — the rest re-earn the confirmation window',
+        );
+      }
+
+      // The episode ends here: a recurrence needs N fresh proving ticks.
+      this.vanishedWorkerTicks.delete(workerId);
+
+      await this.publishClusterEvent({
+        type: ClusterEventType.WORKER_LEFT,
+        workerId,
+        timestamp: new Date().toISOString(),
+        message: `Worker ${workerId} is no longer registered`,
+      });
+      this.notifications
+        ?.createNotification({
+          title: 'Worker lost',
+          description: `Worker ${workerId} left the cluster`,
+          variant: 'warning',
+          source: { type: 'worker', name: workerId },
+        })
+        .catch(() => {});
     }
   }
 

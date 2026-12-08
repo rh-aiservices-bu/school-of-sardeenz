@@ -45,6 +45,14 @@ export interface Config {
    * 10 (≈5 min at the 30 s reconciliation interval).
    */
   readonly recoveryStalledAfterTicks: number;
+  /**
+   * #403: consecutive completed discovery scans a worker's ACTIVE/STARTING instances must stay
+   * absent from — absent both from the worker pool and from the scan's `info` keys — before those
+   * instances are reaped as belonging to a worker that vanished before discovery. Integer 1–60,
+   * default 3 (≈90 s at the 30 s reconciliation interval, far above the ≤5 s a live worker needs
+   * to re-register a lapsed `info` key).
+   */
+  readonly workerVanishedAfterTicks: number;
   // Runner catalog + SIF import
   readonly runnerCatalogUrl: string;
   readonly allowInsecureCatalog: boolean;
@@ -244,6 +252,27 @@ function recoveryStalledAfterTicksEnv(): number {
   return parsed;
 }
 
+/**
+ * #403: consecutive completed discovery scans a worker must stay absent from (both the pool and
+ * the scanned `info` keys) before its ACTIVE/STARTING instances are reaped. Default 3 — ≈90 s at
+ * the 30 s reconciliation interval, far above the ≤5 s a live worker needs to re-register a lapsed
+ * `info` key (registration.ts), so a transient key loss can never cost a live worker its instances.
+ *
+ * The minimum of 1 removes that confirmation margin: a single completed scan then authorizes the
+ * reap and its ledger-row deletion, so 1 is for debugging only — never a production setting.
+ */
+function workerVanishedAfterTicksEnv(): number {
+  const raw = process.env['SARDEENZ_WORKER_VANISHED_AFTER_TICKS'];
+  if (raw === undefined) return 3;
+  const parsed = /^-?\d+$/.test(raw.trim()) ? parseInt(raw, 10) : NaN;
+  if (Number.isNaN(parsed) || parsed < 1 || parsed > 60) {
+    throw new Error(
+      `Environment variable SARDEENZ_WORKER_VANISHED_AFTER_TICKS must be an integer between 1 and 60, got: ${raw}`,
+    );
+  }
+  return parsed;
+}
+
 const DEFAULT_CATALOG_URL =
   'https://raw.githubusercontent.com/rh-aiservices-bu/school-of-sardeenz/refs/heads/main/runners.yaml';
 
@@ -369,6 +398,7 @@ export function loadConfig(): Config {
     deployTimeoutSecs: intEnv('SARDEENZ_DEPLOY_TIMEOUT_SECS', 900),
     reconciliationIntervalSecs: intEnv('SARDEENZ_RECONCILIATION_INTERVAL_SECS', 30),
     recoveryStalledAfterTicks: recoveryStalledAfterTicksEnv(),
+    workerVanishedAfterTicks: workerVanishedAfterTicksEnv(),
     runnerCatalogUrl: optionalEnv('SARDEENZ_RUNNER_CATALOG_URL', DEFAULT_CATALOG_URL),
     // Plaintext http:// catalog sources are rejected by default (see CatalogService); this is an
     // explicit opt-in for trusted-network / dev setups that can't use https.
