@@ -56,10 +56,15 @@ formats, model directory layout, and `model-settings.json` examples.
   slow layer pull or the signature-verification step never lets it lapse mid-import; a per-entry
   claim makes retries single-flight, so an **Import** issued while one is running (or a retry after
   a failure) reports the running import's progress instead of starting a second one. Every step that
-  validates that claim is atomic on the Redis side, so an importer whose claim was revoked — for
-  example by an **Uninstall** issued mid-import — can neither overwrite the newer state nor restore
-  the files it had just published, and a marker whose claim is gone reads as an interrupted import
-  rather than one still in progress. A stored snapshot recorded from a different
+  validates that claim is atomic on the Redis side, so an importer whose claim lapsed or was taken
+  over can neither overwrite the newer state nor announce stale progress, and a marker whose claim is
+  gone reads as an interrupted import rather than one still in progress. That claim is also the
+  module store's **path mutex**: an import and an uninstall of the same entry can never interleave
+  over the shared SIF and its sidecar, so an **Uninstall** issued while an import is running answers
+  `409 MODULE_IN_USE` ("import in progress") instead of cancelling it — retry once the import
+  finishes. A publish that fails after the SIF rename, or whose claim is lost immediately after it,
+  rolls the just-published files back only while it holds the claim, so a concurrent or following
+  import's files are never deleted. A stored snapshot recorded from a different
   `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and refetched from the configured
   source, even though the snapshot itself has no expiry — and a snapshot fetched over plaintext
   `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is rejected on every load and refresh
@@ -75,7 +80,8 @@ formats, model directory layout, and `model-settings.json` examples.
   **Re-import** installs it and records the new provenance. Such a module is flagged once, until
   re-imported. A catalog without `shimSource` (e.g. mlserver) keeps digest-only semantics. Legacy
   SIFs without sidecar metadata are conservatively marked as having an update until re-imported
-  once. **Uninstall** deletes both files (blocked while a runner started from the SIF is running).
+  once. **Uninstall** deletes both files (blocked with `409` while a runner started from the SIF is
+  running, or while an import for that entry is in progress).
   The [librarian build pipeline](../../deployment/librarian/) remains for building your own SIFs.
 
 ## Configuration

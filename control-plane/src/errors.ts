@@ -190,6 +190,22 @@ export class ControlPlaneError extends Error {
     );
   }
 
+  /**
+   * An uninstall is refused because an import currently owns the module's import claim, which is the
+   * module store's filesystem-path mutex for that SIF. Mirrors `operationInProgress`: reuses
+   * the existing `MODULE_IN_USE` conflict code rather than adding an `ErrorCode`. `details.reason` is
+   * deliberately omitted — the contract constrains it to the `ConflictReason` lifecycle enum, and
+   * this is not a model lifecycle operation.
+   */
+  static moduleImportInProgress(id: string): ControlPlaneError {
+    return new ControlPlaneError(
+      409,
+      'MODULE_IN_USE',
+      `Cannot uninstall module ${id}: an import is in progress; retry when it finishes`,
+      { id, operation: 'import' },
+    );
+  }
+
   static proxyProtocolUnsupported(protocol: string, supported: string[]): ControlPlaneError {
     return new ControlPlaneError(
       409,

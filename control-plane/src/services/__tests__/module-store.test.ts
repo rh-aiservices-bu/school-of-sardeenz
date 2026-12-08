@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { mkdtemp, rm, writeFile, readFile, readdir } from 'node:fs/promises';
+import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClusterEventType, CatalogItemState, type ControlPlaneComponents } from '@sardeenz/types';
@@ -12,6 +13,26 @@ import { createFakeRedis, type FakeRedis } from './fake-redis.js';
 import type { Redis } from '../../clients/redis.js';
 
 type ClusterEvent = ControlPlaneComponents['schemas']['ClusterEvent'];
+
+// Injects a metadata-rename failure: the only way to reach the "SIF published, sidecar not" window
+// without a real ENOSPC. Every other fs call proxies to the real module; the flag is armed per test.
+const fsFault = vi.hoisted(() => ({ failRenameTo: undefined as string | undefined }));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof FsPromises>();
+  return {
+    ...actual,
+    rename: (from: string, to: string) => {
+      if (fsFault.failRenameTo !== undefined && to.endsWith(fsFault.failRenameTo)) {
+        fsFault.failRenameTo = undefined;
+        return Promise.reject(
+          Object.assign(new Error('ENOSPC: metadata rename failed'), { code: 'ENOSPC' }),
+        );
+      }
+      return actual.rename(from, to);
+    },
+  };
+});
 
 const DIGEST = 'a'.repeat(64);
 
@@ -606,18 +627,78 @@ describe('ModuleStoreService shared import state (#404)', () => {
     expect(fake.raw.has(CLAIM_KEY)).toBe(false);
   });
 
-  it('uninstall deletes the marker and revokes the claim', async () => {
+  it('uninstall takes the claim, deletes the marker and releases the claim', async () => {
     await writeFile(join(dirA, 'vllm-0.21.sif'), 'x');
     await fake.client.set(
       KEY,
       JSON.stringify({ id: 'vllm-0.21', state: CatalogItemState.FAILED, error: 'x' }),
     );
-    await fake.client.set(CLAIM_KEY, 'another-holder', 'PX', 300_000);
     const a = service(dirA);
     expect(await a.uninstall(entry())).toBe(true);
     expect(fake.raw.has(KEY)).toBe(false);
     expect(fake.raw.has(CLAIM_KEY)).toBe(false);
     expect(events.at(-1)?.type).toBe(ClusterEventType.CATALOG_MODULE_REMOVED);
+  });
+
+  it('uninstall during an import answers MODULE_IN_USE and touches nothing', async () => {
+    // Acceptance round 3: the claim is the filesystem-path mutex, so an uninstall may not cancel an
+    // import. While the importer holds the claim the answer is 409 MODULE_IN_USE, the SIF and its
+    // sidecar stay, and the import's status is untouched.
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const gated: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        await writeFile(opts.tmpPath, 'NEW-SIF\n');
+        await gate;
+      },
+    };
+    const a = service(dirA, gated);
+    await writeFile(join(dirA, 'vllm-0.21.sif'), 'old-SIF\n');
+    await writeFile(join(dirA, 'vllm-0.21.sif.metadata.json'), '{}\n');
+    await a.startImport(entry());
+    const heldToken = fake.raw.get(CLAIM_KEY)?.value;
+    expect(heldToken).toBeDefined();
+
+    await expect(a.uninstall(entry())).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'MODULE_IN_USE',
+    });
+    await expect(a.uninstall(entry())).rejects.toThrow(/import is in progress/);
+
+    expect(fake.raw.get(CLAIM_KEY)?.value).toBe(heldToken);
+    expect(await readFile(join(dirA, 'vllm-0.21.sif'), 'utf8')).toBe('old-SIF\n');
+    expect(await readFile(join(dirA, 'vllm-0.21.sif.metadata.json'), 'utf8')).toBe('{}\n');
+    expect(events.some((e) => e.type === ClusterEventType.CATALOG_MODULE_REMOVED)).toBe(false);
+
+    // Once the import has finished, the same uninstall succeeds: the claim was released with it.
+    release();
+    await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
+    expect(await a.uninstall(entry())).toBe(true);
+    expect(fake.raw.has(CLAIM_KEY)).toBe(false);
+    await expect(readFile(join(dirA, 'vllm-0.21.sif'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('a metadata rename failure rolls the published SIF back under the claim', async () => {
+    // The SIF is renamed into place and the sidecar's rename then fails. The fenced rollback runs
+    // while this importer still holds the claim, removes its own SIF and leaves no metadata behind.
+    try {
+      fsFault.failRenameTo = '.sif.metadata.json';
+      const a = service(dirA);
+      await a.startImport(entry());
+      await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED));
+
+      await expect(readFile(join(dirA, 'vllm-0.21.sif'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(readFile(join(dirA, 'vllm-0.21.sif.metadata.json'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      expect((await a.listImportedStems()).size).toBe(0);
+      expect(fake.raw.has(CLAIM_KEY)).toBe(false);
+    } finally {
+      fsFault.failRenameTo = undefined;
+    }
   });
 
   it('a re-import clears a FAILED marker and starts again', async () => {
@@ -729,11 +810,87 @@ describe('ModuleStoreService shared import state (#404)', () => {
     expect(log.warn).toHaveBeenCalledWith({ key: KEY }, expect.stringMatching(/malformed/i));
   });
 
+  it("a paused importer that lost its claim never deletes a successor's published files", async () => {
+    // Acceptance round 3, gap 1: A parks before its post-publish ownership read while its lease
+    // lapses; B re-imports the same entry over the same (shared) directory and finishes — publishing
+    // B's SIF and sidecar, then releasing its claim. A's fenced rollback runs with the claim free
+    // again, so the claim alone cannot protect B: only the staged-file identity can, and A must
+    // delete neither of B's files.
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    let releaseRead: () => void = () => {};
+    const readHeld = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    let readBegun: () => void = () => {};
+    const readStarted = new Promise<void>((resolve) => {
+      readBegun = resolve;
+    });
+    let claimReads = 0;
+    const holding = {
+      ...fake.client,
+      get: (key: string) => {
+        if (key !== CLAIM_KEY) return fake.client.get(key);
+        claimReads++;
+        // 1 = the pre-publish check, 2 = the post-publish check: park before the latter's read is
+        // issued, so its reply is the Redis state at resume time.
+        if (claimReads !== 2) return fake.client.get(key);
+        readBegun();
+        return readHeld.then(() => fake.client.get(key));
+      },
+    } as unknown as Redis;
+    const aImporter: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        await writeFile(opts.tmpPath, 'A-SIF\n');
+      },
+    };
+    const a = new ModuleStoreService(holding, 'test', dirA, aImporter, (e) => events.push(e), log);
+    await a.startImport(entry());
+    await readStarted; // A's files are renamed into place; its post-publish read has not run yet.
+
+    // A's lease lapses while it is parked; B legitimately re-imports and finishes on the same dir.
+    await fake.client.del(CLAIM_KEY);
+    const bEvents: ClusterEvent[] = [];
+    const b = new ModuleStoreService(
+      fake.client,
+      'test',
+      dirA,
+      {
+        kind: 'stub',
+        import: async (_entry, opts) => {
+          await writeFile(opts.tmpPath, 'B-SIF\n');
+        },
+      },
+      (e) => bEvents.push(e),
+      logger,
+    );
+    const bDigest = 'b'.repeat(64);
+    await b.startImport(entry({ image: `oras://quay.io/x/vllm:0.21@sha256:${bDigest}` }));
+    await waitFor(() => bEvents.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
+    expect(await readFile(join(dirA, 'vllm-0.21.sif'), 'utf8')).toBe('B-SIF\n');
+    expect(fake.raw.has(CLAIM_KEY)).toBe(false);
+
+    // A resumes: its post-publish check finds no claim, re-acquires the free one and must still leave
+    // B's files alone. The wait only asks that A's publish path settled (every version logs there);
+    // the file and provenance assertions below carry the regression.
+    releaseRead();
+    await waitFor(() => log.warn.mock.calls.length > 0);
+
+    expect(await readFile(join(dirA, 'vllm-0.21.sif'), 'utf8')).toBe('B-SIF\n');
+    expect((await a.listImportedModules()).get('vllm-0.21')).toEqual({ imageDigest: bDigest });
+    expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED)).toBe(false);
+    expect(fake.raw.has(CLAIM_KEY)).toBe(false);
+    expect(
+      log.warn.mock.calls.some(([, msg]) => /claim lost after publishing/.test(String(msg))),
+    ).toBe(true);
+  });
+
   // Acceptance round 2. Every ownership-validated mutation is one server-side script; the fake runs
   // each handler in one step, so the check and its write cannot be interleaved in these schedules.
-  it('a stale release leaves a successor claim and status untouched', async () => {
+  it('a stale release leaves a successor claim, status and files untouched', async () => {
     // Schedule 2: the pre-publish check reads our token, a successor takes the claim and writes its
-    // marker, and this importer finishes. Nothing of the successor's may be deleted.
+    // marker, and this importer finishes. Nothing of the successor's may be touched — and while the
+    // successor holds the claim, the fenced rollback re-acquires nothing and unlinks nothing.
     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const successor = JSON.stringify({
       id: 'vllm-0.21',
@@ -762,23 +919,28 @@ describe('ModuleStoreService shared import state (#404)', () => {
     };
     const a = new ModuleStoreService(swapping, 'test', dirA, late, (e) => events.push(e), log);
     await a.startImport(entry());
-    await waitFor(() =>
-      log.warn.mock.calls.some(([, msg]) => /revoked after publishing/.test(String(msg))),
-    );
+    // Wait for the publish path to finish (in either version of the code it logs here); the
+    // assertions below are the substantive ones.
+    await waitFor(() => log.warn.mock.calls.length > 0);
 
     expect(fake.raw.get(CLAIM_KEY)?.value).toBe('successor-token');
     expect(fake.raw.get(CLAIM_KEY)?.expiresAt).toBe(120_000);
     expect(fake.raw.get(KEY)?.value).toBe(successor);
     expect(fake.raw.get(KEY)?.expiresAt).toBe(120_000);
     expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED)).toBe(false);
-    expect((await a.listImportedStems()).size).toBe(0);
+    // The published files stay where they are: the current claim holder owns the paths now, so the
+    // rollback refuses to touch them rather than deleting a successor's artifacts.
+    expect((await a.listImportedStems()).has('vllm-0.21')).toBe(true);
+    expect(
+      log.warn.mock.calls.some(([, msg]) =>
+        /Could not re-acquire the catalog import claim/.test(String(msg)),
+      ),
+    ).toBe(true);
   });
 
-  it('a revoked importer rejecting writes nothing over the successor', async () => {
-    // Schedule 3: uninstall revokes before the next heartbeat, a successor claims, then the revoked
-    // importer rejects. Its failure script is a no-op and no failure is announced.
-    await writeFile(join(dirA, 'vllm-0.21.sif'), 'x');
-    await writeFile(join(dirA, 'vllm-0.21.sif.metadata.json'), '{}');
+  it('an importer that lost its claim and rejects writes nothing over the successor', async () => {
+    // Schedule 3: the lease lapses and a successor claims the id while the importer is still pulling;
+    // then the old importer rejects. Its failure script is a no-op and no failure is announced.
     let release: () => void = () => {};
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -801,9 +963,6 @@ describe('ModuleStoreService shared import state (#404)', () => {
     );
     await a.startImport(entry());
 
-    expect(await a.uninstall(entry())).toBe(true);
-    expect(fake.raw.has(CLAIM_KEY)).toBe(false);
-
     const successor = JSON.stringify({
       id: 'vllm-0.21',
       state: CatalogItemState.IMPORTING,
@@ -823,10 +982,10 @@ describe('ModuleStoreService shared import state (#404)', () => {
     expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED)).toBe(false);
   });
 
-  it('an uninstall during the publish keeps the module uninstalled', async () => {
+  it('a claim that lapsed during the publish is re-acquired before the files are rolled back', async () => {
     // Schedule 4: the pre-publish check has already read our token and the importer is parked before
-    // the rename; uninstall revokes and deletes; the importer resumes, renames, fails the post-publish
-    // check and rolls both files back.
+    // the rename while the lease lapses (no successor). The importer resumes, renames, fails the
+    // post-publish check, re-acquires the now-free claim and only then unlinks its own two files.
     let releasePreCheck: () => void = () => {};
     const preCheckHeld = new Promise<void>((resolve) => {
       releasePreCheck = resolve;
@@ -836,6 +995,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
       preCheckBegun = resolve;
     });
     let heldOnce = false;
+    let claimSets = 0;
     const holding = {
       ...fake.client,
       get: (key: string) => {
@@ -844,6 +1004,14 @@ describe('ModuleStoreService shared import state (#404)', () => {
         heldOnce = true;
         preCheckBegun();
         return read.then((value) => preCheckHeld.then(() => value));
+      },
+      set: (key: string, value: string, ...args: unknown[]) => {
+        if (key === CLAIM_KEY) claimSets++;
+        return (fake.client.set as (...setArgs: unknown[]) => Promise<'OK' | null>)(
+          key,
+          value,
+          ...args,
+        );
       },
     } as unknown as Redis;
     const publishing: SifImporter = {
@@ -854,25 +1022,25 @@ describe('ModuleStoreService shared import state (#404)', () => {
     };
     const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const a = new ModuleStoreService(holding, 'test', dirA, publishing, (e) => events.push(e), log);
-    // A previously imported module the operator removes while the new import publishes.
-    await writeFile(join(dirA, 'vllm-0.21.sif'), 'old');
-    await writeFile(join(dirA, 'vllm-0.21.sif.metadata.json'), '{}');
     await a.startImport(entry());
     await preCheckStarted;
 
-    expect(await a.uninstall(entry())).toBe(true);
-    expect(fake.raw.has(CLAIM_KEY)).toBe(false);
+    // The lease lapses while the importer is parked: nothing revokes it — no successor claimed.
+    await fake.client.del(CLAIM_KEY);
+    const setsBeforeRollback = claimSets;
 
     releasePreCheck();
-    await waitFor(() =>
-      log.warn.mock.calls.some(([, msg]) => /revoked after publishing/.test(String(msg))),
-    );
+    await waitFor(() => log.warn.mock.calls.length > 0);
 
+    // The rollback first re-acquired the claim (the unlink is not allowed without it) and then
+    // released it, so the id is free again.
+    expect(claimSets - setsBeforeRollback).toBe(1);
     expect((await a.listImportedStems()).size).toBe(0);
     await expect(readFile(join(dirA, 'vllm-0.21.sif'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(readFile(join(dirA, 'vllm-0.21.sif.metadata.json'))).rejects.toMatchObject({
       code: 'ENOENT',
     });
+    expect(fake.raw.has(CLAIM_KEY)).toBe(false);
     expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED)).toBe(false);
   });
 
@@ -912,5 +1080,10 @@ describe('ModuleStoreService shared import state (#404)', () => {
     expect(fake.raw.get(KEY)?.value).toBe(successor);
     expect(fake.raw.get(KEY)?.expiresAt).toBe(120_000);
     expect(fake.raw.get(CLAIM_KEY)?.value).toBe('successor-token');
+    // The refused progress write is not announced either: a zombie's percentage must never reach the
+    // dashboards (the progress script answered 0, so no event was published).
+    expect(events.filter((e) => e.type === ClusterEventType.CATALOG_IMPORT_PROGRESS)).toHaveLength(
+      0,
+    );
   });
 });

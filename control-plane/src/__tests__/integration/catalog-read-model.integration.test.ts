@@ -214,17 +214,19 @@ describe.skipIf(!AVAILABLE)('shared catalog read model (#404)', () => {
     expect(await harness.redis.get(claimKey)).toBe('token-a');
     expect(await harness.redis.get(statusKey)).toBe(failed);
 
-    // revoke with a stale owner (the claim changed after it was read) revokes nothing.
-    expect(await run(CATALOG_IMPORT_SCRIPTS.revoke, 'stale-owner')).toBe(0);
+    // Uninstall's claim acquisition is a plain SET NX: it fails while an import holds the claim, which
+    // is what makes an uninstall during an import a 409 instead of a cancellation.
+    expect(await harness.redis.set(claimKey, 'uninstall-token', 'PX', 300_000, 'NX')).toBeNull();
     expect(await harness.redis.get(claimKey)).toBe('token-a');
 
-    // The owner's own failure lands without an expiry and drops the claim; revoke with no owner then
-    // clears the leftover marker (uninstall of a failed module).
+    // The owner's own failure lands without an expiry and drops the claim and its marker.
     expect(await run(CATALOG_IMPORT_SCRIPTS.fail, 'token-a', failed)).toBe(1);
     expect(await harness.redis.pttl(statusKey)).toBe(-1);
     expect(await harness.redis.exists(claimKey)).toBe(0);
-    expect(await run(CATALOG_IMPORT_SCRIPTS.revoke, '')).toBe(1);
-    expect(await harness.redis.exists(statusKey)).toBe(0);
+
+    // With the claim free again a fresh owner takes it — the retry, or the uninstall that follows.
+    expect(await harness.redis.set(claimKey, 'token-c', 'PX', 300_000, 'NX')).toBe('OK');
+    expect(await harness.redis.get(claimKey)).toBe('token-c');
   });
 
   it('a FAILED import persists across replicas and connections', async () => {

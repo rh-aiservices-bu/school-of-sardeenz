@@ -553,13 +553,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   as in progress after five minutes instead of forever. A
   per-entry claim serializes imports across replicas: two concurrent retries after a failure can
   never launch duplicate importers, and a request that loses the claim reports the running import
-  instead of starting another. Every step that validates that claim — renewal, progress, failure,
-  completion and the revocation an **Uninstall** performs — is one atomic Redis script, so a
-  revoked or expired importer can neither write a `FAILED` over a successor's import nor delete a
-  claim it no longer holds, and a renewal can never give the failure marker an expiry. An import
-  that loses its claim after publishing rolls the just-published files back, so an uninstall is
-  never undone by an in-flight import, and a marker whose claim is gone reads as an interrupted
-  import instead of one still in progress. An import now always pins the digest the catalog last
+  instead of starting another. Every step that validates that claim — renewal, progress, failure
+  and completion — is one atomic Redis script, so a lapsed or expired importer can neither write a
+  `FAILED` over a successor's import, delete a claim it no longer holds, nor announce stale
+  progress, and a renewal can never give the failure marker an expiry. That claim is also the
+  module store's filesystem-path mutex: an **Uninstall** takes it before touching the SIF or its
+  sidecar and, while an import holds it, answers `409 MODULE_IN_USE` ("import in progress") instead
+  of cancelling the import, so a publish and a removal can never interleave. A publish that fails
+  after the SIF rename, or whose claim is lost right after publishing, rolls the files back only
+  while holding the claim — re-acquired with a bounded retry — so a concurrent or following
+  import's files are never deleted; a marker whose claim is gone reads as an interrupted import
+  instead of one still in progress. An import now always pins the digest the catalog last
   published rather than one replica's stale copy. Changing `SARDEENZ_RUNNER_CATALOG_URL` is picked
   up on the next load even though the shared snapshot has no expiry: a snapshot recorded from a
   different source is refetched from the configured one instead of being served indefinitely, and a

@@ -74,13 +74,6 @@ export function createFakeRedis(): FakeRedis {
         store.delete(keys[1]);
         return Promise.resolve(1);
       }
-      case 'revoke': {
-        const owner = live(keys[0])?.value;
-        if (argv[0] === '' ? owner !== undefined : owner !== argv[0]) return Promise.resolve(0);
-        store.delete(keys[0]);
-        store.delete(keys[1]);
-        return Promise.resolve(1);
-      }
       default:
         return Promise.reject(new Error(`fake Redis: unknown script ${String(name)}`));
     }
