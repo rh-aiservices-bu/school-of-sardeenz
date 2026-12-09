@@ -8,10 +8,10 @@ and [ADR-044](../architecture/adrs/adr-044-owned-error-teardown-scope.md) are ac
 of a worker *proven* absent from the pool and from a completed `info`-key scan, after
 `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive scans; the other four issues are kept open with
 dated records — #351/#352 are still upstream-blocked (digests re-checked 2026-12-08), #356's
-`zlib1g` accepted risk was re-triaged from the 2026-12-07 full publish and retained, and #315 is
-still cluster-only. M19, M23, M24 and M25 are closed and recorded below. Next: the vLLM/MLServer
-SIF republishes, the upstream-blocked base-digest bumps, #315's cluster run and the next #356
-re-triage — see [Open follow-ups](#open-follow-ups).)
+`zlib1g` accepted risk was re-triaged from the 2026-12-07 full publish and retained, and #315's SCC
+tightening was validated on OKD and merged (PR #412). M19, M23, M24 and M25 are closed and
+recorded below. Next: the vLLM/MLServer SIF republishes, the upstream-blocked base-digest bumps and
+the next #356 re-triage — see [Open follow-ups](#open-follow-ups).)
 
 ## Phases (complete)
 
@@ -81,7 +81,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M23       | High Availability & Operability (merged via #360 → `2b7ab65`; decisions ADR-038/ADR-039 via #361 → `e849cfd`) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                 |
 | M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373) |
 | M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
-| M28       | Backlog (merged to `dev` as `033a85a` via PR #407) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315 still cluster-only |
+| M28       | Backlog (merged to `dev` as `033a85a` via PR #407) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315's SCC tightening validated on OKD and merged (#412) |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -370,9 +370,9 @@ Next, in execution order (as of 2026-12-07):
 | —     | M24 merge                    | #369, #370, #371, #372, #373, #377      | **Merged via #374 (`54ef076`), #375 (`85c9832`), #376 (`2add8f9`), #378 (`1664d26`), #379 (`95b85d5`), #380 (`033726b`)**; ADR-041 amended, ADR-042 added. Every item's cluster-gated proofs are owner-run (see the M24 section). |
 | 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs and the recorded #334 TLS-hop narrows (the M25 test residuals and the control-plane late-CA wait are delivered by #384/#385) |
 | 2     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The remaining review-seat residuals: Fastify's `FSTDEP024` startup warning and the request-ids hop-table nit (the shim-500 id and metric-stripper gaps are closed by #388/#389) |
-| —     | Backlog                      | #315 (ex-M19)                           | Cluster-only; evaluated 2026-12-07 (needs a range; injects a default gid), handoff checklist on the issue. Also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof |
+| —     | Backlog                      | #315 (ex-M19)                           | **Merged as PR #412** — `supplementalGroups: MustRunAs` validated on OKD 2026-12-09: worker and librarian admitted as `serviceaccount` subjects, the namespace's allocated group injected, any other request refused; Apptainer exec/build, `/scratch` and one engine deploy to READY/completion unaffected. Also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof |
 | —     | Backlog                      | #351, #352                              | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-12-07 and 2026-12-08, both digests unchanged, still blocked) |
-| —     | Backlog (CVE re-triage)      | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 and the second row was re-triaged on 2026-12-07 and again on 2026-12-08 (newest full publish, run 47925425288) and kept — evidence in the threat model's re-triage log. Open issues: #315, #351, #352, #356 |
+| —     | Backlog (CVE re-triage)      | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 and the second row was re-triaged on 2026-12-07 and again on 2026-12-08 (newest full publish, run 47925425288) and kept — evidence in the threat model's re-triage log. Open issues: #351, #352, #356 |
 | —     | Parking Lot                  | —                                       | Emptied 2026-11-30: #10 via #364 (`27f89f8`), #171 via #365 (`3a44e6d`), #186 via #366 (`3e0a6a2`).                                                                                 |
 
 ### Landed on 2026-12-07
@@ -402,12 +402,14 @@ Next, in execution order (as of 2026-12-07):
   recording bookworm `<ignored>` because `contrib/minizip` is not built. The separate `minizip`
   source package fixed at `1.1-8+deb12u1` is not part of `zlib1g` and is not shipped. The threat
   model gains the dated re-triage-log entry; #356 stays open.
-- **#351/#352 re-checked; #315 evaluated.** `node:22-slim` still resolves to `sha256:be979e5…` (tag
-  built 2026-11-24) and `distroless/static-debian12:nonroot` to `sha256:afa5c872…` — both equal the
-  pins, so no base change and no new Dependabot PR. Tightening `supplementalGroups` to `MustRunAs`
-  is viable on paper but needs a chosen range and injects the range minimum as a default
-  supplemental gid into every worker/librarian pod; the cluster-run handoff checklist is on #315,
-  which then moved to Backlog so **M19 closed the same day** (10/10).
+- **#351/#352 re-checked; #315 validated and merged (#412).** `node:22-slim` still resolves to
+  `sha256:be979e5…` (tag built 2026-11-24) and `distroless/static-debian12:nonroot` to
+  `sha256:afa5c872…` — both equal the pins, so no base change and no new Dependabot PR. Tightening
+  `supplementalGroups` to `MustRunAs` needs no explicit range: on OKD 2026-12-09 OpenShift derived
+  it from the namespace's `openshift.io/sa.scc.supplemental-groups` annotation, injected that group
+  into the worker and librarian pods, and refused any other request, while Apptainer exec/build and
+  an engine deploy still worked. The change merged as PR #412; #315 moved to Backlog on
+  2026-12-07 so **M19 closed the same day** (10/10).
 - **Verification at the tip:** `make lint typecheck test` green (vitest 2459 passed / 1 skipped across
   141 files — the eleven new cases from #390/#396 — cargo 110/112/105, eslint/clippy clean), scoped
   BFF tsconfig and prettier clean, the PR/publish workflows green, and the advisories sweep clean.
@@ -623,10 +625,10 @@ Planned as the five Backlog issues; only one could change code here. **#403** ra
 acceptance, then five more fix/review rounds); its decisions are
 [ADR-043](../architecture/adrs/adr-043-proven-vanished-worker-row-retirement.md) (proven-vanished
 row retirement, amending ADR-038) and
-[ADR-044](../architecture/adrs/adr-044-owned-error-teardown-scope.md) (owned-ERROR teardown scope); **#351**, **#352**, **#356** and **#315** are
+[ADR-044](../architecture/adrs/adr-044-owned-error-teardown-scope.md) (owned-ERROR teardown scope); **#351**, **#352** and **#356** are
 probe/record issues whose correct outcome today is a dated record — both base-image tags still
-resolve to their pinned digests, the accepted-risk CVE is still unfixed upstream, and there is no
-cluster. All four stay open. Commits off `dev` `6d25426`: `fd339a3` (#356 re-triage), then
+resolve to their pinned digests and the accepted-risk CVE is still unfixed upstream. All three stay
+open; **#315** was validated on OKD and merged afterwards (PR #412). Commits off `dev` `6d25426`: `fd339a3` (#356 re-triage), then
 `9f13681`, `6db3e24`, `6eefc9e`, `3ea1e84`, `16d486c`, `9ac9b33` (#403), `3d3492c` (docs sync) and
 `04f80b4` (drift fix) and `73155da` (ADR/context ratification). **Merged to `dev` as `033a85a` via
 [PR #407](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/407)** — every CI check green on
