@@ -165,8 +165,12 @@ function WorkerInlineBar({
           }}
         />
       ))}
-      {otherBytes > 0 && <div style={{ width: pct(otherBytes), background: '#8B8D8F' }} />}
-      {freeBytes > 0 && <div style={{ width: pct(freeBytes), background: '#D2D2D2' }} />}
+      {otherBytes > 0 && (
+        <div style={{ width: pct(otherBytes), background: 'var(--sdz-bar-other)' }} />
+      )}
+      {freeBytes > 0 && (
+        <div style={{ width: pct(freeBytes), background: 'var(--sdz-bar-free)' }} />
+      )}
     </div>
   );
 }
@@ -517,10 +521,10 @@ function GpuCard({
   return (
     <div
       style={{
-        border: '1px solid var(--pf-t--global--border--color--default)',
-        borderRadius: '6px',
+        border: '1px solid var(--sdz-border-subtle)',
+        borderRadius: 'var(--sdz-radius-inset)',
         padding: '10px 12px',
-        background: 'var(--pf-t--global--background--color--primary--default)',
+        background: 'var(--sdz-surface-inset)',
       }}
     >
       {/* Header */}
@@ -721,9 +725,9 @@ function WorkerCard({
           alignItems: 'center',
           gap: 'var(--pf-t--global--spacer--sm)',
           padding: '8px 12px',
-          background: 'var(--pf-t--global--background--color--secondary--default)',
-          border: '1px solid var(--pf-t--global--border--color--default)',
-          borderRadius: '6px 6px 0 0',
+          background: 'var(--sdz-surface-inset)',
+          border: '1px solid var(--sdz-border-subtle)',
+          borderRadius: 'var(--sdz-radius-inset) var(--sdz-radius-inset) 0 0',
         }}
       >
         <ServerIcon style={{ color: 'var(--pf-t--global--text--color--subtle)' }} />
@@ -757,7 +761,7 @@ function WorkerCard({
           padding: 'var(--pf-t--global--spacer--sm)',
           border: '1px solid var(--pf-t--global--border--color--default)',
           borderTop: 'none',
-          borderRadius: '0 0 6px 6px',
+          borderRadius: '0 0 var(--sdz-radius-inset) var(--sdz-radius-inset)',
           display: 'grid',
           gridTemplateColumns:
             worker.devices.length === 1 ? '1fr' : 'repeat(auto-fit, minmax(300px, 1fr))',
@@ -931,12 +935,12 @@ function DeviceCompactRow({
               ))}
               {bar.otherBytes > 0 && (
                 <div>
-                  <span style={{ color: '#8B8D8F' }}>●</span>{' '}
+                  <span style={{ color: 'var(--sdz-bar-other)' }}>●</span>{' '}
                   {t('overview.modelsPlacement.legend.other')} — {formatBytes(bar.otherBytes)}
                 </div>
               )}
               <div>
-                <span style={{ color: '#D2D2D2' }}>●</span>{' '}
+                <span style={{ color: 'var(--sdz-bar-free)' }}>●</span>{' '}
                 {t('overview.modelsPlacement.legend.free', {
                   value: formatBytes(bar.freeBytes),
                 })}
@@ -1268,6 +1272,9 @@ export function ModelsPlacementPanel({ fullViewTo }: { fullViewTo?: string } = {
                     to={fullViewTo}
                     style={{
                       fontSize: 'var(--pf-t--global--font--size--sm)',
+                      fontWeight: 'var(--pf-t--global--font--weight--bold)',
+                      color: 'var(--sdz-link)',
+                      textDecoration: 'none',
                       whiteSpace: 'nowrap',
                     }}
                   >

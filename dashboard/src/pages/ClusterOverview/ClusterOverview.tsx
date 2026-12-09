@@ -14,8 +14,6 @@ import {
   Title,
 } from '@patternfly/react-core';
 import { ChartDonut } from '@patternfly/react-charts/victory';
-import { chart_color_blue_300 } from '@patternfly/react-tokens/dist/esm/chart_color_blue_300';
-import { chart_color_black_200 } from '@patternfly/react-tokens/dist/esm/chart_color_black_200';
 import { CubesIcon, ExclamationTriangleIcon, ServerIcon } from '@patternfly/react-icons';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
@@ -237,8 +235,8 @@ function MemoryDonutChart({ status }: { status: ClusterStatus }) {
   // Chart colors: react-tokens `.var` strings (hex fallback included) — the bare chart custom
   // properties are not defined by base.css, and an undefined var() fills SVG arcs black.
   const segments = [
-    { label: t('overview.vramUsage.used'), bytes: usedBytes, color: chart_color_blue_300.var },
-    { label: t('overview.vramUsage.free'), bytes: freeBytes, color: chart_color_black_200.var },
+    { label: t('overview.vramUsage.used'), bytes: usedBytes, color: 'url(#sdz-vram-gradient)' },
+    { label: t('overview.vramUsage.free'), bytes: freeBytes, color: 'var(--sdz-donut-track)' },
   ];
 
   const colorScale = segments.map((s) => s.color);
@@ -259,6 +257,15 @@ function MemoryDonutChart({ status }: { status: ClusterStatus }) {
         </Title>
       </CardTitle>
       <CardBody>
+        {/* Paint server for the donut's used arc (cyan → accent), themed via CSS variables. */}
+        <svg aria-hidden="true" width="0" height="0" style={{ position: 'absolute' }}>
+          <defs>
+            <linearGradient id="sdz-vram-gradient" x1="1" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--sdz-donut-start)" />
+              <stop offset="100%" stopColor="var(--sdz-donut-end)" />
+            </linearGradient>
+          </defs>
+        </svg>
         <div
           style={{ display: 'flex', alignItems: 'center', gap: 'var(--pf-t--global--spacer--xl)' }}
         >

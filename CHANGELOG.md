@@ -18,6 +18,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The dashboard has a design system and a modern light/dark skin.** A single token layer
+  (`dashboard/src/styles/theme.css`, imported after PatternFly) now drives both themes: blue-tinted
+  page and navy card surfaces, soft 12–16 px geometry, tinted status pills, 8 px controls, framed
+  tables, a rounded active nav item with an accent bar, a cyan→blue gradient VRAM donut, CSS-variable
+  bar colours and a vivid model palette. `--sdz-accent-fill` is split from `--sdz-accent` so primary
+  buttons keep AA contrast in dark mode. The full specification — token tables, PatternFly mapping,
+  component recipes, measured contrast ratios and the add-a-component checklist — is in
+  [`docs/development/design-system.md`](docs/development/design-system.md), with the reference
+  mockups in `docs/assets/design/`.
+
 - **GPU Memory is no longer a separate nav destination (item 1 of the UI reorganization).** The
   page rendered the exact Models placement panel already embedded in Cluster Overview, with its
   own refresh timer. The overview now embeds that panel compact by default with an "Open full

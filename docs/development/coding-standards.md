@@ -74,6 +74,16 @@ OpenAPI contracts bridge the Rust and TypeScript sides. Naming conventions diffe
 
 `serde` rename attributes handle the Rust ↔ JSON mapping automatically. TypeScript types are generated and match JSON conventions directly.
 
+## Frontend styling
+
+The dashboard has one design system: [`design-system.md`](design-system.md). Styling rules:
+
+- Use `--sdz-*` tokens or PatternFly semantic tokens; raw colours in components are a bug.
+- Add new tokens to both blocks in `dashboard/src/styles/theme.css` (light `:root`, dark
+  `:root.pf-v6-theme-dark`); components never branch on the theme.
+- Keep `theme.css` as the last import in `main.tsx` — it must load after every PF stylesheet.
+- Run the accessibility e2e suite (`accessibility.spec.ts`) for any token change.
+
 ## Documentation
 
 - Every directory under `docs/` must have a `README.md` that serves as an index for that folder.

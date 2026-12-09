@@ -11,8 +11,8 @@ import { colorHexForModel } from './memorySegments';
 type DeviceInfo = ControlPlaneComponents['schemas']['DeviceInfo'];
 type WorkerModelInfo = ControlPlaneComponents['schemas']['WorkerModelInfo'];
 
-export const OTHER_COLOR_HEX = '#8B8D8F';
-export const FREE_COLOR_HEX = '#D2D2D2';
+export const OTHER_COLOR = 'var(--sdz-bar-other)';
+export const FREE_COLOR = 'var(--sdz-bar-free)';
 
 /**
  * One segment of a stacked bar, chart-library agnostic (#255: the panel renders these with
@@ -198,11 +198,11 @@ export function buildDeviceBarData(
   const attributedTotal = ordered.reduce((sum, m) => sum + m.bytes, 0);
   const otherBytes = Math.max(0, device.memoryUsedBytes - attributedTotal);
   if (otherBytes > 0) {
-    segments.push({ key: 'Other', bytes: otherBytes, color: OTHER_COLOR_HEX, sleeping: false });
+    segments.push({ key: 'Other', bytes: otherBytes, color: OTHER_COLOR, sleeping: false });
   }
 
   const freeBytes = Math.max(0, device.memoryTotalBytes - device.memoryUsedBytes);
-  segments.push({ key: 'Free', bytes: freeBytes, color: FREE_COLOR_HEX, sleeping: false });
+  segments.push({ key: 'Free', bytes: freeBytes, color: FREE_COLOR, sleeping: false });
 
   return { segments, entries: ordered, otherBytes, freeBytes };
 }
