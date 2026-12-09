@@ -18,12 +18,6 @@
         "active": "{{count}} active",
         "sleeping": "{{count}} sleeping"
       },
-      "gpuMemory": {
-        "title": "GPU Memory",
-        "used": " used",
-        "usedFragment": "{{value}} used",
-        "totalFragment": "{{value}} total"
-      },
       "alerts": {
         "title": "Alerts",
         "issue": " issue",
@@ -79,7 +73,6 @@
       },
       "refresh": {
         "toggleLabel": "Refresh: {{label}}",
-        "ariaLabel": "Refresh interval",
         "none": "None",
         "5s": "5s",
         "15s": "15s",

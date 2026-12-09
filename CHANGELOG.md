@@ -30,6 +30,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   GPUs), Insight (Metrics) and Admin (Runner Catalog, Weights); Runner Catalog is now gated like
   Weights, so non-admins no longer see either entry.
 
+- **The Cluster Overview is a health rail beside a placement canvas.** The rail at `lg` 5/12 opens
+  with three summary tiles (Workers, Models, Alerts) and then a compact VRAM card (180 px donut);
+  the duplicate GPU Memory tile is gone, so the VRAM card is the single memory surface and absorbs
+  the model-state breakdown as clickable rows instead of a near-empty card of its own. The remaining 7/12 is the
+  measured placement panel in card view, so a worker spans the canvas and its GPUs sit side by
+  side. The placement grids use `auto-fit` (a lone worker no longer collapses into one 360 px
+  column) and Recent events stays full width below both columns. The inference base URLs remain
+  two always-visible compact rows — bold label, copyable URL, one-line hint — instead of the tall
+  grid banner.
+
 - **The overview summary cards navigate (item 3).** Workers, Models, GPU Memory and Alerts are
   whole-card links to `/workers`, `/models`, `/workers?tab=placement` and the matching alert view
   (`/models?state=ERROR` for model errors, else `/workers`, else `/models`).

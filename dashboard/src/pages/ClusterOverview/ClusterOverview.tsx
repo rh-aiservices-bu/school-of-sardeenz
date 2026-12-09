@@ -6,22 +6,17 @@ import {
   Content,
   Flex,
   FlexItem,
-  Gallery,
+  Grid,
+  GridItem,
   Label,
   PageSection,
-  Progress,
   Spinner,
   Title,
 } from '@patternfly/react-core';
 import { ChartDonut } from '@patternfly/react-charts/victory';
 import { chart_color_blue_300 } from '@patternfly/react-tokens/dist/esm/chart_color_blue_300';
 import { chart_color_black_200 } from '@patternfly/react-tokens/dist/esm/chart_color_black_200';
-import {
-  CubesIcon,
-  ExclamationTriangleIcon,
-  MemoryIcon,
-  ServerIcon,
-} from '@patternfly/react-icons';
+import { CubesIcon, ExclamationTriangleIcon, ServerIcon } from '@patternfly/react-icons';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import { ModelLifecycleState, type ControlPlaneComponents } from '@sardeenz/types';
@@ -141,65 +136,6 @@ function ModelsCard({ status }: { status: ClusterStatus }) {
 }
 
 // ---------------------------------------------------------------------------
-// Summary card: GPU Memory
-// ---------------------------------------------------------------------------
-function GpuMemoryCard({ status }: { status: ClusterStatus }) {
-  const { t } = useTranslation('cluster');
-  // usedBytes IS the NVML measurement now (doctrine: measured memory is the only number) — no
-  // more reserved/allocated-estimate branching.
-  const { totalBytes, usedBytes } = status.memory;
-  const percent = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0;
-
-  return (
-    <Link to="/workers?tab=placement" style={CARD_LINK_STYLE}>
-      <Card isCompact data-testid="summary-card-gpu-memory">
-        <CardTitle>
-          <Flex
-            spaceItems={{ default: 'spaceItemsSm' }}
-            alignItems={{ default: 'alignItemsCenter' }}
-          >
-            <FlexItem>
-              <MemoryIcon style={{ color: 'var(--pf-t--global--text--color--subtle)' }} />
-            </FlexItem>
-            <FlexItem>{t('overview.cards.gpuMemory.title')}</FlexItem>
-          </Flex>
-        </CardTitle>
-        <CardBody>
-          <span
-            style={{
-              fontSize: 'var(--pf-t--global--font--size--2xl)',
-              fontWeight: 'var(--pf-t--global--font--weight--bold)',
-            }}
-          >
-            {percent}%
-          </span>
-          <span style={{ color: 'var(--pf-t--global--text--color--subtle)' }}>
-            {t('overview.cards.gpuMemory.used')}
-          </span>
-          <Progress
-            value={percent}
-            aria-label={t('overview.cards.gpuMemory.title')}
-            style={{ marginTop: 'var(--pf-t--global--spacer--xs)' }}
-          />
-          <div
-            style={{
-              marginTop: 'var(--pf-t--global--spacer--xs)',
-              fontSize: 'var(--pf-t--global--font--size--sm)',
-              color: 'var(--pf-t--global--text--color--subtle)',
-            }}
-          >
-            {[
-              t('overview.cards.gpuMemory.usedFragment', { value: formatBytes(usedBytes) }),
-              t('overview.cards.gpuMemory.totalFragment', { value: formatBytes(totalBytes) }),
-            ].join(' · ')}
-          </div>
-        </CardBody>
-      </Card>
-    </Link>
-  );
-}
-
-// ---------------------------------------------------------------------------
 // Summary card: Alerts
 // ---------------------------------------------------------------------------
 function AlertsCard({ status }: { status: ClusterStatus }) {
@@ -273,13 +209,19 @@ function AlertsCard({ status }: { status: ClusterStatus }) {
 // Row 1: Summary cards gallery
 // ---------------------------------------------------------------------------
 function SummaryCards({ status }: { status: ClusterStatus }) {
+  // The VRAM Usage card below is the single memory surface — no duplicate GPU Memory tile.
   return (
-    <Gallery hasGutter minWidths={{ default: '200px' }}>
-      <WorkersCard status={status} />
-      <ModelsCard status={status} />
-      <GpuMemoryCard status={status} />
-      <AlertsCard status={status} />
-    </Gallery>
+    <Grid hasGutter>
+      <GridItem md={4}>
+        <WorkersCard status={status} />
+      </GridItem>
+      <GridItem md={4}>
+        <ModelsCard status={status} />
+      </GridItem>
+      <GridItem md={4}>
+        <AlertsCard status={status} />
+      </GridItem>
+    </Grid>
   );
 }
 
@@ -320,14 +262,14 @@ function MemoryDonutChart({ status }: { status: ClusterStatus }) {
         <div
           style={{ display: 'flex', alignItems: 'center', gap: 'var(--pf-t--global--spacer--xl)' }}
         >
-          <div style={{ height: '200px', width: '200px' }}>
+          <div style={{ height: '180px', width: '180px' }}>
             <ChartDonut
               ariaDesc={t('overview.vramUsage.ariaDesc')}
               ariaTitle={t('overview.vramUsage.title')}
               constrainToVisibleArea
               data={data}
-              height={200}
-              width={200}
+              height={180}
+              width={180}
               title={`${percent}%`}
               subTitle={primaryLabel.trim()}
               colorScale={colorScale}
@@ -364,13 +306,32 @@ function MemoryDonutChart({ status }: { status: ClusterStatus }) {
             ))}
           </div>
         </div>
+        <div
+          style={{
+            marginTop: 'var(--pf-t--global--spacer--sm)',
+            paddingTop: 'var(--pf-t--global--spacer--sm)',
+            borderTop: '1px solid var(--pf-t--global--border--color--default)',
+          }}
+        >
+          <div
+            style={{
+              fontSize: 'var(--pf-t--global--font--size--sm)',
+              fontWeight: 'var(--pf-t--global--font--weight--bold)',
+              color: 'var(--pf-t--global--text--color--subtle)',
+              marginBottom: 'var(--pf-t--global--spacer--xs)',
+            }}
+          >
+            {t('overview.modelStateBreakdown.title')}
+          </div>
+          <ModelStateRows status={status} />
+        </div>
       </CardBody>
     </Card>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Row 3: Model state breakdown
+// Model state rows (embedded in the memory card)
 // ---------------------------------------------------------------------------
 const MODEL_STATE_DISPLAY_ORDER: ModelLifecycleState[] = [
   ModelLifecycleState.ACTIVE,
@@ -407,7 +368,7 @@ const OTHER_STATES = [
   ModelLifecycleState.STOPPED,
 ];
 
-function ModelStateBreakdown({ status }: { status: ClusterStatus }) {
+function ModelStateRows({ status }: { status: ClusterStatus }) {
   const { t } = useTranslation('cluster');
   const navigate = useNavigate();
   const other = status.modelCounts.other ?? 0;
@@ -430,86 +391,77 @@ function ModelStateBreakdown({ status }: { status: ClusterStatus }) {
   };
 
   return (
-    <Card>
-      <CardTitle>
-        <Title headingLevel="h2" size="lg">
-          {t('overview.modelStateBreakdown.title')}
-        </Title>
-      </CardTitle>
-      <CardBody>
-        <div
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 'var(--pf-t--global--spacer--sm)',
-          }}
-        >
-          {MODEL_STATE_DISPLAY_ORDER.map((state) => {
-            const count = stateCountFromStatus(status, state);
-            if (count === 0 && state !== ModelLifecycleState.ACTIVE) return null;
-            const url = `/models?state=${state}`;
-            return (
-              <div
-                key={state}
-                role="link"
-                tabIndex={0}
-                onClick={() => void navigate(url)}
-                onKeyDown={(e) => handleKeyDown(e, url)}
-                style={stateRowStyle}
-              >
-                <StateLabel state={state} isCompact />
-                <span className="pf-v6-screen-reader">
-                  {t('overview.modelStateBreakdown.viewModels', { state, count })}
-                </span>
-                <span
-                  style={{
-                    fontSize: 'var(--pf-t--global--font--size--lg)',
-                    fontWeight: 'var(--pf-t--global--font--weight--bold)',
-                    minWidth: '2ch',
-                    textAlign: 'right',
-                  }}
-                >
-                  {count}
-                </span>
-              </div>
-            );
-          })}
-          {other > 0 && (
-            <div
-              role="link"
-              tabIndex={0}
-              onClick={() =>
-                void navigate(`/models?${OTHER_STATES.map((s) => `state=${s}`).join('&')}`)
-              }
-              onKeyDown={(e) =>
-                handleKeyDown(e, `/models?${OTHER_STATES.map((s) => `state=${s}`).join('&')}`)
-              }
-              style={stateRowStyle}
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 'var(--pf-t--global--spacer--xs)',
+      }}
+    >
+      {MODEL_STATE_DISPLAY_ORDER.map((state) => {
+        const count = stateCountFromStatus(status, state);
+        if (count === 0 && state !== ModelLifecycleState.ACTIVE) return null;
+        const url = `/models?state=${state}`;
+        return (
+          <div
+            key={state}
+            role="link"
+            tabIndex={0}
+            onClick={() => void navigate(url)}
+            onKeyDown={(e) => handleKeyDown(e, url)}
+            style={stateRowStyle}
+          >
+            <StateLabel state={state} isCompact />
+            <span className="pf-v6-screen-reader">
+              {t('overview.modelStateBreakdown.viewModels', { state, count })}
+            </span>
+            <span
+              style={{
+                fontSize: 'var(--pf-t--global--font--size--lg)',
+                fontWeight: 'var(--pf-t--global--font--weight--bold)',
+                minWidth: '2ch',
+                textAlign: 'right',
+              }}
             >
-              <Label color="grey" isCompact>
-                {t('overview.modelStateBreakdown.other')}
-              </Label>
-              <span className="pf-v6-screen-reader">
-                {t('overview.modelStateBreakdown.viewModels', {
-                  state: t('overview.modelStateBreakdown.other'),
-                  count: other,
-                })}
-              </span>
-              <span
-                style={{
-                  fontSize: 'var(--pf-t--global--font--size--lg)',
-                  fontWeight: 'var(--pf-t--global--font--weight--bold)',
-                  minWidth: '2ch',
-                  textAlign: 'right',
-                }}
-              >
-                {other}
-              </span>
-            </div>
-          )}
+              {count}
+            </span>
+          </div>
+        );
+      })}
+      {other > 0 && (
+        <div
+          role="link"
+          tabIndex={0}
+          onClick={() =>
+            void navigate(`/models?${OTHER_STATES.map((s) => `state=${s}`).join('&')}`)
+          }
+          onKeyDown={(e) =>
+            handleKeyDown(e, `/models?${OTHER_STATES.map((s) => `state=${s}`).join('&')}`)
+          }
+          style={stateRowStyle}
+        >
+          <Label color="grey" isCompact>
+            {t('overview.modelStateBreakdown.other')}
+          </Label>
+          <span className="pf-v6-screen-reader">
+            {t('overview.modelStateBreakdown.viewModels', {
+              state: t('overview.modelStateBreakdown.other'),
+              count: other,
+            })}
+          </span>
+          <span
+            style={{
+              fontSize: 'var(--pf-t--global--font--size--lg)',
+              fontWeight: 'var(--pf-t--global--font--weight--bold)',
+              minWidth: '2ch',
+              textAlign: 'right',
+            }}
+          >
+            {other}
+          </span>
         </div>
-      </CardBody>
-    </Card>
+      )}
+    </div>
   );
 }
 
@@ -712,27 +664,26 @@ export function ClusterOverview() {
         {/* Inference URL — visible and copyable without navigation */}
         <InferenceUrlBanner />
 
-        {/* Row 1: Summary cards */}
-        <SummaryCards status={status} />
+        {/* Health rail (left) beside the placement canvas (right). Events stay full width:
+            a long event list would unbalance either rail. */}
+        <Grid hasGutter>
+          <GridItem span={12} lg={5}>
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 'var(--pf-t--global--spacer--lg)',
+              }}
+            >
+              <SummaryCards status={status} />
+              <MemoryDonutChart status={status} />
+            </div>
+          </GridItem>
+          <GridItem span={12} lg={7}>
+            <ModelsPlacementPanel fullViewTo="/workers?tab=placement" />
+          </GridItem>
+        </Grid>
 
-        {/* Rows 2 & 3: Donut chart + Model state breakdown side-by-side */}
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'minmax(0, 2fr) minmax(0, 1fr)',
-            gap: 'var(--pf-t--global--spacer--lg)',
-            alignItems: 'start',
-          }}
-        >
-          <MemoryDonutChart status={status} />
-          <ModelStateBreakdown status={status} />
-        </div>
-
-        {/* Row 2.5: Models placement — workers -> GPUs -> placed models (v1 panel port) */}
-        {/* Compact by default; the Fleet placement tab is the full view. */}
-        <ModelsPlacementPanel defaultView="compact" fullViewTo="/workers?tab=placement" />
-
-        {/* Row 4: Recent events */}
         <RecentEvents />
       </div>
     </PageSection>

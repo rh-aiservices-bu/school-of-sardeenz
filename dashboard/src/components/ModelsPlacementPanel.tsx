@@ -97,14 +97,12 @@ type PlacementView = 'cards' | 'compact';
 
 const VIEW_STORAGE_KEY = 'sardeenz-placement-view';
 
-function readStoredView(fallback: PlacementView = 'cards'): PlacementView {
+function readStoredView(): PlacementView {
   try {
-    const stored = localStorage.getItem(VIEW_STORAGE_KEY);
-    if (stored === 'cards' || stored === 'compact') return stored;
+    return localStorage.getItem(VIEW_STORAGE_KEY) === 'compact' ? 'compact' : 'cards';
   } catch {
-    // storage unavailable (private mode, SSR) — the context default wins
+    return 'cards';
   }
-  return fallback;
 }
 
 const REFRESH_OPTIONS = [
@@ -762,7 +760,7 @@ function WorkerCard({
           borderRadius: '0 0 6px 6px',
           display: 'grid',
           gridTemplateColumns:
-            worker.devices.length === 1 ? '1fr' : 'repeat(auto-fill, minmax(300px, 1fr))',
+            worker.devices.length === 1 ? '1fr' : 'repeat(auto-fit, minmax(300px, 1fr))',
           gap: 'var(--pf-t--global--spacer--sm)',
         }}
       >
@@ -1149,17 +1147,9 @@ function WorkerRow({
 // ---------------------------------------------------------------------------
 // Public component — "Models placement", used by both ClusterOverview and the GPU Memory page.
 // ---------------------------------------------------------------------------
-export function ModelsPlacementPanel({
-  defaultView = 'cards',
-  fullViewTo,
-}: {
-  /** View used when the user has no stored preference; a stored choice still wins. */
-  defaultView?: PlacementView;
-  /** When set, the card header links to this route for the full-width view. */
-  fullViewTo?: string;
-} = {}) {
+export function ModelsPlacementPanel({ fullViewTo }: { fullViewTo?: string } = {}) {
   const { t } = useTranslation('cluster');
-  const [view, setView] = useState<PlacementView>(() => readStoredView(defaultView));
+  const [view, setView] = useState<PlacementView>(readStoredView);
   const [refreshInterval, setRefreshInterval] = useState<number | null>(DEFAULT_REFRESH_MS);
   const [isSelectOpen, setIsSelectOpen] = useState(false);
   const [moveSource, setMoveSource] = useState<MoveSource | null>(null);
@@ -1213,7 +1203,6 @@ export function ModelsPlacementPanel({
           ref={toggleRef}
           onClick={() => setIsSelectOpen(!isSelectOpen)}
           isExpanded={isSelectOpen}
-          aria-label={t('overview.modelsPlacement.refresh.ariaLabel')}
           style={{ minWidth: '100px' }}
         >
           {t('overview.modelsPlacement.refresh.toggleLabel', { label: selectedLabel })}
@@ -1322,7 +1311,7 @@ export function ModelsPlacementPanel({
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
                   gap: 'var(--pf-t--global--spacer--md)',
                   alignItems: 'start',
                 }}
