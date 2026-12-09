@@ -96,6 +96,24 @@ export interface AttributedModelBytes {
 }
 
 /**
+ * Whether a worker's model instance is placed on `deviceIndex`.
+ *
+ * Models that name devices are attributed only to those devices (a tensor-parallel model to
+ * each of them). When no model on the worker carries `deviceIndices` at all, a single-device
+ * worker owns every model; with several devices an unattributed model belongs to no device —
+ * copying it onto every GPU card would claim a placement the data does not support.
+ */
+export function modelBelongsToDevice(
+  model: WorkerModelInfo,
+  deviceIndex: number,
+  workerDeviceCount: number,
+  hasAnyAttribution: boolean,
+): boolean {
+  if ((model.deviceIndices?.length ?? 0) > 0) return model.deviceIndices!.includes(deviceIndex);
+  return !hasAnyAttribution && workerDeviceCount === 1;
+}
+
+/**
  * Attribute a worker's models to one of its devices.
  *
  * Models carrying `deviceIndices` are attributed to the devices they name — a tensor-parallel
@@ -119,11 +137,9 @@ export function attributeModelsToDevice(
   if (!models?.length) return [];
 
   const hasAnyAttribution = models.some((m) => (m.deviceIndices?.length ?? 0) > 0);
-  const forDevice = hasAnyAttribution
-    ? models.filter((m) => m.deviceIndices?.includes(device.deviceIndex))
-    : workerDeviceCount === 1
-      ? models
-      : [];
+  const forDevice = models.filter((m) =>
+    modelBelongsToDevice(m, device.deviceIndex, workerDeviceCount, hasAnyAttribution),
+  );
 
   return forDevice.map((m) => {
     const deviceCount = Math.max(1, m.deviceIndices?.length ?? 1);

@@ -277,4 +277,70 @@ test.describe('Cluster Overview', () => {
     });
     await expect(page.getByText('Deploying replacement instance…')).toBeVisible();
   });
+
+  test('lists each placed model only on the GPU that holds it', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    const gib = 1024 ** 3;
+    const devices = [
+      {
+        deviceIndex: 0,
+        deviceType: 'CUDA',
+        memoryTotalBytes: 80 * gib,
+        memoryUsedBytes: 40 * gib,
+        memoryAvailableBytes: 40 * gib,
+      },
+      {
+        deviceIndex: 1,
+        deviceType: 'CUDA',
+        memoryTotalBytes: 80 * gib,
+        memoryUsedBytes: 0,
+        memoryAvailableBytes: 80 * gib,
+      },
+    ];
+    mockControlPlane.setWorkers([{ workerId: 'worker-two-gpus', status: 'ONLINE', devices }]);
+    mockControlPlane.setClusterMemory({
+      workers: [
+        {
+          workerId: 'worker-two-gpus',
+          devices,
+          models: [
+            {
+              modelName: 'Demo-Llama',
+              instanceId: 'inst-llama',
+              state: 'ACTIVE',
+              memoryUsedBytes: 16 * gib,
+              deviceIndices: [0],
+            },
+            {
+              modelName: 'Demo-Mistral',
+              instanceId: 'inst-mistral',
+              state: 'ACTIVE',
+              memoryUsedBytes: 16 * gib,
+              deviceIndices: [0],
+            },
+            {
+              modelName: 'Demo-Qwen',
+              instanceId: 'inst-qwen',
+              state: 'ACTIVE',
+              memoryUsedBytes: 8 * gib,
+              deviceIndices: [0],
+            },
+          ],
+        },
+      ],
+    });
+
+    await page.goto(bffUrl(bffPort, '/'));
+
+    // All three models live on GPU 0; none may be repeated on GPU 1 as a 0-byte action row.
+    for (const name of ['Demo-Llama', 'Demo-Mistral', 'Demo-Qwen']) {
+      await expect(page.getByText(name)).toHaveCount(1);
+    }
+    // GPU 0 free = 80 - 40; GPU 1 free = the whole device.
+    await expect(page.getByText('Free (40.0 GiB)')).toHaveCount(1);
+    await expect(page.getByText('Free (80.0 GiB)')).toHaveCount(1);
+  });
 });

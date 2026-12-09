@@ -105,7 +105,8 @@
         "gpuCount_plural": "{{count}} GPUs",
         "modelCount": "{{count}} model",
         "modelCount_plural": "{{count}} models",
-        "vramPercent": "VRAM {{percent}}%"
+        "vramPercent": "VRAM {{percent}}%",
+        "unknownPlacement": "Placement unknown (no GPU attributed)"
       },
       "gpu": {
         "utilTemp": "{{util}}% util · {{temp}}°C",

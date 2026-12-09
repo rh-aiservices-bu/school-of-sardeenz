@@ -74,7 +74,9 @@ import {
   buildDeviceBarData,
   buildKvcacheData,
   buildWorkerBarData,
+  modelBelongsToDevice,
   summarizeWorkerVram,
+  type AttributedModelBytes,
   type StackedBarSegment,
   type WorkerBarSegment,
 } from '../utils/gpuMemoryPanel';
@@ -272,6 +274,157 @@ function ModelLegendRow({ color, children }: { color?: string; children: React.R
 }
 
 // ---------------------------------------------------------------------------
+// ModelActionRow — one model line with its admin action kebab
+// ---------------------------------------------------------------------------
+
+/**
+ * One model line (dot, name, bytes) with its action kebab. Shared by the per-GPU cards and the
+ * worker-level list of instances whose placement is unknown, so an instance stays actionable
+ * wherever the panel shows it. `moveDevices` is the source device set handed to the move modal;
+ * omit it when the instance names no device — the modal needs a source GPU set, so Move is not
+ * offered there.
+ */
+function ModelActionRow({
+  model,
+  color,
+  canMove,
+  moveDevices,
+  onMove,
+  onError,
+}: {
+  model: AttributedModelBytes;
+  color?: string;
+  canMove: boolean;
+  moveDevices?: number[];
+  onMove?: (source: MoveSource) => void;
+  onError: (message: string | null) => void;
+}) {
+  const { t } = useTranslation('cluster');
+  const sleepInstance = useSleepInstance();
+  const wakeInstance = useWakeInstance();
+  const stopInstance = useDeleteInstance();
+  const [isOpen, setIsOpen] = useState(false);
+
+  const hasInstance = Boolean(model.instanceId);
+  const canSleep = model.state === ModelLifecycleState.ACTIVE;
+  const canWake = model.state === ModelLifecycleState.SLEEPING;
+  const canStop =
+    model.state === ModelLifecycleState.ACTIVE ||
+    model.state === ModelLifecycleState.SLEEPING ||
+    model.state === ModelLifecycleState.ERROR;
+  const isPending =
+    (sleepInstance.isPending && sleepInstance.variables?.instanceId === model.instanceId) ||
+    (wakeInstance.isPending && wakeInstance.variables?.instanceId === model.instanceId) ||
+    (stopInstance.isPending && stopInstance.variables?.instanceId === model.instanceId);
+
+  const mutateInstance = (action: 'sleep' | 'wake' | 'stop') => {
+    if (!model.instanceId) return;
+    setIsOpen(false);
+    onError(null);
+    const variables = { modelName: model.modelName, instanceId: model.instanceId };
+    const mutation =
+      action === 'sleep' ? sleepInstance : action === 'wake' ? wakeInstance : stopInstance;
+    mutation.mutate(variables, {
+      onError: (error) =>
+        onError(
+          error instanceof Error ? error.message : t('overview.modelsPlacement.actions.failed'),
+        ),
+    });
+  };
+
+  return (
+    <div
+      style={{
+        minHeight: '28px',
+        display: 'flex',
+        alignItems: 'center',
+        gap: 'var(--pf-t--global--spacer--xs)',
+      }}
+    >
+      <span
+        style={{
+          fontSize: 'var(--pf-t--global--font--size--xs)',
+          flex: 1,
+          minWidth: 0,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          opacity: model.sleeping ? 0.7 : 1,
+        }}
+      >
+        <span style={{ color }}>●</span> {model.displayName ?? model.modelName}
+        {model.sleeping && <SleepingMoon />} ({formatBytes(model.bytes)})
+      </span>
+      {canMove && (
+        <Dropdown
+          isOpen={isOpen}
+          onSelect={() => setIsOpen(false)}
+          onOpenChange={(open) => {
+            if (!open) setIsOpen(false);
+          }}
+          toggle={(toggleRef) => (
+            <MenuToggle
+              ref={toggleRef}
+              variant="plain"
+              isExpanded={isOpen}
+              isDisabled={!hasInstance || isPending}
+              aria-label={t('overview.modelsPlacement.actions.ariaLabel', {
+                model: model.displayName ?? model.modelName,
+              })}
+              onClick={() => setIsOpen(!isOpen)}
+            >
+              <EllipsisVIcon />
+            </MenuToggle>
+          )}
+          popperProps={{ position: 'right' }}
+        >
+          <DropdownList>
+            <DropdownItem
+              key={canWake ? 'wake' : 'sleep'}
+              isDisabled={!hasInstance || (!canSleep && !canWake)}
+              onClick={() => mutateInstance(canWake ? 'wake' : 'sleep')}
+            >
+              {t(
+                canWake
+                  ? 'overview.modelsPlacement.actions.wake'
+                  : 'overview.modelsPlacement.actions.sleep',
+              )}
+            </DropdownItem>
+            {moveDevices && moveDevices.length > 0 && (
+              <DropdownItem
+                key="move"
+                isDisabled={!hasInstance || model.state !== ModelLifecycleState.ACTIVE || !onMove}
+                onClick={() => {
+                  if (!model.instanceId || model.state !== ModelLifecycleState.ACTIVE || !onMove)
+                    return;
+                  setIsOpen(false);
+                  onMove({
+                    modelName: model.modelName,
+                    instanceId: model.instanceId,
+                    workerId: '',
+                    deviceIndices: moveDevices,
+                  });
+                }}
+              >
+                {t('overview.modelsPlacement.actions.move')}
+              </DropdownItem>
+            )}
+            <DropdownItem
+              key="stop"
+              isDanger
+              isDisabled={!hasInstance || !canStop}
+              onClick={() => mutateInstance('stop')}
+            >
+              {t('overview.modelsPlacement.actions.stop')}
+            </DropdownItem>
+          </DropdownList>
+        </Dropdown>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // GpuCard — one device's stacked VRAM bar + model chip row
 // ---------------------------------------------------------------------------
 
@@ -290,10 +443,6 @@ function GpuCard({
 }) {
   const { t } = useTranslation('cluster');
   const navigate = useNavigate();
-  const sleepInstance = useSleepInstance();
-  const wakeInstance = useWakeInstance();
-  const stopInstance = useDeleteInstance();
-  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const attributed = useMemo(
@@ -320,19 +469,29 @@ function GpuCard({
     return map;
   }, [bar.entries]);
 
-  /** Legend dot colors: the same color the segment renders with (undefined for a zero-byte row). */
+  const hasAnyAttribution = useMemo(
+    () => (models ?? []).some((model) => (model.deviceIndices?.length ?? 0) > 0),
+    [models],
+  );
+
+  /** Legend dot colors: the same color the segment renders with. */
   const colorByKey = useMemo(
     () => new Map(bar.segments.map((segment) => [segment.key, segment.color])),
     [bar.segments],
   );
 
-  // Every model with an instance — ERROR/STARTING models carry no NVML bytes (measured-only
-  // doctrine) but must still get action rows (Stop an ERROR instance).
+  // Every model placed on THIS device, including ones without measured bytes here (SLEEPING,
+  // ERROR, STARTING — measured-only doctrine) so they still get action rows. A model placed on
+  // another device must not be repeated here: 0-byte rows are per-device, not per-worker.
   const actionModels = useMemo(() => {
     const withBytes = new Set(bar.entries.map((entry) => entry.key));
     const extra = (models ?? []).filter((model) => {
-      const key = model.instanceId ? `${model.modelName}#${model.instanceId}` : model.modelName;
-      return model.instanceId && !withBytes.has(key);
+      if (!model.instanceId) return false;
+      const key = `${model.modelName}#${model.instanceId}`;
+      return (
+        !withBytes.has(key) &&
+        modelBelongsToDevice(model, device.deviceIndex, workerDeviceCount, hasAnyAttribution)
+      );
     });
     return [
       ...bar.entries,
@@ -351,7 +510,7 @@ function GpuCard({
         a.modelName.localeCompare(b.modelName) ||
         (a.instanceId ?? '').localeCompare(b.instanceId ?? ''),
     );
-  }, [bar.entries, models]);
+  }, [bar.entries, models, device.deviceIndex, workerDeviceCount, hasAnyAttribution]);
 
   const header = device.deviceName ?? `GPU ${device.deviceIndex} · ${device.deviceType}`;
   const hasUtilOrTemp = device.utilizationPercent != null || device.temperatureC != null;
@@ -428,152 +587,37 @@ function GpuCard({
         every user; the actions dropdown is admin-only. Other/Free ride at the bottom as
         legend rows without a kebab, same look as the model rows.
       */}
-      {(actionModels.length > 0 || bar.otherBytes > 0) && (
-        <div
-          style={{
-            marginTop: '4px',
-            display: 'flex',
-            flexDirection: 'column',
-          }}
-        >
-          {actionModels.map((model) => {
-            const hasInstance = Boolean(model.instanceId);
-            const canSleep = model.state === ModelLifecycleState.ACTIVE;
-            const canWake = model.state === ModelLifecycleState.SLEEPING;
-            const canStop =
-              model.state === ModelLifecycleState.ACTIVE ||
-              model.state === ModelLifecycleState.SLEEPING ||
-              model.state === ModelLifecycleState.ERROR;
-            const isPending =
-              (sleepInstance.isPending &&
-                sleepInstance.variables?.instanceId === model.instanceId) ||
-              (wakeInstance.isPending && wakeInstance.variables?.instanceId === model.instanceId) ||
-              (stopInstance.isPending && stopInstance.variables?.instanceId === model.instanceId);
-
-            const mutateInstance = (action: 'sleep' | 'wake' | 'stop') => {
-              if (!model.instanceId) return;
-              setOpenMenuKey(null);
-              setActionError(null);
-              const variables = { modelName: model.modelName, instanceId: model.instanceId };
-              const mutation =
-                action === 'sleep'
-                  ? sleepInstance
-                  : action === 'wake'
-                    ? wakeInstance
-                    : stopInstance;
-              mutation.mutate(variables, {
-                onError: (error) =>
-                  setActionError(
-                    error instanceof Error
-                      ? error.message
-                      : t('overview.modelsPlacement.actions.failed'),
-                  ),
-              });
-            };
-
-            return (
-              <div
-                key={model.key}
-                style={{
-                  minHeight: '28px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 'var(--pf-t--global--spacer--xs)',
-                }}
-              >
-                <span
-                  style={{
-                    fontSize: 'var(--pf-t--global--font--size--xs)',
-                    flex: 1,
-                    minWidth: 0,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    opacity: model.sleeping ? 0.7 : 1,
-                  }}
-                >
-                  <span style={{ color: colorByKey.get(model.key) }}>●</span>{' '}
-                  {model.displayName ?? model.modelName}
-                  {model.sleeping && <SleepingMoon />} ({formatBytes(model.bytes)})
-                </span>
-                {canMove && (
-                  <Dropdown
-                    isOpen={openMenuKey === model.key}
-                    onSelect={() => setOpenMenuKey(null)}
-                    onOpenChange={(isOpen) => {
-                      if (!isOpen) setOpenMenuKey(null);
-                    }}
-                    toggle={(toggleRef) => (
-                      <MenuToggle
-                        ref={toggleRef}
-                        variant="plain"
-                        isExpanded={openMenuKey === model.key}
-                        isDisabled={!hasInstance || isPending}
-                        aria-label={t('overview.modelsPlacement.actions.ariaLabel', {
-                          model: model.displayName ?? model.modelName,
-                        })}
-                        onClick={() => setOpenMenuKey(openMenuKey === model.key ? null : model.key)}
-                      >
-                        <EllipsisVIcon />
-                      </MenuToggle>
-                    )}
-                    popperProps={{ position: 'right' }}
-                  >
-                    <DropdownList>
-                      <DropdownItem
-                        key={canWake ? 'wake' : 'sleep'}
-                        isDisabled={!hasInstance || (!canSleep && !canWake)}
-                        onClick={() => mutateInstance(canWake ? 'wake' : 'sleep')}
-                      >
-                        {t(
-                          canWake
-                            ? 'overview.modelsPlacement.actions.wake'
-                            : 'overview.modelsPlacement.actions.sleep',
-                        )}
-                      </DropdownItem>
-                      <DropdownItem
-                        key="move"
-                        isDisabled={!hasInstance || model.state !== ModelLifecycleState.ACTIVE}
-                        onClick={() => {
-                          if (!model.instanceId || model.state !== ModelLifecycleState.ACTIVE)
-                            return;
-                          setOpenMenuKey(null);
-                          onMove({
-                            modelName: model.modelName,
-                            instanceId: model.instanceId,
-                            workerId: '',
-                            deviceIndices: models?.find(
-                              (candidate) => candidate.instanceId === model.instanceId,
-                            )?.deviceIndices ?? [device.deviceIndex],
-                          });
-                        }}
-                      >
-                        {t('overview.modelsPlacement.actions.move')}
-                      </DropdownItem>
-                      <DropdownItem
-                        key="stop"
-                        isDanger
-                        isDisabled={!hasInstance || !canStop}
-                        onClick={() => mutateInstance('stop')}
-                      >
-                        {t('overview.modelsPlacement.actions.stop')}
-                      </DropdownItem>
-                    </DropdownList>
-                  </Dropdown>
-                )}
-              </div>
-            );
-          })}
-          {bar.otherBytes > 0 && (
-            <ModelLegendRow color={colorByKey.get('Other')}>
-              {t('overview.modelsPlacement.legend.other')} ({formatBytes(bar.otherBytes)})
-            </ModelLegendRow>
-          )}
-          <ModelLegendRow color={colorByKey.get('Free')}>
-            {t('overview.modelsPlacement.legend.free', { value: formatBytes(bar.freeBytes) })}
+      {/* Always rendered: an empty GPU still shows its Free legend (the whole device is free). */}
+      <div
+        style={{
+          marginTop: '4px',
+          display: 'flex',
+          flexDirection: 'column',
+        }}
+      >
+        {actionModels.map((model) => (
+          <ModelActionRow
+            key={model.key}
+            model={model}
+            color={colorByKey.get(model.key) ?? colorFor(model.modelName)}
+            canMove={canMove}
+            moveDevices={
+              models?.find((candidate) => candidate.instanceId === model.instanceId)
+                ?.deviceIndices ?? [device.deviceIndex]
+            }
+            onMove={onMove}
+            onError={setActionError}
+          />
+        ))}
+        {bar.otherBytes > 0 && (
+          <ModelLegendRow color={colorByKey.get('Other')}>
+            {t('overview.modelsPlacement.legend.other')} ({formatBytes(bar.otherBytes)})
           </ModelLegendRow>
-        </div>
-      )}
+        )}
+        <ModelLegendRow color={colorByKey.get('Free')}>
+          {t('overview.modelsPlacement.legend.free', { value: formatBytes(bar.freeBytes) })}
+        </ModelLegendRow>
+      </div>
 
       {actionError && (
         <Alert
@@ -635,10 +679,39 @@ function WorkerCard({
   canMove: boolean;
 }) {
   const { t } = useTranslation('cluster');
+  const colorFor = useContext(ModelColorContext);
+  const [actionError, setActionError] = useState<string | null>(null);
   const modelCount = worker.models?.length ?? 0;
   const { usedPercent } = summarizeWorkerVram(worker.devices);
   const statusColor = status ? getWorkerStatusColor(status) : undefined;
   const statusLabel = status ? status.charAt(0) + status.slice(1).toLowerCase() : null;
+
+  // Instances no device can claim (no `deviceIndices` once another model carries attribution, or
+  // on a multi-device worker) are listed once at worker level — never copied onto every GPU card,
+  // which would assert a placement the data does not support. A single-device worker owns every
+  // unattributed model when nothing is attributed, so only that case stays off this list.
+  const unknownModels = useMemo(() => {
+    const list = worker.models ?? [];
+    const hasAnyAttribution = list.some((model) => (model.deviceIndices?.length ?? 0) > 0);
+    if (worker.devices.length === 1 && !hasAnyAttribution) return [];
+    return list
+      .filter((model) => model.instanceId && (model.deviceIndices?.length ?? 0) === 0)
+      .map((model) => ({
+        key: `${model.modelName}#${model.instanceId}`,
+        modelName: model.modelName,
+        displayName: model.displayName,
+        instanceId: model.instanceId,
+        state: model.state,
+        bytes: model.memoryUsedBytes ?? 0,
+        sleeping: model.state === ModelLifecycleState.SLEEPING,
+      }))
+      .sort(
+        (a, b) =>
+          b.bytes - a.bytes ||
+          a.modelName.localeCompare(b.modelName) ||
+          (a.instanceId ?? '').localeCompare(b.instanceId ?? ''),
+      );
+  }, [worker.devices.length, worker.models]);
 
   return (
     <div>
@@ -713,6 +786,46 @@ function WorkerCard({
           </span>
         )}
       </div>
+
+      {unknownModels.length > 0 && (
+        <div
+          style={{
+            marginTop: 'var(--pf-t--global--spacer--sm)',
+            padding: '0 var(--pf-t--global--spacer--sm)',
+          }}
+        >
+          <div
+            style={{
+              fontSize: 'var(--pf-t--global--font--size--xs)',
+              color: 'var(--pf-t--global--text--color--subtle)',
+            }}
+          >
+            {t('overview.modelsPlacement.worker.unknownPlacement')}
+          </div>
+          {unknownModels.map((model) => (
+            <ModelActionRow
+              key={model.key}
+              model={model}
+              color={colorFor(model.modelName)}
+              canMove={canMove}
+              onMove={(source) => onMove({ ...source, workerId: worker.workerId })}
+              onError={setActionError}
+            />
+          ))}
+        </div>
+      )}
+
+      {actionError && (
+        <Alert
+          variant="danger"
+          isInline
+          isPlain
+          title={t('overview.modelsPlacement.actions.failed')}
+          style={{ marginTop: 'var(--pf-t--global--spacer--xs)' }}
+        >
+          {actionError}
+        </Alert>
+      )}
 
       {/* Summary — under the card so the header line stays single-line */}
       <div

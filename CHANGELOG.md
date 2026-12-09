@@ -1884,6 +1884,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   worker's wait, and ADR-031 §3 carries the pointer to ADR-041 §8, which supersedes its
   pre-#371 data-store text.
 
+### Fixed
+
+- **The Models placement panel lists a model only on the GPU that holds it.** GpuCard appended
+  every worker model without measured bytes on *that* device as a 0-byte action row, so a
+  multi-GPU worker repeated each model on every GPU card — GPU 1 showed the models placed on
+  GPU 0, each at 0 B. Rows (and the bar/legend behind them) now share one ownership predicate
+  with `attributeModelsToDevice`: a model appears only on the devices its `deviceIndices` name,
+  with the single-device fallback unchanged; an instance with no attribution on a multi-device
+  worker is listed once at worker level as "Placement unknown" instead of on every card. An
+  empty GPU now renders only its Free legend (and Other when the device reports unattributed
+  usage), and 0-byte rows keep their model's assigned color instead of an unstyled dot.
+
 ## [0.2.1] - 2026-10-29
 
 Records what had accumulated in `[Unreleased]` when the application version was bumped to 0.2.1

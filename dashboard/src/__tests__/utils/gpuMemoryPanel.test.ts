@@ -10,6 +10,7 @@ import {
   buildDeviceBarData,
   buildKvcacheData,
   buildWorkerBarData,
+  modelBelongsToDevice,
   summarizeWorkerVram,
   KVCACHE_COLORS,
 } from '../../utils/gpuMemoryPanel';
@@ -69,6 +70,17 @@ describe('attributeModelsToDevice', () => {
     const models = [makeModel({ memoryUsedBytes: 3 * 1024 ** 3 })];
     const attributed = attributeModelsToDevice(device, 2, models);
     expect(attributed).toHaveLength(0);
+  });
+
+  it('returns nothing for a device no model names (a GPU 0 model must not repeat on GPU 1)', () => {
+    const models = [
+      makeModel({ modelName: 'llama', deviceIndices: [0], memoryUsedBytes: 8 * 1024 ** 3 }),
+      makeModel({ modelName: 'mistral', deviceIndices: [0], memoryUsedBytes: 4 * 1024 ** 3 }),
+    ];
+    const gpu0 = attributeModelsToDevice(makeDevice({ deviceIndex: 0 }), 2, models);
+    const gpu1 = attributeModelsToDevice(makeDevice({ deviceIndex: 1 }), 2, models);
+    expect(gpu0.map((m) => m.modelName)).toEqual(['llama', 'mistral']);
+    expect(gpu1).toEqual([]);
   });
 
   it('returns an empty array when there are no models', () => {
@@ -347,5 +359,32 @@ describe('summarizeWorkerVram', () => {
 
   it('returns 0% for a worker with no devices (divide-by-zero guard)', () => {
     expect(summarizeWorkerVram([]).usedPercent).toBe(0);
+  });
+});
+
+describe('modelBelongsToDevice', () => {
+  it('attaches a model only to the devices it names', () => {
+    const model = makeModel({ deviceIndices: [0] });
+    expect(modelBelongsToDevice(model, 0, 2, true)).toBe(true);
+    expect(modelBelongsToDevice(model, 1, 2, true)).toBe(false);
+  });
+
+  it('attaches a tensor-parallel model to every device it names', () => {
+    const model = makeModel({ deviceIndices: [0, 1] });
+    expect(modelBelongsToDevice(model, 0, 2, true)).toBe(true);
+    expect(modelBelongsToDevice(model, 1, 2, true)).toBe(true);
+  });
+
+  it('gives an unattributed model to a single-device worker when nothing carries attribution', () => {
+    expect(modelBelongsToDevice(makeModel(), 0, 1, false)).toBe(true);
+  });
+
+  it('claims an unattributed model for no device on a multi-device worker', () => {
+    expect(modelBelongsToDevice(makeModel(), 0, 2, false)).toBe(false);
+    expect(modelBelongsToDevice(makeModel(), 1, 2, false)).toBe(false);
+  });
+
+  it('does not fall back for an unattributed model once another model carries attribution', () => {
+    expect(modelBelongsToDevice(makeModel(), 0, 1, true)).toBe(false);
   });
 });
