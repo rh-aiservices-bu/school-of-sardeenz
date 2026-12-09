@@ -135,7 +135,7 @@ describe.skipIf(!AVAILABLE)('shared catalog read model (#404)', () => {
     const a = moduleStore(harness, dirA, new StubImporter(1500));
     const b = moduleStore(replica, dirB, new StubImporter(1), () => false);
 
-    await a.startImport(entry());
+    a.startImport(entry());
     await waitFor(async () => (await b.getAllTransient()).has('vllm-0.21'));
     // The mirror carries the leader's percentages, not a follower's fs-derived view.
     expect((await b.getAllTransient()).get('vllm-0.21')?.state).toBe(CatalogItemState.IMPORTING);
@@ -188,7 +188,7 @@ describe.skipIf(!AVAILABLE)('shared catalog read model (#404)', () => {
       () => leaderFlag,
     );
 
-    await a.startImport(entry());
+    a.startImport(entry());
     await waitFor(() => Promise.resolve(warnings.some((m) => /no longer the leader/.test(m))));
     expect(await a.listImportedStems()).toHaveLength(0);
     // The mirror keeps the last leader-written percentage and is left to expire with its TTL.
@@ -205,7 +205,7 @@ describe.skipIf(!AVAILABLE)('shared catalog read model (#404)', () => {
       import: () => Promise.reject(new Error('pull failed')),
     };
     const a = moduleStore(harness, dirA, failing);
-    await a.startImport(entry());
+    a.startImport(entry());
 
     const b = moduleStore(replica, dirB, new StubImporter(1), () => false);
     await waitFor(

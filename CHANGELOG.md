@@ -557,7 +557,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   one process; retry once the operation finishes. A replica that has stopped leading answers
   `503 NOT_LEADER` to **Import** and **Uninstall** instead of dispatching a launch, deleting files
   or writing catalog state — including the failure path, whose `FAILED` can no longer overwrite the
-  new leader's `IMPORTING` marker. The shared status key is display data only — an `IMPORTING`
+  new leader's `IMPORTING` marker. The shared mirror is keyed by the destination SIF path rather
+  than by catalog id — the path is the import resource — and each catalog entry's view binds that
+  path's status to the entry's current id, so an id a catalog refresh remapped cannot show another
+  entry's percentage or block the new path; a removal clears the mirror of its own path only, so it
+  cannot erase a newer import's status. Admission, single-flight, reservation, the initial mirror
+  write and the importer launch are one synchronous block, so no await sits between the leader check
+  and the launch, and every filesystem or mirror mutation reached after an await (each rename and
+  unlink on the import and uninstall paths, each status write) is preceded by a fresh leadership
+  check — as are the terminal cluster events and notifications, so a replica demoted while a
+  terminal write is in flight announces nothing and mutates nothing further. A replica demoted
+  before the publish rename abandons the import and leaves its temp files for the startup sweep (a
+  demotion inside that final check can still publish the same digest-pinned artifact, since the
+  process is being stopped anyway). The shared status key is display data only — an `IMPORTING`
   marker lives five minutes, refreshed on every progress write and by a best-effort heartbeat while
   the importing process still leads, so a slow layer pull or the 80 % → 100 %
   signature-verification step cannot let it lapse mid-import; a failure stays visible with no

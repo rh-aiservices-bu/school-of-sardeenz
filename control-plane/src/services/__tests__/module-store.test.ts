@@ -5,7 +5,7 @@ import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClusterEventType, CatalogItemState, type ControlPlaneComponents } from '@sardeenz/types';
-import { ModuleStoreService } from '../module-store.js';
+import { ModuleStoreService, type ModuleNotifier } from '../module-store.js';
 import { StubImporter, type SifImporter } from '../sif-importer.js';
 import { buildCatalogView } from '../catalog-view.js';
 import type { CatalogEntry } from '../catalog-service.js';
@@ -15,13 +15,18 @@ type ClusterEvent = ControlPlaneComponents['schemas']['ClusterEvent'];
 
 // Injects filesystem faults so lifecycle windows are reachable without a real ENOSPC or a slow
 // disk. `failRenameTo` breaks the "SIF published, sidecar not" window; `holdUnlinkSuffix` parks one
-// unlink so a test can interleave a request with an uninstall's deletion. Every other fs call
-// proxies to the real module; each flag is armed per test and reset after it.
+// unlink so a test can interleave a request with an uninstall's deletion; `holdAccess` parks the
+// existence probe an uninstall awaits before it may delete, so a demotion can be observed exactly
+// between admission and the first unlink. Every other fs call proxies to the real module; each flag
+// is armed per test and reset after it.
 const fsFault = vi.hoisted(() => ({
   failRenameTo: undefined as string | undefined,
   holdUnlinkSuffix: undefined as string | undefined,
   releaseUnlink: undefined as (() => void) | undefined,
   onUnlinkHeld: undefined as (() => void) | undefined,
+  holdAccess: false,
+  onAccessHeld: undefined as (() => void) | undefined,
+  releaseAccess: undefined as (() => void) | undefined,
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -48,6 +53,16 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
       return actual.unlink(path);
     },
+    access: async (path: string, mode?: number) => {
+      if (fsFault.holdAccess) {
+        fsFault.holdAccess = false;
+        fsFault.onAccessHeld?.();
+        await new Promise<void>((resolve) => {
+          fsFault.releaseAccess = resolve;
+        });
+      }
+      return actual.access(path, mode);
+    },
   };
 });
 
@@ -56,6 +71,9 @@ afterEach(() => {
   fsFault.holdUnlinkSuffix = undefined;
   fsFault.releaseUnlink = undefined;
   fsFault.onUnlinkHeld = undefined;
+  fsFault.holdAccess = false;
+  fsFault.onAccessHeld = undefined;
+  fsFault.releaseAccess = undefined;
 });
 
 const DIGEST = 'a'.repeat(64);
@@ -101,6 +119,12 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
+// A phase boundary, not a delay: after a parked write settles, every remaining step of the store's
+// continuation is synchronous or microtask-only, so one `setImmediate` runs it to completion.
+function drainContinuations(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 describe('ModuleStoreService with StubImporter', () => {
   let dir: string;
   let events: ClusterEvent[];
@@ -127,7 +151,7 @@ describe('ModuleStoreService with StubImporter', () => {
   });
 
   it('imports a SIF, emits progress/completed events, and reflects it in listImportedStems', async () => {
-    const status = await store.startImport(entry());
+    const status = store.startImport(entry());
     expect(status.state).toBe(CatalogItemState.IMPORTING);
 
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
@@ -164,10 +188,8 @@ describe('ModuleStoreService with StubImporter', () => {
       () => true,
     );
     // Two concurrent requests in one process: the in-flight map lets exactly one launch.
-    const [first, second] = await Promise.all([
-      slow.startImport(entry()),
-      slow.startImport(entry()),
-    ]);
+    const first = slow.startImport(entry());
+    const second = slow.startImport(entry());
     expect(first.state).toBe(CatalogItemState.IMPORTING);
     expect(second.state).toBe(CatalogItemState.IMPORTING);
     expect(events.filter((e) => e.type === ClusterEventType.CATALOG_IMPORT_STARTED)).toHaveLength(
@@ -204,7 +226,7 @@ describe('ModuleStoreService with StubImporter', () => {
       logger,
       () => true,
     );
-    await s.startImport(entry());
+    s.startImport(entry());
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED));
     const transient = (await s.getAllTransient()).get('vllm-0.21');
     expect(transient?.state).toBe(CatalogItemState.FAILED);
@@ -246,7 +268,7 @@ describe('ModuleStoreService with StubImporter', () => {
     const SHIM = '337e0aeba53554c42b5e920011ed592fd4f30e8b';
 
     it('writes schemaVersion 2 with the shim source and reads it back', async () => {
-      await store.startImport(entry({ shimSource: SHIM }));
+      store.startImport(entry({ shimSource: SHIM }));
       await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
 
       const metadata = JSON.parse(
@@ -262,7 +284,7 @@ describe('ModuleStoreService with StubImporter', () => {
     });
 
     it('writes schemaVersion 2 without a shimSource key when the entry has none', async () => {
-      await store.startImport(entry());
+      store.startImport(entry());
       await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
 
       const metadata = JSON.parse(
@@ -307,7 +329,7 @@ describe('ModuleStoreService with StubImporter', () => {
   });
 
   it('imported stub SIF has the expected placeholder content', async () => {
-    await store.startImport(entry());
+    store.startImport(entry());
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
     const content = await readFile(join(dir, 'vllm-0.21.sif'), 'utf8');
     expect(content).toContain('SARDEENZ-DEV-STUB-SIF');
@@ -361,7 +383,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
   it('an import on A is visible from B while it runs', async () => {
     const a = leader(dirA, new StubImporter(200));
     const b = follower(dirB);
-    await a.startImport(entry());
+    a.startImport(entry());
     const seen = await b.getAllTransient();
     expect(seen.size).toBe(1);
     expect(seen.get('vllm-0.21')?.state).toBe(CatalogItemState.IMPORTING);
@@ -389,7 +411,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
     const a = leader(dirA, gated);
     const b = follower(dirB);
 
-    await a.startImport(entry());
+    a.startImport(entry());
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_PROGRESS));
     const initial = fake.raw.get(KEY)!.expiresAt;
     expect(initial).toBe(300_000);
@@ -419,7 +441,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
       };
       const a = leader(dirA, silent);
       const b = follower(dirB);
-      await a.startImport(entry());
+      a.startImport(entry());
       expect((await b.getAllTransient()).get('vllm-0.21')?.state).toBe(CatalogItemState.IMPORTING);
 
       // 6 × 60 s = 360 s of silence: more than the 300 s mirror TTL, so progress-only refreshing
@@ -467,7 +489,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
       () => leaderFlag,
     );
     const b = follower(dirB);
-    await a.startImport(entry());
+    a.startImport(entry());
     await waitFor(() => progressed);
     expect((await b.getAllTransient()).get('vllm-0.21')?.percentComplete).toBe(40);
 
@@ -477,8 +499,11 @@ describe('ModuleStoreService shared import state (#404)', () => {
       log.warn.mock.calls.some(([, msg]) => /no longer the leader/.test(String(msg))),
     );
 
-    // Nothing was published and the mirror still shows the last leader-written percentage.
-    expect((await readdir(dirA)).filter((f) => f.includes('.sif'))).toHaveLength(0);
+    // Nothing was published and the mirror still shows the last leader-written percentage. A
+    // demoted replica mutates nothing further, so the importer's own temp files stay behind for the
+    // startup sweep instead of being deleted by a process that no longer leads.
+    const published = (await readdir(dirA)).filter((f) => f.includes('.sif') && !f.startsWith('.'));
+    expect(published).toEqual([]);
     expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED)).toBe(false);
     expect(events.filter((e) => e.type === ClusterEventType.CATALOG_IMPORT_PROGRESS)).toHaveLength(
       1,
@@ -507,7 +532,8 @@ describe('ModuleStoreService shared import state (#404)', () => {
       },
     };
     const a = leader(dirA, counting);
-    const [first, second] = await Promise.all([a.startImport(entry()), a.startImport(entry())]);
+    const first = a.startImport(entry());
+    const second = a.startImport(entry());
 
     expect(first).toBe(second);
     expect(events.filter((e) => e.type === ClusterEventType.CATALOG_IMPORT_STARTED)).toHaveLength(
@@ -549,7 +575,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
   it('a FAILED marker persists with no TTL', async () => {
     const a = leader(dirA, failingImporter('pull failed'));
     const b = follower(dirB);
-    await a.startImport(entry());
+    a.startImport(entry());
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED));
 
     expect(fake.raw.get(KEY)?.expiresAt).toBeUndefined();
@@ -562,7 +588,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
   it('a successful import deletes the marker', async () => {
     const a = leader(dirA);
     const b = follower(dirB);
-    await a.startImport(entry());
+    a.startImport(entry());
     expect((await b.getAllTransient()).size).toBe(1);
 
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
@@ -599,7 +625,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
     const a = leader(dirA, gated);
     await writeFile(join(dirA, 'vllm-0.21.sif'), 'old-SIF\n');
     await writeFile(join(dirA, 'vllm-0.21.sif.metadata.json'), '{}\n');
-    await a.startImport(entry());
+    a.startImport(entry());
     const mirrored = fake.raw.get(KEY)?.value;
     expect(mirrored).toBeDefined();
 
@@ -637,7 +663,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
     };
     const a = leader(dirA, gated);
     await writeFile(join(dirA, 'vllm-0.21.sif'), 'old-SIF\n');
-    await a.startImport(entry());
+    a.startImport(entry());
 
     await expect(a.uninstall(entry({ id: 'vllm-0.21-next' }))).rejects.toMatchObject({
       code: 'MODULE_IN_USE',
@@ -654,7 +680,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
     try {
       fsFault.failRenameTo = '.sif.metadata.json';
       const a = leader(dirA);
-      await a.startImport(entry());
+      a.startImport(entry());
       await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED));
 
       await expect(readFile(join(dirA, 'vllm-0.21.sif'))).rejects.toMatchObject({ code: 'ENOENT' });
@@ -669,11 +695,11 @@ describe('ModuleStoreService shared import state (#404)', () => {
   });
 
   it('a re-import clears a FAILED marker and starts again', async () => {
-    await leader(dirA, failingImporter('boom')).startImport(entry());
+    leader(dirA, failingImporter('boom')).startImport(entry());
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED));
 
     const honest = leader(dirA);
-    const status = await honest.startImport(entry());
+    const status = honest.startImport(entry());
     expect(status.state).toBe(CatalogItemState.IMPORTING);
     expect(status.percentComplete).toBe(0);
 
@@ -692,7 +718,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
       300,
     );
     const a = leader(dirA);
-    const status = await a.startImport(entry());
+    const status = a.startImport(entry());
     expect(status.percentComplete).toBe(0);
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
     expect(fake.raw.has(KEY)).toBe(false);
@@ -750,12 +776,12 @@ describe('ModuleStoreService shared import state (#404)', () => {
       },
     });
 
-    await a.startImport(entry());
+    a.startImport(entry());
     await delIssued.promise;
     expect(launches).toBe(1);
 
     // A same-id retry while the write is parked must see the live import, not launch a second one.
-    const retry = await a.startImport(entry());
+    const retry = a.startImport(entry());
     expect(retry.state).toBe(CatalogItemState.IMPORTING);
     expect(launches).toBe(1);
     // The reservation is still there: the marker was not erased and no second STARTED was emitted.
@@ -767,7 +793,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
 
     delGate.resolve();
     // Still inside the settlement: the entry outlives the await, so this retry reports the import.
-    expect((await a.startImport(entry())).state).toBe(CatalogItemState.IMPORTING);
+    expect(a.startImport(entry()).state).toBe(CatalogItemState.IMPORTING);
     expect(launches).toBe(1);
 
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
@@ -775,7 +801,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
     expect(launches).toBe(1);
 
     // Only now is the path free: a fresh import launches a second importer.
-    await a.startImport(entry());
+    a.startImport(entry());
     await waitFor(
       () => events.filter((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED).length === 2,
     );
@@ -797,12 +823,12 @@ describe('ModuleStoreService shared import state (#404)', () => {
       },
     };
     const a = leader(dirA, counting);
-    const first = await a.startImport(entry());
+    const first = a.startImport(entry());
     expect(first.state).toBe(CatalogItemState.IMPORTING);
     await progressed.promise;
 
     // Same destination, new id (a refreshed catalog can reassign the id for one SIF stem).
-    const second = await a.startImport(entry({ id: 'vllm-0.21-next' }));
+    const second = a.startImport(entry({ id: 'vllm-0.21-next' }));
     expect(second.id).toBe('vllm-0.21-next');
     expect(second.state).toBe(CatalogItemState.IMPORTING);
     expect(second.percentComplete).toBe(40);
@@ -834,11 +860,10 @@ describe('ModuleStoreService shared import state (#404)', () => {
     const removal = a.uninstall(entry());
     await unlinkHeld.promise;
 
-    await expect(a.startImport(entry())).rejects.toMatchObject({
-      statusCode: 409,
-      code: 'MODULE_IN_USE',
-    });
-    await expect(a.startImport(entry({ id: 'vllm-0.21-next' }))).rejects.toThrow(
+    expect(() => a.startImport(entry())).toThrow(
+      expect.objectContaining({ statusCode: 409, code: 'MODULE_IN_USE' }),
+    );
+    expect(() => a.startImport(entry({ id: 'vllm-0.21-next' }))).toThrow(
       /uninstall is in progress/,
     );
     // No importer launched, no mirror written, and the files are still the removal's to delete.
@@ -850,7 +875,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
     expect(await removal).toBe(true);
     await expect(readFile(join(dirA, 'vllm-0.21.sif'))).rejects.toMatchObject({ code: 'ENOENT' });
     // The path is free again: an import after the removal runs normally.
-    const status = await a.startImport(entry());
+    const status = a.startImport(entry());
     expect(status.state).toBe(CatalogItemState.IMPORTING);
     await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
   });
@@ -876,10 +901,9 @@ describe('ModuleStoreService shared import state (#404)', () => {
     );
 
     fake.commands.length = 0;
-    await expect(demoted.startImport(entry())).rejects.toMatchObject({
-      statusCode: 503,
-      code: 'NOT_LEADER',
-    });
+    expect(() => demoted.startImport(entry())).toThrow(
+      expect.objectContaining({ statusCode: 503, code: 'NOT_LEADER' }),
+    );
     await expect(demoted.uninstall(entry())).rejects.toMatchObject({
       statusCode: 503,
       code: 'NOT_LEADER',
@@ -915,7 +939,7 @@ describe('ModuleStoreService shared import state (#404)', () => {
       log,
       () => leaderFlag,
     );
-    await a.startImport(entry());
+    a.startImport(entry());
     // Let the leader's 30 % write land before the demotion, so the assertion below compares the
     // demoted process's behaviour against a real successor marker.
     await progressed.promise;
@@ -931,5 +955,241 @@ describe('ModuleStoreService shared import state (#404)', () => {
     expect(mirrored.state).toBe(CatalogItemState.IMPORTING);
     expect(mirrored.percentComplete).toBe(30);
     expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED)).toBe(false);
+  });
+});
+
+// #404 acceptance round 6: the import mirror is keyed by the destination SIF path (`sifName`), not
+// by the catalog id, and every mutation or terminal announcement reached after an await carries a
+// live leadership check in the same synchronous block.
+describe('ModuleStoreService mirrored by SIF path and demotion boundaries (#404)', () => {
+  const KEY = 'test:catalog:import:vllm-0.21';
+  const NEXT_KEY = 'test:catalog:import:vllm-0.21-next';
+  let dirA: string;
+  let dirB: string;
+  let events: ClusterEvent[];
+  let fake: FakeRedis;
+
+  beforeEach(async () => {
+    dirA = await mkdtemp(join(tmpdir(), 'sardeenz-modules-p-'));
+    dirB = await mkdtemp(join(tmpdir(), 'sardeenz-modules-q-'));
+    events = [];
+    fake = createFakeRedis();
+  });
+
+  afterEach(async () => {
+    await rm(dirA, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true });
+  });
+
+  function store(
+    dir: string,
+    opts: {
+      importer?: SifImporter;
+      leader?: () => boolean;
+      notifier?: ModuleNotifier;
+    } = {},
+  ): ModuleStoreService {
+    return new ModuleStoreService(
+      fake.client,
+      'test',
+      dir,
+      opts.importer ?? new StubImporter(1),
+      (e) => events.push(e),
+      logger,
+      opts.leader ?? (() => true),
+      opts.notifier,
+    );
+  }
+
+  const immediateImporter = (): SifImporter => ({
+    kind: 'stub',
+    import: (_entry, opts) => writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n'),
+  });
+
+  it('admits, reserves, mirrors and dispatches in one synchronous block', async () => {
+    let launches = 0;
+    const counting: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        launches++;
+        await writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n');
+      },
+    };
+    const a = store(dirA, { importer: counting });
+
+    fake.commands.length = 0;
+    const status = a.startImport(entry());
+    // A Promise here would mean an await between the leader check and the launch, i.e. a window a
+    // demotion could land in.
+    expect(status).not.toBeInstanceOf(Promise);
+    expect((status as { state?: string }).state).toBe(CatalogItemState.IMPORTING);
+    // The display write was issued in the same block, before the importer had a chance to run.
+    expect(fake.commands).toEqual([`set:${KEY}`]);
+    expect(events.filter((e) => e.type === ClusterEventType.CATALOG_IMPORT_STARTED)).toHaveLength(
+      1,
+    );
+
+    await waitFor(() => launches === 1);
+    await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
+    expect(launches).toBe(1);
+  });
+
+  it('a demotion parked before an uninstall unlink skips the unlink and throws NOT_LEADER', async () => {
+    await writeFile(join(dirA, 'vllm-0.21.sif'), 'OLD-SIF\n');
+    await writeFile(join(dirA, 'vllm-0.21.sif.metadata.json'), '{}\n');
+    let leaderFlag = true;
+    const a = store(dirA, { leader: () => leaderFlag });
+
+    // Park the existence probe: the removal has been admitted and reserved the path, and the
+    // demotion lands before it may submit any unlink.
+    const held = deferred();
+    fsFault.holdAccess = true;
+    fsFault.onAccessHeld = held.resolve;
+    let thrown: unknown;
+    const removal = a.uninstall(entry()).catch((err: unknown) => {
+      thrown = err;
+      return false;
+    });
+    await held.promise;
+    leaderFlag = false;
+    fsFault.releaseAccess?.();
+    await removal;
+
+    expect(thrown).toMatchObject({ statusCode: 503, code: 'NOT_LEADER' });
+    expect(await readFile(join(dirA, 'vllm-0.21.sif'), 'utf8')).toBe('OLD-SIF\n');
+    expect(await readFile(join(dirA, 'vllm-0.21.sif.metadata.json'), 'utf8')).toBe('{}\n');
+    expect(fake.commands.filter((c) => c.startsWith('del:'))).toEqual([]);
+    expect(events).toHaveLength(0);
+
+    // The throw released the path reservation: a re-promoted process can remove it normally.
+    leaderFlag = true;
+    expect(await a.uninstall(entry())).toBe(true);
+  });
+
+  it('a demotion during the terminal mirror DEL withholds COMPLETED and the notification', async () => {
+    let leaderFlag = true;
+    const createNotification = vi.fn(() => Promise.resolve());
+    const a = store(dirA, {
+      importer: immediateImporter(),
+      leader: () => leaderFlag,
+      notifier: { createNotification },
+    });
+
+    // Park the terminal DELETE so the demotion is observed while it is in flight.
+    const delIssued = deferred();
+    const delGate = deferred();
+    const realDel = fake.client.del.bind(fake.client);
+    Object.assign(fake.client, {
+      del: (...keys: string[]) => {
+        if (keys.includes(KEY)) {
+          delIssued.resolve();
+          return delGate.promise.then(() => realDel(...keys));
+        }
+        return realDel(...keys);
+      },
+    });
+
+    a.startImport(entry());
+    await delIssued.promise;
+    leaderFlag = false;
+    delGate.resolve();
+    await waitFor(() => !fake.raw.has(KEY));
+    await drainContinuations();
+
+    // The delete had already been issued as leader; nothing after it may announce the completion.
+    expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED)).toBe(false);
+    expect(createNotification).not.toHaveBeenCalled();
+    // Exactly the two display writes of this import — the 0 % marker and the terminal DEL — and
+    // nothing after the demotion.
+    expect(fake.commands.filter((c) => c.startsWith('set:'))).toEqual([`set:${KEY}`]);
+    expect(fake.commands.filter((c) => c.startsWith('del:'))).toEqual([`del:${KEY}`]);
+  });
+
+  it('a demotion during the terminal FAILED write withholds the FAILED event and notification', async () => {
+    let leaderFlag = true;
+    const createNotification = vi.fn(() => Promise.resolve());
+    const failing: SifImporter = {
+      kind: 'stub',
+      import: () => Promise.reject(new Error('pull failed')),
+    };
+    const a = store(dirA, {
+      importer: failing,
+      leader: () => leaderFlag,
+      notifier: { createNotification },
+    });
+
+    const setIssued = deferred();
+    const setGate = deferred();
+    const realSet = fake.client.set.bind(fake.client) as (
+      key: string,
+      value: string,
+      ...args: unknown[]
+    ) => Promise<unknown>;
+    Object.assign(fake.client, {
+      set: (key: string, value: string, ...args: unknown[]) => {
+        if (key === KEY && value.includes(`"${CatalogItemState.FAILED}"`)) {
+          setIssued.resolve();
+          return setGate.promise.then(() => realSet(key, value, ...args));
+        }
+        return realSet(key, value, ...args);
+      },
+    });
+
+    a.startImport(entry());
+    await setIssued.promise;
+    leaderFlag = false;
+    setGate.resolve();
+    await waitFor(() => fake.raw.has(KEY));
+    await drainContinuations();
+
+    const mirrored = JSON.parse(fake.raw.get(KEY)!.value) as { state: string };
+    expect(mirrored.state).toBe(CatalogItemState.FAILED);
+    expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED)).toBe(false);
+    expect(createNotification).not.toHaveBeenCalled();
+  });
+
+  it('an uninstall clears only its own path, so an id remapped to a new SIF keeps its import', async () => {
+    await writeFile(join(dirA, 'vllm-0.21.sif'), 'OLD-SIF\n');
+    const a = store(dirA);
+
+    // Park the removal at its SIF unlink: it has admitted and reserved `vllm-0.21`.
+    const unlinkHeld = deferred();
+    fsFault.holdUnlinkSuffix = '.sif';
+    fsFault.onUnlinkHeld = unlinkHeld.resolve;
+    const removal = a.uninstall(entry());
+    await unlinkHeld.promise;
+
+    // A catalog refresh maps this id to a new SIF stem; an import for that new path starts.
+    const remapped = entry({ sifName: 'vllm-0.21-next' });
+    const started = a.startImport(remapped);
+    expect(started.id).toBe('vllm-0.21');
+    expect(started.state).toBe(CatalogItemState.IMPORTING);
+    expect(fake.raw.has(NEXT_KEY)).toBe(true);
+
+    // Resume the removal: it clears the mirror of its own path only.
+    fsFault.releaseUnlink?.();
+    expect(await removal).toBe(true);
+    expect(fake.raw.has(KEY)).toBe(false);
+    expect(fake.raw.has(NEXT_KEY)).toBe(true);
+    const seen = await store(dirB, { leader: () => false }).getAllTransient();
+    expect(seen.get('vllm-0.21-next')?.state).toBe(CatalogItemState.IMPORTING);
+
+    await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
+  });
+
+  it('getAllTransient() is keyed by the destination SIF path, not the catalog id', async () => {
+    await fake.client.set(
+      KEY,
+      JSON.stringify({
+        id: 'vllm-0.21-old',
+        state: CatalogItemState.IMPORTING,
+        percentComplete: 20,
+      }),
+      'PX',
+      300_000,
+    );
+    const seen = await store(dirB, { leader: () => false }).getAllTransient();
+    expect([...seen.keys()]).toEqual(['vllm-0.21']);
+    expect(seen.get('vllm-0.21')?.id).toBe('vllm-0.21-old');
   });
 });

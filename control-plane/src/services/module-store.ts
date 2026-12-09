@@ -40,14 +40,16 @@ const DIGEST_RE = /^[a-f0-9]{64}$/;
 const SHIM_SOURCE_RE = /^[a-f0-9]{40}$/;
 
 // Imports are owned by the leader process: its in-flight map is the single-flight authority and the
-// uninstall-during-import guard. The shared status key `{prefix}:catalog:import:<id>` is a display
-// mirror every replica reads, so the Runner Catalog page cannot flip between replicas. An IMPORTING
-// marker lives 5 minutes, refreshed on every progress write and once a minute by a best-effort
-// heartbeat while this process still owns the import and still leads. Progress events alone are not
-// enough: a slow layer pull, or the 80 % → 100 % SIF signature-verification step, can run for many
-// minutes without emitting one. When the importer dies or is demoted the heartbeat stops, the marker
-// expires, and the view falls back to the (shared) filesystem instead of showing a phantom import
-// forever. FAILED has no TTL and persists until a re-import or an uninstall.
+// uninstall-during-import guard. The shared status key `{prefix}:catalog:import:<sifName>` (the
+// destination SIF path, not the catalog id — the path is the import resource, and a refresh can
+// remap an id to another path) is a display mirror every replica reads, so the Runner Catalog page
+// cannot flip between replicas. An IMPORTING marker lives 5 minutes, refreshed on every progress
+// write and once a minute by a best-effort heartbeat while this process still owns the import and
+// still leads. Progress events alone are not enough: a slow layer pull, or the 80 % → 100 % SIF
+// signature-verification step, can run for many minutes without emitting one. When the importer dies
+// or is demoted the heartbeat stops, the marker expires, and the view falls back to the (shared)
+// filesystem instead of showing a phantom import forever. FAILED has no TTL and persists until a
+// re-import or an uninstall.
 const IMPORT_MIRROR_TTL_MS = 300_000;
 const IMPORT_HEARTBEAT_INTERVAL_MS = 60_000;
 
@@ -55,8 +57,9 @@ const IMPORT_HEARTBEAT_INTERVAL_MS = 60_000;
 // `heartbeat` refreshes the display mirror while the import exists here and this process leads.
 // `sifName` is the physical path pair the import will publish — the map is keyed by it, because a
 // refreshed catalog can map a new catalog id to the same SIF stem, and two importers must never
-// rename over one destination. `id` is the originating catalog entry, which is what the status
-// mirror is keyed by.
+// rename over one destination. `id` is the originating catalog entry, carried in the status and the
+// events only; the shared mirror is keyed by `sifName` too, so a remapped id can never clear or
+// steal another path's status.
 interface InFlightImport {
   readonly id: string;
   readonly sifName: string;
@@ -86,8 +89,8 @@ export interface ModuleNotifier {
 // Manages the shared module store (SARDEENZ_MODULES_DIR): lists imported SIFs for imported-state,
 // runs imports via a pluggable SifImporter (async, event-emitting), and uninstalls SIFs.
 export class ModuleStoreService {
-  // Per-id transient states (IMPORTING / FAILED) shared through Redis so every replica answers the
-  // same view. IMPORTED / NOT_IMPORTED are derived from the (shared) filesystem.
+  // Per-path transient states (IMPORTING / FAILED) shared through Redis so every replica answers
+  // the same view. IMPORTED / NOT_IMPORTED are derived from the (shared) filesystem.
   // The status key is display data: IMPORTING carries a short TTL refreshed by the importer's
   // heartbeat and on every progress write, FAILED has no TTL and persists until a re-import or an
   // uninstall. Imports themselves are owned by this process: only the leader launches them, so this
@@ -201,23 +204,27 @@ export class ModuleStoreService {
     });
   }
 
-  // Every replica's copy of the transient states: SCAN the per-id mirror keys, then GET each.
-  // A Redis error propagates — GET /catalog must fail loudly, never read as "nothing importing".
-  // The mirror is display data: an IMPORTING marker belongs to whichever process is importing (only
-  // the leader does), so every replica shows it as-is; when that process dies or is demoted the
-  // marker's TTL expires and the view returns to the fs. FAILED has no TTL and is shown until a
-  // re-import or an uninstall deletes it.
+  // Every replica's copy of the transient states, keyed by the destination SIF stem (`sifName`):
+  // the import resource is the path, so an id a refresh remapped cannot orphan or steal a status.
+  // SCAN the per-path mirror keys, then GET each. A Redis error propagates — GET /catalog must fail
+  // loudly, never read as "nothing importing". The mirror is display data: an IMPORTING marker
+  // belongs to whichever process is importing (only the leader does), so every replica shows it
+  // as-is; when that process dies or is demoted the marker's TTL expires and the view returns to the
+  // fs. FAILED has no TTL and is shown until a re-import or an uninstall deletes it. The view
+  // rebinds each status to the id of the entry that currently owns that path.
   async getAllTransient(): Promise<Map<string, CatalogItemStatus>> {
     const out = new Map<string, CatalogItemStatus>();
+    const prefix = `${this.importKeyPrefix}:`;
     for (const key of await this.scanKeys(this.importKeyPattern)) {
       const status = await this.readTransient(key);
-      if (status) out.set(status.id, status);
+      // The SCAN pattern guarantees the prefix, so the remainder is the destination SIF stem.
+      if (status) out.set(key.slice(prefix.length), status);
     }
     return out;
   }
 
-  private importKey(id: string): string {
-    return `${this.importKeyPrefix}:${id}`;
+  private importKey(sifName: string): string {
+    return `${this.importKeyPrefix}:${sifName}`;
   }
 
   private async readTransient(key: string): Promise<CatalogItemStatus | undefined> {
@@ -238,26 +245,22 @@ export class ModuleStoreService {
 
   // The status key is a display mirror, never an ownership token: a fault here is logged and the
   // import continues (the TTL bounds a stale marker), unlike a failed read in getAllTransient.
-  private persistImporting(status: CatalogItemStatus): Promise<void> {
-    return this.writeMirror(
-      this.importKey(status.id),
-      JSON.stringify(status),
-      IMPORT_MIRROR_TTL_MS,
-    );
+  private persistImporting(sifName: string, status: CatalogItemStatus): Promise<void> {
+    return this.writeMirror(this.importKey(sifName), JSON.stringify(status), IMPORT_MIRROR_TTL_MS);
   }
 
   // FAILED is terminal and deliberately written without a TTL: it persists until a re-import or an
   // uninstall clears it.
-  private persistFailed(status: CatalogItemStatus): Promise<void> {
-    return this.writeMirror(this.importKey(status.id), JSON.stringify(status));
+  private persistFailed(sifName: string, status: CatalogItemStatus): Promise<void> {
+    return this.writeMirror(this.importKey(sifName), JSON.stringify(status));
   }
 
-  private async clearMirror(id: string): Promise<void> {
+  private async clearMirror(sifName: string): Promise<void> {
     try {
-      await this.redis.del(this.importKey(id));
+      await this.redis.del(this.importKey(sifName));
     } catch (err) {
       this.logger.warn(
-        { id, err: err instanceof Error ? err.message : String(err) },
+        { sifName, err: err instanceof Error ? err.message : String(err) },
         'Failed to clear catalog import state',
       );
     }
@@ -293,14 +296,18 @@ export class ModuleStoreService {
   // over one destination would publish one entry's bytes under the other's provenance.
   //
   // Only the leader may launch an import. The route gates it, and this entry check closes the gap
-  // between the route's admission and this call (a demotion can be observed during the route's own
-  // awaits) — a demoted replica throws `NOT_LEADER` before any dispatch, mutation or mirror write.
+  // between the route's admission and this call. Everything through the dispatch is ONE SYNCHRONOUS
+  // BLOCK — leader check, single-flight answer, uninstall guard, reservation, mirror write and the
+  // importer launch — so an await can never sit between the check and the launch for a demotion to
+  // land in: a request admitted while leading always dispatches while leading (the importer itself
+  // is guarded from then on). A demoted replica throws `NOT_LEADER` before any dispatch, mutation or
+  // mirror write.
   //
   // A request for the live import's own id returns its status (a duplicate Import reports the
   // running import); a different id resolving to the same path returns a synthetic IMPORTING with
   // the live percentage and launches nothing. While an uninstall of that path runs, the answer is
   // `409 MODULE_IN_USE` — the two never interleave inside this process.
-  async startImport(entry: CatalogEntry): Promise<CatalogItemStatus> {
+  startImport(entry: CatalogEntry): CatalogItemStatus {
     if (!this.isLeader()) throw ControlPlaneError.notLeader();
 
     const running = this.importFor(entry);
@@ -333,9 +340,10 @@ export class ModuleStoreService {
       record.status,
       `Importing ${entry.title}`,
     );
-    // The initial mirror write is awaited so the 0 % marker exists before the importer's first
-    // progress write; it is display data, so a failed write never blocks the launch.
-    await this.persistImporting(record.status);
+    // Fire-and-forget display data: a failed write is logged inside writeMirror and the TTL bounds
+    // a lost marker, so the launch never waits on Redis. Issued before the dispatch so this
+    // process's shared connection orders the 0 % marker ahead of the importer's first progress.
+    void this.persistImporting(entry.sifName, record.status);
     void this.runImport(entry, record);
     return record.status;
   }
@@ -367,7 +375,7 @@ export class ModuleStoreService {
     };
     record.status = status;
     if (!this.isLeader()) return;
-    void this.persistImporting(status);
+    void this.persistImporting(record.sifName, status);
     this.publish(ClusterEventType.CATALOG_IMPORT_PROGRESS, entry, status);
   }
 
@@ -378,7 +386,7 @@ export class ModuleStoreService {
     const timer = setInterval(() => {
       if (record.status.state !== CatalogItemState.IMPORTING) return;
       if (this.inFlight.get(record.sifName) !== record || !this.isLeader()) return;
-      void this.persistImporting(record.status);
+      void this.persistImporting(record.sifName, record.status);
     }, IMPORT_HEARTBEAT_INTERVAL_MS);
     timer.unref();
     return timer;
@@ -397,6 +405,13 @@ export class ModuleStoreService {
   // (a retry during that write must still see the import).
   private releaseImport(record: InFlightImport): void {
     if (this.inFlight.get(record.sifName) === record) this.inFlight.delete(record.sifName);
+  }
+
+  // A demoted process stops mutating at the nearest check: it publishes nothing, writes nothing and
+  // announces nothing, and its own temp files stay for the startup sweep (deleting them is a
+  // mutation too).
+  private discardDemoted(entry: CatalogEntry): void {
+    this.logger.warn({ id: entry.id }, 'Discarded a finished catalog import: no longer the leader');
   }
 
   // Runs one import for `record`. Whatever the outcome, this method stops the heartbeat and drops
@@ -418,6 +433,14 @@ export class ModuleStoreService {
         tmpPath,
         onProgress: (percentComplete) => this.recordProgress(entry, record, percentComplete),
       });
+      // Everything from here mutates the shared store or the mirror, so every call is preceded by a
+      // live leadership check in the same synchronous block. A demoted replica stops at the check —
+      // no metadata write, no rename, no mirror write, no event — and leaves its own temp files to
+      // the startup sweep, because deleting them would itself be a mutation.
+      if (!this.isLeader()) {
+        this.discardDemoted(entry);
+        return;
+      }
       const metadata: ImportedModuleMetadata = {
         schemaVersion: 2,
         image: entry.image,
@@ -426,6 +449,10 @@ export class ModuleStoreService {
         ...(entry.shimSource !== undefined ? { shimSource: entry.shimSource } : {}),
       };
       await writeFile(metadataTmpPath, `${JSON.stringify(metadata, null, 2)}\n`, { mode: 0o644 });
+      if (!this.isLeader()) {
+        this.discardDemoted(entry);
+        return;
+      }
       // World-readable (workers read under an arbitrary UID), then atomic publish.
       await chmod(tmpPath, 0o644).catch(() => {});
       // Only the leader publishes: leadership may have moved to another replica while the importer
@@ -433,15 +460,14 @@ export class ModuleStoreService {
       // demotion inside this check→rename window can still publish the same digest-pinned artifact
       // (the process is being stopped anyway).
       if (!this.isLeader()) {
-        await unlink(tmpPath).catch(() => {});
-        await unlink(metadataTmpPath).catch(() => {});
-        this.logger.warn(
-          { id: entry.id },
-          'Discarded a finished catalog import: no longer the leader',
-        );
+        this.discardDemoted(entry);
         return;
       }
       await rename(tmpPath, destPath);
+      // The destination now holds this import's bytes. A demotion during the rename's await must
+      // not rename the sidecar over the new leader's either; there is no safe cleanup (the path may
+      // be a successor's now), so fail loudly in this process's log and leave it to the sweep.
+      if (!this.isLeader()) throw new Error('Lost leadership while publishing the catalog import');
       try {
         await rename(metadataTmpPath, metadataPath);
       } catch (err) {
@@ -457,10 +483,13 @@ export class ModuleStoreService {
       // shared connection the DEL is ordered before any successor import's SET; the entry stays in
       // the map until the DEL settles, so a retry during the write still sees this import.
       this.stopHeartbeat(record);
-      const clearsMirror = this.isLeader() && this.inFlight.get(record.sifName) === record;
-      if (clearsMirror) await this.clearMirror(entry.id);
+      const ownsPath = this.inFlight.get(record.sifName) === record;
+      const clearsMirror = ownsPath && this.isLeader();
+      if (clearsMirror) await this.clearMirror(entry.sifName);
       this.releaseImport(record);
-      if (clearsMirror) {
+      // A demotion during the DEL's await suppresses the announcement: the completion is published
+      // only while the live verdict still passes, not on a stale pre-await boolean.
+      if (clearsMirror && this.isLeader()) {
         this.publish(
           ClusterEventType.CATALOG_IMPORT_COMPLETED,
           entry,
@@ -477,8 +506,10 @@ export class ModuleStoreService {
           .catch(() => {});
       }
     } catch (err) {
-      await unlink(tmpPath).catch(() => {});
-      await unlink(metadataTmpPath).catch(() => {});
+      // Same rule as the publish path: a demoted process cleans nothing up (its temp files go with
+      // the startup sweep) and announces nothing.
+      if (this.isLeader()) await unlink(tmpPath).catch(() => {});
+      if (this.isLeader()) await unlink(metadataTmpPath).catch(() => {});
       const message = err instanceof Error ? err.message : String(err);
       const status: CatalogItemStatus = {
         id: entry.id,
@@ -491,10 +522,13 @@ export class ModuleStoreService {
       // the deliberately non-expiring write, and issue the write in the same synchronous block as
       // the identity check; the entry stays until it settles so a retry still sees this import.
       this.stopHeartbeat(record);
-      const writesFailure = this.isLeader() && this.inFlight.get(record.sifName) === record;
-      if (writesFailure) await this.persistFailed(status);
+      const ownsPath = this.inFlight.get(record.sifName) === record;
+      const writesFailure = ownsPath && this.isLeader();
+      if (writesFailure) await this.persistFailed(entry.sifName, status);
       this.releaseImport(record);
-      if (writesFailure) {
+      // A demotion during the FAILED write's await withholds the event and the notification: those
+      // are emitted only if the live verdict still passes, not on the pre-await boolean.
+      if (writesFailure && this.isLeader()) {
         this.publish(
           ClusterEventType.CATALOG_IMPORT_FAILED,
           entry,
@@ -521,12 +555,18 @@ export class ModuleStoreService {
   //
   // A demotion since the route's admission check means this process must neither dispatch nor
   // delete, so the live verdict is re-checked here at entry (the route's awaits can span a
-  // handoff). Within this process, removal and import mutually exclude on the physical SIF path:
-  // the `deleting` set is inserted synchronously before the first await and removed in `finally`,
-  // and `startImport` answers `409 MODULE_IN_USE` while the path is deleting — while an import is
-  // in flight, this method answers the same, so an uninstall never cancels or interleaves with the
-  // publish (and no two removals interleave either). Removing the module also clears its display
-  // mirror, so a stale `FAILED` cannot outlive the files.
+  // handoff) and again immediately before every mutation — each unlink, the mirror DEL and the
+  // terminal event — because the preceding awaits can span a handoff too. A demoted removal throws
+  // `NOT_LEADER` at that check instead of deleting, writing or announcing anything.
+  //
+  // Within this process, removal and import mutually exclude on the physical SIF path: the
+  // `deleting` set is inserted synchronously before the first await and removed in `finally`, and
+  // `startImport` answers `409 MODULE_IN_USE` while the path is deleting — while an import is in
+  // flight, this method answers the same, so an uninstall never cancels or interleaves with the
+  // publish (and no two removals interleave either). Removing the module also clears the display
+  // mirror **of its own path** (`sifName`, never a catalog id), so a stale `FAILED` cannot outlive
+  // the files and an id a refresh remapped to a new SIF cannot have a newer import's status
+  // cleared.
   async uninstall(entry: CatalogEntry): Promise<boolean> {
     if (!this.isLeader()) throw ControlPlaneError.notLeader();
 
@@ -551,25 +591,26 @@ export class ModuleStoreService {
           throw err;
         },
       );
+      // The probe awaited: a demotion during it must not delete the files a successor installed.
+      if (!this.isLeader()) throw ControlPlaneError.notLeader();
       if (present) {
         await unlink(destPath).catch((err: NodeJS.ErrnoException) => {
           if (err.code !== 'ENOENT') throw err;
         });
+        if (!this.isLeader()) throw ControlPlaneError.notLeader();
         await unlink(metadataPath).catch(() => {});
       }
-      // A demotion during the unlinks above leaves the files removed here but must not publish the
-      // removal: skip the mirror write and the event, as the import paths do.
-      const publishes = this.isLeader();
-      if (publishes) await this.clearMirror(entry.id);
+      if (!this.isLeader()) throw ControlPlaneError.notLeader();
+      await this.clearMirror(sifName);
       if (!present) return false;
-      if (publishes) {
-        this.publish(
-          ClusterEventType.CATALOG_MODULE_REMOVED,
-          entry,
-          { id: entry.id, state: CatalogItemState.NOT_IMPORTED },
-          `${entry.title} uninstalled`,
-        );
-      }
+      // The mirror DEL awaited too: announce the removal only while the live verdict still passes.
+      if (!this.isLeader()) throw ControlPlaneError.notLeader();
+      this.publish(
+        ClusterEventType.CATALOG_MODULE_REMOVED,
+        entry,
+        { id: entry.id, state: CatalogItemState.NOT_IMPORTED },
+        `${entry.title} uninstalled`,
+      );
       return true;
     } finally {
       this.deleting.delete(sifName);

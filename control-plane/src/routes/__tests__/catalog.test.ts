@@ -90,13 +90,11 @@ function buildApp(over: Overrides = {}): {
         ? Promise.reject(over.transientError)
         : Promise.resolve(over.transient ?? new Map<string, CatalogItemStatus>()),
     ),
-    startImport: vi.fn(() =>
-      Promise.resolve({
-        id: ENTRY.id,
-        state: CatalogItemState.IMPORTING,
-        percentComplete: 0,
-      }),
-    ),
+    startImport: vi.fn(() => ({
+      id: ENTRY.id,
+      state: CatalogItemState.IMPORTING,
+      percentComplete: 0,
+    })),
     uninstall: vi.fn(() => Promise.resolve(true)),
   };
   const snapshot: CatalogSnapshot = { ...SNAPSHOT, entries: over.entries ?? SNAPSHOT.entries };

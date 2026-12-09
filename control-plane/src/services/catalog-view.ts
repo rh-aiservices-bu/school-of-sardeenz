@@ -11,24 +11,27 @@ type CatalogItem = ControlPlaneComponents['schemas']['CatalogItem'];
 type CatalogItemStatus = ControlPlaneComponents['schemas']['CatalogItemStatus'];
 
 // Merge the catalog snapshot with module-store contents + transient import states into the API view.
+// The transient mirror is keyed by the destination SIF stem (`sifName`) — the path is the import
+// resource — and is rebound to the entry's current catalog id, so an entry whose id changed on a
+// refresh still presents the status of the file being written to its path.
 export function buildCatalogView(
   snapshot: CatalogSnapshot,
   importedModules: ImportedModules,
-  transientById: Map<string, CatalogItemStatus>,
+  transientBySifName: Map<string, CatalogItemStatus>,
 ): RunnerCatalogView {
   const importedStems = new Set(importedModules.keys());
   const catalogStems = new Set(snapshot.entries.map((e) => e.sifName));
 
   const runners: CatalogItem[] = snapshot.entries.map((entry) => {
-    const transient = transientById.get(entry.id);
-    const status: CatalogItemStatus =
-      transient ??
-      ({
-        id: entry.id,
-        state: importedStems.has(entry.sifName)
-          ? CatalogItemState.IMPORTED
-          : CatalogItemState.NOT_IMPORTED,
-      } satisfies CatalogItemStatus);
+    const transient = transientBySifName.get(entry.sifName);
+    const status: CatalogItemStatus = transient
+      ? { ...transient, id: entry.id }
+      : {
+          id: entry.id,
+          state: importedStems.has(entry.sifName)
+            ? CatalogItemState.IMPORTED
+            : CatalogItemState.NOT_IMPORTED,
+        };
     const catalogDigest = entry.image.match(/@sha256:([a-fA-F0-9]{64})$/)?.[1]?.toLowerCase();
     const provenance = importedModules.get(entry.sifName);
     const importedDigest = provenance?.imageDigest;

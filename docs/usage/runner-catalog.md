@@ -62,9 +62,16 @@ formats, model directory layout, and `model-settings.json` examples.
   holds until the import's final status write completes. An **Uninstall** issued while that import
   is running answers `409 MODULE_IN_USE` ("import is in progress"), and an **Import** issued while
   the module is being removed answers the same ("an uninstall is in progress"), so a publish and a
-  removal never interleave on one path; retry once the operation finishes. A replica that has
+  removal never interleave on one path; retry once the operation finishes. Each import's status
+  marker is keyed by the **destination SIF file**, not by catalog id, and the page binds it to the
+  entry that currently owns that file — so a catalog refresh that reassigns an id cannot show one
+  entry another's percentage, and a removal clears only its own file's marker. A replica that has
   stopped leading answers `503 NOT_LEADER` to **Import** and **Uninstall** rather than launching,
-  deleting or writing catalog state. The shared
+  deleting or writing catalog state, and it re-checks leadership immediately before every file
+  change and status write that follows an await — and before the completion/removal event — so a
+  replica demoted mid-operation stops instead of deleting files, clearing a status or announcing a
+  result it can no longer vouch for (a demotion inside the final check can still complete a file
+  rename). The shared
   status key is display data only, so a replica that stops being the leader stops refreshing it: a
   handoff mid-import can leave a stale percentage on the page until it expires. A stored snapshot
   recorded from a different `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and

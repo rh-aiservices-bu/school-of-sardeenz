@@ -55,7 +55,7 @@ export function registerCatalogRoutes(app: FastifyInstance, deps: RouteDeps): vo
       throw ControlPlaneError.proxyProtocolUnsupported(entry.protocol, supported);
     }
 
-    const status = await deps.moduleStore.startImport(entry);
+    const status = deps.moduleStore.startImport(entry);
     return reply.code(202).send(status);
   });
 
