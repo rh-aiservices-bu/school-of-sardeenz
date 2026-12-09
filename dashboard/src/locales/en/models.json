@@ -91,6 +91,11 @@
       "ariaLabelTop": "Models pagination (top)",
       "ariaLabelBottom": "Models pagination (bottom)"
     },
+    "search": {
+      "ariaLabel": "Filter models by name",
+      "placeholder": "Filter models by name...",
+      "clear": "Clear search"
+    },
     "bulkActions": {
       "selected": "{{count}} selected",
       "sleep": "Sleep selected",
@@ -109,7 +114,7 @@
     },
     "emptyFiltered": {
       "title": "No models match the filter",
-      "body": "Try adjusting or clearing the state filter."
+      "body": "Try adjusting or clearing the search or filters."
     },
     "errors": {
       "failedToLoad": "Failed to load models",
@@ -127,7 +132,9 @@
     },
     "instances": {
       "columnHeader": "Instances",
-      "count": "{{count}} instance(s)"
+      "count": "{{count}} instance",
+      "count_one": "{{count}} instance",
+      "count_other": "{{count}} instances"
     },
     "addInstance": {
       "menuItem": "Add instance"
@@ -259,7 +266,8 @@
       "worker": "Target worker",
       "selectWorker": "Select a worker",
       "devices": "Select {{count}} GPU",
-      "devices_plural": "Select {{count}} GPUs",
+      "devices_one": "Select {{count}} GPU",
+      "devices_other": "Select {{count}} GPUs",
       "gpu": "GPU",
       "noCompatibleDevices": "This worker has no compatible devices for this model.",
       "submit": "Move instance",

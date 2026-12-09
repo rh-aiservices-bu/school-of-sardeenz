@@ -18,6 +18,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Navigation and list pages got a usability pass.** The masthead wordmark links home, a
+  keyboard skip link jumps straight to the page content, and the sidebar footer no longer clips
+  its GitHub link or star/fork counters. Models and Workers gain search (Workers also a status
+  filter), single-page tables show one paginator, Models table headers no longer truncate, and
+  counts use proper singular/plural forms throughout (the remaining dead i18next v3 `_plural`
+  keys are migrated). Placement model names and model/worker references in Recent Events are
+  links, and periodic memory-update heartbeats no longer bury the event feed.
+
+- **The Cluster Overview's two-column split now starts at 1200 px, not 992 px.** Between 992 and
+  1200 px it stacks to one column instead of squeezing the placement card. The inference-URL
+  one-line hints hide below 1280 px (kept as the row's hover text) and are wide enough to render
+  in full above it; the placement refresh interval shows just its value with a tooltip, keeping
+  the card header on one line at 1280 px.
+
+- **Metrics shows a single empty state when Prometheus has no data**, instead of eight tall
+  placeholder cards; charts with data keep their 300 px height.
+
 - **Model bars share the donut's gradient treatment.** Every coloured VRAM segment now runs from a
   16 %-toward-white leading edge to its full model colour (CSS gradient in the compact view,
   generated SVG gradients in the card view), with a matching sheen in both themes. PatternFly's
@@ -651,7 +668,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   deregistered, or whose `info` key lapsed while no control plane was running, is in no pool, so
   every pool-gated reconciliation step skipped its ACTIVE, STARTING and ERROR instances forever:
   stop and a non-forced delete answered `worker <id> is unknown` and the ledger row never cleared.
-  A new leader-only step treats a worker absent from *both* the pool and the tick's completed
+  A new leader-only step treats a worker absent from _both_ the pool and the tick's completed
   `info`-key scan for `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive ticks (default 3, about
   60–90 s) as gone: the instance becomes ERROR (`Worker <id> is no longer registered`), its
   endpoint and VRAM reservations are released, and its Postgres row is deleted. ERROR instances are
@@ -719,7 +736,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **A DELETE of a model whose deploy has committed its Postgres row but not yet created its first
   Redis instance no longer removes the row out from under the launch (#171).** `POST
-  /api/v1/models` now holds a process-local per-model deploy claim — symmetric to the #140 delete
+/api/v1/models` now holds a process-local per-model deploy claim — symmetric to the #140 delete
   claim — from just before `modelRepository.create` until `deployFromRecord` settles, and the
   DELETE record-only fast path (zero visible instances plus a row) answers `409 INVALID_STATE` with
   `details.reason: operation-in-progress` while that claim, or an add-instance/start launch claim,
@@ -1338,7 +1355,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `--cosign-key`; when either is given, `cosign verify` runs against the digest-pinned OCI image
   **before** `apptainer build`, and every failure — unsigned, wrong identity, tampered, or no
   `cosign` on `PATH` — aborts with nothing converted, signed or published. `worker-base` now ships
-  cosign 3.1.5 (version + SHA-256 pinned) because the librarian's conversion container *is*
+  cosign 3.1.5 (version + SHA-256 pinned) because the librarian's conversion container _is_
   worker-base; the OpenShift Job gained `COSIGN_VERIFY`, `COSIGN_IDENTITY_REGEXP`,
   `COSIGN_OIDC_ISSUER` and `COSIGN_KEY`, defaulting to this repository's keyless CI identity, and
   `build-runner-sif.sh` refuses a half-configured or doubly-configured trust anchor instead of
@@ -1370,10 +1387,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the change is lockfile-only. Re-resolving the graph also re-unified two wide-range dependencies:
   `hyper-util`, `quinn` and `quinn-udp` (all three declare `socket2 >=0.5,<0.7`) now share the
   `socket2` 0.5.10 that `redis` already pinned, and `quinn-udp`, `errno` and `ring` (`windows-sys
-  >=0.52,<=0.61`) share 0.52.0 — `tokio` itself keeps `socket2` 0.6.4 and `windows-sys` 0.61.2,
-  so both versions stay in the lock and the Windows-only entries are not compiled on Linux.
-  `cargo check`, clippy (`-D warnings`) and the full test suite pass, and `cargo audit` now reports
-  no vulnerabilities and a single warning: unmaintained `chrono`, which has no fixed upgrade.
+  > =0.52,<=0.61`) share 0.52.0 — `tokio`itself keeps`socket2`0.6.4 and`windows-sys`0.61.2,
+so both versions stay in the lock and the Windows-only entries are not compiled on Linux.`cargo check`, clippy (`-D warnings`) and the full test suite pass, and `cargo audit`now reports
+no vulnerabilities and a single warning: unmaintained`chrono`, which has no fixed upgrade.
 - **The security posture is published: a reporting policy and a one-page threat model (#337).**
   `SECURITY.md` states which line receives fixes (`dev`, released from `main`, latest tag `v0.2.0`,
   older tags not backported) and routes reports through GitHub private vulnerability reporting —
@@ -1884,7 +1900,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The two platform-token Service hops to the control plane are HTTPS (#369, ADR-041).** The
   control plane's API listener (`:3000`) now serves OpenShift's service serving certificate —
   `deployment/control-plane/service.yaml` carries `service.beta.openshift.io/serving-cert-secret-name:
-  sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mounts that required
+sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mounts that required
   Secret at `/etc/sardeenz/tls` — while the `:3001` admin listener stays plaintext and
   NetworkPolicy-restricted. The dashboard BFF's control-plane client and the proxy's wake client
   dial `https://sardeenz-control-plane.sardeenz.svc:3000` and trust one explicit bundle,
@@ -1951,7 +1967,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - **The Models placement panel lists a model only on the GPU that holds it.** GpuCard appended
-  every worker model without measured bytes on *that* device as a 0-byte action row, so a
+  every worker model without measured bytes on _that_ device as a 0-byte action row, so a
   multi-GPU worker repeated each model on every GPU card — GPU 1 showed the models placed on
   GPU 0, each at 0 B. Rows (and the bar/legend behind them) now share one ownership predicate
   with `attributeModelsToDevice`: a model appears only on the devices its `deviceIndices` name,

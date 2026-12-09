@@ -286,6 +286,19 @@
   transform: translateY(-50%);
 }
 
+/* Inline model links in dense rows: inherit the row's colour, reveal the link on hover/focus. */
+.sdz-model-link {
+  color: inherit;
+  text-decoration: none;
+}
+
+.sdz-model-link:hover,
+.sdz-model-link:focus-visible {
+  color: var(--sdz-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 /* --------------------------------------------------------------------------
  * Cards, tables, floating surfaces
  * ----------------------------------------------------------------------- */
@@ -344,4 +357,14 @@ a:hover > .pf-v6-c-card {
 
 .pf-v6-c-progress__bar {
   background-color: var(--sdz-accent);
+}
+
+/* --------------------------------------------------------------------------
+ * Table links
+ * ----------------------------------------------------------------------- */
+
+/* In-cell links keep a visible but quiet underline so table rows stay readable. */
+.pf-v6-c-table a {
+  text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
 }

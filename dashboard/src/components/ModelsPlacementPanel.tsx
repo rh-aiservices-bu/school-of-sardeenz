@@ -407,7 +407,10 @@ function ModelActionRow({
           opacity: model.sleeping ? 0.7 : 1,
         }}
       >
-        <span style={{ color }}>●</span> {model.displayName ?? model.modelName}
+        <span style={{ color }}>●</span>{' '}
+        <Link to={`/models/${encodeURIComponent(model.modelName)}`} className="sdz-model-link">
+          {model.displayName ?? model.modelName}
+        </Link>
         {model.sleeping && <SleepingMoon />} ({formatBytes(model.bytes)})
       </span>
       {canMove && (
@@ -1256,14 +1259,19 @@ export function ModelsPlacementPanel({ fullViewTo }: { fullViewTo?: string } = {
   const refreshSelect = (
     <Select
       toggle={(toggleRef: React.Ref<MenuToggleElement>) => (
-        <MenuToggle
-          ref={toggleRef}
-          onClick={() => setIsSelectOpen(!isSelectOpen)}
-          isExpanded={isSelectOpen}
-          style={{ minWidth: '100px' }}
+        <Tooltip
+          content={t('overview.modelsPlacement.refresh.toggleLabel', { label: selectedLabel })}
         >
-          {t('overview.modelsPlacement.refresh.toggleLabel', { label: selectedLabel })}
-        </MenuToggle>
+          <MenuToggle
+            ref={toggleRef}
+            aria-label={t('overview.modelsPlacement.refresh.toggleLabel', { label: selectedLabel })}
+            onClick={() => setIsSelectOpen(!isSelectOpen)}
+            isExpanded={isSelectOpen}
+            style={{ minWidth: '72px' }}
+          >
+            {selectedLabel}
+          </MenuToggle>
+        </Tooltip>
       )}
       onSelect={(_ev, value) => {
         setRefreshInterval(value === 'null' ? null : Number(value));

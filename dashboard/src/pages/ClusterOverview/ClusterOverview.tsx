@@ -17,7 +17,11 @@ import { ChartDonut } from '@patternfly/react-charts/victory';
 import { CubesIcon, ExclamationTriangleIcon, ServerIcon } from '@patternfly/react-icons';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
-import { ModelLifecycleState, type ControlPlaneComponents } from '@sardeenz/types';
+import {
+  ClusterEventType,
+  ModelLifecycleState,
+  type ControlPlaneComponents,
+} from '@sardeenz/types';
 import { useClusterStatus } from '../../hooks/useCluster';
 import { useEventStreamEvents, useEventStreamStatus } from '../../hooks/useEventStream';
 import { StateLabel } from '../../components/StateLabel';
@@ -491,8 +495,6 @@ function getEventTypeColor(
       return 'teal';
     case 'WORKER_LEFT':
       return 'orange';
-    case 'WORKER_MEMORY_UPDATED':
-      return 'grey';
     case 'EVICTION_TRIGGERED':
       return 'red';
     case 'RUNNER_ORPHANED':
@@ -515,12 +517,9 @@ function formatEventType(type: string): string {
 // Row 4: Recent events
 // ---------------------------------------------------------------------------
 function EventEntry({ event }: { event: ClusterEvent }) {
+  const { t } = useTranslation('cluster');
   const color = getEventTypeColor(event.type);
-  const description =
-    event.message ??
-    (event.modelName ? `Model: ${event.modelName}` : null) ??
-    (event.workerId ? `Worker: ${event.workerId}` : null) ??
-    '—';
+  const hasRefs = Boolean(event.modelName || event.workerId);
 
   return (
     <li
@@ -554,7 +553,26 @@ function EventEntry({ event }: { event: ClusterEvent }) {
           wordBreak: 'break-word',
         }}
       >
-        {description}
+        {event.message}
+        {event.message && hasRefs ? ' · ' : null}
+        {event.modelName && (
+          <span>
+            {t('overview.recentEvents.modelRef')}{' '}
+            <Link to={`/models/${encodeURIComponent(event.modelName)}`} className="sdz-model-link">
+              {event.modelName}
+            </Link>
+          </span>
+        )}
+        {event.modelName && event.workerId ? ' · ' : null}
+        {event.workerId && (
+          <span>
+            {t('overview.recentEvents.workerRef')}{' '}
+            <Link to={`/workers/${encodeURIComponent(event.workerId)}`} className="sdz-model-link">
+              {event.workerId}
+            </Link>
+          </span>
+        )}
+        {!event.message && !hasRefs ? '—' : null}
       </span>
     </li>
   );
@@ -564,7 +582,11 @@ function RecentEvents() {
   const { t } = useTranslation('cluster');
   const connectionStatus = useEventStreamStatus();
   const events = useEventStreamEvents();
-  const recent = events.slice(0, 20);
+  // WORKER_MEMORY_UPDATED is periodic telemetry (already throttled in the SSE hook) — it would
+  // bury every lifecycle event in a steady heartbeat stream, so the feed shows lifecycle only.
+  const recent = events
+    .filter((event) => event.type !== ClusterEventType.WORKER_MEMORY_UPDATED)
+    .slice(0, 20);
 
   const connectionColor: 'green' | 'orange' | 'red' =
     connectionStatus === 'connected'
@@ -676,7 +698,7 @@ export function ClusterOverview() {
         {/* Health rail (left) beside the placement canvas (right). Events stay full width:
             a long event list would unbalance either rail. */}
         <Grid hasGutter>
-          <GridItem span={12} lg={5}>
+          <GridItem span={12} xl={5}>
             <div
               style={{
                 display: 'flex',
@@ -688,7 +710,7 @@ export function ClusterOverview() {
               <MemoryDonutChart status={status} />
             </div>
           </GridItem>
-          <GridItem span={12} lg={7}>
+          <GridItem span={12} xl={7}>
             <ModelsPlacementPanel fullViewTo="/workers?tab=placement" />
           </GridItem>
         </Grid>

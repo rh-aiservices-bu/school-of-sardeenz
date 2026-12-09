@@ -74,6 +74,8 @@
     "logout": "Logout"
   },
   "sidebar": {
-    "sourceOnGitHub": "Source on GitHub"
-  }
+    "sourceOnGitHub": "Source on GitHub",
+    "about": "About Sardeenz"
+  },
+  "skipToContent": "Skip to content"
 }

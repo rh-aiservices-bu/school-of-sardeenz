@@ -360,4 +360,95 @@ test.describe('Cluster Overview', () => {
     await expect(page.getByText('40.0 GiB / 80.0 GiB — 50%')).toBeVisible();
     await expect(page.getByText('0 B / 80.0 GiB — 0%')).toBeVisible();
   });
+
+  test('placement model name links to the model detail route', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    const gib = 1024 ** 3;
+    const devices = [
+      {
+        deviceIndex: 0,
+        deviceType: 'CUDA',
+        memoryTotalBytes: 24 * gib,
+        memoryUsedBytes: 8 * gib,
+        memoryAvailableBytes: 16 * gib,
+      },
+    ];
+    mockControlPlane.setModels([
+      {
+        modelName: 'Demo-Llama',
+        state: 'ACTIVE',
+        runnerType: 'vllm',
+        requiredMemory: 8 * gib,
+        workerId: 'worker-link',
+      },
+    ]);
+    mockControlPlane.setWorkers([{ workerId: 'worker-link', status: 'ONLINE', devices }]);
+    mockControlPlane.setClusterMemory({
+      workers: [
+        {
+          workerId: 'worker-link',
+          devices,
+          models: [
+            {
+              modelName: 'Demo-Llama',
+              instanceId: 'inst-llama',
+              state: 'ACTIVE',
+              memoryUsedBytes: 8 * gib,
+              deviceIndices: [0],
+            },
+          ],
+        },
+      ],
+    });
+
+    await page.goto(bffUrl(bffPort, '/'));
+    await page.getByRole('link', { name: 'Demo-Llama' }).click();
+
+    await expect(page).toHaveURL(/\/models\/Demo-Llama$/);
+  });
+
+  test('recent events link model and worker references and skip memory telemetry', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+    testRedis,
+  }) => {
+    mockControlPlane.setClusterStatus(CLUSTER_STATUS_WITH_DATA);
+
+    await page.goto(bffUrl(bffPort, '/'));
+    // Connected implies the BFF already subscribed to the cluster-events channel.
+    await expect(page.locator('[aria-live="polite"]').first()).toHaveText('Live', {
+      timeout: 10_000,
+    });
+
+    await testRedis.publishClusterEvent({
+      type: 'WORKER_MEMORY_UPDATED',
+      timestamp: new Date().toISOString(),
+      workerId: 'worker-1',
+      message: 'Memory report updated',
+    });
+    await testRedis.publishClusterEvent({
+      type: 'MODEL_STATE_CHANGED',
+      timestamp: new Date().toISOString(),
+      modelName: 'event-model',
+      workerId: 'worker-1',
+      message: 'Model state transitioned',
+    });
+
+    // The lifecycle event proves the stream is flowing; its refs are navigation targets.
+    await expect(page.getByText('Model state transitioned')).toBeVisible();
+    await expect(page.getByRole('link', { name: 'event-model' })).toHaveAttribute(
+      'href',
+      '/models/event-model',
+    );
+    await expect(page.getByRole('link', { name: 'worker-1' })).toHaveAttribute(
+      'href',
+      '/workers/worker-1',
+    );
+    // Heartbeat telemetry is filtered out of the feed.
+    await expect(page.getByText('Worker Memory Updated')).toHaveCount(0);
+  });
 });

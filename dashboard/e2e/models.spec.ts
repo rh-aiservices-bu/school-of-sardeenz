@@ -123,8 +123,9 @@ test.describe('Model Management', () => {
       await page.goto(bffUrl(bffPort, '/models'));
 
       await expect(page.getByRole('grid', { name: 'Models' })).toBeVisible();
-      // Instances column renders a link with the pluralized count (models.json list.instances.count).
-      await expect(page.getByRole('link', { name: '2 instance(s)' })).toBeVisible();
+      // Instances column renders a link with the pluralized count (models.json
+      // list.instances.count / count_other).
+      await expect(page.getByRole('link', { name: '2 instances' })).toBeVisible();
     });
 
     test('Add instance action increments the model instance count', async ({
@@ -135,15 +136,107 @@ test.describe('Model Management', () => {
       mockControlPlane.setModels([ACTIVE_MODEL]); // auto-derives 1 instance
 
       await page.goto(bffUrl(bffPort, '/models'));
-      await expect(page.getByRole('link', { name: '1 instance(s)' })).toBeVisible();
+      await expect(page.getByRole('link', { name: '1 instance' })).toBeVisible();
 
       await page.locator(`button[aria-label="Actions for ${ACTIVE_MODEL.modelName}"]`).click();
       await page.getByRole('menuitem', { name: 'Add instance' }).click();
 
       // POST /instances -> 202, mutation invalidates ['models'] -> refetch shows the new count.
-      await expect(page.getByRole('link', { name: '2 instance(s)' })).toBeVisible({
+      await expect(page.getByRole('link', { name: '2 instances' })).toBeVisible({
         timeout: 5_000,
       });
+    });
+
+    test('single-page results render only the top paginator', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setModels([ACTIVE_MODEL, SLEEPING_MODEL]);
+
+      await page.goto(bffUrl(bffPort, '/models'));
+
+      await expect(page.getByRole('navigation', { name: 'Models pagination (top)' })).toBeVisible();
+      // Two models fit on one page (page size 20), so the bottom paginator is not rendered.
+      await expect(
+        page.getByRole('navigation', { name: 'Models pagination (bottom)' }),
+      ).toHaveCount(0);
+    });
+
+    test('search filters by model name case-insensitively and clears', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setModels([ACTIVE_MODEL, SLEEPING_MODEL]);
+
+      await page.goto(bffUrl(bffPort, '/models'));
+
+      const search = page.getByRole('textbox', { name: 'Filter models by name' });
+      await search.fill('MISTRAL');
+
+      await expect(page.getByRole('link', { name: SLEEPING_MODEL.modelName })).toBeVisible();
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).not.toBeVisible();
+
+      await page.getByRole('button', { name: 'Clear search' }).click();
+
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).toBeVisible();
+      await expect(page.getByRole('link', { name: SLEEPING_MODEL.modelName })).toBeVisible();
+    });
+
+    test('search matches display names', async ({ page, bffPort, mockControlPlane }) => {
+      mockControlPlane.setModels([
+        ACTIVE_MODEL,
+        { ...SLEEPING_MODEL, displayName: 'Friendly Mistral' },
+      ]);
+
+      await page.goto(bffUrl(bffPort, '/models'));
+
+      await page.getByRole('textbox', { name: 'Filter models by name' }).fill('friendly');
+
+      await expect(page.getByRole('link', { name: 'Friendly Mistral' })).toBeVisible();
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).not.toBeVisible();
+    });
+
+    test('search with no matches shows the filtered empty state and Clear filters resets it', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setModels([ACTIVE_MODEL]);
+
+      await page.goto(bffUrl(bffPort, '/models'));
+
+      await page.getByRole('textbox', { name: 'Filter models by name' }).fill('no-such-model');
+
+      await expect(page.getByText('No models match the filter')).toBeVisible();
+
+      await page.getByRole('button', { name: 'Clear filters' }).click();
+
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).toBeVisible();
+    });
+
+    test('search composes with the URL-backed state filter', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setModels([ACTIVE_MODEL, SLEEPING_MODEL]);
+
+      await page.goto(bffUrl(bffPort, '/models?state=ACTIVE'));
+
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).toBeVisible();
+      await expect(page.getByRole('link', { name: SLEEPING_MODEL.modelName })).not.toBeVisible();
+
+      const search = page.getByRole('textbox', { name: 'Filter models by name' });
+      await search.fill('mistral');
+
+      // The sleeping model matches the search but not the state filter.
+      await expect(page.getByText('No models match the filter')).toBeVisible();
+
+      await search.fill('llama');
+
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).toBeVisible();
     });
   });
 

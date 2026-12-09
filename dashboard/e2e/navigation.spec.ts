@@ -98,6 +98,47 @@ test.describe('Navigation', () => {
     await expect(page.locator('nav a[aria-current="page"]')).toHaveText('Workers & GPUs');
   });
 
+  test('masthead brand navigates home', async ({ page, bffPort, mockControlPlane }) => {
+    mockControlPlane.setModels([]);
+    mockControlPlane.setClusterStatus({
+      workerCount: 0,
+      workersOnline: 0,
+      modelCounts: { total: 0, active: 0 },
+      memory: { totalBytes: 0, usedBytes: 0, availableBytes: 0 },
+    });
+
+    await page.goto(bffUrl(bffPort, '/models'));
+    await expect(page).toHaveURL(/\/models$/);
+
+    await page.getByRole('link', { name: 'Sardeenz' }).click();
+    await expect(page).toHaveURL(/\/$/);
+  });
+
+  test('skip link is the first tab stop and focuses the main content', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setClusterStatus({
+      workerCount: 0,
+      workersOnline: 0,
+      modelCounts: { total: 0, active: 0 },
+      memory: { totalBytes: 0, usedBytes: 0, availableBytes: 0 },
+    });
+
+    await page.goto(bffUrl(bffPort, '/'));
+
+    const skipLink = page.getByRole('link', { name: 'Skip to content' });
+    await expect(skipLink).toHaveAttribute('href', '#main-content');
+    await expect(page.locator('#main-content')).toHaveCount(1);
+
+    await page.keyboard.press('Tab');
+    await expect(skipLink).toBeFocused();
+
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#main-content')).toBeFocused();
+  });
+
   test('shows 404 page for unknown routes', async ({ page, bffPort }) => {
     await page.goto(bffUrl(bffPort, '/this-route-does-not-exist'));
     await expect(page.getByText('Page not found')).toBeVisible();

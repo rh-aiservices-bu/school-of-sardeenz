@@ -151,10 +151,18 @@ function MetricsEmptyState({ title }: MetricsEmptyStateProps) {
   const { t } = useTranslation('metrics');
   return (
     <EmptyState
-      variant="sm"
+      variant="xs"
       icon={ChartLineIcon}
       titleText={title ?? t('empty.title')}
       headingLevel="h2"
+      // Compact no-data card: keep the message but drop the tall default empty-state padding,
+      // so a wall of data-less charts does not turn into hundreds of pixels of whitespace.
+      style={{
+        paddingBlockStart: 'var(--pf-t--global--spacer--sm)',
+        paddingBlockEnd: 'var(--pf-t--global--spacer--sm)',
+        paddingInlineStart: 'var(--pf-t--global--spacer--lg)',
+        paddingInlineEnd: 'var(--pf-t--global--spacer--lg)',
+      }}
     >
       <EmptyStateBody>{t('empty.body')}</EmptyStateBody>
     </EmptyState>
@@ -665,6 +673,39 @@ export function MetricsDashboard() {
 
   const presetRanges: Exclude<TimeRange, 'custom'>[] = ['15m', '1h', '6h', '24h', '7d'];
 
+  // One page-level empty state instead of eight data-less cards: once every query has settled,
+  // nothing failed, and no series carries a point, the per-card placeholders are pure noise.
+  const memoryRows = useMemo(
+    () => (isPrometheusInstantResult(memory.data) ? memory.data.data.result : []),
+    [memory.data],
+  );
+  const chartQueries = [
+    latency,
+    throughput,
+    memory,
+    connections,
+    parkingDuration,
+    wakeTriggers,
+    stateTransitions,
+    evictions,
+    memoryHistory,
+    operations,
+  ];
+  const chartsLoading = chartQueries.some((query) => query.isLoading);
+  const chartsErrored = chartQueries.some((query) => query.error != null);
+  const hasAnyChartData =
+    latencySeries.length > 0 ||
+    throughputSeries.length > 0 ||
+    activeConnectionsSeries.length > 0 ||
+    parkingDurationSeries.length > 0 ||
+    wakeTriggersSeries.length > 0 ||
+    stateTransitionsSeries.length > 0 ||
+    evictionsSeries.length > 0 ||
+    memoryHistorySeries.length > 0 ||
+    memoryRows.length > 0 ||
+    (operations.data?.operations.some((op) => op.count > 0) ?? false);
+  const showUnifiedEmpty = !chartsLoading && !chartsErrored && !hasAnyChartData;
+
   return (
     <>
       <PageSection>
@@ -776,117 +817,129 @@ export function MetricsDashboard() {
       </PageSection>
 
       <PageSection>
-        <Grid hasGutter>
-          {/* Row 1: Request Traffic */}
-          <GridItem md={6}>
-            <LineChartCard
-              title={t('charts.requestLatency')}
-              isLoading={latency.isLoading}
-              hasError={!!latency.error}
-              seriesData={latencySeries}
-              yLabel={t('yLabels.latency')}
-              formatY={(v) => `${v.toFixed(3)} s`}
-            />
-          </GridItem>
-          <GridItem md={6}>
-            <LineChartCard
-              title={t('charts.requestThroughput')}
-              isLoading={throughput.isLoading}
-              hasError={!!throughput.error}
-              seriesData={throughputSeries}
-              yLabel={t('yLabels.throughput')}
-              formatY={(v) => `${v.toFixed(2)} req/s`}
-            />
-          </GridItem>
+        {showUnifiedEmpty ? (
+          <Card>
+            <CardBody>
+              <MetricsEmptyState />
+            </CardBody>
+          </Card>
+        ) : (
+          <Grid hasGutter>
+            {/* Row 1: Request Traffic */}
+            <GridItem md={6}>
+              <LineChartCard
+                title={t('charts.requestLatency')}
+                isLoading={latency.isLoading}
+                hasError={!!latency.error}
+                seriesData={latencySeries}
+                yLabel={t('yLabels.latency')}
+                formatY={(v) => `${v.toFixed(3)} s`}
+              />
+            </GridItem>
+            <GridItem md={6}>
+              <LineChartCard
+                title={t('charts.requestThroughput')}
+                isLoading={throughput.isLoading}
+                hasError={!!throughput.error}
+                seriesData={throughputSeries}
+                yLabel={t('yLabels.throughput')}
+                formatY={(v) => `${v.toFixed(2)} req/s`}
+              />
+            </GridItem>
 
-          {/* Row 2: Connections & Parking */}
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.activeConnections')}
-              isLoading={connections.isLoading}
-              hasError={!!connections.error}
-              seriesData={activeConnectionsSeries}
-              yLabel={t('yLabels.connections')}
-              formatY={(v) => v.toFixed(0)}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.parkedConnections')}
-              isLoading={connections.isLoading}
-              hasError={!!connections.error}
-              seriesData={parkedConnectionsSeries}
-              yLabel={t('yLabels.connections')}
-              formatY={(v) => v.toFixed(0)}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.parkingDuration')}
-              isLoading={parkingDuration.isLoading}
-              hasError={!!parkingDuration.error}
-              seriesData={parkingDurationSeries}
-              yLabel={t('yLabels.duration')}
-              formatY={(v) => `${v.toFixed(3)} s`}
-            />
-          </GridItem>
+            {/* Row 2: Connections & Parking */}
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.activeConnections')}
+                isLoading={connections.isLoading}
+                hasError={!!connections.error}
+                seriesData={activeConnectionsSeries}
+                yLabel={t('yLabels.connections')}
+                formatY={(v) => v.toFixed(0)}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.parkedConnections')}
+                isLoading={connections.isLoading}
+                hasError={!!connections.error}
+                seriesData={parkedConnectionsSeries}
+                yLabel={t('yLabels.connections')}
+                formatY={(v) => v.toFixed(0)}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.parkingDuration')}
+                isLoading={parkingDuration.isLoading}
+                hasError={!!parkingDuration.error}
+                seriesData={parkingDurationSeries}
+                yLabel={t('yLabels.duration')}
+                formatY={(v) => `${v.toFixed(3)} s`}
+              />
+            </GridItem>
 
-          {/* Row 3: Model Lifecycle */}
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.wakeTriggers')}
-              isLoading={wakeTriggers.isLoading}
-              hasError={!!wakeTriggers.error}
-              seriesData={wakeTriggersSeries}
-              yLabel={t('yLabels.triggers')}
-              formatY={(v) => `${v.toFixed(3)}/s`}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.stateTransitions')}
-              isLoading={stateTransitions.isLoading}
-              hasError={!!stateTransitions.error}
-              seriesData={stateTransitionsSeries}
-              yLabel={t('yLabels.transitions')}
-              formatY={(v) => `${v.toFixed(3)}/s`}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.evictions')}
-              isLoading={evictions.isLoading}
-              hasError={!!evictions.error}
-              seriesData={evictionsSeries}
-              yLabel={t('yLabels.evictions')}
-              formatY={(v) => `${v.toFixed(3)}/s`}
-            />
-          </GridItem>
+            {/* Row 3: Model Lifecycle */}
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.wakeTriggers')}
+                isLoading={wakeTriggers.isLoading}
+                hasError={!!wakeTriggers.error}
+                seriesData={wakeTriggersSeries}
+                yLabel={t('yLabels.triggers')}
+                formatY={(v) => `${v.toFixed(3)}/s`}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.stateTransitions')}
+                isLoading={stateTransitions.isLoading}
+                hasError={!!stateTransitions.error}
+                seriesData={stateTransitionsSeries}
+                yLabel={t('yLabels.transitions')}
+                formatY={(v) => `${v.toFixed(3)}/s`}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.evictions')}
+                isLoading={evictions.isLoading}
+                hasError={!!evictions.error}
+                seriesData={evictionsSeries}
+                yLabel={t('yLabels.evictions')}
+                formatY={(v) => `${v.toFixed(3)}/s`}
+              />
+            </GridItem>
 
-          {/* Row 4: Memory & Operations */}
-          <GridItem md={4}>
-            <AreaChartCard
-              title={t('charts.memoryOverTime')}
-              isLoading={memoryHistory.isLoading}
-              hasError={!!memoryHistory.error}
-              seriesData={memoryHistorySeries}
-              yLabel={t('yLabels.vram')}
-              formatY={(v) => formatBytes(v)}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <BarChartCard
-              title={t('charts.operationDuration')}
-              isLoading={operations.isLoading}
-              hasError={!!operations.error}
-              data={operations.data}
-              yLabel={t('yLabels.duration')}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <MemoryCard isLoading={memory.isLoading} hasError={!!memory.error} data={memory.data} />
-          </GridItem>
-        </Grid>
+            {/* Row 4: Memory & Operations */}
+            <GridItem md={4}>
+              <AreaChartCard
+                title={t('charts.memoryOverTime')}
+                isLoading={memoryHistory.isLoading}
+                hasError={!!memoryHistory.error}
+                seriesData={memoryHistorySeries}
+                yLabel={t('yLabels.vram')}
+                formatY={(v) => formatBytes(v)}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <BarChartCard
+                title={t('charts.operationDuration')}
+                isLoading={operations.isLoading}
+                hasError={!!operations.error}
+                data={operations.data}
+                yLabel={t('yLabels.duration')}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <MemoryCard
+                isLoading={memory.isLoading}
+                hasError={!!memory.error}
+                data={memory.data}
+              />
+            </GridItem>
+          </Grid>
+        )}
       </PageSection>
     </>
   );

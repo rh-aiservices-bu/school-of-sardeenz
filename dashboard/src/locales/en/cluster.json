@@ -24,9 +24,11 @@
         "issues": " issues",
         "allClear": "All clear",
         "modelErrors": "{{count}} model error",
-        "modelErrors_plural": "{{count}} model errors",
+        "modelErrors_one": "{{count}} model error",
+        "modelErrors_other": "{{count}} model errors",
         "workersOffline": "{{count}} worker offline",
-        "workersOffline_plural": "{{count}} workers offline"
+        "workersOffline_one": "{{count}} worker offline",
+        "workersOffline_other": "{{count}} workers offline"
       }
     },
     "vramUsage": {
@@ -45,6 +47,8 @@
       "title": "Recent Events",
       "noEvents": "No events yet. Waiting for cluster activity…",
       "ariaLabel": "Recent cluster events",
+      "modelRef": "Model:",
+      "workerRef": "Worker:",
       "connectionStatus": {
         "live": "Live",
         "reconnecting": "Reconnecting…",
@@ -96,9 +100,11 @@
       },
       "worker": {
         "gpuCount": "{{count}} GPU",
-        "gpuCount_plural": "{{count}} GPUs",
+        "gpuCount_one": "{{count}} GPU",
+        "gpuCount_other": "{{count}} GPUs",
         "modelCount": "{{count}} model",
-        "modelCount_plural": "{{count}} models",
+        "modelCount_one": "{{count}} model",
+        "modelCount_other": "{{count}} models",
         "vramPercent": "VRAM {{percent}}%",
         "unknownPlacement": "Placement unknown (no GPU attributed)"
       },
@@ -108,7 +114,8 @@
         "kvCacheLine": "KVCache: {{used}} / {{total}}"
       },
       "totalFree": "Total system free GPU memory: {{value}} across {{count}} GPU",
-      "totalFree_plural": "Total system free GPU memory: {{value}} across {{count}} GPUs"
+      "totalFree_one": "Total system free GPU memory: {{value}} across {{count}} GPU",
+      "totalFree_other": "Total system free GPU memory: {{value}} across {{count}} GPUs"
     },
     "inferenceUrl": {
       "copy": "Copy",

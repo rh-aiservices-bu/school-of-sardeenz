@@ -1,21 +1,33 @@
+import { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Alert,
+  Button,
   EmptyState,
+  EmptyStateActions,
   EmptyStateBody,
+  EmptyStateFooter,
   Flex,
   FlexItem,
   Label,
+  MenuToggle,
   PageSection,
   Content,
+  SearchInput,
+  Select,
+  SelectOption,
   Spinner,
   Tab,
   Tabs,
   TabTitleText,
   Title,
+  Toolbar,
+  ToolbarContent,
+  ToolbarItem,
+  type MenuToggleElement,
 } from '@patternfly/react-core';
 import { Table, Thead, Tbody, Tr, Th, Td } from '@patternfly/react-table';
-import { ServerIcon } from '@patternfly/react-icons';
+import { SearchIcon, ServerIcon } from '@patternfly/react-icons';
 import { useTranslation } from 'react-i18next';
 import { WorkerStatus, type ControlPlaneComponents } from '@sardeenz/types';
 import { useWorkers } from '../../hooks/useWorkers';
@@ -29,11 +41,11 @@ type WorkerInfo = ControlPlaneComponents['schemas']['WorkerInfo'];
 type FleetTab = 'workers' | 'placement';
 
 function WorkerStatusLabel({ status }: { status: WorkerStatus }) {
+  const { t } = useTranslation('workers');
   const color = getWorkerStatusColor(status);
-  const label = status.charAt(0) + status.slice(1).toLowerCase();
   return (
     <Label color={color} isCompact>
-      {label}
+      {t(`list.filter.status.${status}`)}
     </Label>
   );
 }
@@ -69,11 +81,36 @@ function WorkerRow({ worker }: { worker: WorkerInfo }) {
   );
 }
 
+const STATUS_FILTER_OPTIONS: WorkerStatus[] = [
+  WorkerStatus.ONLINE,
+  WorkerStatus.DEGRADED,
+  WorkerStatus.OFFLINE,
+];
+
+type StatusFilter = WorkerStatus | 'all';
+
 /** The Workers tab: the worker table with its loading / error / empty states. */
 function WorkerTable() {
   const { t } = useTranslation('workers');
   const { t: tCommon } = useTranslation('common');
   const { data: workers, isLoading, error } = useWorkers();
+  const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [statusOpen, setStatusOpen] = useState(false);
+
+  const filteredWorkers = useMemo(() => {
+    if (!workers) return [];
+    const term = searchTerm.trim().toLowerCase();
+    return workers.filter((worker) => {
+      if (statusFilter !== 'all' && worker.status !== statusFilter) return false;
+      return term === '' || worker.workerId.toLowerCase().includes(term);
+    });
+  }, [workers, searchTerm, statusFilter]);
+
+  const clearFilters = () => {
+    setSearchTerm('');
+    setStatusFilter('all');
+  };
 
   if (isLoading) {
     return (
@@ -102,24 +139,84 @@ function WorkerTable() {
   }
 
   return (
-    <Table aria-label={t('list.title')} variant="compact">
-      <Thead>
-        <Tr>
-          <Th>{t('list.table.workerId')}</Th>
-          <Th>{t('list.table.status')}</Th>
-          <Th>{t('list.table.devices')}</Th>
-          <Th>{t('list.table.memoryUsed')}</Th>
-          <Th>{t('list.table.memoryTotal')}</Th>
-          <Th>{t('list.table.models')}</Th>
-          <Th>{t('list.table.lastHeartbeat')}</Th>
-        </Tr>
-      </Thead>
-      <Tbody>
-        {workers.map((worker) => (
-          <WorkerRow key={worker.workerId} worker={worker} />
-        ))}
-      </Tbody>
-    </Table>
+    <>
+      <Toolbar id="workers-toolbar">
+        <ToolbarContent>
+          <ToolbarItem>
+            <SearchInput
+              aria-label={t('list.search.ariaLabel')}
+              placeholder={t('list.search.placeholder')}
+              value={searchTerm}
+              onChange={(_event, value) => setSearchTerm(value)}
+              onClear={() => setSearchTerm('')}
+            />
+          </ToolbarItem>
+          <ToolbarItem>
+            <Select
+              aria-label={t('list.filter.ariaLabel')}
+              isOpen={statusOpen}
+              onOpenChange={(open) => setStatusOpen(open)}
+              selected={statusFilter}
+              onSelect={(_event, value) => {
+                setStatusFilter(value as StatusFilter);
+                setStatusOpen(false);
+              }}
+              toggle={(toggleRef: React.Ref<MenuToggleElement>) => (
+                <MenuToggle
+                  ref={toggleRef}
+                  onClick={() => setStatusOpen(!statusOpen)}
+                  isExpanded={statusOpen}
+                  style={{ minWidth: '170px' }}
+                >
+                  {statusFilter === 'all'
+                    ? t('list.filter.allStatuses')
+                    : t(`list.filter.status.${statusFilter}`)}
+                </MenuToggle>
+              )}
+            >
+              <SelectOption value="all">{t('list.filter.allStatuses')}</SelectOption>
+              {STATUS_FILTER_OPTIONS.map((status) => (
+                <SelectOption key={status} value={status}>
+                  {t(`list.filter.status.${status}`)}
+                </SelectOption>
+              ))}
+            </Select>
+          </ToolbarItem>
+        </ToolbarContent>
+      </Toolbar>
+
+      {filteredWorkers.length === 0 ? (
+        <EmptyState headingLevel="h2" icon={SearchIcon} titleText={t('list.emptyFiltered.title')}>
+          <EmptyStateBody>{t('list.emptyFiltered.body')}</EmptyStateBody>
+          <EmptyStateFooter>
+            <EmptyStateActions>
+              <Button variant="link" onClick={clearFilters}>
+                {tCommon('actions.clearFilters')}
+              </Button>
+            </EmptyStateActions>
+          </EmptyStateFooter>
+        </EmptyState>
+      ) : (
+        <Table aria-label={t('list.title')} variant="compact">
+          <Thead>
+            <Tr>
+              <Th>{t('list.table.workerId')}</Th>
+              <Th>{t('list.table.status')}</Th>
+              <Th>{t('list.table.devices')}</Th>
+              <Th>{t('list.table.memoryUsed')}</Th>
+              <Th>{t('list.table.memoryTotal')}</Th>
+              <Th>{t('list.table.models')}</Th>
+              <Th>{t('list.table.lastHeartbeat')}</Th>
+            </Tr>
+          </Thead>
+          <Tbody>
+            {filteredWorkers.map((worker) => (
+              <WorkerRow key={worker.workerId} worker={worker} />
+            ))}
+          </Tbody>
+        </Table>
+      )}
+    </>
   );
 }
 
@@ -150,9 +247,11 @@ export function WorkersPage() {
 
         <Tabs
           activeKey={activeKey}
-          onSelect={(_event, key) =>
-            setSearchParams(key === 'placement' ? { tab: 'placement' } : {}, { replace: true })
-          }
+          onSelect={(_event, key) => {
+            // Push rather than replace so browser Back returns to the previous tab.
+            if (key === activeKey) return;
+            setSearchParams(key === 'placement' ? { tab: 'placement' } : {});
+          }}
         >
           {/* Children mount only for the active tab: the placement panel owns a 5 s poll and
               must not run while the worker table is showing. The panels stay in the DOM as empty

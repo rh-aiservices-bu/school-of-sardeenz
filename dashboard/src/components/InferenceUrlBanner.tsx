@@ -1,7 +1,28 @@
+import { useEffect, useState } from 'react';
 import { Card, CardBody, ClipboardCopy, ClipboardCopyVariant } from '@patternfly/react-core';
 import { useTranslation } from 'react-i18next';
 import { useConfig } from '../hooks/useConfig';
 import { openaiBaseUrl, oipBaseUrl } from '../utils/inference';
+
+/** Below this viewport width the one-line hint no longer fits beside the copyable URL. */
+const DESCRIPTION_MIN_WIDTH = 1280;
+
+/** Subscribe to a media query; true while it matches (SSR-safe: false before hydration). */
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia(query).matches,
+  );
+
+  useEffect(() => {
+    const mql = window.matchMedia(query);
+    const onChange = (event: MediaQueryListEvent) => setMatches(event.matches);
+    setMatches(mql.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, [query]);
+
+  return matches;
+}
 
 // Front-and-center, copyable inference base URLs for the home view — sourced from the BFF's
 // GET /api/config (never window.location.origin, which only works when the proxy shares the
@@ -10,6 +31,7 @@ import { openaiBaseUrl, oipBaseUrl } from '../utils/inference';
 export function InferenceUrlBanner() {
   const { t } = useTranslation('cluster');
   const { data } = useConfig();
+  const showDescriptions = useMediaQuery(`(min-width: ${DESCRIPTION_MIN_WIDTH}px)`);
 
   if (!data?.inferenceUrl) return null;
 
@@ -46,6 +68,7 @@ export function InferenceUrlBanner() {
         {rows.map((row) => (
           <div
             key={row.label}
+            title={row.description}
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -75,20 +98,21 @@ export function InferenceUrlBanner() {
                 {row.url}
               </ClipboardCopy>
             </div>
-            <span
-              title={row.description}
-              style={{
-                flex: '0 1 320px',
-                minWidth: 0,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-                fontSize: 'var(--pf-t--global--font--size--xs)',
-                color: 'var(--pf-t--global--text--color--subtle)',
-              }}
-            >
-              {row.description}
-            </span>
+            {showDescriptions && (
+              <span
+                style={{
+                  flex: '0 0 420px',
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  fontSize: 'var(--pf-t--global--font--size--xs)',
+                  color: 'var(--pf-t--global--text--color--subtle)',
+                }}
+              >
+                {row.description}
+              </span>
+            )}
           </div>
         ))}
       </CardBody>
