@@ -665,10 +665,11 @@ escalation, all capabilities dropped).
 The `sardeenz-sif-runner` SCC grants **no added capabilities**. It is
 `restricted-v2` with two deliberate relaxations beyond stock: seccomp `Unconfined`, so Apptainer
 can create its in-container user namespace, and `fsGroup: RunAsAny`, so the worker and librarian
-pods can request `fsGroup: 0` for a group-writable `/scratch`. `supplementalGroups: RunAsAny` is
-the stock `restricted-v2` value, which no Sardeenz pod sets and nothing here overrides or depends
-on; tightening it below stock would be a deliberate deviation from `restricted-v2` needing cluster
-validation, tracked in #315.
+pods can request `fsGroup: 0` for a group-writable `/scratch`. `supplementalGroups: MustRunAs` is
+deliberately **tighter** than stock (`RunAsAny`): OpenShift assigns the namespace's allocated
+supplemental group and a pod may not request any other, so neither the worker nor the librarian can
+carry an arbitrary supplementary group. Validated on OKD (worker and librarian admitted, Apptainer
+exec/build still working, one engine served a completion, one librarian Job succeeded) in #315.
 `deployment/sif-runner/scc.yaml` carries the rationale, as does
 [ADR-016](../architecture/adrs/adr-016-sif-worker-security-posture.md). All runner ports
 (worker management 9100; runner management `9101 + 4n` and HTTP engine `9102 + 4n` for

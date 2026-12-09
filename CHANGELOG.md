@@ -1202,6 +1202,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- **The worker/librarian SCC no longer permits arbitrary supplemental groups (#315).**
+  `sardeenz-sif-runner` shipped `restricted-v2`'s `supplementalGroups: RunAsAny`; it is now
+  `MustRunAs`, so OpenShift assigns the namespace's allocated supplemental group
+  (`openshift.io/sa.scc.supplemental-groups`) and refuses any other request — a pod can no longer
+  choose a supplementary group of its own. Validated on a live OKD cluster: the worker and a
+  librarian Job are admitted under the SCC (as a `serviceaccount` subject) with the assigned
+  group, Apptainer still execs an engine SIF and converts/publishes, one engine reached READY and
+  served a completion, and `/scratch` stayed writable under the arbitrary UID. The two deliberate
+  relaxations — seccomp `Unconfined` and `fsGroup: RunAsAny` — are unchanged.
+
 - **The dashboard BFF's Prometheus CA read now rejects an empty bundle instead of trusting Node's
   default store (#396).** When `SARDEENZ_PROMETHEUS_CA_PATH` is set, `PrometheusClient` now throws
   `Empty SARDEENZ_PROMETHEUS_CA_PATH (<path>): the service-CA bundle must not be empty` at

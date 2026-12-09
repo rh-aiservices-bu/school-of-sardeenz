@@ -38,14 +38,17 @@ worker Pod's security posture is:
   (b) `fsGroup: RunAsAny`, so the worker/librarian Pods can request `fsGroup: 0` for the
   group-writable `/scratch`/`/scratch/home` under the arbitrary OpenShift UID (`MustRunAs`
   without an explicit range derives from the namespace SCC annotation, which excludes gid 0, and
-  would reject the Pods). The identity and group fields keep their stock `restricted-v2` types:
-  `supplementalGroups: RunAsAny` (no Sardeenz pod sets it and nothing here overrides it or
-  depends on a non-stock setting; tightening it below stock would be a deliberate deviation from
-  `restricted-v2` and needs cluster validation, tracked in #315),
-  `runAsUser: MustRunAsRange` and `seLinuxContext: MustRunAs`. The [OKD SCC
+  would reject the Pods). `supplementalGroups: MustRunAs` is deliberately **tighter** than stock
+  `restricted-v2` (`RunAsAny`), validated on OKD for both the worker and the librarian (#315,
+  2026-12-09): with no explicit range, OpenShift derives the allowed set from the namespace's
+  `openshift.io/sa.scc.supplemental-groups` annotation and assigns its first group as the pod's
+  supplementary group — no Sardeenz pod selects one, and any other request is refused. Apptainer
+  and `/scratch` keep working with the assigned group. `runAsUser: MustRunAsRange` and
+  `seLinuxContext: MustRunAs` keep their stock types. The [OKD SCC
   reference](https://docs.okd.io/latest/authentication/managing-security-context-constraints.html)
   lists the `restricted-v2` row as `MustRunAs` SELinux, `MustRunAsRange` runAsUser, `MustRunAs`
-  fsGroup, `RunAsAny` supplementalGroups. On capabilities the SCC is **stricter than stock**: no
+  fsGroup, `RunAsAny` supplementalGroups, so this SCC is now stricter than stock on that field as
+  well. On capabilities the SCC is **stricter than stock**: no
   `allowedCapabilities` key at all (`restricted-v2` permits adding `NET_BIND_SERVICE`), while
   `requiredDropCapabilities: [ALL]` is the stock value. **No `allowPrivilegeEscalation`**, no
   `hostUsers`/`procMount`, **not privileged**. The Pod requests
