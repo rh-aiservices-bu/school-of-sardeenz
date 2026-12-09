@@ -9,8 +9,9 @@ and [`docs/assets/design/overview-dark.png`](../assets/design/overview-dark.png)
 
 ## Principles
 
-1. **Calm surfaces, one accent.** The page is a tinted canvas; cards are the only raised planes.
-   Blue is reserved for actions, links, selection and focus — never for decoration.
+1. **Calm surfaces, one accent.** Three planes, lightest inside: tinted page → off-white card →
+   pure-white inner element (row, panel, input). Blue is reserved for actions, links, selection
+   and focus — never for decoration.
 2. **Tint, don't shout.** Status colour is a soft background plus a saturated text tone, not a
    filled block (except primary buttons).
 3. **Data keeps its colour.** Model colours come from one palette so the same model reads the
@@ -134,21 +135,30 @@ blue.
 
 - Page background `--sdz-surface-page`; a radial `--sdz-page-glow` at the top-right of the main
   container.
-- Masthead: page surface, 1 px `--sdz-border-subtle` bottom border.
+- Masthead: page surface, 1 px `--sdz-border-subtle` bottom border. The wordmark is live text in
+  the heading face — 25 px, bold, `--sdz-text`, `-0.01em` tracking — beside the original fish icon;
+  do not reintroduce the red wordmark asset.
 - Sidebar: `--sdz-surface-sidebar`, 1 px end border, nav items inset from the edge.
 
 ### Navigation
 
 - Group titles: 13 px, bold, `--sdz-text`, 16 px inline padding.
 - Links: `--sdz-radius-control`, 8 px inset, `--sdz-text-muted`; hover text goes to `--sdz-text`.
-- Current item: `--sdz-surface-active` fill, bold text, plus a 3 px × 26 px accent bar outside the
-  rounded surface (`::before`, `--sdz-accent`).
+- Current item: `--sdz-surface-active` fill, bold text, plus a single 3 px × 26 px accent bar
+  outside the rounded surface (`::before`, `--sdz-accent`). PatternFly's own item-level indicator
+  (`.pf-v6-c-nav__item::before`) is hidden — never show two bars.
+- Density: section gap 8 px (`--pf-v6-c-nav--RowGap`), item gap 2 px
+  (`--pf-v6-c-nav__list--RowGap`), 6 px block padding per link, 8 px nav block padding, and 8 px/2 px
+  group-title margins — 7 destinations over 4 groups must never fill the sidebar height.
 - Items under a group are indented 16 px (`NAV_ITEM_STYLE` in `AppLayout.tsx`).
 
 ### Cards
 
-PatternFly `Card` defaults to `--sdz-surface-raised`, `--sdz-border-subtle`, 16 px radius; the
-theme adds `--sdz-shadow-card`. A whole-card link keeps the card look (`CARD_LINK_STYLE` in
+PatternFly `Card` defaults to `--sdz-surface-raised` (off-white, `#f5f9fc` in light),
+`--sdz-border-subtle`, 16 px radius; the theme adds `--sdz-shadow-card`. Inner elements
+(worker strip, GPU panels, URL inputs, model-state rows) use `--sdz-surface-inset` — pure white in
+light — with `--sdz-radius-inset`/`--sdz-radius-control` and `--sdz-shadow-inner`, so they stand
+out from the panel instead of merging into it. A whole-card link keeps the card look (`CARD_LINK_STYLE` in
 `ClusterOverview.tsx`) and only the border strengthens on hover.
 
 - KPI tiles: `isCompact` cards, 2×2 or 1×3 depending on the rail; 2xl number, 6 px-tinted labels.
@@ -177,7 +187,9 @@ only its arrow is `--sdz-accent` (the default PF brand colour fails AA on the da
 
 - VRAM donut: `url(#sdz-vram-gradient)` for the used arc, `--sdz-donut-track` for free. The
   gradient is a hidden `<defs>` block in `ClusterOverview.tsx` using
-  `--sdz-donut-start`/`--sdz-donut-end`, so it follows the theme.
+  `--sdz-donut-start`/`--sdz-donut-end`, so it follows the theme. The center title/subtitle and
+  chart axis labels read `--sdz-text`/`--sdz-text-muted` through the `--pf-v6-chart-*` fill
+  overrides in `theme.css` — PF's chart tokens are fixed dark defaults and vanish on dark cards.
 - Stacked bars: model colours from `MODEL_PALETTE_HEX`; Other/Free from `--sdz-bar-other` /
   `--sdz-bar-free` (CSS variables are valid fills in the inline bar and SVG charts).
 - Sleeping segments render at 55 % opacity; the moon icon stays muted.

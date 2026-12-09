@@ -324,7 +324,7 @@ function MemoryDonutChart({ status }: { status: ClusterStatus }) {
             style={{
               fontSize: 'var(--pf-t--global--font--size--sm)',
               fontWeight: 'var(--pf-t--global--font--weight--bold)',
-              color: 'var(--pf-t--global--text--color--subtle)',
+              color: 'var(--sdz-text)',
               marginBottom: 'var(--pf-t--global--spacer--xs)',
             }}
           >
@@ -386,8 +386,10 @@ function ModelStateRows({ status }: { status: ClusterStatus }) {
     justifyContent: 'space-between',
     gap: 'var(--pf-t--global--spacer--md)',
     cursor: 'pointer',
-    padding: 'var(--pf-t--global--spacer--xs) var(--pf-t--global--spacer--sm)',
-    borderRadius: 'var(--pf-t--global--border--radius--small)',
+    padding: 'var(--pf-t--global--spacer--sm)',
+    borderRadius: 'var(--sdz-radius-control)',
+    backgroundColor: 'var(--sdz-surface-inset)',
+    boxShadow: 'var(--sdz-shadow-inner)',
   };
 
   const handleKeyDown = (e: React.KeyboardEvent, url: string) => {

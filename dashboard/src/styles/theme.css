@@ -15,11 +15,12 @@
 :root {
   /* Surfaces */
   --sdz-surface-page: #f1f5fb;
-  --sdz-surface-raised: #fbfdff;
-  --sdz-surface-sidebar: #f8fafd;
-  --sdz-surface-inset: #eef3fa;
+  --sdz-surface-raised: #f5f9fc;
+  --sdz-surface-sidebar: #fafcfe;
+  --sdz-surface-inset: #ffffff;
+  --sdz-surface-control: #ffffff;
   --sdz-surface-inset-strong: #e6edf6;
-  --sdz-surface-hover: #e9f0fa;
+  --sdz-surface-hover: #edf2f9;
   --sdz-surface-active: #dcebfd;
   --sdz-page-glow: #e3eefc;
 
@@ -66,6 +67,7 @@
 
   /* Elevation and shape */
   --sdz-shadow-card: 0 1px 2px rgb(16 24 40 / 4%), 0 2px 6px rgb(16 24 40 / 5%);
+  --sdz-shadow-inner: 0 1px 2px rgb(16 24 40 / 6%);
   --sdz-shadow-float: 0 8px 24px rgb(16 24 40 / 12%);
   --sdz-radius-card: 16px;
   --sdz-radius-inset: 12px;
@@ -81,7 +83,7 @@
   --pf-t--global--background--color--action--plain--clicked: var(--sdz-surface-hover);
   --pf-t--global--background--color--action--plain--alt--hover: var(--sdz-surface-hover);
   --pf-t--global--background--color--action--plain--alt--clicked: var(--sdz-surface-active);
-  --pf-t--global--background--color--control--default: var(--sdz-surface-raised);
+  --pf-t--global--background--color--control--default: var(--sdz-surface-control);
   --pf-t--global--background--color--control--read-only: var(--sdz-surface-inset);
   --pf-t--global--background--color--floating--default: var(--sdz-surface-raised);
   --pf-t--global--background--color--floating--secondary--default: var(--sdz-surface-sidebar);
@@ -103,7 +105,8 @@
   --pf-t--global--text--color--subtle: var(--sdz-text-muted);
   --pf-t--global--text--color--link--default: var(--sdz-link);
   --pf-t--global--text--color--link--hover: var(--sdz-link-hover);
-  --pf-t--global--text--color--brand--default: var(--sdz-accent);
+  --pf-t--global--text--color--brand--default: var(--sdz-link);
+  --pf-t--global--text--color--brand--hover: var(--sdz-link-hover);
   --pf-t--global--icon--color--regular: var(--sdz-text);
   --pf-t--global--icon--color--subtle: var(--sdz-text-muted);
   --pf-t--global--icon--color--brand--default: var(--sdz-accent);
@@ -129,6 +132,11 @@
   --pf-t--global--color--nonstatus--gray--default: var(--sdz-label-gray-bg);
   --pf-t--global--text--color--nonstatus--on-gray--default: var(--sdz-label-gray-text);
 
+  /* Charts: PF's chart tokens are fixed dark defaults, so make their labels follow the theme. */
+  --pf-v6-chart-donut--label--title--Fill: var(--sdz-text);
+  --pf-v6-chart-donut--label--subtitle--Fill: var(--sdz-text-muted);
+  --pf-v6-chart-global--label--Fill: var(--sdz-text-muted);
+
   /* Shape: form controls and actions are softly rounded, not pills */
   --pf-t--global--border--radius--control--default: var(--sdz-radius-control);
   --pf-t--global--border--radius--action--default: var(--sdz-radius-control);
@@ -139,6 +147,7 @@
   --sdz-surface-raised: #121a2c;
   --sdz-surface-sidebar: #0f1626;
   --sdz-surface-inset: #1b2538;
+  --sdz-surface-control: #0e1626;
   --sdz-surface-inset-strong: #22304a;
   --sdz-surface-hover: #1a2436;
   --sdz-surface-active: #1d2c47;
@@ -181,6 +190,7 @@
   --sdz-donut-end: #4f8ef7;
 
   --sdz-shadow-card: 0 1px 2px rgb(0 0 0 / 35%);
+  --sdz-shadow-inner: 0 1px 2px rgb(0 0 0 / 25%);
   --sdz-shadow-float: 0 10px 28px rgb(0 0 0 / 45%);
 }
 
@@ -220,9 +230,19 @@
  * Navigation
  * ----------------------------------------------------------------------- */
 
+.pf-v6-c-page__sidebar .pf-v6-c-nav {
+  /* Compact rhythm: 7 destinations over 4 groups must stay well above the footer. */
+  --pf-v6-c-nav--RowGap: var(--pf-t--global--spacer--sm);
+  --pf-v6-c-nav__list--RowGap: 2px;
+  --pf-v6-c-nav__link--PaddingBlockStart: 6px;
+  --pf-v6-c-nav__link--PaddingBlockEnd: 6px;
+  --pf-v6-c-nav--PaddingBlockStart: var(--pf-t--global--spacer--sm);
+  --pf-v6-c-nav--PaddingBlockEnd: var(--pf-t--global--spacer--sm);
+}
+
 .pf-v6-c-page__sidebar .pf-v6-c-nav__section-title {
   padding-inline: 16px;
-  margin-block: var(--pf-t--global--spacer--md) var(--pf-t--global--spacer--xs);
+  margin-block: var(--pf-t--global--spacer--xs) 2px;
   font-size: 13px;
   font-weight: var(--pf-t--global--font--weight--bold);
   color: var(--sdz-text);
@@ -244,6 +264,12 @@
   background-color: var(--sdz-surface-active);
   color: var(--sdz-text);
   font-weight: var(--pf-t--global--font--weight--bold);
+}
+
+/* PF draws its own item-level indicator; the design uses a single centered bar, so hide it and
+   draw one on the link instead. */
+.pf-v6-c-page__sidebar .pf-v6-c-nav__item::before {
+  display: none;
 }
 
 /* Accent bar at the sidebar edge, outside the rounded active surface. */

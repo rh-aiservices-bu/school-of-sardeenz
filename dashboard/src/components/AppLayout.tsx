@@ -23,7 +23,6 @@ import {
   DropdownItem,
   DropdownList,
   MenuToggle,
-  Brand,
   Button,
   Content,
   ContentVariants,
@@ -38,7 +37,6 @@ import { useAuth } from '../contexts/AuthContext';
 import { useRepoStats } from '../hooks/useRepoStats';
 import {
   sardeenzIcon,
-  sardeenzLogo,
   githubLogo,
   githubLogoWhite,
   starLogo,
@@ -171,9 +169,22 @@ export function AppLayout({ children }: AppLayoutProps) {
           </Button>
         </MastheadToggle>
         <MastheadBrand>
-          <MastheadLogo style={{ display: 'flex', alignItems: 'center' }}>
-            <img src={sardeenzIcon} alt="" style={{ height: '36px', marginRight: '0.5rem' }} />
-            <Brand src={sardeenzLogo} alt="Sardeenz" heights={{ default: '36px' }} />
+          <MastheadLogo style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <img src={sardeenzIcon} alt="" style={{ height: '34px' }} />
+            {/* Wordmark set in the heading face, matching the design reference (dark navy/light
+                by theme); the fish icon stays the unchanged brand mark. */}
+            <span
+              style={{
+                fontFamily: 'var(--pf-t--global--font--family--heading)',
+                fontSize: '25px',
+                fontWeight: 'var(--pf-t--global--font--weight--bold)',
+                letterSpacing: '-0.01em',
+                lineHeight: 1,
+                color: 'var(--sdz-text)',
+              }}
+            >
+              Sardeenz
+            </span>
           </MastheadLogo>
         </MastheadBrand>
       </MastheadMain>

@@ -18,6 +18,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The sidebar navigation is denser.** Section gaps drop from 24 px to 8 px, item gaps from 8 px
+  to 2 px, links use 6 px block padding and group titles 8/2 px margins, so the menu occupies the
+  top third of the sidebar instead of stretching toward the footer.
+
+- **Surfaces are layered like the design reference.** Light cards are off-white `#f5f9fc` and the
+  inner elements — worker strip, GPU panels, URL inputs, model-state rows — are pure white with a
+  hairline `--sdz-shadow-inner`, so they read as raised instead of merging into the panel; form
+  controls got their own surface token (`#ffffff` light, `#0e1626` dark). Dark keeps the same
+  hierarchy (`#121a2c` cards, `#1b2538` inner elements). Model-state rows are now rounded white
+  cards inside the VRAM panel.
+
+- **Masthead wordmark and nav selection match the design reference.** The Sardeenz wordmark is now
+  set in the heading face (25 px bold, themed text colour) beside the unchanged fish icon, instead
+  of the red wordmark SVG; PatternFly's item-level nav indicator is suppressed so the active item
+  carries a single centered 3 px accent bar. Both tweaks are recorded in the design-system doc.
+
 - **The dashboard has a design system and a modern light/dark skin.** A single token layer
   (`dashboard/src/styles/theme.css`, imported after PatternFly) now drives both themes: blue-tinted
   page and navy card surfaces, soft 12–16 px geometry, tinted status pills, 8 px controls, framed
@@ -576,6 +592,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   user-workload-monitoring load test.
 
 ### Fixed
+
+- **The VRAM donut's center label follows the theme.** PatternFly's
+  `--pf-v6-chart-donut--label--title--Fill` is a fixed dark value, so the "64%" disappeared on the
+  dark card. The theme now maps the donut title/subtitle and global chart label fills to
+  `--sdz-text`/`--sdz-text-muted`. Link-style buttons also use the link tone (`#1d5ecf`), restoring
+  AA contrast on the off-white card (brand `#2f6fdb` sat at 4.49:1).
 
 - **The Runner Catalog page no longer alternates between the import view and the pre-import view
   on a two-replica control plane (#404).** The catalog snapshot and the leader's in-flight import
