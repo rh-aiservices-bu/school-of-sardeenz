@@ -13,9 +13,16 @@ import { createFakeRedis, type FakeRedis } from './fake-redis.js';
 
 type ClusterEvent = ControlPlaneComponents['schemas']['ClusterEvent'];
 
-// Injects a metadata-rename failure: the only way to reach the "SIF published, sidecar not" window
-// without a real ENOSPC. Every other fs call proxies to the real module; the flag is armed per test.
-const fsFault = vi.hoisted(() => ({ failRenameTo: undefined as string | undefined }));
+// Injects filesystem faults so lifecycle windows are reachable without a real ENOSPC or a slow
+// disk. `failRenameTo` breaks the "SIF published, sidecar not" window; `holdUnlinkSuffix` parks one
+// unlink so a test can interleave a request with an uninstall's deletion. Every other fs call
+// proxies to the real module; each flag is armed per test and reset after it.
+const fsFault = vi.hoisted(() => ({
+  failRenameTo: undefined as string | undefined,
+  holdUnlinkSuffix: undefined as string | undefined,
+  releaseUnlink: undefined as (() => void) | undefined,
+  onUnlinkHeld: undefined as (() => void) | undefined,
+}));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof FsPromises>();
@@ -30,7 +37,25 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
       return actual.rename(from, to);
     },
+    unlink: async (path: string) => {
+      const suffix = fsFault.holdUnlinkSuffix;
+      if (suffix !== undefined && path.endsWith(suffix)) {
+        fsFault.holdUnlinkSuffix = undefined;
+        fsFault.onUnlinkHeld?.();
+        await new Promise<void>((resolve) => {
+          fsFault.releaseUnlink = resolve;
+        });
+      }
+      return actual.unlink(path);
+    },
   };
+});
+
+afterEach(() => {
+  fsFault.failRenameTo = undefined;
+  fsFault.holdUnlinkSuffix = undefined;
+  fsFault.releaseUnlink = undefined;
+  fsFault.onUnlinkHeld = undefined;
 });
 
 const DIGEST = 'a'.repeat(64);
@@ -65,6 +90,15 @@ async function waitFor(pred: () => boolean, timeoutMs = 2000): Promise<void> {
     await new Promise((r) => setTimeout(r, 10));
   }
   throw new Error('waitFor timed out');
+}
+
+// A resolver pair for parking an operation mid-flight and releasing it from the test body.
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
 }
 
 describe('ModuleStoreService with StubImporter', () => {
@@ -452,6 +486,9 @@ describe('ModuleStoreService shared import state (#404)', () => {
     const mirrored = JSON.parse(fake.raw.get(KEY)!.value) as { percentComplete: number };
     expect(mirrored.percentComplete).toBe(40);
     // The import record is gone with it, so the id can be uninstalled/imported again immediately.
+    // (The aborted import leaves nothing behind; the store checks leadership at `uninstall` entry,
+    // so re-promote this stand-in process to prove the record, not the leader, was the blocker.)
+    leaderFlag = true;
     await expect(a.uninstall(entry())).resolves.toBe(false);
   });
 
@@ -683,5 +720,216 @@ describe('ModuleStoreService shared import state (#404)', () => {
     await fake.client.set(KEY, 'not-json');
     expect((await b.getAllTransient()).size).toBe(0);
     expect(log.warn).toHaveBeenCalledWith({ key: KEY }, expect.stringMatching(/malformed/i));
+  });
+
+  // #404 acceptance round 5: single-flight is keyed by the destination SIF path and the entry lives
+  // until the terminal mirror write has settled, so a retry can never launch a second importer onto
+  // one path or have its reservation erased by a predecessor's late cleanup.
+  it('a retry during the terminal mirror write sees the import, and a new import starts only after', async () => {
+    let launches = 0;
+    const counting: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        launches++;
+        await writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n');
+      },
+    };
+    const a = leader(dirA, counting);
+
+    // Park the success DEL: the SIF is published but the marker clear has not settled yet.
+    const delIssued = deferred();
+    const delGate = deferred();
+    const realDel = fake.client.del.bind(fake.client);
+    Object.assign(fake.client, {
+      del: (...keys: string[]) => {
+        if (keys.includes(KEY)) {
+          delIssued.resolve();
+          return delGate.promise.then(() => realDel(...keys));
+        }
+        return realDel(...keys);
+      },
+    });
+
+    await a.startImport(entry());
+    await delIssued.promise;
+    expect(launches).toBe(1);
+
+    // A same-id retry while the write is parked must see the live import, not launch a second one.
+    const retry = await a.startImport(entry());
+    expect(retry.state).toBe(CatalogItemState.IMPORTING);
+    expect(launches).toBe(1);
+    // The reservation is still there: the marker was not erased and no second STARTED was emitted.
+    expect(fake.raw.has(KEY)).toBe(true);
+    expect((await a.getAllTransient()).get('vllm-0.21')?.state).toBe(CatalogItemState.IMPORTING);
+    expect(events.filter((e) => e.type === ClusterEventType.CATALOG_IMPORT_STARTED)).toHaveLength(
+      1,
+    );
+
+    delGate.resolve();
+    // Still inside the settlement: the entry outlives the await, so this retry reports the import.
+    expect((await a.startImport(entry())).state).toBe(CatalogItemState.IMPORTING);
+    expect(launches).toBe(1);
+
+    await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
+    expect(fake.raw.has(KEY)).toBe(false);
+    expect(launches).toBe(1);
+
+    // Only now is the path free: a fresh import launches a second importer.
+    await a.startImport(entry());
+    await waitFor(
+      () => events.filter((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED).length === 2,
+    );
+    expect(launches).toBe(2);
+  });
+
+  it('a different catalog id for a SIF path already importing launches nothing', async () => {
+    const progressed = deferred();
+    const gate = deferred();
+    let launches = 0;
+    const counting: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        launches++;
+        opts.onProgress(40);
+        progressed.resolve();
+        await gate.promise;
+        await writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n');
+      },
+    };
+    const a = leader(dirA, counting);
+    const first = await a.startImport(entry());
+    expect(first.state).toBe(CatalogItemState.IMPORTING);
+    await progressed.promise;
+
+    // Same destination, new id (a refreshed catalog can reassign the id for one SIF stem).
+    const second = await a.startImport(entry({ id: 'vllm-0.21-next' }));
+    expect(second.id).toBe('vllm-0.21-next');
+    expect(second.state).toBe(CatalogItemState.IMPORTING);
+    expect(second.percentComplete).toBe(40);
+    expect(launches).toBe(1);
+    expect(events.filter((e) => e.type === ClusterEventType.CATALOG_IMPORT_STARTED)).toHaveLength(
+      1,
+    );
+    // Exactly one mirror key, still carrying the originating id.
+    expect([...fake.raw.keys()].filter((k) => k.startsWith('test:catalog:import:'))).toEqual([KEY]);
+    expect((await follower(dirB).getAllTransient()).get('vllm-0.21')?.state).toBe(
+      CatalogItemState.IMPORTING,
+    );
+
+    gate.resolve();
+    await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
+    expect(launches).toBe(1);
+    expect(fake.raw.has(KEY)).toBe(false);
+  });
+
+  it('an import of a path being uninstalled answers 409 and touches nothing', async () => {
+    await writeFile(join(dirA, 'vllm-0.21.sif'), 'OLD-SIF\n');
+    await writeFile(join(dirA, 'vllm-0.21.sif.metadata.json'), '{}\n');
+    const a = leader(dirA);
+
+    // Park the SIF unlink so the removal is provably mid-flight.
+    const unlinkHeld = deferred();
+    fsFault.holdUnlinkSuffix = '.sif';
+    fsFault.onUnlinkHeld = unlinkHeld.resolve;
+    const removal = a.uninstall(entry());
+    await unlinkHeld.promise;
+
+    await expect(a.startImport(entry())).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'MODULE_IN_USE',
+    });
+    await expect(a.startImport(entry({ id: 'vllm-0.21-next' }))).rejects.toThrow(
+      /uninstall is in progress/,
+    );
+    // No importer launched, no mirror written, and the files are still the removal's to delete.
+    expect(fake.raw.has(KEY)).toBe(false);
+    expect(events).toHaveLength(0);
+    expect(await readFile(join(dirA, 'vllm-0.21.sif'), 'utf8')).toBe('OLD-SIF\n');
+
+    fsFault.releaseUnlink?.();
+    expect(await removal).toBe(true);
+    await expect(readFile(join(dirA, 'vllm-0.21.sif'))).rejects.toMatchObject({ code: 'ENOENT' });
+    // The path is free again: an import after the removal runs normally.
+    const status = await a.startImport(entry());
+    expect(status.state).toBe(CatalogItemState.IMPORTING);
+    await waitFor(() => events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_COMPLETED));
+  });
+
+  it('a demoted replica answers NOT_LEADER and issues no Redis command', async () => {
+    await writeFile(join(dirA, 'vllm-0.21.sif'), 'OLD-SIF\n');
+    let launches = 0;
+    const counting: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        launches++;
+        await writeFile(opts.tmpPath, 'SARDEENZ-DEV-STUB-SIF\n');
+      },
+    };
+    const demoted = new ModuleStoreService(
+      fake.client,
+      'test',
+      dirA,
+      counting,
+      (e) => events.push(e),
+      logger,
+      () => false,
+    );
+
+    fake.commands.length = 0;
+    await expect(demoted.startImport(entry())).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'NOT_LEADER',
+    });
+    await expect(demoted.uninstall(entry())).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'NOT_LEADER',
+    });
+
+    // Nothing was dispatched, deleted or mirrored, and nothing was announced.
+    expect(fake.commands).toEqual([]);
+    expect(launches).toBe(0);
+    expect(events).toHaveLength(0);
+    expect(await readFile(join(dirA, 'vllm-0.21.sif'), 'utf8')).toBe('OLD-SIF\n');
+  });
+
+  it('a failure after demotion writes no FAILED over the successor marker', async () => {
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const progressed = deferred();
+    const gate = deferred();
+    let leaderFlag = true;
+    const failingLate: SifImporter = {
+      kind: 'stub',
+      import: async (_entry, opts) => {
+        opts.onProgress(30);
+        progressed.resolve();
+        await gate.promise;
+        throw new Error('pull failed');
+      },
+    };
+    const a = new ModuleStoreService(
+      fake.client,
+      'test',
+      dirA,
+      failingLate,
+      (e) => events.push(e),
+      log,
+      () => leaderFlag,
+    );
+    await a.startImport(entry());
+    // Let the leader's 30 % write land before the demotion, so the assertion below compares the
+    // demoted process's behaviour against a real successor marker.
+    await progressed.promise;
+    leaderFlag = false;
+    gate.resolve();
+    await waitFor(() => log.error.mock.calls.length > 0);
+
+    // The demoted process must not overwrite the last leader-written marker with its own FAILED.
+    const mirrored = JSON.parse(fake.raw.get(KEY)!.value) as {
+      state: string;
+      percentComplete?: number;
+    };
+    expect(mirrored.state).toBe(CatalogItemState.IMPORTING);
+    expect(mirrored.percentComplete).toBe(30);
+    expect(events.some((e) => e.type === ClusterEventType.CATALOG_IMPORT_FAILED)).toBe(false);
   });
 });

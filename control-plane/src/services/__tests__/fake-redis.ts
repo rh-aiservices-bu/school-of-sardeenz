@@ -13,11 +13,14 @@ export interface FakeRedis {
   /** Advance the fake clock; expired keys disappear on the next access/scan. */
   advance(ms: number): void;
   get raw(): Map<string, FakeRedisEntry>;
+  /** Every command issued through the client, in order (`get:<key>`, `set:<key>`, …). */
+  readonly commands: string[];
 }
 
 export function createFakeRedis(): FakeRedis {
   let now = 0;
   const store = new Map<string, FakeRedisEntry>();
+  const commands: string[] = [];
 
   const live = (key: string): FakeRedisEntry | undefined => {
     const e = store.get(key);
@@ -29,8 +32,12 @@ export function createFakeRedis(): FakeRedis {
   };
 
   const client = {
-    get: (key: string) => Promise.resolve(live(key)?.value ?? null),
+    get: (key: string) => {
+      commands.push(`get:${key}`);
+      return Promise.resolve(live(key)?.value ?? null);
+    },
     set: (key: string, value: string, ...args: unknown[]) => {
+      commands.push(`set:${key}`);
       let expiresAt: number | undefined;
       let nx = false;
       for (let i = 0; i < args.length; i++) {
@@ -48,6 +55,7 @@ export function createFakeRedis(): FakeRedis {
       return Promise.resolve('OK');
     },
     del: (...keys: string[]) => {
+      commands.push(`del:${keys.join(',')}`);
       let removed = 0;
       for (const key of keys) {
         if (live(key) && store.delete(key)) removed++;
@@ -55,6 +63,7 @@ export function createFakeRedis(): FakeRedis {
       return Promise.resolve(removed);
     },
     scan: (_cursor: string, _match: string, pattern: string) => {
+      commands.push(`scan:${pattern}`);
       const re = new RegExp(
         `^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`,
       );
@@ -73,5 +82,6 @@ export function createFakeRedis(): FakeRedis {
     get raw() {
       return store;
     },
+    commands,
   };
 }

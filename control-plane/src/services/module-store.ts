@@ -53,9 +53,12 @@ const IMPORT_HEARTBEAT_INTERVAL_MS = 60_000;
 
 // One in-flight import, owned by this process. `status` is what a duplicate request reports;
 // `heartbeat` refreshes the display mirror while the import exists here and this process leads.
-// `sifName` is the physical path pair the import will publish, so the uninstall guard can refuse by
-// path as well as by catalog id (a refreshed catalog may map a new id to the same SIF stem).
+// `sifName` is the physical path pair the import will publish — the map is keyed by it, because a
+// refreshed catalog can map a new catalog id to the same SIF stem, and two importers must never
+// rename over one destination. `id` is the originating catalog entry, which is what the status
+// mirror is keyed by.
 interface InFlightImport {
+  readonly id: string;
   readonly sifName: string;
   status: CatalogItemStatus;
   heartbeat: NodeJS.Timeout | null;
@@ -91,7 +94,10 @@ export class ModuleStoreService {
   // map is the single-flight authority and the uninstall-during-import guard.
   private readonly importKeyPrefix: string;
   private readonly importKeyPattern: string;
+  /** sifName → the import currently publishing that destination (single-flight per path). */
   private readonly inFlight = new Map<string, InFlightImport>();
+  /** sifNames whose uninstall is running in this process; import and removal mutually exclude. */
+  private readonly deleting = new Set<string>();
 
   constructor(
     private readonly redis: Redis,
@@ -282,20 +288,45 @@ export class ModuleStoreService {
   }
 
   // Start an async import; returns the immediate status. Single-flight is this process's in-flight
-  // map: only the leader may launch an import (the route gates it), so a request that finds the id
-  // here reports the running import and never launches a second importer.
+  // map, **keyed by the destination SIF path** (`sifName`) rather than by catalog id: a refresh can
+  // map a new id to the same SIF stem while the old one still imports, and two importers renaming
+  // over one destination would publish one entry's bytes under the other's provenance.
+  //
+  // Only the leader may launch an import. The route gates it, and this entry check closes the gap
+  // between the route's admission and this call (a demotion can be observed during the route's own
+  // awaits) — a demoted replica throws `NOT_LEADER` before any dispatch, mutation or mirror write.
+  //
+  // A request for the live import's own id returns its status (a duplicate Import reports the
+  // running import); a different id resolving to the same path returns a synthetic IMPORTING with
+  // the live percentage and launches nothing. While an uninstall of that path runs, the answer is
+  // `409 MODULE_IN_USE` — the two never interleave inside this process.
   async startImport(entry: CatalogEntry): Promise<CatalogItemStatus> {
-    const running = this.inFlight.get(entry.id);
-    if (running) return running.status;
+    if (!this.isLeader()) throw ControlPlaneError.notLeader();
 
-    // Recorded before anything is written or launched: a concurrent call in this process sees it
-    // (the map write is synchronous) and answers from it instead of starting a second importer.
+    const running = this.importFor(entry);
+    if (running) {
+      if (running.id === entry.id && running.sifName === entry.sifName) return running.status;
+      return {
+        id: entry.id,
+        state: CatalogItemState.IMPORTING,
+        percentComplete: running.status.percentComplete,
+      };
+    }
+    if (this.deleting.has(entry.sifName)) {
+      throw ControlPlaneError.moduleUninstallInProgress(entry.id, 'import');
+    }
+
+    // Recorded synchronously before anything is awaited or written: a concurrent call in this
+    // process sees it and answers from it instead of starting a second importer. The entry stays
+    // until the terminal mirror write settles (see runImport), so a retry during that write still
+    // sees the import instead of racing a second importer onto the same path.
     const record: InFlightImport = {
+      id: entry.id,
       sifName: entry.sifName,
       status: { id: entry.id, state: CatalogItemState.IMPORTING, percentComplete: 0 },
       heartbeat: null,
     };
-    this.inFlight.set(entry.id, record);
+    this.inFlight.set(entry.sifName, record);
     this.publish(
       ClusterEventType.CATALOG_IMPORT_STARTED,
       entry,
@@ -307,6 +338,18 @@ export class ModuleStoreService {
     await this.persistImporting(record.status);
     void this.runImport(entry, record);
     return record.status;
+  }
+
+  // The import currently covering this entry: by destination path first (the single-flight key),
+  // then by originating id (a refreshed catalog could map a new stem to an id already importing;
+  // both would share the same mirror key, so the second must not launch either).
+  private importFor(entry: CatalogEntry): InFlightImport | undefined {
+    const byPath = this.inFlight.get(entry.sifName);
+    if (byPath) return byPath;
+    for (const record of this.inFlight.values()) {
+      if (record.id === entry.id) return record;
+    }
+    return undefined;
   }
 
   // Progress is display data: it updates the local status (what a duplicate request reports) and the
@@ -334,7 +377,7 @@ export class ModuleStoreService {
   private startHeartbeat(record: InFlightImport): NodeJS.Timeout {
     const timer = setInterval(() => {
       if (record.status.state !== CatalogItemState.IMPORTING) return;
-      if (!this.inFlight.has(record.status.id) || !this.isLeader()) return;
+      if (this.inFlight.get(record.sifName) !== record || !this.isLeader()) return;
       void this.persistImporting(record.status);
     }, IMPORT_HEARTBEAT_INTERVAL_MS);
     timer.unref();
@@ -348,12 +391,12 @@ export class ModuleStoreService {
     }
   }
 
-  // Terminal bookkeeping shared by every outcome: stop refreshing the mirror and drop the local
-  // entry. Both happen before a terminal mirror write, so no late tick can recreate the marker or
-  // put an expiry on FAILED.
-  private finishImport(record: InFlightImport): void {
-    this.stopHeartbeat(record);
-    this.inFlight.delete(record.status.id);
+  // Drop this import's local entry, but only if it is still the path's own record: a successor can
+  // only be inserted once this entry is gone, and the identity check keeps a late `finally` from
+  // erasing one. Called synchronously after the terminal mirror write has settled, never before it
+  // (a retry during that write must still see the import).
+  private releaseImport(record: InFlightImport): void {
+    if (this.inFlight.get(record.sifName) === record) this.inFlight.delete(record.sifName);
   }
 
   // Runs one import for `record`. Whatever the outcome, this method stops the heartbeat and drops
@@ -408,24 +451,31 @@ export class ModuleStoreService {
         if (this.isLeader()) await unlink(destPath).catch(() => {});
         throw err;
       }
-      // The SIF is in place, so every replica derives IMPORTED from the shared fs. Drop the local
-      // entry before the mirror: no late heartbeat tick can then recreate the marker.
-      this.finishImport(record);
-      await this.clearMirror(entry.id);
-      this.publish(
-        ClusterEventType.CATALOG_IMPORT_COMPLETED,
-        entry,
-        { id: entry.id, state: CatalogItemState.IMPORTED },
-        `${entry.title} imported`,
-      );
-      this.notifier
-        ?.createNotification({
-          title: 'Runner imported',
-          description: `${entry.title} is ready to use`,
-          variant: 'success',
-          source: { type: 'system' },
-        })
-        .catch(() => {});
+      // The SIF is in place, so every replica derives IMPORTED from the shared fs. Terminal: stop
+      // the heartbeat, then clear the mirror only while this record still owns the path and this
+      // process still leads. The identity check and the DEL are one synchronous block, so on the
+      // shared connection the DEL is ordered before any successor import's SET; the entry stays in
+      // the map until the DEL settles, so a retry during the write still sees this import.
+      this.stopHeartbeat(record);
+      const clearsMirror = this.isLeader() && this.inFlight.get(record.sifName) === record;
+      if (clearsMirror) await this.clearMirror(entry.id);
+      this.releaseImport(record);
+      if (clearsMirror) {
+        this.publish(
+          ClusterEventType.CATALOG_IMPORT_COMPLETED,
+          entry,
+          { id: entry.id, state: CatalogItemState.IMPORTED },
+          `${entry.title} imported`,
+        );
+        this.notifier
+          ?.createNotification({
+            title: 'Runner imported',
+            description: `${entry.title} is ready to use`,
+            variant: 'success',
+            source: { type: 'system' },
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       await unlink(tmpPath).catch(() => {});
       await unlink(metadataTmpPath).catch(() => {});
@@ -436,65 +486,94 @@ export class ModuleStoreService {
         error: message,
       };
       record.status = status;
-      // Drop the local entry before the terminal write: FAILED is deliberately non-expiring, and no
-      // heartbeat tick may survive to give it a TTL.
-      this.finishImport(record);
-      await this.persistFailed(status);
-      this.publish(
-        ClusterEventType.CATALOG_IMPORT_FAILED,
-        entry,
-        status,
-        `Import of ${entry.title} failed`,
-      );
-      this.notifier
-        ?.createNotification({
-          title: 'Runner import failed',
-          description: `${entry.title}: ${message}`,
-          variant: 'danger',
-          source: { type: 'system' },
-        })
-        .catch(() => {});
+      // Terminal: a demoted process writes no catalog state — its FAILED must not overwrite the new
+      // leader's IMPORTING marker (or mask a module it already installed). Stop the heartbeat before
+      // the deliberately non-expiring write, and issue the write in the same synchronous block as
+      // the identity check; the entry stays until it settles so a retry still sees this import.
+      this.stopHeartbeat(record);
+      const writesFailure = this.isLeader() && this.inFlight.get(record.sifName) === record;
+      if (writesFailure) await this.persistFailed(status);
+      this.releaseImport(record);
+      if (writesFailure) {
+        this.publish(
+          ClusterEventType.CATALOG_IMPORT_FAILED,
+          entry,
+          status,
+          `Import of ${entry.title} failed`,
+        );
+        this.notifier
+          ?.createNotification({
+            title: 'Runner import failed',
+            description: `${entry.title}: ${message}`,
+            variant: 'danger',
+            source: { type: 'system' },
+          })
+          .catch(() => {});
+      }
       this.logger.error({ id: entry.id, err: message }, 'SIF import failed');
     } finally {
-      this.finishImport(record);
+      this.stopHeartbeat(record);
+      this.releaseImport(record);
     }
   }
 
   // Delete an imported SIF. Returns false if it wasn't present. In-use guarding is the caller's job.
-  // The process-local in-flight map is the guard: only the leader runs imports, so an import for this
-  // id can only be running in this process — while it is, the answer is `409 MODULE_IN_USE`
-  // ("import in progress") and an uninstall never cancels or interleaves with the publish. Removing
-  // the module also clears its display mirror, so a stale `FAILED` cannot outlive the files.
+  //
+  // A demotion since the route's admission check means this process must neither dispatch nor
+  // delete, so the live verdict is re-checked here at entry (the route's awaits can span a
+  // handoff). Within this process, removal and import mutually exclude on the physical SIF path:
+  // the `deleting` set is inserted synchronously before the first await and removed in `finally`,
+  // and `startImport` answers `409 MODULE_IN_USE` while the path is deleting — while an import is
+  // in flight, this method answers the same, so an uninstall never cancels or interleaves with the
+  // publish (and no two removals interleave either). Removing the module also clears its display
+  // mirror, so a stale `FAILED` cannot outlive the files.
   async uninstall(entry: CatalogEntry): Promise<boolean> {
+    if (!this.isLeader()) throw ControlPlaneError.notLeader();
+
+    const { sifName } = entry;
     const importing = [...this.inFlight.values()].some(
-      (record) => record.status.id === entry.id || record.sifName === entry.sifName,
+      (record) => record.id === entry.id || record.sifName === sifName,
     );
     if (importing) throw ControlPlaneError.moduleImportInProgress(entry.id);
-
-    const destPath = join(this.modulesDir, `${entry.sifName}.sif`);
-    const metadataPath = join(this.modulesDir, `${entry.sifName}.sif.metadata.json`);
-    const present = await access(destPath).then(
-      () => true,
-      (err: NodeJS.ErrnoException) => {
-        if (err.code === 'ENOENT') return false;
-        throw err;
-      },
-    );
-    if (present) {
-      await unlink(destPath).catch((err: NodeJS.ErrnoException) => {
-        if (err.code !== 'ENOENT') throw err;
-      });
-      await unlink(metadataPath).catch(() => {});
+    if (this.deleting.has(sifName)) {
+      throw ControlPlaneError.moduleUninstallInProgress(entry.id, 'uninstall');
     }
-    await this.clearMirror(entry.id);
-    if (!present) return false;
-    this.publish(
-      ClusterEventType.CATALOG_MODULE_REMOVED,
-      entry,
-      { id: entry.id, state: CatalogItemState.NOT_IMPORTED },
-      `${entry.title} uninstalled`,
-    );
-    return true;
+    // Reserved before the first await: a concurrent import or removal of this path sees it and
+    // answers 409 instead of mutating the same files.
+    this.deleting.add(sifName);
+    try {
+      const destPath = join(this.modulesDir, `${sifName}.sif`);
+      const metadataPath = join(this.modulesDir, `${sifName}.sif.metadata.json`);
+      const present = await access(destPath).then(
+        () => true,
+        (err: NodeJS.ErrnoException) => {
+          if (err.code === 'ENOENT') return false;
+          throw err;
+        },
+      );
+      if (present) {
+        await unlink(destPath).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== 'ENOENT') throw err;
+        });
+        await unlink(metadataPath).catch(() => {});
+      }
+      // A demotion during the unlinks above leaves the files removed here but must not publish the
+      // removal: skip the mirror write and the event, as the import paths do.
+      const publishes = this.isLeader();
+      if (publishes) await this.clearMirror(entry.id);
+      if (!present) return false;
+      if (publishes) {
+        this.publish(
+          ClusterEventType.CATALOG_MODULE_REMOVED,
+          entry,
+          { id: entry.id, state: CatalogItemState.NOT_IMPORTED },
+          `${entry.title} uninstalled`,
+        );
+      }
+      return true;
+    } finally {
+      this.deleting.delete(sifName);
+    }
   }
 
   private publish(

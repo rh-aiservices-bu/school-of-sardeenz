@@ -546,15 +546,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   state (including a failure) are kept in the shared Redis store instead of per-process memory, so
   any replica answers with the same `fetchedAt`, the same import percentage and the same `FAILED`,
   and a **Refresh** on one replica is seen by all. Imports are owned by the leader process: a
-  process-local in-flight map makes a duplicate **Import** on the same replica report the running
-  import instead of launching a second one, and makes an **Uninstall** issued while that import
-  runs answer `409 MODULE_IN_USE` ("import in progress") instead of cancelling or interleaving
-  with the publish. The shared status key is display data only — an `IMPORTING` marker lives five
-  minutes, refreshed on every progress write and by a best-effort heartbeat while the importing
-  process still leads, so a slow layer pull or the 80 % → 100 % signature-verification step cannot
-  let it lapse mid-import; a failure stays visible with no expiry; and an import interrupted by a
-  leader restart stops showing as in progress after five minutes instead of forever. A demoted
-  leader abandons a finished import before the publish rename (a demotion inside that final check
+  process-local in-flight map, keyed by the destination SIF path, makes a duplicate **Import** of
+  that module report the running import instead of launching a second one — including a request
+  carrying a different catalog id that a refresh mapped to the same SIF stem, which reports
+  `IMPORTING` at the live percentage and starts nothing — and the entry lives until the terminal
+  status write has settled, so a retry during that write still sees the import instead of racing a
+  second importer onto the same files. An **Uninstall** issued while that import runs, and an
+  **Import** issued while the module is being removed, both answer `409 MODULE_IN_USE` ("import is
+  in progress" / "an uninstall is in progress"), so a publish and a removal never interleave inside
+  one process; retry once the operation finishes. A replica that has stopped leading answers
+  `503 NOT_LEADER` to **Import** and **Uninstall** instead of dispatching a launch, deleting files
+  or writing catalog state — including the failure path, whose `FAILED` can no longer overwrite the
+  new leader's `IMPORTING` marker. The shared status key is display data only — an `IMPORTING`
+  marker lives five minutes, refreshed on every progress write and by a best-effort heartbeat while
+  the importing process still leads, so a slow layer pull or the 80 % → 100 %
+  signature-verification step cannot let it lapse mid-import; a failure stays visible with no
+  expiry; and an import interrupted by a leader restart stops showing as in progress after five
+  minutes instead of forever. A demoted leader abandons a finished import before the publish
+  rename (a demotion inside that final check
   can still publish the same digest-pinned artifact, since the process is being stopped anyway).
   An import now always pins the digest the catalog last published rather than one replica's stale
   copy. Changing `SARDEENZ_RUNNER_CATALOG_URL` is picked up on the next load even though the

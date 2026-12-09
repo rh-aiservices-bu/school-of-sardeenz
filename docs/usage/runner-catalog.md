@@ -57,8 +57,14 @@ formats, model directory layout, and `model-settings.json` examples.
   or the signature-verification step never lets it lapse mid-import; an interrupted import stops
   showing as in progress after five minutes. Imports are owned by the **leader** process: a
   duplicate **Import** on the same replica reports the running import's progress instead of starting
-  a second one, and an **Uninstall** issued while that import is running answers `409 MODULE_IN_USE`
-  ("import in progress") instead of cancelling it — retry once the import finishes. The shared
+  a second one — including a request for a different catalog id that a refresh mapped to the same
+  SIF file, which reports `IMPORTING` at the live percentage and starts nothing — and the guard
+  holds until the import's final status write completes. An **Uninstall** issued while that import
+  is running answers `409 MODULE_IN_USE` ("import is in progress"), and an **Import** issued while
+  the module is being removed answers the same ("an uninstall is in progress"), so a publish and a
+  removal never interleave on one path; retry once the operation finishes. A replica that has
+  stopped leading answers `503 NOT_LEADER` to **Import** and **Uninstall** rather than launching,
+  deleting or writing catalog state. The shared
   status key is display data only, so a replica that stops being the leader stops refreshing it: a
   handoff mid-import can leave a stale percentage on the page until it expires. A stored snapshot
   recorded from a different `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and
