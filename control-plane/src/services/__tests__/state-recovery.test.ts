@@ -13,6 +13,7 @@ import type { ControlPlaneComponents } from '@sardeenz/types';
 import { StateRecoveryService, type StateRecoveryDeps } from '../state-recovery.js';
 import { ModelLifecycleService, type InstanceState } from '../model-lifecycle.js';
 import { CatalogService } from '../catalog-service.js';
+import { createFakeRedis } from './fake-redis.js';
 import type { InstanceRecord } from '../instance-repository.js';
 import type { ModelRecord } from '../model-repository.js';
 import type { WorkerRecord } from '../worker-pool.js';
@@ -615,7 +616,7 @@ describe('CatalogService.resolveProtocolStrict (#241)', () => {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
 
   it('maps the catalog protocol family', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = new CatalogService(createFakeRedis().client, 'test', '/c.yaml', logger, {
       readFile: () =>
         Promise.resolve(`
 runners:
@@ -643,7 +644,7 @@ runners:
   });
 
   it('returns null for an unknown runner type instead of defaulting', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = new CatalogService(createFakeRedis().client, 'test', '/c.yaml', logger, {
       readFile: () => Promise.resolve('runners: []\n'),
     });
 
@@ -651,7 +652,7 @@ runners:
   });
 
   it('returns null when the catalog cannot be loaded', async () => {
-    const svc = new CatalogService('/c.yaml', logger, {
+    const svc = new CatalogService(createFakeRedis().client, 'test', '/c.yaml', logger, {
       readFile: () => Promise.reject(new Error('ENOENT')),
     });
 

@@ -53,6 +53,31 @@ describe('buildCatalogView', () => {
     expect(view.runners[0].status.percentComplete).toBe(42);
   });
 
+  it('binds one path-keyed mirror status to each entry’s current catalog id', () => {
+    // The mirror is keyed by the destination SIF stem; the catalog id may have been remapped by a
+    // refresh while the import ran, so the view presents the status under the entry's current id.
+    const transient = new Map([
+      [
+        'vllm-0.21',
+        { id: 'vllm-0.21-old', state: CatalogItemState.IMPORTING, percentComplete: 55 },
+      ],
+    ]);
+    const view = buildCatalogView(
+      snapshot([
+        entry({ id: 'vllm-0.21-next' }),
+        entry({ id: 'mlserver-1.6', sifName: 'mlserver-1.6' }),
+      ]),
+      new Map(),
+      transient,
+    );
+    expect(view.runners[0].status).toEqual({
+      id: 'vllm-0.21-next',
+      state: CatalogItemState.IMPORTING,
+      percentComplete: 55,
+    });
+    expect(view.runners[1].status.state).toBe(CatalogItemState.NOT_IMPORTED);
+  });
+
   it('does not flag updateAvailable for coexisting versions (distinct immutable modules)', () => {
     const entries = [
       entry({ id: 'vllm-0.20', version: '0.20', sifName: 'vllm-0.20' }),

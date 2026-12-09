@@ -541,6 +541,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The Runner Catalog page no longer alternates between the import view and the pre-import view
+  on a two-replica control plane (#404).** The catalog snapshot and the leader's in-flight import
+  state (including a failure) are kept in the shared Redis store instead of per-process memory, so
+  any replica answers with the same `fetchedAt`, the same import percentage and the same `FAILED`,
+  and a **Refresh** on one replica is seen by all. Imports are owned by the leader process: a
+  process-local in-flight map, keyed by the destination SIF path, makes a duplicate **Import** of
+  that module report the running import instead of launching a second one — including a request
+  carrying a different catalog id that a refresh mapped to the same SIF stem, which reports
+  `IMPORTING` at the live percentage and starts nothing — and the entry lives until the terminal
+  status write has settled, so a retry during that write still sees the import instead of racing a
+  second importer onto the same files. An **Uninstall** issued while that import runs, and an
+  **Import** issued while the module is being removed, both answer `409 MODULE_IN_USE` ("import is
+  in progress" / "an uninstall is in progress"), so a publish and a removal never interleave inside
+  one process; retry once the operation finishes. A replica that has stopped leading answers
+  `503 NOT_LEADER` to **Import** and **Uninstall** instead of dispatching a launch, deleting files
+  or writing catalog state — including the failure path, whose `FAILED` can no longer overwrite the
+  new leader's `IMPORTING` marker. The shared mirror is keyed by the destination SIF path rather
+  than by catalog id — the path is the import resource — and each catalog entry's view binds that
+  path's status to the entry's current id, so an id a catalog refresh remapped cannot show another
+  entry's percentage or block the new path; a removal clears the mirror of its own path only, so it
+  cannot erase a newer import's status, and removing one of two paths that share an id is never
+  refused because the other path is importing. Admission, single-flight, reservation, the initial
+  mirror write and the decision to dispatch are one synchronous block; the dispatch then awaits the
+  module-directory `mkdir`, so leadership is re-checked across that await and again in the same
+  synchronous block as the pull — a demotion observed there abandons the import before any temp
+  bytes exist, releasing its reservation and writing neither files nor status. Every filesystem or
+  mirror mutation reached after an await (each rename and unlink on the import and uninstall paths,
+  each status write) is preceded by a fresh leadership check — as are the terminal cluster events
+  and notifications, so a replica demoted while a terminal write is in flight announces nothing and
+  mutates nothing further. A replica demoted before the publish rename abandons the import and
+  leaves its temp files for the startup sweep (a demotion inside that final check can still publish
+  the same digest-pinned artifact, since the process is being stopped anyway). The shared status key
+  is display data only — an `IMPORTING` marker lives five minutes, refreshed on every progress
+  write and by a best-effort heartbeat while the importing process still leads, so a slow layer
+  pull or the 80 % → 100 % signature-verification step cannot let it lapse mid-import; a failure
+  stays visible with no expiry; and an import interrupted by a leader restart stops showing as in
+  progress after five minutes instead of forever. An import now always pins the digest the catalog
+  last published rather than one replica's stale copy. Changing `SARDEENZ_RUNNER_CATALOG_URL` is
+  picked up on the next load even though the shared snapshot has no expiry: a snapshot recorded from
+  a different source is refetched from the configured one instead of being served indefinitely, and
+  a snapshot fetched over plaintext `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is
+  rejected on every load and refresh once that opt-out is turned off.
 - **Instances of a worker that vanished before discovery are reaped (#403).** A worker that
   deregistered, or whose `info` key lapsed while no control plane was running, is in no pool, so
   every pool-gated reconciliation step skipped its ACTIVE, STARTING and ERROR instances forever:

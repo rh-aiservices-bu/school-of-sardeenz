@@ -3,6 +3,7 @@ import { parse as parseYaml } from 'yaml';
 import { Protocol, type ControlPlaneComponents } from '@sardeenz/types';
 
 import { ControlPlaneError } from '../errors.js';
+import { redisKey, type Redis } from '../clients/redis.js';
 
 export type CatalogEntry = ControlPlaneComponents['schemas']['CatalogEntry'];
 
@@ -54,11 +55,14 @@ function echoCatalogValue(value: unknown): string {
 }
 
 // Loads the runner catalog from SARDEENZ_RUNNER_CATALOG_URL: an http(s) URL (official/remote
-// catalog) or a local file path / file:// URL (dev). Parses the YAML, validates entries, caches.
+// catalog) or a local file path / file:// URL (dev). Parses the YAML, validates entries, and
+// publishes the snapshot to Redis so every control-plane replica serves the same catalog.
 export class CatalogService {
-  private cache: CatalogSnapshot | null = null;
+  private readonly snapshotKey: string;
 
   constructor(
+    private readonly redis: Redis,
+    keyPrefix: string,
     private readonly source: string,
     private readonly logger: CatalogLogger,
     // Injectable for tests.
@@ -67,32 +71,70 @@ export class CatalogService {
       readFile?: (path: string) => Promise<string>;
       allowInsecureCatalog?: boolean;
     } = {},
-  ) {}
-
-  getCached(): CatalogSnapshot | null {
-    return this.cache;
+  ) {
+    this.snapshotKey = redisKey(keyPrefix, 'catalog', 'snapshot');
   }
 
-  // Return the cached snapshot, loading it once if absent. Use refresh() to force a re-fetch.
+  // Read the shared snapshot; fetch from the source only on a miss (first boot / wiped cluster).
+  // Never memoized per process — two replicas must serve the same snapshot (#404).
   async load(): Promise<CatalogSnapshot> {
-    if (this.cache) return this.cache;
+    this.assertSourceAllowed();
+    const stored = await this.readSnapshot();
+    if (stored) return stored;
     return this.refresh();
   }
 
+  // Fetch from the source, publish the snapshot for every replica, then return it.
   async refresh(): Promise<CatalogSnapshot> {
+    this.assertSourceAllowed();
     const raw = await this.fetchRaw();
     const { entries, invalidEntries } = this.parse(raw);
-    this.cache = {
+    const snapshot: CatalogSnapshot = {
       source: this.source,
       fetchedAt: new Date().toISOString(),
       entries,
       invalidEntries,
     };
+    await this.redis.set(this.snapshotKey, JSON.stringify(snapshot));
     this.logger.info(
       { source: this.source, count: entries.length, invalid: invalidEntries.length },
       'Loaded runner catalog',
     );
-    return this.cache;
+    return snapshot;
+  }
+
+  // A Redis error propagates (the request must fail, never read as an empty catalog); a malformed
+  // value is logged and treated as a miss so the next fetch repairs it.
+  private async readSnapshot(): Promise<CatalogSnapshot | null> {
+    const raw = await this.redis.get(this.snapshotKey);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as CatalogSnapshot;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        typeof parsed.source === 'string' &&
+        typeof parsed.fetchedAt === 'string' &&
+        Array.isArray(parsed.entries) &&
+        Array.isArray(parsed.invalidEntries)
+      ) {
+        // A source change (SARDEENZ_RUNNER_CATALOG_URL) is treated like a malformed value: the key
+        // has no TTL, so serving the previous origin's snapshot (and its import-pinned digests)
+        // would outlive every restart. Miss → load() refetches from the configured source.
+        if (parsed.source !== this.source) {
+          this.logger.warn(
+            { key: this.snapshotKey, storedSource: parsed.source, source: this.source },
+            'Ignoring catalog snapshot from a different source; refetching',
+          );
+          return null;
+        }
+        return parsed;
+      }
+    } catch {
+      /* fall through to the warn */
+    }
+    this.logger.warn({ key: this.snapshotKey }, 'Ignoring malformed catalog snapshot; refetching');
+    return null;
   }
 
   // Resolve deploy-time runner metadata (protocol + optional entrypoint) by runnerType. Never
@@ -102,13 +144,11 @@ export class CatalogService {
   async resolveRunnerMetadata(
     runnerType: string,
   ): Promise<{ protocol: Protocol; entrypoint?: string[] }> {
-    let snapshot = this.cache;
-    if (!snapshot) {
-      try {
-        snapshot = await this.load();
-      } catch {
-        snapshot = null;
-      }
+    let snapshot: CatalogSnapshot | null = null;
+    try {
+      snapshot = await this.load();
+    } catch {
+      snapshot = null;
     }
     const entry = snapshot?.entries.find((e) => e.runnerType === runnerType);
     if (!entry) return { protocol: Protocol.openai };
@@ -125,29 +165,35 @@ export class CatalogService {
    * mismatched surface). Deployment keeps the fail-open `resolveRunnerMetadata` above.
    */
   async resolveProtocolStrict(runnerType: string): Promise<Protocol | null> {
-    let snapshot = this.getCached();
-    if (!snapshot) {
-      try {
-        snapshot = await this.load();
-      } catch {
-        return null;
-      }
+    let snapshot: CatalogSnapshot | null = null;
+    try {
+      snapshot = await this.load();
+    } catch {
+      return null;
     }
     const entry = snapshot?.entries.find((e) => e.runnerType === runnerType);
     if (!entry) return null;
     return (entry.protocol as string) === 'oip' ? Protocol.oip : Protocol.openai;
   }
 
+  // The insecure-source opt-out is a policy on the source, not on one code path: the shared snapshot
+  // has no TTL, so a snapshot stored while `SARDEENZ_ALLOW_INSECURE_CATALOG=true` was set must not be
+  // served (nor its digests pinned by an import) after the opt-out is turned off. Enforced on every
+  // load()/refresh() entry and again in fetchRaw().
+  private assertSourceAllowed(): void {
+    // Plaintext http:// lets a network attacker rewrite the catalog in transit (spoofed images,
+    // rewritten ORAS refs). Require https unless the operator explicitly opts in.
+    if (/^http:\/\//i.test(this.source) && !this.deps.allowInsecureCatalog) {
+      throw new Error(
+        `Refusing to fetch catalog over http:// (${this.source}) — use https:// or set ` +
+          'SARDEENZ_ALLOW_INSECURE_CATALOG=true to opt in',
+      );
+    }
+  }
+
   private async fetchRaw(): Promise<string> {
     if (/^https?:\/\//i.test(this.source)) {
-      // Plaintext http:// lets a network attacker rewrite the catalog in transit (spoofed images,
-      // rewritten ORAS refs). Require https unless the operator explicitly opts in.
-      if (/^http:\/\//i.test(this.source) && !this.deps.allowInsecureCatalog) {
-        throw new Error(
-          `Refusing to fetch catalog over http:// (${this.source}) — use https:// or set ` +
-            'SARDEENZ_ALLOW_INSECURE_CATALOG=true to opt in',
-        );
-      }
+      this.assertSourceAllowed();
       const fetchImpl = this.deps.fetch ?? fetch;
       // A refresh must reach the origin even when the catalog is hosted behind a CDN (the
       // official raw GitHub URL is one such source). The unique query parameter defeats shared

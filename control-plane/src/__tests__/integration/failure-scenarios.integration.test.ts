@@ -193,9 +193,12 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
             resolveProtocol:
               options.resolveProtocol ??
               ((runnerType: string) =>
-                new CatalogService(runnersYamlPath(), silentLogger).resolveProtocolStrict(
-                  runnerType,
-                )),
+                new CatalogService(
+                  h.redis,
+                  h.keyPrefix,
+                  runnersYamlPath(),
+                  silentLogger,
+                ).resolveProtocolStrict(runnerType)),
             createWorkerClient: (baseUrl: string) => new WorkerClient({ baseUrl, timeoutMs: 5000 }),
             createRunnerClient: (host: string, port: number) =>
               new RunnerClient({ host, port, timeoutMs: 5000 }),
@@ -375,7 +378,7 @@ describe.skipIf(!AVAILABLE)('Failure scenarios — control-plane integration (#3
       moveOrchestration: h.moveOrchestration,
       leaderElection: leader,
       notifications: { createNotification: () => Promise.resolve() },
-      catalogService: new CatalogService(runnersYamlPath, {
+      catalogService: new CatalogService(h.redis, h.keyPrefix, runnersYamlPath, {
         info: () => {},
         warn: () => {},
         error: () => {},

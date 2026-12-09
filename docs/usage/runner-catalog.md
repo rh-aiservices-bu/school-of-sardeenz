@@ -50,7 +50,35 @@ formats, model directory layout, and `model-settings.json` examples.
   view (which entries are imported, whether an update is available, and any module-store SIFs not
   in the catalog). Manual **Refresh** bypasses HTTP and intermediary caches so a mutable catalog URL
   is re-read from its origin. The dashboard shows when that fetch completed and also refreshes live
-  via the event stream during imports.
+  via the event stream during imports. The snapshot and any in-flight import state are held in Redis
+  (`{prefix}:catalog:*`), so every control-plane replica serves the same view and a **Refresh** on
+  one replica is visible from all. While an import runs its marker is refreshed on every progress
+  event and by a best-effort heartbeat while the importing replica still leads, so a slow layer pull
+  or the signature-verification step never lets it lapse mid-import; an interrupted import stops
+  showing as in progress after five minutes. Imports are owned by the **leader** process: a
+  duplicate **Import** on the same replica reports the running import's progress instead of starting
+  a second one — including a request for a different catalog id that a refresh mapped to the same
+  SIF file, which reports `IMPORTING` at the live percentage and starts nothing — and the guard
+  holds until the import's final status write completes. An **Uninstall** issued while that import
+  is running answers `409 MODULE_IN_USE` ("import is in progress"), and an **Import** issued while
+  the module is being removed answers the same ("an uninstall is in progress"), so a publish and a
+  removal never interleave on one path; retry once the operation finishes. Each import's status
+  marker is keyed by the **destination SIF file**, not by catalog id, and the page binds it to the
+  entry that currently owns that file — so a catalog refresh that reassigns an id cannot show one
+  entry another's percentage, and a removal clears only its own file's marker. A replica that has
+  stopped leading answers `503 NOT_LEADER` to **Import** and **Uninstall** rather than launching,
+  deleting or writing catalog state, and it re-checks leadership immediately before every file
+  change and status write that follows an await — including once the module directory is prepared
+  and again immediately before the pull starts, so an import that was admitted while leading does
+  not begin its download after a demotion — and before the completion/removal event — so a
+  replica demoted mid-operation stops instead of deleting files, clearing a status or announcing a
+  result it can no longer vouch for (a demotion inside the final check can still complete a file
+  rename). The shared status key is display data only, so a replica that stops being the leader
+  stops refreshing it: a handoff mid-import can leave a stale percentage on the page until it
+  expires. A stored snapshot recorded from a different `SARDEENZ_RUNNER_CATALOG_URL` is discarded on
+  the next load and refetched from the configured source, even though the snapshot itself has no
+  expiry — and a snapshot fetched over plaintext `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG`
+  was set is rejected on every load and refresh once that opt-out is turned off.
 - **Import** resolves the digest-pinned OCI manifest, streams its single SIF layer directly onto
   the module store with byte-level progress, verifies the layer digest and SIF signature, and
   publishes it atomically. The imported image digest — and, when the catalog entry declares a
@@ -62,7 +90,8 @@ formats, model directory layout, and `model-settings.json` examples.
   **Re-import** installs it and records the new provenance. Such a module is flagged once, until
   re-imported. A catalog without `shimSource` (e.g. mlserver) keeps digest-only semantics. Legacy
   SIFs without sidecar metadata are conservatively marked as having an update until re-imported
-  once. **Uninstall** deletes both files (blocked while a runner started from the SIF is running).
+  once. **Uninstall** deletes both files (blocked with `409` while a runner started from the SIF is
+  running, or while an import for that entry is in progress).
   The [librarian build pipeline](../../deployment/librarian/) remains for building your own SIFs.
 
 ## Configuration

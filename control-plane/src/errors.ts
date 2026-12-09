@@ -190,6 +190,36 @@ export class ControlPlaneError extends Error {
     );
   }
 
+  /**
+   * An uninstall is refused because this (leader) process is running an import for that catalog
+   * entry — the module store's in-flight map is the import's single-flight and uninstall guard.
+   * Mirrors `operationInProgress`: reuses the existing `MODULE_IN_USE` conflict code rather than
+   * adding an `ErrorCode`. `details.reason` is deliberately omitted — the contract constrains it
+   * to the `ConflictReason` lifecycle enum, and this is not a model lifecycle operation.
+   */
+  static moduleImportInProgress(id: string): ControlPlaneError {
+    return new ControlPlaneError(
+      409,
+      'MODULE_IN_USE',
+      `Cannot uninstall module ${id}: an import is in progress; retry when it finishes`,
+      { id, operation: 'import' },
+    );
+  }
+
+  /**
+   * The reverse of `moduleImportInProgress`: this (leader) process is already removing the module's
+   * SIF path, so an import — or a second removal — of that path would interleave with the deletion.
+   * Reuses the same `MODULE_IN_USE` conflict code and `details.reason` omission.
+   */
+  static moduleUninstallInProgress(id: string, action: 'import' | 'uninstall'): ControlPlaneError {
+    return new ControlPlaneError(
+      409,
+      'MODULE_IN_USE',
+      `Cannot ${action} module ${id}: an uninstall is in progress; retry when it finishes`,
+      { id, operation: 'uninstall' },
+    );
+  }
+
   static proxyProtocolUnsupported(protocol: string, supported: string[]): ControlPlaneError {
     return new ControlPlaneError(
       409,
@@ -230,12 +260,9 @@ export class ControlPlaneError extends Error {
   }
 
   static weightsPlacementFailed(reason: string): ControlPlaneError {
-    return new ControlPlaneError(
-      503,
-      'PLACEMENT_FAILED',
-      `Weights placement failed: ${reason}`,
-      { reason },
-    );
+    return new ControlPlaneError(503, 'PLACEMENT_FAILED', `Weights placement failed: ${reason}`, {
+      reason,
+    });
   }
 
   static weightsProvenanceNotFound(path: string): ControlPlaneError {

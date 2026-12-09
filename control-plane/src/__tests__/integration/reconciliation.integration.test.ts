@@ -112,7 +112,12 @@ describe.skipIf(!AVAILABLE)('Reconciliation — unclaimed runner sweep integrati
       routingMap: harness.routingMap,
       memoryBudget: harness.memoryBudget,
       resolveProtocol: (runnerType: string) =>
-        new CatalogService(runnersYamlPath(), silentLogger).resolveProtocolStrict(runnerType),
+        new CatalogService(
+          harness.redis,
+          harness.keyPrefix,
+          runnersYamlPath(),
+          silentLogger,
+        ).resolveProtocolStrict(runnerType),
       createWorkerClient: (baseUrl: string) => new WorkerClient({ baseUrl, timeoutMs: 5000 }),
       createRunnerClient: (host: string, port: number) =>
         new RunnerClient({ host, port, timeoutMs: 5000 }),
