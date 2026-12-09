@@ -68,16 +68,17 @@ formats, model directory layout, and `model-settings.json` examples.
   entry another's percentage, and a removal clears only its own file's marker. A replica that has
   stopped leading answers `503 NOT_LEADER` to **Import** and **Uninstall** rather than launching,
   deleting or writing catalog state, and it re-checks leadership immediately before every file
-  change and status write that follows an await — and before the completion/removal event — so a
+  change and status write that follows an await — including once the module directory is prepared
+  and again immediately before the pull starts, so an import that was admitted while leading does
+  not begin its download after a demotion — and before the completion/removal event — so a
   replica demoted mid-operation stops instead of deleting files, clearing a status or announcing a
   result it can no longer vouch for (a demotion inside the final check can still complete a file
-  rename). The shared
-  status key is display data only, so a replica that stops being the leader stops refreshing it: a
-  handoff mid-import can leave a stale percentage on the page until it expires. A stored snapshot
-  recorded from a different `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and
-  refetched from the configured source, even though the snapshot itself has no expiry — and a
-  snapshot fetched over plaintext `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is
-  rejected on every load and refresh once that opt-out is turned off.
+  rename). The shared status key is display data only, so a replica that stops being the leader
+  stops refreshing it: a handoff mid-import can leave a stale percentage on the page until it
+  expires. A stored snapshot recorded from a different `SARDEENZ_RUNNER_CATALOG_URL` is discarded on
+  the next load and refetched from the configured source, even though the snapshot itself has no
+  expiry — and a snapshot fetched over plaintext `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG`
+  was set is rejected on every load and refresh once that opt-out is turned off.
 - **Import** resolves the digest-pinned OCI manifest, streams its single SIF layer directly onto
   the module store with byte-level progress, verifies the layer digest and SIF signature, and
   publishes it atomically. The imported image digest — and, when the catalog entry declares a

@@ -296,23 +296,28 @@ export class ModuleStoreService {
   // over one destination would publish one entry's bytes under the other's provenance.
   //
   // Only the leader may launch an import. The route gates it, and this entry check closes the gap
-  // between the route's admission and this call. Everything through the dispatch is ONE SYNCHRONOUS
-  // BLOCK — leader check, single-flight answer, uninstall guard, reservation, mirror write and the
-  // importer launch — so an await can never sit between the check and the launch for a demotion to
-  // land in: a request admitted while leading always dispatches while leading (the importer itself
-  // is guarded from then on). A demoted replica throws `NOT_LEADER` before any dispatch, mutation or
-  // mirror write.
+  // between the route's admission and this call. Admission — leader check, single-flight answer,
+  // uninstall guard, reservation and the initial mirror write — is ONE SYNCHRONOUS BLOCK, so no
+  // other request can interleave with it; `runImport` then awaits the module-directory `mkdir` and
+  // re-checks leadership across that await and again immediately before the pull, so a request
+  // admitted while leading never starts a pull after a demotion (the importer itself is guarded
+  // from then on). A demoted replica throws `NOT_LEADER` before any dispatch, mutation or mirror
+  // write.
   //
-  // A request for the live import's own id returns its status (a duplicate Import reports the
-  // running import); a different id resolving to the same path returns a synthetic IMPORTING with
-  // the live percentage and launches nothing. While an uninstall of that path runs, the answer is
-  // `409 MODULE_IN_USE` — the two never interleave inside this process.
+  // A request for a path already importing under the same id returns that import's status (a
+  // duplicate Import reports the running import); a different id resolving to the same path
+  // returns a synthetic IMPORTING with the live percentage and launches nothing. While an uninstall
+  // of that path runs, the answer is `409 MODULE_IN_USE` — the two never interleave inside this
+  // process.
   startImport(entry: CatalogEntry): CatalogItemStatus {
     if (!this.isLeader()) throw ControlPlaneError.notLeader();
 
-    const running = this.importFor(entry);
+    // Single-flight is looked up by destination path only: the id is payload, never a key, so a
+    // refreshed catalog that maps one id to two paths imports both, and a remapped id neither
+    // answers for nor blocks another path's import.
+    const running = this.inFlight.get(entry.sifName);
     if (running) {
-      if (running.id === entry.id && running.sifName === entry.sifName) return running.status;
+      if (running.id === entry.id) return running.status;
       return {
         id: entry.id,
         state: CatalogItemState.IMPORTING,
@@ -346,18 +351,6 @@ export class ModuleStoreService {
     void this.persistImporting(entry.sifName, record.status);
     void this.runImport(entry, record);
     return record.status;
-  }
-
-  // The import currently covering this entry: by destination path first (the single-flight key),
-  // then by originating id (a refreshed catalog could map a new stem to an id already importing;
-  // both would share the same mirror key, so the second must not launch either).
-  private importFor(entry: CatalogEntry): InFlightImport | undefined {
-    const byPath = this.inFlight.get(entry.sifName);
-    if (byPath) return byPath;
-    for (const record of this.inFlight.values()) {
-      if (record.id === entry.id) return record;
-    }
-    return undefined;
   }
 
   // Progress is display data: it updates the local status (what a duplicate request reports) and the
@@ -411,7 +404,18 @@ export class ModuleStoreService {
   // announces nothing, and its own temp files stay for the startup sweep (deleting them is a
   // mutation too).
   private discardDemoted(entry: CatalogEntry): void {
-    this.logger.warn({ id: entry.id }, 'Discarded a finished catalog import: no longer the leader');
+    this.logger.warn({ id: entry.id }, 'Discarded a catalog import: no longer the leader');
+  }
+
+  // Aborts the import before dispatch when a demotion is observed: the identity-checked reservation
+  // is removed, the heartbeat stops, and no filesystem or mirror work follows (the admission's 0 %
+  // marker is left to its TTL, like every other demoted-process marker).
+  private abandonIfDemoted(entry: CatalogEntry, record: InFlightImport): boolean {
+    if (this.isLeader()) return false;
+    this.stopHeartbeat(record);
+    this.releaseImport(record);
+    this.discardDemoted(entry);
+    return true;
   }
 
   // Runs one import for `record`. Whatever the outcome, this method stops the heartbeat and drops
@@ -419,6 +423,11 @@ export class ModuleStoreService {
   private async runImport(entry: CatalogEntry, record: InFlightImport): Promise<void> {
     record.heartbeat = this.startHeartbeat(record);
     await mkdir(this.modulesDir, { recursive: true }).catch(() => {});
+    // The mkdir awaited, so a demotion can be observed before the importer is dispatched. Nothing
+    // has been written yet; a demoted process must not start a pull whose bytes only the sweep
+    // could ever remove. The second check below re-tests leadership in the same synchronous block
+    // as the dispatch, keeping this invariant if anything awaits between them later.
+    if (this.abandonIfDemoted(entry, record)) return;
     const destPath = join(this.modulesDir, `${entry.sifName}.sif`);
     const tmpPath = join(this.modulesDir, `.${entry.sifName}.sif.tmp.${process.pid}.${Date.now()}`);
     const metadataPath = join(this.modulesDir, `${entry.sifName}.sif.metadata.json`);
@@ -429,6 +438,8 @@ export class ModuleStoreService {
     try {
       const digest = imageDigest(entry.image);
       if (!digest) throw new Error(`Catalog image has no digest: ${entry.image}`);
+      // Same synchronous block as the launch: a demotion seen here aborts before any temp bytes.
+      if (this.abandonIfDemoted(entry, record)) return;
       await this.importer.import(entry, {
         tmpPath,
         onProgress: (percentComplete) => this.recordProgress(entry, record, percentComplete),
@@ -571,10 +582,7 @@ export class ModuleStoreService {
     if (!this.isLeader()) throw ControlPlaneError.notLeader();
 
     const { sifName } = entry;
-    const importing = [...this.inFlight.values()].some(
-      (record) => record.id === entry.id || record.sifName === sifName,
-    );
-    if (importing) throw ControlPlaneError.moduleImportInProgress(entry.id);
+    if (this.inFlight.has(sifName)) throw ControlPlaneError.moduleImportInProgress(entry.id);
     if (this.deleting.has(sifName)) {
       throw ControlPlaneError.moduleUninstallInProgress(entry.id, 'uninstall');
     }

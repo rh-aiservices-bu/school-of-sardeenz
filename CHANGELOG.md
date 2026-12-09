@@ -561,28 +561,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   than by catalog id — the path is the import resource — and each catalog entry's view binds that
   path's status to the entry's current id, so an id a catalog refresh remapped cannot show another
   entry's percentage or block the new path; a removal clears the mirror of its own path only, so it
-  cannot erase a newer import's status. Admission, single-flight, reservation, the initial mirror
-  write and the importer launch are one synchronous block, so no await sits between the leader check
-  and the launch, and every filesystem or mirror mutation reached after an await (each rename and
-  unlink on the import and uninstall paths, each status write) is preceded by a fresh leadership
-  check — as are the terminal cluster events and notifications, so a replica demoted while a
-  terminal write is in flight announces nothing and mutates nothing further. A replica demoted
-  before the publish rename abandons the import and leaves its temp files for the startup sweep (a
-  demotion inside that final check can still publish the same digest-pinned artifact, since the
-  process is being stopped anyway). The shared status key is display data only — an `IMPORTING`
-  marker lives five minutes, refreshed on every progress write and by a best-effort heartbeat while
-  the importing process still leads, so a slow layer pull or the 80 % → 100 %
-  signature-verification step cannot let it lapse mid-import; a failure stays visible with no
-  expiry; and an import interrupted by a leader restart stops showing as in progress after five
-  minutes instead of forever. A demoted leader abandons a finished import before the publish
-  rename (a demotion inside that final check
-  can still publish the same digest-pinned artifact, since the process is being stopped anyway).
-  An import now always pins the digest the catalog last published rather than one replica's stale
-  copy. Changing `SARDEENZ_RUNNER_CATALOG_URL` is picked up on the next load even though the
-  shared snapshot has no expiry: a snapshot recorded from a different source is refetched from the
-  configured one instead of being served indefinitely, and a snapshot fetched over plaintext
-  `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is rejected on every load and refresh
-  once that opt-out is turned off.
+  cannot erase a newer import's status, and removing one of two paths that share an id is never
+  refused because the other path is importing. Admission, single-flight, reservation, the initial
+  mirror write and the decision to dispatch are one synchronous block; the dispatch then awaits the
+  module-directory `mkdir`, so leadership is re-checked across that await and again in the same
+  synchronous block as the pull — a demotion observed there abandons the import before any temp
+  bytes exist, releasing its reservation and writing neither files nor status. Every filesystem or
+  mirror mutation reached after an await (each rename and unlink on the import and uninstall paths,
+  each status write) is preceded by a fresh leadership check — as are the terminal cluster events
+  and notifications, so a replica demoted while a terminal write is in flight announces nothing and
+  mutates nothing further. A replica demoted before the publish rename abandons the import and
+  leaves its temp files for the startup sweep (a demotion inside that final check can still publish
+  the same digest-pinned artifact, since the process is being stopped anyway). The shared status key
+  is display data only — an `IMPORTING` marker lives five minutes, refreshed on every progress
+  write and by a best-effort heartbeat while the importing process still leads, so a slow layer
+  pull or the 80 % → 100 % signature-verification step cannot let it lapse mid-import; a failure
+  stays visible with no expiry; and an import interrupted by a leader restart stops showing as in
+  progress after five minutes instead of forever. An import now always pins the digest the catalog
+  last published rather than one replica's stale copy. Changing `SARDEENZ_RUNNER_CATALOG_URL` is
+  picked up on the next load even though the shared snapshot has no expiry: a snapshot recorded from
+  a different source is refetched from the configured one instead of being served indefinitely, and
+  a snapshot fetched over plaintext `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is
+  rejected on every load and refresh once that opt-out is turned off.
 - **Instances of a worker that vanished before discovery are reaped (#403).** A worker that
   deregistered, or whose `info` key lapsed while no control plane was running, is in no pool, so
   every pool-gated reconciliation step skipped its ACTIVE, STARTING and ERROR instances forever:
