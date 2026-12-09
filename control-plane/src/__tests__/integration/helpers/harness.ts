@@ -253,7 +253,9 @@ function buildGraph(
   // observable here through `subscribeClusterEvents` rather than invisible to the suite.
   const clusterEvents = new ClusterEventPublisher(redis, keyPrefix);
   const lifecycle = new ModelLifecycleService(redis, keyPrefix, clusterEvents);
-  const memoryBudget = new MemoryBudgetService(redis, keyPrefix, 30);
+  // #405: the budget service reads the graph's live leader verdict (same wiring as src/index.ts),
+  // so a replica graph loads the shared hold projection and only a leader publishes it.
+  const memoryBudget = new MemoryBudgetService(redis, keyPrefix, 30, () => leader.value, 3 * 30);
   const workerPool = new WorkerPoolService(redis, keyPrefix, 300);
   const routingMap = new RoutingMapService(redis, keyPrefix);
   const placement = new PlacementPipeline();

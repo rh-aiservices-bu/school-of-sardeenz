@@ -235,6 +235,11 @@ export class ReconciliationService {
     // consume. Optional (like the params above) so harnesses that don't wire it are unaffected;
     // unwired, the prune has no evidence and deletes nothing.
     private readonly stateRecovery?: StateRecoveryService,
+    // #406: resolves a dead leader's in-flight placements on promotion (and aborts local jobs on
+    // demotion). Optional like the collaborators above so existing harnesses stay unaffected.
+    private readonly weightsPlacement?: {
+      syncLeadership(isLeader: boolean): Promise<void>;
+    },
   ) {
     this.clusterEventsChannel = redisKey(keyPrefix, CLUSTER_EVENTS_CHANNEL);
   }
@@ -279,6 +284,11 @@ export class ReconciliationService {
         this.wasLeader = true;
         reconciliationTicksTotal.inc();
         workerIdsBefore = new Set(this.workerPool.getAllWorkers().map((w) => w.workerId));
+        // #405: a promotion overwrites the projection from this replica's ledger (empty at boot),
+        // so the previous leader's holds cannot leak, and the TTL is refreshed every leader tick
+        // so a dead leader's holds expire. Before the read-model refresh: followers must never
+        // load a projection older than this tick.
+        await this.safeStep('publishMemoryHolds', () => this.memoryBudget.publishHolds());
       }
 
       // Read-model refresh — every replica. These steps only read shared Redis into the
@@ -288,6 +298,13 @@ export class ReconciliationService {
         this.workerPool.discoverWorkers(),
       );
       await this.safeStep('checkHeartbeats', () => this.workerPool.checkHeartbeats());
+
+      // #406: the placements read model needs this replica's verdict every tick — adoption on
+      // promotion, abort on demotion — for both roles, before any leader-only step.
+      await this.safeStep(
+        'syncWeightsPlacementLeadership',
+        () => this.weightsPlacement?.syncLeadership(isLeader) ?? Promise.resolve(),
+      );
 
       // #403: a worker this tick can still see registered is not absent, so its previous departure
       // no longer suppresses the next one. Reset before either cleanup path announces, so the one
@@ -353,6 +370,10 @@ export class ReconciliationService {
         this.legacyPruneDone = true;
       }
       await this.safeStep('refreshMemoryBudgets', () => this.memoryBudget.refreshAll());
+      // #405: the refresh just swept a vanished worker's holds out of the ledger; republish so a
+      // follower's next tick sees exactly what this leader serves (and the value the tick's
+      // budget snapshot was built from).
+      await this.safeStep('publishMemoryHolds', () => this.memoryBudget.publishHolds());
 
       // Phase 5 (#277): the pool-pressure evaluator reads the budgets refreshed above, so it
       // runs directly after refreshMemoryBudgets and before the update event publishes them.

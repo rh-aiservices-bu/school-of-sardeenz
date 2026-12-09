@@ -9,7 +9,11 @@ import { redisKey } from '../clients/redis.js';
 // they shift `availableBytes` down so placement doesn't double-book a device, but they are never
 // exposed as a field on DeviceBudget, ClusterSummary, or anywhere downstream. The `reservations`
 // map and reserveCapacity/releaseInstanceReservations/clearWorkerReservations below still exist
-// and behave exactly as before — only their visibility changed, not their mechanics.
+// and behave exactly as before — only their visibility changed, not their mechanics. Since #405
+// the served `availableBytes` nets holds out of a replica-shared projection
+// (`{prefix}:memory:holds`): the leader writes it from this ledger, every other replica loads it,
+// so the same figure is served whichever pod answers. The ledger stays the leader's write
+// authority.
 export interface DeviceBudget {
   deviceIndex: number;
   deviceType: string;
@@ -73,9 +77,157 @@ type InstanceMemoryMeasurement = WorkerAgentComponents['schemas']['InstanceMemor
 
 const WORKER_MEMORY_SUBKEY = 'memory';
 
+/**
+ * TTL of the replicated hold projection (#405): 3 × the default reconciliation interval (30 s,
+ * `config.ts`). Long enough that one slow or failed tick can never let a live leader's holds lapse
+ * (which would briefly overstate availableBytes and admit a double booking), short enough that a
+ * dead leader's holds stop being served inside the lease expiry + one follower tick. Production
+ * passes `3 * config.reconciliationIntervalSecs`; this default matches the default interval.
+ */
+export const HOLDS_PROJECTION_TTL_SECS = 90;
+
+/** TTL of the BFF's `{prefix}:cluster:memory` fallback snapshot: 5 minutes of stale data. */
+const SNAPSHOT_TTL_SECS = 300;
+
+/**
+ * The shared holds view `availableBytes` is computed from (#405): workerId → deviceIndex → the
+ * device's total held bytes. A per-device total is enough for `availableBytes`; per-instance ids
+ * stay in the leader's ledger (co-location, wake accounting, `getReservationHolders`).
+ */
+export type HoldsProjection = Map<string, Map<number, number>>;
+
+/**
+ * What one refresh call's figures are computed from (#405 AC4): `null` for the write authority,
+ * whose figures come from its own ledger (reprojected at write time), or the shared projection a
+ * follower loaded at the start of the refresh together with the raw value it was read from — the
+ * value its compare-and-set pins, so the snapshot is only published while that view still stands.
+ */
+type HoldsProvenance = { raw: string | null; view: HoldsProjection } | null;
+
 function workerMemoryKey(prefix: string, workerId: string): string {
   return redisKey(prefix, 'workers', workerId, WORKER_MEMORY_SUBKEY);
 }
+
+function serializeHoldsProjection(
+  projection: HoldsProjection,
+): Record<string, Record<string, number>> {
+  // Null-prototype outer object: a worker id is an arbitrary string (the dev-worker config and
+  // worker-pool validation accept any), so a literal `__proto__` key would set this object's
+  // prototype instead of an own property and `JSON.stringify` would silently drop that worker's
+  // holds — understating the shared value and admitting a double booking. The inner per-device
+  // objects only ever get canonical digit keys (`CANONICAL_DEVICE_KEY`), so `{}` is safe there.
+  const out = Object.create(null) as Record<string, Record<string, number>>;
+  for (const [workerId, devices] of projection) {
+    const perDevice: Record<string, number> = {};
+    for (const [deviceIndex, bytes] of devices) perDevice[String(deviceIndex)] = bytes;
+    out[workerId] = perDevice;
+  }
+  return out;
+}
+
+/** Canonical non-negative decimal integer, as JSON object keys must round-trip. */
+const CANONICAL_DEVICE_KEY = /^(0|[1-9][0-9]*)$/;
+
+/**
+ * Strict parse of the replicated hold projection. Returns null (after one warning naming the
+ * reason) when the value cannot be trusted: invalid JSON, a non-object, a non-object per-worker
+ * value, a device key that is not a canonical non-negative integer, or a byte count that is not a
+ * finite non-negative number. A zero total is valid and means "no hold" (dropped).
+ *
+ * A device total is a byte COUNT, not an integer: placement reserves
+ * `requiredMemory / tensorParallel` per device (`routes/models.ts:535`, `:718`), so an
+ * uneven tensor-parallel split (e.g. `9_000_000_001 / 2`) legitimately produces a fractional
+ * hold. Rejecting it would make every follower's refresh throw on the whole projection and stop
+ * refreshing budgets for as long as that hold lives — the leader serves it fine, so the two
+ * replicas would disagree, which is exactly what this shared view exists to prevent.
+ *
+ * Unlike `parseReport`, this is NOT telemetry-tolerant: holds are ledger data — a dropped hold
+ * admits a double booking — so an unreadable projection fails the read instead of degrading.
+ */
+export function parseHoldsProjection(raw: string): HoldsProjection | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    console.warn('[memory-budget] hold projection — invalid JSON');
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    console.warn('[memory-budget] hold projection — must be an object');
+    return null;
+  }
+
+  const projection: HoldsProjection = new Map();
+  for (const [workerId, devices] of Object.entries(parsed as Record<string, unknown>)) {
+    if (devices === null || typeof devices !== 'object' || Array.isArray(devices)) {
+      console.warn(`[memory-budget] hold projection — worker ${workerId} must map to an object`);
+      return null;
+    }
+    const perDevice = new Map<number, number>();
+    for (const [deviceKey, bytes] of Object.entries(devices as Record<string, unknown>)) {
+      if (!CANONICAL_DEVICE_KEY.test(deviceKey)) {
+        console.warn(
+          `[memory-budget] hold projection — worker ${workerId} device key ${deviceKey} is not a non-negative integer`,
+        );
+        return null;
+      }
+      if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+        console.warn(
+          `[memory-budget] hold projection — worker ${workerId} device ${deviceKey} bytes must be a finite number >= 0`,
+        );
+        return null;
+      }
+      // A zero total is "no hold": keeping it would be a no-op subtraction anyway.
+      if (bytes > 0) perDevice.set(Number(deviceKey), bytes);
+    }
+    if (perDevice.size > 0) projection.set(workerId, perDevice);
+  }
+  return projection;
+}
+
+/**
+ * Stands in for "the hold projection key did not exist when this follower loaded it". JSON text
+ * always starts with `{`, `[`, `"`, a digit, `-`, `t`, `f` or `n`, so no projection value can
+ * equal this string.
+ */
+const HOLDS_MISSING_SENTINEL = '__MISSING__';
+
+/**
+ * Compare-and-set for the BFF fallback snapshot (#405 AC4): write `KEYS[2]` only when `KEYS[1]`
+ * still holds the projection the follower's figures were computed from, so a refresh that loaded
+ * an older hold view can never overwrite a newer, hold-adjusted snapshot. A Lua script makes the
+ * compare and the write one atomic step — a separate GET and SET would leave a round-trip in
+ * which the leader's publish could slip between them.
+ *
+ * ARGV: [1] expected raw projection value, [2] snapshot JSON, [3] snapshot TTL in seconds,
+ * [4] the missing sentinel. Returns 1 when written, 0 when the hold view moved.
+ */
+export const PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED = `
+local current = redis.call('GET', KEYS[1])
+local expected = ARGV[1]
+if expected == ARGV[4] then
+  if current then return 0 end
+elseif current ~= expected then
+  return 0
+end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+return 1
+`;
+
+/**
+ * Atomic SET of the hold projection and the BFF fallback snapshot (#405 AC4). The write authority
+ * freezes one hold view and the figures derived from it, then writes both keys in one Lua step, so
+ * the published pair can never disagree: a follower that loads the projection afterwards computes
+ * from exactly the view the snapshot was built from, and its compare-and-set pins that value.
+ *
+ * KEYS: [1] projection, [2] snapshot. ARGV: [1] projection JSON, [2] projection TTL in seconds,
+ * [3] snapshot JSON, [4] snapshot TTL in seconds.
+ */
+export const SET_PROJECTION_AND_SNAPSHOT = `
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[4])
+return 1
+`;
 
 /** Recover the worker id from a `<prefix>:workers:<workerId>:memory` key. */
 function workerIdFromMemoryKey(prefix: string, key: string): string {
@@ -216,6 +368,20 @@ export class MemoryBudgetService {
    */
   private readonly reservations: Map<string, Map<string, ReservationEntry>> = new Map();
 
+  /**
+   * The write authority's served holds view (#405): its own ledger mirrored for the mutation
+   * paths (`recomputeDeviceBudget`'s default) and the value it publishes. Only a replica that is
+   * the leader at write time may assign it — a rebuild from its ledger, a per-device mirror on a
+   * reserve/release, or the freeze of a publish. A follower never assigns it: its view is per
+   * call (see `refreshAll`), so a load that resolves after a promotion can never shape another
+   * call's figures. The budgets of a refresh are parsed against that call's own view, never this
+   * field; only the caller-less `refreshWorkerBudget` falls back to it.
+   */
+  private replicatedHolds: HoldsProjection = new Map();
+
+  /** Serializes projection writes so an older snapshot can never land after a newer one. */
+  private publishChain: Promise<void> = Promise.resolve();
+
   constructor(
     private readonly redis: Redis,
     private readonly keyPrefix: string,
@@ -223,6 +389,15 @@ export class MemoryBudgetService {
     // in-memory ageing between reconciliation refreshes on top of the worker's report cadence
     // (see the construction site in index.ts); worker ONLINE/OFFLINE keeps the strict timeout.
     private readonly staleAfterSecs: number,
+    /**
+     * Write-authority predicate — `() => leaderElection.isLeader`, read live on every call so a
+     * demotion stops writes immediately. Only the leader may publish the projection or mirror its
+     * ledger into `replicatedHolds`; every other replica computes from a per-call loaded
+     * projection and never assigns the field.
+     */
+    private readonly isLeader: () => boolean,
+    /** TTL of the projection; production passes 3 × the reconciliation interval. */
+    private readonly holdsTtlSecs: number = HOLDS_PROJECTION_TTL_SECS,
   ) {}
 
   // ---------------------------------------------------------------------------
@@ -247,6 +422,113 @@ export class MemoryBudgetService {
       total += entry.bytes;
     }
     return total;
+  }
+
+  /** Ledger → projection: per-device totals, zero/empty entries omitted. */
+  private projectHolds(): HoldsProjection {
+    const projection: HoldsProjection = new Map();
+    for (const rk of this.reservations.keys()) {
+      const { workerId, deviceIndex } = this.splitReservationKey(rk);
+      const held = this.getReservation(workerId, deviceIndex);
+      if (held <= 0) continue;
+      let devices = projection.get(workerId);
+      if (!devices) {
+        devices = new Map();
+        projection.set(workerId, devices);
+      }
+      devices.set(deviceIndex, held);
+    }
+    return projection;
+  }
+
+  /** Mirror one device's ledger total into the served view. No-op unless this replica writes. */
+  private syncReplicatedHold(workerId: string, deviceIndex: number): void {
+    if (!this.isLeader()) return;
+    const held = this.getReservation(workerId, deviceIndex);
+    let devices = this.replicatedHolds.get(workerId);
+    if (held > 0) {
+      if (!devices) {
+        devices = new Map();
+        this.replicatedHolds.set(workerId, devices);
+      }
+      devices.set(deviceIndex, held);
+    } else if (devices) {
+      devices.delete(deviceIndex);
+      if (devices.size === 0) this.replicatedHolds.delete(workerId);
+    }
+  }
+
+  /**
+   * GET + strict parse of the shared projection (a follower's view source), returned as this
+   * refresh call's provenance: `{ raw, view }` — `raw` is `null` when the key did not exist.
+   * It never assigns `replicatedHolds`: the field belongs to the write authority, and a load
+   * that resolves after a promotion must not overwrite a leader's served view. Throws on a Redis
+   * error or an unreadable value — a shared-state read failure must fail loudly, never read as
+   * "no holds", because degrading to no holds would overstate `availableBytes` on every replica
+   * at once. A missing key is a legitimate empty view (no leader has published yet).
+   */
+  private async loadReplicatedHolds(): Promise<{ raw: string | null; view: HoldsProjection }> {
+    const raw = await this.redis.get(redisKey(this.keyPrefix, 'memory', 'holds'));
+    if (raw === null) return { raw: null, view: new Map() };
+    const parsed = parseHoldsProjection(raw);
+    if (!parsed) {
+      throw new Error(
+        'the replicated hold projection is unreadable — keeping the previous holds view',
+      );
+    }
+    return { raw, view: parsed };
+  }
+
+  /**
+   * Recompute from the ledger at write time and SET … EX (one atomic value per write), so a
+   * queued older snapshot can never land a stale figure.
+   */
+  private async writeReplicatedHolds(): Promise<void> {
+    this.replicatedHolds = this.projectHolds();
+    await this.redis.set(
+      redisKey(this.keyPrefix, 'memory', 'holds'),
+      JSON.stringify(serializeHoldsProjection(this.replicatedHolds)),
+      'EX',
+      this.holdsTtlSecs,
+    );
+  }
+
+  private enqueueHoldsPublish(): Promise<void> {
+    const run = this.publishChain.then(() => this.writeReplicatedHolds());
+    this.publishChain = run.then(
+      () => undefined,
+      () => undefined,
+    ); // the chain survives a failed write
+    return run;
+  }
+
+  /** Fire-and-forget write-through for mutation paths; leader only. */
+  private scheduleHoldsPublish(): void {
+    if (!this.isLeader()) return;
+    void this.enqueueHoldsPublish().catch((err: unknown) => {
+      console.warn(
+        '[memory-budget] failed to publish the hold projection — the next tick retries:',
+        err instanceof Error ? err.message : err,
+      );
+    });
+  }
+
+  /**
+   * Publish the projection now: rebuild the served view from this replica's ledger and SET it
+   * with the TTL. Called by the leader at boot and at the start and after the budget refresh of
+   * every leader tick. A no-op when this replica is not the leader at call time; a write already
+   * enqueued before a demotion can still land one SET afterwards (no fencing token) — accepted,
+   * because the new leader's next tick overwrites the whole value. Resolves only when the write
+   * has completed, so callers (and tests) can use it as the sync point.
+   *
+   * A re-promoted replica keeps stale holds in its ledger for instances whose releases went to
+   * the intervening leader; this rebuild would republish them. Accepted for #405 — today's
+   * behaviour already serves those holds from that same process, so the fix does not worsen it
+   * (a follow-up could reconcile the ledger against the instance table on promotion).
+   */
+  async publishHolds(): Promise<void> {
+    if (!this.isLeader()) return;
+    await this.enqueueHoldsPublish();
   }
 
   private isStale(lastReportAt: string): boolean {
@@ -442,7 +724,7 @@ export class MemoryBudgetService {
     };
   }
 
-  private parseReport(raw: string, workerId: string): WorkerBudget | null {
+  private parseReport(raw: string, workerId: string, view: HoldsProjection): WorkerBudget | null {
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -500,8 +782,12 @@ export class MemoryBudgetService {
 
     const devices: DeviceBudget[] = validatedDevices.map((d) => {
       // "reservedBytes" here is the internal placement hold (see the doctrine note at the top of
-      // the file) — it shifts availableBytes but is never exposed as a field.
-      const heldBytes = this.getReservation(workerId, d.deviceIndex);
+      // the file) — it shifts availableBytes but is never exposed as a field. #405: the hold is
+      // read from `view`, the hold view of the refresh call doing this parse (the write
+      // authority's ledger, or the projection a follower loaded) — never the shared
+      // `replicatedHolds` field, which a concurrent call or a late load could replace between
+      // this call's awaits.
+      const heldBytes = view.get(workerId)?.get(d.deviceIndex) ?? 0;
       const availableBytes = d.memoryTotalBytes - d.memoryUsedBytes - heldBytes;
       return {
         deviceIndex: d.deviceIndex,
@@ -544,6 +830,10 @@ export class MemoryBudgetService {
    * budget. Reservations are preserved across refreshes — they are only cleared
    * explicitly via releaseModelReservations or clearWorkerReservations.
    * Returns the refreshed WorkerBudget, or null if no report exists.
+   *
+   * #405: neither loads nor publishes the shared holds projection — no production caller. It
+   * parses against `replicatedHolds`, the write authority's served view; a real caller must
+   * obtain its own view (via `refreshAll`, or `loadReplicatedHolds`) and parse against that.
    */
   async refreshWorkerBudget(workerId: string): Promise<WorkerBudget | null> {
     const key = workerMemoryKey(this.keyPrefix, workerId);
@@ -554,7 +844,7 @@ export class MemoryBudgetService {
       return null;
     }
 
-    const budget = this.parseReport(raw, workerId);
+    const budget = this.parseReport(raw, workerId, this.replicatedHolds);
     if (!budget) {
       this.budgets.delete(workerId);
       return null;
@@ -582,9 +872,34 @@ export class MemoryBudgetService {
    *
    * After refreshing, writes a per-device memory snapshot to
    * `{prefix}:cluster:memory` so the dashboard BFF can serve stale data
-   * when the control plane is unreachable.
+   * when the control plane is unreachable. Both replicas write the same hold-adjusted figures
+   * (#405), each from its own call-local hold view: the leader writes the projection and the
+   * snapshot as one atomic pair, a follower's write is a compare-and-set against the hold view it
+   * loaded, so a snapshot computed from superseded holds never lands — see
+   * `writeClusterMemorySnapshot`.
    */
   async refreshAll(restrictToWorkerIds?: ReadonlySet<string>): Promise<void> {
+    // #405: the budgets this call applies are computed from ONE hold view — the write authority's
+    // ledger, or the shared projection a follower loaded — and never from the shared
+    // `replicatedHolds` field, which a concurrent call, or a load that resolves late, may have
+    // replaced. A refresh whose role flips mid-flight applies nothing: its view and its role no
+    // longer match, so the next tick redoes it under the correct role.
+    const startedAsLeader = this.isLeader();
+
+    // The write authority mirrors its ledger into the served field (the mutation paths' default
+    // view) and keeps `null` provenance; its budgets are parsed from a view re-read after the
+    // report pipeline. Every other replica loads the shared projection and keeps the raw value it
+    // read, which its compare-and-set pins — and never assigns the field. A Redis error or an
+    // unreadable projection throws — the tick's safeStep records it and both replicas keep
+    // serving the previous, still-consistent tick rather than silently degrading to "no holds".
+    let holdsProvenance: HoldsProvenance = null;
+    if (startedAsLeader) {
+      this.replicatedHolds = this.projectHolds();
+    } else {
+      holdsProvenance = await this.loadReplicatedHolds();
+      if (this.isLeader() !== startedAsLeader) return;
+    }
+
     if (restrictToWorkerIds) {
       // Drop every budget outside the restriction. Holds are dropped by their own key below,
       // matched on the exact worker id: ids may contain colons, so a prefix match would also
@@ -599,14 +914,17 @@ export class MemoryBudgetService {
       // A hold can outlive its budget (state recovery can adopt runner state before the worker
       // reports again), so drop reservations by their own key too, not only via the budget map.
       for (const rk of this.reservations.keys()) {
-        const { workerId } = this.splitReservationKey(rk);
-        if (restrictToWorkerIds.has(workerId)) continue;
+        const holder = this.splitReservationKey(rk);
+        if (restrictToWorkerIds.has(holder.workerId)) continue;
         this.reservations.delete(rk);
+        this.syncReplicatedHold(holder.workerId, holder.deviceIndex);
       }
     }
 
     const pattern = redisKey(this.keyPrefix, 'workers', '*', WORKER_MEMORY_SUBKEY);
     const scannedKeys = await this.scanKeys(pattern);
+    // Nothing below this line may run under a role the refresh did not start with.
+    if (this.isLeader() !== startedAsLeader) return;
     // Filter before fetching: a follower must not read (or transfer) a lingering report for a
     // worker outside its pool.
     const keys = restrictToWorkerIds
@@ -620,16 +938,20 @@ export class MemoryBudgetService {
         // Only the excluded workers' holds go: an included worker with no report key is still in
         // this replica's pool, and its hold can outlive a momentarily missing budget.
         for (const rk of this.reservations.keys()) {
-          if (!restrictToWorkerIds.has(this.splitReservationKey(rk).workerId)) {
-            this.reservations.delete(rk);
-          }
+          const holder = this.splitReservationKey(rk);
+          if (restrictToWorkerIds.has(holder.workerId)) continue;
+          this.reservations.delete(rk);
+          this.syncReplicatedHold(holder.workerId, holder.deviceIndex);
         }
         // A restricted refresh owns the fallback snapshot: an empty pool must replace the last
         // one, or the BFF keeps serving a removed worker until its TTL expires. The leader's
         // no-argument refresh keeps its historical write-free behavior on an empty scan.
-        await this.writeClusterMemorySnapshot();
+        await this.writeClusterMemorySnapshot(holdsProvenance);
       } else {
         this.reservations.clear();
+        // No publish here: the leader's empty-scan refresh stays write-free, and the next tick's
+        // publish carries the cleared ledger.
+        if (this.isLeader()) this.replicatedHolds.clear();
       }
       return;
     }
@@ -639,7 +961,15 @@ export class MemoryBudgetService {
       pipeline.get(key);
     }
     const results = await pipeline.exec();
+    if (this.isLeader() !== startedAsLeader) return;
     if (!results) return;
+
+    // The hold view these budgets are parsed from: a follower's loaded projection, or the write
+    // authority's ledger re-read HERE — after the scan and the report pipeline, so a reserve or
+    // release that landed while they were pending is honoured (pre-#405 parsed the live ledger).
+    // Never the shared field: a stale load resolving mid-refresh could otherwise bake its view.
+    const parseView = holdsProvenance ? holdsProvenance.view : this.projectHolds();
+    if (!holdsProvenance) this.replicatedHolds = parseView;
 
     const seenWorkers = new Set<string>();
 
@@ -649,7 +979,7 @@ export class MemoryBudgetService {
 
       const workerId = workerIdFromMemoryKey(this.keyPrefix, keys[i]);
 
-      const budget = this.parseReport(raw, workerId);
+      const budget = this.parseReport(raw, workerId, parseView);
       if (budget) {
         this.budgets.set(workerId, budget);
         seenWorkers.add(workerId);
@@ -667,41 +997,137 @@ export class MemoryBudgetService {
       if (seenWorkers.has(workerId)) continue;
       this.budgets.delete(workerId);
       if (!restrictToWorkerIds || !restrictToWorkerIds.has(workerId)) {
-        this.clearWorkerReservations(workerId);
+        // No publish: writeClusterMemorySnapshot must stay the last SET of a refresh; the tick's
+        // post-refresh publish carries these dropped holds within the same tick.
+        this.dropWorkerReservations(workerId);
       }
     }
 
     // Persist a per-device memory snapshot for BFF fallback reads.
-    await this.writeClusterMemorySnapshot();
+    await this.writeClusterMemorySnapshot(holdsProvenance);
   }
 
   /**
    * Write a per-device memory breakdown to Redis for dashboard BFF fallback.
    * Key: `{prefix}:cluster:memory`
    * TTL: 300 seconds (gives BFF up to 5 minutes of stale data).
+   *
+   * #405 AC4: the figures and the hold projection they were computed from are published as ONE
+   * pair, built from ONE hold view. The write mode comes from the provenance captured at the
+   * start of `refreshAll`, not from the live leader verdict — though `refreshAll` discards a
+   * refresh whose role flipped, so a pair is only ever written by the role that started the
+   * refresh:
+   *
+   * - Ledger provenance (`provenance === null`): these figures are the write authority's own
+   *   ledger, so they may only be published while it still is the authority. It freezes
+   *   `projectHolds()` and the snapshot built from that same view in one synchronous section and
+   *   writes both keys with the atomic SET-pair script — no await sits between the freeze and the
+   *   eval, so a hold landing during the eval's round trip cannot make the published pair
+   *   disagree (its mutation schedules its own publish, and the key moves to the newer pair on
+   *   that write).
+   * - Follower provenance: the figures are only as fresh as the projection loaded at the start of
+   *   this refresh, so the write is a compare-and-set against that exact raw value; when the
+   *   shared projection no longer holds it, the leader's or the next tick's snapshot stands. A
+   *   restricted follower refresh still owns the key (an empty pool must replace a removed
+   *   worker's snapshot).
+   *
+   * Residual limitation, inherent to the fallback key: total/used come from the last completed
+   * report parse by any concurrent refresh call, so a snapshot can be one measurement behind —
+   * pre-existing cross-tick lag, not a holds mismatch (AC4 is about holds vs raw figures).
    */
-  private async writeClusterMemorySnapshot(): Promise<void> {
-    const budgets = this.getAllBudgets();
-    const workers = budgets.map((b) => ({
-      workerId: b.workerId,
-      devices: b.devices.map((d) => ({
-        deviceIndex: d.deviceIndex,
-        deviceType: d.deviceType,
-        memoryTotalBytes: d.totalBytes,
-        memoryUsedBytes: d.usedBytes,
-        memoryAvailableBytes: d.availableBytes,
-        ...(d.deviceName !== undefined ? { deviceName: d.deviceName } : {}),
-        ...(d.utilizationPercent !== undefined ? { utilizationPercent: d.utilizationPercent } : {}),
-        ...(d.temperatureC !== undefined ? { temperatureC: d.temperatureC } : {}),
-        ...(d.kvCache !== undefined ? { kvCache: d.kvCache } : {}),
-      })),
-    }));
-
-    const summary = this.getClusterSummary();
-    const snapshot = { workers, summary };
-
+  private async writeClusterMemorySnapshot(provenance: HoldsProvenance): Promise<void> {
+    const holdsKey = redisKey(this.keyPrefix, 'memory', 'holds');
     const key = redisKey(this.keyPrefix, 'cluster', 'memory');
-    await this.redis.set(key, JSON.stringify(snapshot), 'EX', 300);
+
+    if (provenance === null) {
+      // Invariant: a ledger-derived view belongs to the write authority, and `refreshAll`
+      // discards a refresh whose role flipped before it reaches this write. The new leader's
+      // tick owns both keys if this replica is no longer the leader.
+      if (!this.isLeader()) {
+        console.warn(
+          '[memory-budget] this replica stopped being the leader during its refresh — skipping the cluster:memory write so the new leader publishes it',
+        );
+        return;
+      }
+      // One synchronous freeze, then one atomic write: the projection and the snapshot it fed
+      // cannot disagree, whatever lands during the eval's round trip.
+      const view = this.projectHolds();
+      this.replicatedHolds = view;
+      const holdsJson = JSON.stringify(serializeHoldsProjection(view));
+      const snapshotJson = this.buildClusterMemorySnapshot(view);
+      await this.redis.eval(
+        SET_PROJECTION_AND_SNAPSHOT,
+        2,
+        holdsKey,
+        key,
+        holdsJson,
+        String(this.holdsTtlSecs),
+        snapshotJson,
+        String(SNAPSHOT_TTL_SECS),
+      );
+      return;
+    }
+
+    // The eval's own Redis error propagates (the tick's safeStep records it), matching the load's
+    // loud policy: a fallback that cannot be verified must not be silently written.
+    const result = await this.redis.eval(
+      PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED,
+      2,
+      holdsKey,
+      key,
+      provenance.raw ?? HOLDS_MISSING_SENTINEL,
+      this.buildClusterMemorySnapshot(provenance.view),
+      String(SNAPSHOT_TTL_SECS),
+      HOLDS_MISSING_SENTINEL,
+    );
+    if (Number(result) === 0) {
+      console.warn(
+        '[memory-budget] the shared hold view changed during this refresh — skipping the cluster:memory write so the newer snapshot stands',
+      );
+    }
+  }
+
+  /**
+   * The BFF fallback snapshot's JSON, derived from ONE hold view (#405 AC4). Each device's
+   * `memoryAvailableBytes` is recomputed as `total - used - view hold` rather than reusing
+   * `d.availableBytes`, which was baked by whichever refresh last parsed that budget and may
+   * belong to another call's view. The summary applies `getClusterSummary`'s rule (stale budgets
+   * excluded) to the same formula. The API's served figures still come from `d.availableBytes`
+   * (the shared read model); only the fallback snapshot is view-derived. Total/used keep coming
+   * from the last completed report parse — measurement lag across ticks is pre-existing.
+   */
+  private buildClusterMemorySnapshot(view: HoldsProjection): string {
+    let totalBytes = 0;
+    let usedBytes = 0;
+    let availableBytes = 0;
+    const workers = this.getAllBudgets().map((b) => ({
+      workerId: b.workerId,
+      devices: b.devices.map((d) => {
+        const available = Math.max(
+          0,
+          d.totalBytes - d.usedBytes - (view.get(b.workerId)?.get(d.deviceIndex) ?? 0),
+        );
+        if (!b.stale) {
+          totalBytes += d.totalBytes;
+          usedBytes += d.usedBytes;
+          availableBytes += available;
+        }
+        return {
+          deviceIndex: d.deviceIndex,
+          deviceType: d.deviceType,
+          memoryTotalBytes: d.totalBytes,
+          memoryUsedBytes: d.usedBytes,
+          memoryAvailableBytes: available,
+          ...(d.deviceName !== undefined ? { deviceName: d.deviceName } : {}),
+          ...(d.utilizationPercent !== undefined
+            ? { utilizationPercent: d.utilizationPercent }
+            : {}),
+          ...(d.temperatureC !== undefined ? { temperatureC: d.temperatureC } : {}),
+          ...(d.kvCache !== undefined ? { kvCache: d.kvCache } : {}),
+        };
+      }),
+    }));
+    return JSON.stringify({ workers, summary: { totalBytes, usedBytes, availableBytes } });
   }
 
   /** Return the current in-memory budget for a worker, with staleness flag applied. */
@@ -756,9 +1182,12 @@ export class MemoryBudgetService {
     }
     perInstance.set(instanceId, { bytes, coLocated: opts?.coLocated ?? false });
 
-    // Recompute the in-memory device budget immediately so callers see the
-    // updated availableBytes without waiting for the next refreshWorkerBudget.
+    // #405: mirror the new device total into the served view and write the shared projection
+    // through, then recompute so callers see the updated availableBytes without waiting for the
+    // next refreshWorkerBudget.
+    this.syncReplicatedHold(workerId, deviceIndex);
     this.recomputeDeviceBudget(workerId, deviceIndex);
+    this.scheduleHoldsPublish();
   }
 
   /**
@@ -767,6 +1196,7 @@ export class MemoryBudgetService {
    * capacity is never leaked once it is no longer running or about to run.
    */
   releaseInstanceReservations(instanceId: string): void {
+    let released = false;
     for (const [rk, perInstance] of this.reservations) {
       if (!perInstance.has(instanceId)) continue;
       perInstance.delete(instanceId);
@@ -774,11 +1204,12 @@ export class MemoryBudgetService {
         this.reservations.delete(rk);
       }
 
-      const sepIndex = rk.lastIndexOf(':');
-      const workerId = rk.slice(0, sepIndex);
-      const deviceIndex = Number(rk.slice(sepIndex + 1));
+      const { workerId, deviceIndex } = this.splitReservationKey(rk);
+      this.syncReplicatedHold(workerId, deviceIndex);
       this.recomputeDeviceBudget(workerId, deviceIndex);
+      released = true;
     }
+    if (released) this.scheduleHoldsPublish();
   }
 
   /**
@@ -854,12 +1285,23 @@ export class MemoryBudgetService {
    * splitting at the last colon recovers the full id to compare.
    */
   clearWorkerReservations(workerId: string): void {
+    if (this.dropWorkerReservations(workerId)) this.scheduleHoldsPublish();
+  }
+
+  /** The ledger side of {@link clearWorkerReservations}, without the projection write. Returns
+   * whether anything was dropped. `refreshAll`'s sweep uses this directly so a refresh never
+   * publishes before its budget snapshot. */
+  private dropWorkerReservations(workerId: string): boolean {
+    let dropped = false;
     for (const key of this.reservations.keys()) {
       const holder = this.splitReservationKey(key);
       if (holder.workerId !== workerId) continue;
       this.reservations.delete(key);
+      this.syncReplicatedHold(workerId, holder.deviceIndex);
       this.recomputeDeviceBudget(workerId, holder.deviceIndex);
+      dropped = true;
     }
+    return dropped;
   }
 
   private recomputeDeviceBudget(workerId: string, deviceIndex: number): void {
@@ -870,7 +1312,8 @@ export class MemoryBudgetService {
     if (!device) return;
 
     // Internal placement hold only — not stored as a field on DeviceBudget (doctrine note above).
-    const heldBytes = this.getReservation(workerId, deviceIndex);
+    // #405: computed from the shared projection view so all replicas subtract the same holds.
+    const heldBytes = this.replicatedHolds.get(workerId)?.get(deviceIndex) ?? 0;
     device.availableBytes = Math.max(0, device.totalBytes - device.usedBytes - heldBytes);
   }
 }

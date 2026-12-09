@@ -72,6 +72,16 @@ async function main(): Promise<void> {
     clusterEvents,
     notificationLogger,
   );
+  // #405: constructed before the memory budget so the budget service can take the live
+  // write-authority verdict as its predicate. The constructor does no I/O beyond
+  // detectKubernetes(); start() runs much later, before the boot publish below.
+  const leaderElection = new LeaderElectionService({
+    leaseName: config.leaseName,
+    leaseNamespace: config.leaseNamespace,
+    renewIntervalMs: 10_000,
+    leaseDurationMs: 30_000,
+    logger: notificationLogger,
+  });
   const memoryBudget = new MemoryBudgetService(
     redis,
     config.redisKeyPrefix,
@@ -81,6 +91,8 @@ async function main(): Promise<void> {
     // workers read stale (and drop out of placement/summaries) in the tail of every window now
     // that workers stamp reportedAt (#163). Worker liveness keeps the strict timeout below.
     config.workerHeartbeatTimeoutSecs + config.reconciliationIntervalSecs,
+    () => leaderElection.isLeader, // #405: live write-authority verdict
+    Math.max(3 * config.reconciliationIntervalSecs, 30), // projection TTL: three ticks, 30 s floor
   );
   const workerPool = new WorkerPoolService(
     redis,
@@ -108,16 +120,6 @@ async function main(): Promise<void> {
     notificationLogger,
   );
   const notifications = new NotificationService(redis, config.redisKeyPrefix, notificationLogger);
-
-  // Leader election runs before the catalog services so the module store can ask whether this
-  // process still leads right before publishing an import (and skip its display-mirror writes).
-  const leaderElection = new LeaderElectionService({
-    leaseName: config.leaseName,
-    leaseNamespace: config.leaseNamespace,
-    renewIntervalMs: 10_000,
-    leaseDurationMs: 30_000,
-    logger: notificationLogger,
-  });
 
   // Runner catalog + SIF import. The importer is pluggable so the control plane stays
   // runtime-agnostic: 'oras' streams a digest-checked OCI SIF layer (real), while 'stub' writes a
@@ -151,18 +153,6 @@ async function main(): Promise<void> {
   // ADR-042: the control plane is the only writer of the weights claim. Placement pulls a
   // digest-pinned single-layer tar, extracts it in `<weights>/.staging`, and renames it into place.
   const weightsArtifact = new WeightsArtifactService(new RegistryClient());
-  const weightsPlacement = new WeightsPlacementService(
-    {
-      weightsDir: config.weightsDir,
-      timeoutSecs: config.weightsPlacementTimeoutSecs,
-      ...(config.weightsMaxUncompressedBytes !== undefined
-        ? { maxUncompressedBytes: config.weightsMaxUncompressedBytes }
-        : {}),
-    },
-    weightsArtifact,
-    emitClusterEvent,
-    notificationLogger,
-  );
   const createWorkerClient = (baseUrl: string, requestId?: string) =>
     new WorkerClient({
       baseUrl,
@@ -195,6 +185,23 @@ async function main(): Promise<void> {
     config.healthCheckIntervalSecs * 1000,
     notifications,
     startupLogCapture,
+  );
+  // #406: built after the election so the service can read the live verdict, and before anything
+  // that reads its status, because the shared ledger is adopted at boot below.
+  const weightsPlacement = new WeightsPlacementService(
+    {
+      weightsDir: config.weightsDir,
+      timeoutSecs: config.weightsPlacementTimeoutSecs,
+      ...(config.weightsMaxUncompressedBytes !== undefined
+        ? { maxUncompressedBytes: config.weightsMaxUncompressedBytes }
+        : {}),
+    },
+    weightsArtifact,
+    emitClusterEvent,
+    notificationLogger,
+    redis,
+    config.redisKeyPrefix,
+    () => leaderElection.isLeader,
   );
   const moveOrchestration = new MoveOrchestrationService(
     lifecycle,
@@ -309,15 +316,25 @@ async function main(): Promise<void> {
     eviction,
     sleepWake,
     stateRecovery,
+    // #406: placements adoption/abort on leadership change.
+    weightsPlacement,
   );
 
   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects
   // whether this instance may do leader-gated work at boot.
   await leaderElection.start();
+  // ADR-042: adopt the shared placements ledger (and resolve a dead leader's in-flight rows)
+  // before the staging sweep and before the listener serves a single request. Never throws;
+  // any failure is logged and retried by the reconciliation tick.
+  await weightsPlacement.syncLeadership(leaderElection.isLeader);
   // Only the leader imports (the import route is leader-gated), so only the leader creates temp
   // files — and only the leader should sweep them. A non-leader sweeping the shared RWX module
   // store could unlink the leader's in-flight import temp file mid-download.
   if (leaderElection.isLeader) {
+    // #405: a leadership change cannot leak the previous leader's holds — start from this
+    // replica's ledger (empty at boot; state recovery re-reserves what it adopts and republishes).
+    // Before the first read-model refresh, so the first served figure already has a projection.
+    await memoryBudget.publishHolds();
     await moduleStore.sweepTempFiles();
     // ADR-042: a dead leader's `.staging` leftovers are never a visible directory; remove the
     // ones older than twice the placement timeout.

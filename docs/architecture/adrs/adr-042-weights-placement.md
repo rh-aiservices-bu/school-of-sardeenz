@@ -36,7 +36,10 @@ it into `<weights>/.staging/<name>.<uuid>` **on the claim**, writes the `.sardee
 sidecar inside that staging directory, fsyncs it, and promotes the directory into `<weights>/<name>`
 with exactly one `rename(2)`. A failed, timed-out or cancelled job removes only its staging
 directory: a partially extracted tree is never renamed and is never visible. `DELETE …/{id}`
-cancels; the status store is process-local, so an id from a previous leader answers `404`.
+cancels; the status store is a shared Redis value (`{prefix}:weights:placements`, in-flight rows
+plus the last 20 terminal ones) that every replica serves, so an id a previous leader was still
+working on is resolved `FAILED` (`interrupted by leader change`) by the new leader instead of
+answering `404`.
 
 The name is validated against `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, so placement can only ever
 create a direct child of the weights root — never `.staging`, never a path with a separator.
