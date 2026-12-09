@@ -52,23 +52,19 @@ formats, model directory layout, and `model-settings.json` examples.
   is re-read from its origin. The dashboard shows when that fetch completed and also refreshes live
   via the event stream during imports. The snapshot and any in-flight import state are held in Redis
   (`{prefix}:catalog:*`), so every control-plane replica serves the same view and a **Refresh** on
-  one replica is visible from all. While an import runs its marker is renewed by a heartbeat, so a
-  slow layer pull or the signature-verification step never lets it lapse mid-import; a per-entry
-  claim makes retries single-flight, so an **Import** issued while one is running (or a retry after
-  a failure) reports the running import's progress instead of starting a second one. Every step that
-  validates that claim is atomic on the Redis side, so an importer whose claim lapsed or was taken
-  over can neither overwrite the newer state nor announce stale progress, and a marker whose claim is
-  gone reads as an interrupted import rather than one still in progress. That claim is also the
-  module store's **path mutex**: an import and an uninstall of the same entry can never interleave
-  over the shared SIF and its sidecar, so an **Uninstall** issued while an import is running answers
-  `409 MODULE_IN_USE` ("import in progress") instead of cancelling it — retry once the import
-  finishes. A publish that fails after the SIF rename, or whose claim is lost immediately after it,
-  rolls the just-published files back only while it holds the claim, so a concurrent or following
-  import's files are never deleted. A stored snapshot recorded from a different
-  `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and refetched from the configured
-  source, even though the snapshot itself has no expiry — and a snapshot fetched over plaintext
-  `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is rejected on every load and refresh
-  once that opt-out is turned off.
+  one replica is visible from all. While an import runs its marker is refreshed on every progress
+  event and by a best-effort heartbeat while the importing replica still leads, so a slow layer pull
+  or the signature-verification step never lets it lapse mid-import; an interrupted import stops
+  showing as in progress after five minutes. Imports are owned by the **leader** process: a
+  duplicate **Import** on the same replica reports the running import's progress instead of starting
+  a second one, and an **Uninstall** issued while that import is running answers `409 MODULE_IN_USE`
+  ("import in progress") instead of cancelling it — retry once the import finishes. The shared
+  status key is display data only, so a replica that stops being the leader stops refreshing it: a
+  handoff mid-import can leave a stale percentage on the page until it expires. A stored snapshot
+  recorded from a different `SARDEENZ_RUNNER_CATALOG_URL` is discarded on the next load and
+  refetched from the configured source, even though the snapshot itself has no expiry — and a
+  snapshot fetched over plaintext `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is
+  rejected on every load and refresh once that opt-out is turned off.
 - **Import** resolves the digest-pinned OCI manifest, streams its single SIF layer directly onto
   the module store with byte-level progress, verifies the layer digest and SIF signature, and
   publishes it atomically. The imported image digest — and, when the catalog entry declares a

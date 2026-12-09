@@ -604,8 +604,8 @@ export type paths = {
          * @description Removes the imported SIF for catalog entry `id` from the module store.
          *     Rejected with `409 MODULE_IN_USE` if a runner started from that module is
          *     currently running (in use), or if an import for that entry is in
-         *     progress: the import claim is the module store's path mutex, so a
-         *     removal never cancels or interleaves with a publish — retry once the
+         *     progress on the serving replica: imports are owned by the leader process,
+         *     so a removal never cancels or interleaves with a publish — retry once the
          *     import finishes.
          */
         delete: operations["uninstallRunner"];

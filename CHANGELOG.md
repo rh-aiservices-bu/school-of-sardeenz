@@ -542,33 +542,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - **The Runner Catalog page no longer alternates between the import view and the pre-import view
-  on a two-replica control plane (#404).** The catalog snapshot and the in-flight import state
-  (including a failure) are now kept in the shared Redis store instead of per-process memory, so
-  any replica answers with the same `fetchedAt`, the same import percentage and the same
-  `FAILED`, and a **Refresh** on one replica is seen by all. The in-flight marker is renewed by a
-  heartbeat while the importer is alive, so a slow layer pull or the 80 % → 100 %
-  signature-verification step can no longer let it lapse mid-import; the heartbeat is stopped
-  before the terminal write, so a failure stays visible with no expiry instead of silently
-  lapsing after five minutes; and an import interrupted by a leader restart still stops showing
-  as in progress after five minutes instead of forever. A
-  per-entry claim serializes imports across replicas: two concurrent retries after a failure can
-  never launch duplicate importers, and a request that loses the claim reports the running import
-  instead of starting another. Every step that validates that claim — renewal, progress, failure
-  and completion — is one atomic Redis script, so a lapsed or expired importer can neither write a
-  `FAILED` over a successor's import, delete a claim it no longer holds, nor announce stale
-  progress, and a renewal can never give the failure marker an expiry. That claim is also the
-  module store's filesystem-path mutex: an **Uninstall** takes it before touching the SIF or its
-  sidecar and, while an import holds it, answers `409 MODULE_IN_USE` ("import in progress") instead
-  of cancelling the import, so a publish and a removal can never interleave. A publish that fails
-  after the SIF rename, or whose claim is lost right after publishing, rolls the files back only
-  while holding the claim — re-acquired with a bounded retry — so a concurrent or following
-  import's files are never deleted; a marker whose claim is gone reads as an interrupted import
-  instead of one still in progress. An import now always pins the digest the catalog last
-  published rather than one replica's stale copy. Changing `SARDEENZ_RUNNER_CATALOG_URL` is picked
-  up on the next load even though the shared snapshot has no expiry: a snapshot recorded from a
-  different source is refetched from the configured one instead of being served indefinitely, and a
-  snapshot fetched over plaintext `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is
-  rejected on every load and refresh once that opt-out is turned off.
+  on a two-replica control plane (#404).** The catalog snapshot and the leader's in-flight import
+  state (including a failure) are kept in the shared Redis store instead of per-process memory, so
+  any replica answers with the same `fetchedAt`, the same import percentage and the same `FAILED`,
+  and a **Refresh** on one replica is seen by all. Imports are owned by the leader process: a
+  process-local in-flight map makes a duplicate **Import** on the same replica report the running
+  import instead of launching a second one, and makes an **Uninstall** issued while that import
+  runs answer `409 MODULE_IN_USE` ("import in progress") instead of cancelling or interleaving
+  with the publish. The shared status key is display data only — an `IMPORTING` marker lives five
+  minutes, refreshed on every progress write and by a best-effort heartbeat while the importing
+  process still leads, so a slow layer pull or the 80 % → 100 % signature-verification step cannot
+  let it lapse mid-import; a failure stays visible with no expiry; and an import interrupted by a
+  leader restart stops showing as in progress after five minutes instead of forever. A demoted
+  leader abandons a finished import before the publish rename (a demotion inside that final check
+  can still publish the same digest-pinned artifact, since the process is being stopped anyway).
+  An import now always pins the digest the catalog last published rather than one replica's stale
+  copy. Changing `SARDEENZ_RUNNER_CATALOG_URL` is picked up on the next load even though the
+  shared snapshot has no expiry: a snapshot recorded from a different source is refetched from the
+  configured one instead of being served indefinitely, and a snapshot fetched over plaintext
+  `http://` while `SARDEENZ_ALLOW_INSECURE_CATALOG` was set is rejected on every load and refresh
+  once that opt-out is turned off.
 - **Instances of a worker that vanished before discovery are reaped (#403).** A worker that
   deregistered, or whose `info` key lapsed while no control plane was running, is in no pool, so
   every pool-gated reconciliation step skipped its ACTIVE, STARTING and ERROR instances forever:

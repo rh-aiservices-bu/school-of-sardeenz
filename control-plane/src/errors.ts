@@ -191,11 +191,11 @@ export class ControlPlaneError extends Error {
   }
 
   /**
-   * An uninstall is refused because an import currently owns the module's import claim, which is the
-   * module store's filesystem-path mutex for that SIF. Mirrors `operationInProgress`: reuses
-   * the existing `MODULE_IN_USE` conflict code rather than adding an `ErrorCode`. `details.reason` is
-   * deliberately omitted — the contract constrains it to the `ConflictReason` lifecycle enum, and
-   * this is not a model lifecycle operation.
+   * An uninstall is refused because this (leader) process is running an import for that catalog
+   * entry — the module store's in-flight map is the import's single-flight and uninstall guard.
+   * Mirrors `operationInProgress`: reuses the existing `MODULE_IN_USE` conflict code rather than
+   * adding an `ErrorCode`. `details.reason` is deliberately omitted — the contract constrains it
+   * to the `ConflictReason` lifecycle enum, and this is not a model lifecycle operation.
    */
   static moduleImportInProgress(id: string): ControlPlaneError {
     return new ControlPlaneError(

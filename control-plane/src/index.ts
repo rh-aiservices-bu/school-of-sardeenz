@@ -109,6 +109,16 @@ async function main(): Promise<void> {
   );
   const notifications = new NotificationService(redis, config.redisKeyPrefix, notificationLogger);
 
+  // Leader election runs before the catalog services so the module store can ask whether this
+  // process still leads right before publishing an import (and skip its display-mirror writes).
+  const leaderElection = new LeaderElectionService({
+    leaseName: config.leaseName,
+    leaseNamespace: config.leaseNamespace,
+    renewIntervalMs: 10_000,
+    leaseDurationMs: 30_000,
+    logger: notificationLogger,
+  });
+
   // Runner catalog + SIF import. The importer is pluggable so the control plane stays
   // runtime-agnostic: 'oras' streams a digest-checked OCI SIF layer (real), while 'stub' writes a
   // placeholder (dev/CI, no apptainer). Progress is published on the cluster-events channel.
@@ -133,6 +143,7 @@ async function main(): Promise<void> {
     sifImporter,
     emitClusterEvent,
     notificationLogger,
+    () => leaderElection.isLeader,
     notifications,
   );
   const weightsBrowser = new WeightsBrowserService(config.weightsDir, notificationLogger);
@@ -185,13 +196,6 @@ async function main(): Promise<void> {
     notifications,
     startupLogCapture,
   );
-  const leaderElection = new LeaderElectionService({
-    leaseName: config.leaseName,
-    leaseNamespace: config.leaseNamespace,
-    renewIntervalMs: 10_000,
-    leaseDurationMs: 30_000,
-    logger: notificationLogger,
-  });
   const moveOrchestration = new MoveOrchestrationService(
     lifecycle,
     routingMap,
