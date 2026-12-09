@@ -1896,6 +1896,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   empty GPU now renders only its Free legend (and Other when the device reports unattributed
   usage), and 0-byte rows keep their model's assigned color instead of an unstyled dot.
 
+- **The Models placement compact view shows one line per GPU instead of one worker-wide bar.**
+  The single aggregate bar could not show which GPU held which model. The compact view now keeps
+  a per-worker header (status, worker link, GPU/model/VRAM summary, aggregate actions) and adds one
+  line per device with that device's own inline bar, tooltip and measured used/total — the same
+  per-device attribution as the card view, so an empty GPU renders just its Free bar. The
+  worker-level bar builder and its tests are gone with the aggregate row.
+
 ## [0.2.1] - 2026-10-29
 
 Records what had accumulated in `[Unreleased]` when the application version was bumped to 0.2.1

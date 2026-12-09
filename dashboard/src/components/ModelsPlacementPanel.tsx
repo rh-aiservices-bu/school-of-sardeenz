@@ -73,7 +73,6 @@ import {
   attributeModelsToDevice,
   buildDeviceBarData,
   buildKvcacheData,
-  buildWorkerBarData,
   modelBelongsToDevice,
   summarizeWorkerVram,
   type AttributedModelBytes,
@@ -846,7 +845,131 @@ function WorkerCard({
 }
 
 // ---------------------------------------------------------------------------
-// WorkerRow — one worker in the compact view: single ~48px row + aggregate kebab
+// DeviceCompactRow — one GPU line in the compact view
+// ---------------------------------------------------------------------------
+
+/**
+ * One GPU line in the compact view: device label, the inline bar for that device's models /
+ * Other / Free, and the device's measured used/total. Attribution is the same per-device rule as
+ * the cards (`attributeModelsToDevice`), so a model never shows on a GPU that does not hold it;
+ * a GPU with no models renders just its Free bar.
+ */
+function DeviceCompactRow({
+  workerId,
+  device,
+  workerDeviceCount,
+  models,
+  colorFor,
+}: {
+  workerId: string;
+  device: DeviceInfo;
+  workerDeviceCount: number;
+  models: WorkerModelInfo[] | undefined;
+  colorFor: (modelName: string) => string;
+}) {
+  const { t } = useTranslation('cluster');
+  const attributed = useMemo(
+    () => attributeModelsToDevice(device, workerDeviceCount, models),
+    [device, workerDeviceCount, models],
+  );
+  const bar = useMemo(
+    () => buildDeviceBarData(device, attributed, colorFor),
+    [device, attributed, colorFor],
+  );
+  const segments = useMemo<WorkerBarSegment[]>(
+    () =>
+      bar.entries
+        .map((model) => ({
+          key: model.key,
+          displayName: model.displayName ?? model.modelName,
+          color: colorFor(model.modelName),
+          bytes: model.bytes,
+          sleeping: model.sleeping,
+        }))
+        .sort((a, b) => b.bytes - a.bytes || a.key.localeCompare(b.key)),
+    [bar.entries, colorFor],
+  );
+  const usedPercent =
+    device.memoryTotalBytes > 0
+      ? Math.round((device.memoryUsedBytes / device.memoryTotalBytes) * 100)
+      : 0;
+  const label = device.deviceName ?? `GPU ${device.deviceIndex} · ${device.deviceType}`;
+
+  return (
+    <div
+      data-testid={`placement-device-${workerId}-${device.deviceIndex}`}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 'var(--pf-t--global--spacer--sm)',
+        padding: '2px 0 2px var(--pf-t--global--spacer--lg)',
+      }}
+    >
+      <span
+        title={label}
+        style={{
+          width: '140px',
+          flexShrink: 0,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          fontSize: 'var(--pf-t--global--font--size--xs)',
+          fontWeight: 'var(--pf-t--global--font--weight--bold)',
+        }}
+      >
+        {label}
+      </span>
+      <div style={{ flex: 1, minWidth: '80px' }}>
+        <Tooltip
+          content={
+            <div>
+              {segments.map((segment) => (
+                <div key={segment.key}>
+                  <span style={{ color: segment.color }}>●</span> {segment.displayName}
+                  {segment.sleeping && ' ☾'} — {formatBytes(segment.bytes)}
+                </div>
+              ))}
+              {bar.otherBytes > 0 && (
+                <div>
+                  <span style={{ color: '#8B8D8F' }}>●</span>{' '}
+                  {t('overview.modelsPlacement.legend.other')} — {formatBytes(bar.otherBytes)}
+                </div>
+              )}
+              <div>
+                <span style={{ color: '#D2D2D2' }}>●</span>{' '}
+                {t('overview.modelsPlacement.legend.free', {
+                  value: formatBytes(bar.freeBytes),
+                })}
+              </div>
+            </div>
+          }
+        >
+          <WorkerInlineBar
+            segments={segments}
+            otherBytes={bar.otherBytes}
+            freeBytes={bar.freeBytes}
+          />
+        </Tooltip>
+      </div>
+      <span
+        style={{
+          color: 'var(--pf-t--global--text--color--subtle)',
+          fontSize: 'var(--pf-t--global--font--size--xs)',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {t('overview.modelsPlacement.gpu.vramLine', {
+          used: formatBytes(device.memoryUsedBytes),
+          total: formatBytes(device.memoryTotalBytes),
+          percent: usedPercent,
+        })}
+      </span>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// WorkerRow — one worker in the compact view: header row + one line per GPU
 // ---------------------------------------------------------------------------
 
 function WorkerRow({
@@ -870,11 +993,6 @@ function WorkerRow({
   const { usedPercent } = summarizeWorkerVram(worker.devices);
   const statusColor = status ? getWorkerStatusColor(status) : undefined;
   const statusLabel = status ? status.charAt(0) + status.slice(1).toLowerCase() : null;
-
-  const bar = useMemo(
-    () => buildWorkerBarData(worker.devices, worker.models, colorFor),
-    [worker.devices, worker.models, colorFor],
-  );
 
   const isPending = modelRows.some(
     (model) =>
@@ -914,15 +1032,14 @@ function WorkerRow({
   };
 
   return (
-    <div>
+    <div style={{ borderBottom: '1px solid var(--pf-t--global--border--color--default)' }}>
       <div
         style={{
-          minHeight: '44px',
+          minHeight: '36px',
           display: 'flex',
           alignItems: 'center',
           gap: 'var(--pf-t--global--spacer--sm)',
           padding: '6px 0',
-          borderBottom: '1px solid var(--pf-t--global--border--color--default)',
         }}
       >
         {statusLabel && (
@@ -943,43 +1060,12 @@ function WorkerRow({
         >
           {worker.workerId}
         </Link>
-        <div style={{ flex: 1, minWidth: '120px' }}>
-          <Tooltip
-            content={
-              <div>
-                {bar.segments.map((segment) => (
-                  <div key={segment.key}>
-                    <span style={{ color: segment.color }}>●</span> {segment.displayName}
-                    {segment.sleeping && ' ☾'} — {formatBytes(segment.bytes)}
-                  </div>
-                ))}
-                {bar.otherBytes > 0 && (
-                  <div>
-                    <span style={{ color: '#8B8D8F' }}>●</span>{' '}
-                    {t('overview.modelsPlacement.legend.other')} — {formatBytes(bar.otherBytes)}
-                  </div>
-                )}
-                <div>
-                  <span style={{ color: '#D2D2D2' }}>●</span>{' '}
-                  {t('overview.modelsPlacement.legend.free', {
-                    value: formatBytes(bar.freeBytes),
-                  })}
-                </div>
-              </div>
-            }
-          >
-            <WorkerInlineBar
-              segments={bar.segments}
-              otherBytes={bar.otherBytes}
-              freeBytes={bar.freeBytes}
-            />
-          </Tooltip>
-        </div>
         <span
           style={{
             color: 'var(--pf-t--global--text--color--subtle)',
             fontSize: 'var(--pf-t--global--font--size--xs)',
             whiteSpace: 'nowrap',
+            marginLeft: 'auto',
           }}
         >
           {[
@@ -1034,6 +1120,16 @@ function WorkerRow({
           </DropdownList>
         </Dropdown>
       </div>
+      {worker.devices.map((device) => (
+        <DeviceCompactRow
+          key={device.deviceIndex}
+          workerId={worker.workerId}
+          device={device}
+          workerDeviceCount={worker.devices.length}
+          models={worker.models}
+          colorFor={colorFor}
+        />
+      ))}
       {actionError && (
         <Alert
           variant="danger"
@@ -1044,10 +1140,6 @@ function WorkerRow({
           {actionError}
         </Alert>
       )}
-      {/*
-        Raw used/total bytes stay out of the single-line row; hovering the inline bar shows
-        every model, Other and Free with their measured figures (same tooltip as the card view).
-      */}
     </div>
   );
 }

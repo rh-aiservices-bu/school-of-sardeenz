@@ -88,7 +88,7 @@
       "view": {
         "ariaLabel": "Placement view",
         "cards": "Card view — one card per worker, side by side",
-        "compact": "Compact view — one row per worker"
+        "compact": "Compact view — one header row per worker, one line per GPU"
       },
       "row": {
         "ariaLabel": "Actions for worker {{worker}}",

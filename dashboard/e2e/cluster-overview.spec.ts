@@ -342,5 +342,15 @@ test.describe('Cluster Overview', () => {
     // GPU 0 free = 80 - 40; GPU 1 free = the whole device.
     await expect(page.getByText('Free (40.0 GiB)')).toHaveCount(1);
     await expect(page.getByText('Free (80.0 GiB)')).toHaveCount(1);
+
+    // Compact view: one line per GPU under the worker header, never one aggregate line.
+    await page.getByRole('button', { name: /Compact view/ }).click();
+    await expect(page.getByTestId('placement-device-worker-two-gpus-0')).toBeVisible();
+    await expect(page.getByTestId('placement-device-worker-two-gpus-1')).toBeVisible();
+    await expect(page.getByText('GPU 0 · CUDA')).toHaveCount(1);
+    await expect(page.getByText('GPU 1 · CUDA')).toHaveCount(1);
+    // Each line carries its own device figures: GPU 0 has the models' 40 GiB, GPU 1 is empty.
+    await expect(page.getByText('40.0 GiB / 80.0 GiB — 50%')).toBeVisible();
+    await expect(page.getByText('0 B / 80.0 GiB — 0%')).toBeVisible();
   });
 });
