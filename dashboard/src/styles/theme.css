@@ -133,6 +133,7 @@
   --pf-t--global--text--color--nonstatus--on-gray--default: var(--sdz-label-gray-text);
 
   /* Charts: PF's chart tokens are fixed dark defaults, so make their labels follow the theme. */
+  --pf-v6-chart-bar--data--stroke: transparent;
   --pf-v6-chart-donut--label--title--Fill: var(--sdz-text);
   --pf-v6-chart-donut--label--subtitle--Fill: var(--sdz-text-muted);
   --pf-v6-chart-global--label--Fill: var(--sdz-text-muted);

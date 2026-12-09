@@ -25,7 +25,7 @@
  *  - KVCache mini-bar: activated (#165) — renders a Prealloc/Used/Free sub-bar per GPU when the
  *    worker reports a kvcached pool for that device (DeviceInfo.kvCache), v1 parity.
  */
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   Card,
   CardHeader,
@@ -131,6 +131,27 @@ function SleepingMoon() {
   );
 }
 
+/** Mix a hex colour toward white; returns the input unchanged for non-hex (e.g. CSS var) colours. */
+function lightenHex(hex: string, amount = 0.16): string {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) return hex;
+  const value = parseInt(hex.slice(1), 16);
+  const mix = (channel: number) => Math.round(channel + (255 - channel) * amount);
+  const r = mix((value >> 16) & 0xff);
+  const g = mix((value >> 8) & 0xff);
+  const b = mix(value & 0xff);
+  return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
+}
+
+/**
+ * Slight per-segment sheen: 16 % toward white at the leading edge, the model colour at the
+ * trailing edge — a bar-scale echo of the donut's cyan→blue gradient. Neutral Other/Free colours
+ * arrive as CSS variables and stay flat.
+ */
+function segmentFill(color: string): string {
+  const lighter = lightenHex(color);
+  return lighter === color ? color : `linear-gradient(90deg, ${lighter} 0%, ${color} 100%)`;
+}
+
 /** Pure-CSS stacked VRAM strip for the compact view — no chart library for a 10px bar. */
 function WorkerInlineBar({
   segments,
@@ -160,7 +181,7 @@ function WorkerInlineBar({
           key={segment.key}
           style={{
             width: pct(segment.bytes),
-            background: segment.color,
+            background: segmentFill(segment.color),
             opacity: segment.sleeping ? 0.55 : 1,
           }}
         />
@@ -210,26 +231,57 @@ function StackedBar({
   height,
   cornerRadius,
   onSegmentClick,
+  gradient = false,
 }: {
   segments: StackedBarSegment[];
   height: number;
   cornerRadius: number;
   onSegmentClick?: (segment: StackedBarSegment) => void;
+  /** Per-segment sheen for model segments; neutral (CSS-var) segments stay flat. */
+  gradient?: boolean;
 }) {
   const [containerRef, width] = useMeasuredWidth<HTMLDivElement>();
+  const gradientPrefix = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const total = segments.reduce((sum, segment) => sum + segment.bytes, 0);
+  const filled = (segment: StackedBarSegment, index: number) =>
+    gradient && lightenHex(segment.color) !== segment.color
+      ? `url(#${gradientPrefix}-${index})`
+      : segment.color;
 
   return (
     <div ref={containerRef} style={{ height: `${height}px` }}>
+      {gradient && (
+        <svg aria-hidden="true" width="0" height="0" style={{ position: 'absolute' }}>
+          <defs>
+            {segments.map((segment, index) =>
+              gradient && lightenHex(segment.color) !== segment.color ? (
+                <linearGradient
+                  key={segment.key}
+                  id={`${gradientPrefix}-${index}`}
+                  x1="0"
+                  y1="0"
+                  x2="1"
+                  y2="0"
+                >
+                  <stop offset="0%" stopColor={lightenHex(segment.color)} />
+                  <stop offset="100%" stopColor={segment.color} />
+                </linearGradient>
+              ) : null,
+            )}
+          </defs>
+        </svg>
+      )}
       {width > 0 && total > 0 && (
         <ChartStack horizontal width={width} height={height} padding={0}>
-          {segments.map((segment) => (
+          {segments.map((segment, index) => (
             <ChartBar
               key={segment.key}
               data={[{ x: 'segment', y: segment.bytes }]}
               barWidth={height}
               cornerRadius={cornerRadius}
-              style={{ data: { fill: segment.color, opacity: segment.sleeping ? 0.55 : 1 } }}
+              style={{
+                data: { fill: filled(segment, index), opacity: segment.sleeping ? 0.55 : 1 },
+              }}
               labels={() => `${segment.key.split('#')[0]}: ${formatBytes(segment.bytes)}`}
               labelComponent={<ChartTooltip constrainToVisibleArea />}
               {...(onSegmentClick && {
@@ -579,6 +631,7 @@ function GpuCard({
         segments={bar.segments}
         height={24}
         cornerRadius={4}
+        gradient
         onSegmentClick={(segment) => {
           const model = keyToModel.get(segment.key);
           if (model) void navigate(`/models/${encodeURIComponent(model.modelName)}`);

@@ -18,6 +18,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Model bars share the donut's gradient treatment.** Every coloured VRAM segment now runs from a
+  16 %-toward-white leading edge to its full model colour (CSS gradient in the compact view,
+  generated SVG gradients in the card view), with a matching sheen in both themes. PatternFly's
+  1 px white chart-bar stroke is disabled (`--pf-v6-chart-bar--data--stroke: transparent`), which
+  also removed the hairlines that appeared between segments on dark cards. Other/Free stay flat.
+
 - **The sidebar navigation is denser.** Section gaps drop from 24 px to 8 px, item gaps from 8 px
   to 2 px, links use 6 px block padding and group titles 8/2 px margins, so the menu occupies the
   top third of the sidebar instead of stretching toward the footer.

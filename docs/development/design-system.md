@@ -191,7 +191,12 @@ only its arrow is `--sdz-accent` (the default PF brand colour fails AA on the da
   chart axis labels read `--sdz-text`/`--sdz-text-muted` through the `--pf-v6-chart-*` fill
   overrides in `theme.css` — PF's chart tokens are fixed dark defaults and vanish on dark cards.
 - Stacked bars: model colours from `MODEL_PALETTE_HEX`; Other/Free from `--sdz-bar-other` /
-  `--sdz-bar-free` (CSS variables are valid fills in the inline bar and SVG charts).
+  `--sdz-bar-free` (CSS variables are valid fills in the inline bar and SVG charts). Each model
+  segment carries a slight sheen — 16 % toward white at the leading edge, full colour at the
+  trailing edge (`segmentFill` for CSS bars, generated `<linearGradient>` defs for the Victory
+  bars) — echoing the donut's gradient; neutral segments stay flat. PatternFly's 1 px white
+  chart-bar stroke is neutralised with `--pf-v6-chart-bar--data--stroke: transparent` so segments
+  join seamlessly on dark cards.
 - Sleeping segments render at 55 % opacity; the moon icon stays muted.
 
 ## Accessibility
