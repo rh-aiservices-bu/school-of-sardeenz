@@ -37,8 +37,11 @@ test.describe('Navigation', () => {
         .getByRole('link', { name: 'Cluster Overview' })
         .or(page.locator('nav').getByText('Cluster Overview')),
     ).toBeVisible();
-    await expect(page.locator('nav').getByText('Models')).toBeVisible();
-    await expect(page.locator('nav').getByText('Workers')).toBeVisible();
+    for (const group of ['Runtime', 'Fleet', 'Insight', 'Admin']) {
+      await expect(page.locator('nav').getByText(group, { exact: true })).toBeVisible();
+    }
+    await expect(page.locator('nav').getByText('Models', { exact: true })).toBeVisible();
+    await expect(page.locator('nav').getByText('Workers & GPUs')).toBeVisible();
     await expect(page.locator('nav').getByText('Weights')).toBeVisible();
     await expect(page.locator('nav').getByText('Metrics')).toBeVisible();
   });
@@ -55,7 +58,7 @@ test.describe('Navigation', () => {
     mockControlPlane.setWorkers([]);
 
     await page.goto(bffUrl(bffPort, '/'));
-    await page.locator('nav').getByText('Workers').click();
+    await page.locator('nav').getByText('Workers & GPUs').click();
     await expect(page).toHaveURL(/\/workers$/);
   });
 
@@ -92,7 +95,7 @@ test.describe('Navigation', () => {
     mockControlPlane.setWorkers([]);
 
     await page.goto(bffUrl(bffPort, '/workers'));
-    await expect(page.locator('nav a[aria-current="page"]')).toHaveText('Workers');
+    await expect(page.locator('nav a[aria-current="page"]')).toHaveText('Workers & GPUs');
   });
 
   test('shows 404 page for unknown routes', async ({ page, bffPort }) => {

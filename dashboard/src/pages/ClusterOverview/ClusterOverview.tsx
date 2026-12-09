@@ -23,7 +23,7 @@ import {
   ServerIcon,
 } from '@patternfly/react-icons';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { ModelLifecycleState, type ControlPlaneComponents } from '@sardeenz/types';
 import { useClusterStatus } from '../../hooks/useCluster';
 import { useEventStreamEvents, useEventStreamStatus } from '../../hooks/useEventStream';
@@ -33,6 +33,9 @@ import { InferenceUrlBanner } from '../../components/InferenceUrlBanner';
 import { formatBytes, formatRelativeTime } from '../../utils/format';
 
 type ClusterStatus = ControlPlaneComponents['schemas']['ClusterStatus'];
+
+/** Whole-card link: keep the card look while making the summary a navigation target. */
+const CARD_LINK_STYLE = { display: 'block', color: 'inherit', textDecoration: 'none' } as const;
 type ClusterEvent = ControlPlaneComponents['schemas']['ClusterEvent'];
 
 // ---------------------------------------------------------------------------
@@ -45,36 +48,41 @@ function WorkersCard({ status }: { status: ClusterStatus }) {
   const color: 'green' | 'red' | 'grey' = total === 0 ? 'grey' : online === total ? 'green' : 'red';
 
   return (
-    <Card isCompact data-testid="summary-card-workers">
-      <CardTitle>
-        <Flex spaceItems={{ default: 'spaceItemsSm' }} alignItems={{ default: 'alignItemsCenter' }}>
-          <FlexItem>
-            <ServerIcon style={{ color: 'var(--pf-t--global--text--color--subtle)' }} />
-          </FlexItem>
-          <FlexItem>{t('overview.cards.workers.title')}</FlexItem>
-        </Flex>
-      </CardTitle>
-      <CardBody>
-        <span
-          style={{
-            fontSize: 'var(--pf-t--global--font--size--2xl)',
-            fontWeight: 'var(--pf-t--global--font--weight--bold)',
-          }}
-        >
-          {online}
-        </span>
-        <span style={{ color: 'var(--pf-t--global--text--color--subtle)' }}> / {total}</span>
-        <div style={{ marginTop: 'var(--pf-t--global--spacer--xs)' }}>
-          <Label color={color} isCompact>
-            {total === 0
-              ? t('overview.cards.workers.noWorkers')
-              : online === total
-                ? t('overview.cards.workers.allOnline')
-                : t('overview.cards.workers.offline', { count: total - online })}
-          </Label>
-        </div>
-      </CardBody>
-    </Card>
+    <Link to="/workers" style={CARD_LINK_STYLE}>
+      <Card isCompact data-testid="summary-card-workers">
+        <CardTitle>
+          <Flex
+            spaceItems={{ default: 'spaceItemsSm' }}
+            alignItems={{ default: 'alignItemsCenter' }}
+          >
+            <FlexItem>
+              <ServerIcon style={{ color: 'var(--pf-t--global--text--color--subtle)' }} />
+            </FlexItem>
+            <FlexItem>{t('overview.cards.workers.title')}</FlexItem>
+          </Flex>
+        </CardTitle>
+        <CardBody>
+          <span
+            style={{
+              fontSize: 'var(--pf-t--global--font--size--2xl)',
+              fontWeight: 'var(--pf-t--global--font--weight--bold)',
+            }}
+          >
+            {online}
+          </span>
+          <span style={{ color: 'var(--pf-t--global--text--color--subtle)' }}> / {total}</span>
+          <div style={{ marginTop: 'var(--pf-t--global--spacer--xs)' }}>
+            <Label color={color} isCompact>
+              {total === 0
+                ? t('overview.cards.workers.noWorkers')
+                : online === total
+                  ? t('overview.cards.workers.allOnline')
+                  : t('overview.cards.workers.offline', { count: total - online })}
+            </Label>
+          </div>
+        </CardBody>
+      </Card>
+    </Link>
   );
 }
 
@@ -86,44 +94,49 @@ function ModelsCard({ status }: { status: ClusterStatus }) {
   const { active = 0, sleeping = 0, total } = status.modelCounts;
 
   return (
-    <Card isCompact data-testid="summary-card-models">
-      <CardTitle>
-        <Flex spaceItems={{ default: 'spaceItemsSm' }} alignItems={{ default: 'alignItemsCenter' }}>
-          <FlexItem>
-            <CubesIcon style={{ color: 'var(--pf-t--global--text--color--subtle)' }} />
-          </FlexItem>
-          <FlexItem>{t('overview.cards.models.title')}</FlexItem>
-        </Flex>
-      </CardTitle>
-      <CardBody>
-        <span
-          style={{
-            fontSize: 'var(--pf-t--global--font--size--2xl)',
-            fontWeight: 'var(--pf-t--global--font--weight--bold)',
-          }}
-        >
-          {total}
-        </span>
-        <span style={{ color: 'var(--pf-t--global--text--color--subtle)' }}>
-          {t('overview.cards.models.total')}
-        </span>
-        <div
-          style={{
-            marginTop: 'var(--pf-t--global--spacer--xs)',
-            display: 'flex',
-            gap: 'var(--pf-t--global--spacer--xs)',
-            flexWrap: 'wrap',
-          }}
-        >
-          <Label color="green" isCompact>
-            {t('overview.cards.models.active', { count: active })}
-          </Label>
-          <Label color="blue" isCompact>
-            {t('overview.cards.models.sleeping', { count: sleeping })}
-          </Label>
-        </div>
-      </CardBody>
-    </Card>
+    <Link to="/models" style={CARD_LINK_STYLE}>
+      <Card isCompact data-testid="summary-card-models">
+        <CardTitle>
+          <Flex
+            spaceItems={{ default: 'spaceItemsSm' }}
+            alignItems={{ default: 'alignItemsCenter' }}
+          >
+            <FlexItem>
+              <CubesIcon style={{ color: 'var(--pf-t--global--text--color--subtle)' }} />
+            </FlexItem>
+            <FlexItem>{t('overview.cards.models.title')}</FlexItem>
+          </Flex>
+        </CardTitle>
+        <CardBody>
+          <span
+            style={{
+              fontSize: 'var(--pf-t--global--font--size--2xl)',
+              fontWeight: 'var(--pf-t--global--font--weight--bold)',
+            }}
+          >
+            {total}
+          </span>
+          <span style={{ color: 'var(--pf-t--global--text--color--subtle)' }}>
+            {t('overview.cards.models.total')}
+          </span>
+          <div
+            style={{
+              marginTop: 'var(--pf-t--global--spacer--xs)',
+              display: 'flex',
+              gap: 'var(--pf-t--global--spacer--xs)',
+              flexWrap: 'wrap',
+            }}
+          >
+            <Label color="green" isCompact>
+              {t('overview.cards.models.active', { count: active })}
+            </Label>
+            <Label color="blue" isCompact>
+              {t('overview.cards.models.sleeping', { count: sleeping })}
+            </Label>
+          </div>
+        </CardBody>
+      </Card>
+    </Link>
   );
 }
 
@@ -138,46 +151,51 @@ function GpuMemoryCard({ status }: { status: ClusterStatus }) {
   const percent = totalBytes > 0 ? Math.min(100, Math.round((usedBytes / totalBytes) * 100)) : 0;
 
   return (
-    <Card isCompact data-testid="summary-card-gpu-memory">
-      <CardTitle>
-        <Flex spaceItems={{ default: 'spaceItemsSm' }} alignItems={{ default: 'alignItemsCenter' }}>
-          <FlexItem>
-            <MemoryIcon style={{ color: 'var(--pf-t--global--text--color--subtle)' }} />
-          </FlexItem>
-          <FlexItem>{t('overview.cards.gpuMemory.title')}</FlexItem>
-        </Flex>
-      </CardTitle>
-      <CardBody>
-        <span
-          style={{
-            fontSize: 'var(--pf-t--global--font--size--2xl)',
-            fontWeight: 'var(--pf-t--global--font--weight--bold)',
-          }}
-        >
-          {percent}%
-        </span>
-        <span style={{ color: 'var(--pf-t--global--text--color--subtle)' }}>
-          {t('overview.cards.gpuMemory.used')}
-        </span>
-        <Progress
-          value={percent}
-          aria-label={t('overview.cards.gpuMemory.title')}
-          style={{ marginTop: 'var(--pf-t--global--spacer--xs)' }}
-        />
-        <div
-          style={{
-            marginTop: 'var(--pf-t--global--spacer--xs)',
-            fontSize: 'var(--pf-t--global--font--size--sm)',
-            color: 'var(--pf-t--global--text--color--subtle)',
-          }}
-        >
-          {[
-            t('overview.cards.gpuMemory.usedFragment', { value: formatBytes(usedBytes) }),
-            t('overview.cards.gpuMemory.totalFragment', { value: formatBytes(totalBytes) }),
-          ].join(' · ')}
-        </div>
-      </CardBody>
-    </Card>
+    <Link to="/workers?tab=placement" style={CARD_LINK_STYLE}>
+      <Card isCompact data-testid="summary-card-gpu-memory">
+        <CardTitle>
+          <Flex
+            spaceItems={{ default: 'spaceItemsSm' }}
+            alignItems={{ default: 'alignItemsCenter' }}
+          >
+            <FlexItem>
+              <MemoryIcon style={{ color: 'var(--pf-t--global--text--color--subtle)' }} />
+            </FlexItem>
+            <FlexItem>{t('overview.cards.gpuMemory.title')}</FlexItem>
+          </Flex>
+        </CardTitle>
+        <CardBody>
+          <span
+            style={{
+              fontSize: 'var(--pf-t--global--font--size--2xl)',
+              fontWeight: 'var(--pf-t--global--font--weight--bold)',
+            }}
+          >
+            {percent}%
+          </span>
+          <span style={{ color: 'var(--pf-t--global--text--color--subtle)' }}>
+            {t('overview.cards.gpuMemory.used')}
+          </span>
+          <Progress
+            value={percent}
+            aria-label={t('overview.cards.gpuMemory.title')}
+            style={{ marginTop: 'var(--pf-t--global--spacer--xs)' }}
+          />
+          <div
+            style={{
+              marginTop: 'var(--pf-t--global--spacer--xs)',
+              fontSize: 'var(--pf-t--global--font--size--sm)',
+              color: 'var(--pf-t--global--text--color--subtle)',
+            }}
+          >
+            {[
+              t('overview.cards.gpuMemory.usedFragment', { value: formatBytes(usedBytes) }),
+              t('overview.cards.gpuMemory.totalFragment', { value: formatBytes(totalBytes) }),
+            ].join(' · ')}
+          </div>
+        </CardBody>
+      </Card>
+    </Link>
   );
 }
 
@@ -190,57 +208,64 @@ function AlertsCard({ status }: { status: ClusterStatus }) {
   const offlineWorkers = status.workerCount - (status.workersOnline ?? status.workerCount);
   const total = errorModels + offlineWorkers;
   const color: 'red' | 'green' = total > 0 ? 'red' : 'green';
+  const alertsTo =
+    errorModels > 0 ? '/models?state=ERROR' : offlineWorkers > 0 ? '/workers' : '/models';
 
   return (
-    <Card isCompact data-testid="summary-card-alerts">
-      <CardTitle>
-        <Flex spaceItems={{ default: 'spaceItemsSm' }} alignItems={{ default: 'alignItemsCenter' }}>
-          <FlexItem>
-            <ExclamationTriangleIcon
-              style={{ color: 'var(--pf-t--global--text--color--subtle)' }}
-            />
-          </FlexItem>
-          <FlexItem>{t('overview.cards.alerts.title')}</FlexItem>
-        </Flex>
-      </CardTitle>
-      <CardBody>
-        <span
-          style={{
-            fontSize: 'var(--pf-t--global--font--size--2xl)',
-            fontWeight: 'var(--pf-t--global--font--weight--bold)',
-          }}
-        >
-          {total}
-        </span>
-        <span style={{ color: 'var(--pf-t--global--text--color--subtle)' }}>
-          {total === 1 ? t('overview.cards.alerts.issue') : t('overview.cards.alerts.issues')}
-        </span>
-        <div
-          style={{
-            marginTop: 'var(--pf-t--global--spacer--xs)',
-            display: 'flex',
-            gap: 'var(--pf-t--global--spacer--xs)',
-            flexWrap: 'wrap',
-          }}
-        >
-          {errorModels > 0 && (
-            <Label color="red" isCompact>
-              {t('overview.cards.alerts.modelErrors', { count: errorModels })}
-            </Label>
-          )}
-          {offlineWorkers > 0 && (
-            <Label color="red" isCompact>
-              {t('overview.cards.alerts.workersOffline', { count: offlineWorkers })}
-            </Label>
-          )}
-          {total === 0 && (
-            <Label color={color} isCompact>
-              {t('overview.cards.alerts.allClear')}
-            </Label>
-          )}
-        </div>
-      </CardBody>
-    </Card>
+    <Link to={alertsTo} style={CARD_LINK_STYLE}>
+      <Card isCompact data-testid="summary-card-alerts">
+        <CardTitle>
+          <Flex
+            spaceItems={{ default: 'spaceItemsSm' }}
+            alignItems={{ default: 'alignItemsCenter' }}
+          >
+            <FlexItem>
+              <ExclamationTriangleIcon
+                style={{ color: 'var(--pf-t--global--text--color--subtle)' }}
+              />
+            </FlexItem>
+            <FlexItem>{t('overview.cards.alerts.title')}</FlexItem>
+          </Flex>
+        </CardTitle>
+        <CardBody>
+          <span
+            style={{
+              fontSize: 'var(--pf-t--global--font--size--2xl)',
+              fontWeight: 'var(--pf-t--global--font--weight--bold)',
+            }}
+          >
+            {total}
+          </span>
+          <span style={{ color: 'var(--pf-t--global--text--color--subtle)' }}>
+            {total === 1 ? t('overview.cards.alerts.issue') : t('overview.cards.alerts.issues')}
+          </span>
+          <div
+            style={{
+              marginTop: 'var(--pf-t--global--spacer--xs)',
+              display: 'flex',
+              gap: 'var(--pf-t--global--spacer--xs)',
+              flexWrap: 'wrap',
+            }}
+          >
+            {errorModels > 0 && (
+              <Label color="red" isCompact>
+                {t('overview.cards.alerts.modelErrors', { count: errorModels })}
+              </Label>
+            )}
+            {offlineWorkers > 0 && (
+              <Label color="red" isCompact>
+                {t('overview.cards.alerts.workersOffline', { count: offlineWorkers })}
+              </Label>
+            )}
+            {total === 0 && (
+              <Label color={color} isCompact>
+                {t('overview.cards.alerts.allClear')}
+              </Label>
+            )}
+          </div>
+        </CardBody>
+      </Card>
+    </Link>
   );
 }
 
@@ -704,7 +729,8 @@ export function ClusterOverview() {
         </div>
 
         {/* Row 2.5: Models placement — workers -> GPUs -> placed models (v1 panel port) */}
-        <ModelsPlacementPanel />
+        {/* Compact by default; the Fleet placement tab is the full view. */}
+        <ModelsPlacementPanel defaultView="compact" fullViewTo="/workers?tab=placement" />
 
         {/* Row 4: Recent events */}
         <RecentEvents />

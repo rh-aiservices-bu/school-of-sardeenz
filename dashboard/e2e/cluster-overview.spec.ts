@@ -61,9 +61,26 @@ test.describe('Cluster Overview', () => {
 
     await page.goto(bffUrl(bffPort, '/'));
 
-    // Unscoped getByText('GPU Memory') also matches the global nav sidebar link of the same
-    // name — scope to the summary card itself.
+    // Scope to the summary card: the same label appears in the card body and its title.
     await expect(page.getByTestId('summary-card-gpu-memory').getByText('GPU Memory')).toBeVisible();
+  });
+
+  test('GPU Memory summary card opens the Fleet placement tab', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setClusterStatus(CLUSTER_STATUS_WITH_DATA);
+    mockControlPlane.setWorkers([]);
+
+    await page.goto(bffUrl(bffPort, '/'));
+    await page.getByTestId('summary-card-gpu-memory').click();
+
+    await expect(page).toHaveURL(/\/workers\?tab=placement$/);
+    await expect(page.getByRole('tab', { name: 'Placement' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
   });
 
   test('shows Alerts summary card', async ({ page, bffPort, mockControlPlane }) => {
@@ -259,6 +276,8 @@ test.describe('Cluster Overview', () => {
     });
 
     await page.goto(bffUrl(bffPort, '/'));
+    // The overview embeds the compact view by default; per-model actions live in the cards view.
+    await page.getByRole('button', { name: /Card view/ }).click();
     await page.getByRole('button', { name: 'Actions for move-model' }).click();
     await page.getByRole('menuitem', { name: 'Move' }).click();
     await expect(page.getByRole('dialog', { name: 'Move model instance' })).toBeVisible();
@@ -334,6 +353,8 @@ test.describe('Cluster Overview', () => {
     });
 
     await page.goto(bffUrl(bffPort, '/'));
+    // The overview embeds the compact view by default; switch to cards for per-model rows.
+    await page.getByRole('button', { name: /Card view/ }).click();
 
     // All three models live on GPU 0; none may be repeated on GPU 1 as a 0-byte action row.
     for (const name of ['Demo-Llama', 'Demo-Mistral', 'Demo-Qwen']) {

@@ -59,6 +59,7 @@
     },
     "modelsPlacement": {
       "title": "Models placement",
+      "fullView": "Open full view",
       "actions": {
         "ariaLabel": "Actions for {{model}}",
         "sleep": "Put to Sleep",

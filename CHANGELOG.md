@@ -18,6 +18,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **GPU Memory is no longer a separate nav destination (item 1 of the UI reorganization).** The
+  page rendered the exact Models placement panel already embedded in Cluster Overview, with its
+  own refresh timer. The overview now embeds that panel compact by default with an "Open full
+  view" link, and the sidebar loses the duplicate entry.
+
+- **Workers and GPU placement are one Fleet page (items 2 and 4).** `/workers` now carries
+  Workers / Placement tabs, backed by `?tab=placement` so the view is shareable and refresh-safe;
+  the Placement tab hosts the full-width measured placement panel, and `/gpu-memory` redirects
+  there. The sidebar is grouped into Runtime (Overview, Models, Playground), Fleet (Workers &
+  GPUs), Insight (Metrics) and Admin (Runner Catalog, Weights); Runner Catalog is now gated like
+  Weights, so non-admins no longer see either entry.
+
+- **The overview summary cards navigate (item 3).** Workers, Models, GPU Memory and Alerts are
+  whole-card links to `/workers`, `/models`, `/workers?tab=placement` and the matching alert view
+  (`/models?state=ERROR` for model errors, else `/workers`, else `/models`).
+
 - **The `zlib1g` `CVE-2023-45853` accepted risk is re-triaged and retained (#356).** The newest full
   publish's unfiltered inventory SARIF (run 47925425288, 2026-12-07, on `b78101d`; the 2026-11-28
   run 46184344639 said the same) still reports it CRITICAL on `zlib1g 1:1.2.13.dfsg-1` with an empty

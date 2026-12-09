@@ -173,4 +173,44 @@ test.describe('Workers', () => {
       ).toBeVisible();
     });
   });
+
+  test.describe('Fleet tabs', () => {
+    test('placement tab shows the measured GPU view for the same worker', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setWorkers([WORKER_ONLINE]);
+      mockControlPlane.setClusterMemory({
+        workers: [{ workerId: WORKER_ONLINE.workerId, devices: [DEVICE_GPU] }],
+      });
+
+      await page.goto(bffUrl(bffPort, '/workers'));
+      await page.getByRole('tab', { name: 'Placement' }).click();
+
+      await expect(page).toHaveURL(/\/workers\?tab=placement$/);
+      await expect(page.getByText('Models placement')).toBeVisible();
+      await expect(page.getByText(WORKER_ONLINE.workerId)).toBeVisible();
+    });
+
+    test('/gpu-memory redirects to the placement tab', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setWorkers([WORKER_ONLINE]);
+      mockControlPlane.setClusterMemory({
+        workers: [{ workerId: WORKER_ONLINE.workerId, devices: [DEVICE_GPU] }],
+      });
+
+      await page.goto(bffUrl(bffPort, '/gpu-memory'));
+
+      await expect(page).toHaveURL(/\/workers\?tab=placement$/);
+      await expect(page.getByRole('tab', { name: 'Placement' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      await expect(page.getByText('Models placement')).toBeVisible();
+    });
+  });
 });

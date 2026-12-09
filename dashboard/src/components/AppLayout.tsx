@@ -11,7 +11,7 @@ import {
   PageSidebar,
   PageSidebarBody,
   Nav,
-  NavList,
+  NavGroup,
   NavItem,
   Toolbar,
   ToolbarContent,
@@ -48,6 +48,12 @@ import {
 } from '../assets';
 import { NotificationDrawer, NotificationBadgeButton } from './NotificationDrawer';
 import { AlertToastGroup } from './AlertToastGroup';
+
+/**
+ * Group titles sit flush left; the clickable items are indented (on the link itself, so the
+ * active marker stays at the sidebar edge) to show they belong to the group above them.
+ */
+const NAV_ITEM_STYLE = { paddingLeft: 'var(--pf-t--global--spacer--md)' } as const;
 
 interface AppLayoutProps {
   children: ReactNode;
@@ -182,8 +188,9 @@ export function AppLayout({ children }: AppLayoutProps) {
         style={{ display: 'flex', flexDirection: 'column', height: '100%' }}
       >
         <Nav>
-          <NavList>
+          <NavGroup title={t('nav.groups.runtime')}>
             <NavItem
+              style={NAV_ITEM_STYLE}
               itemId="/"
               isActive={location.pathname === '/'}
               onClick={() => void navigate('/')}
@@ -191,6 +198,7 @@ export function AppLayout({ children }: AppLayoutProps) {
               {t('nav.clusterOverview')}
             </NavItem>
             <NavItem
+              style={NAV_ITEM_STYLE}
               itemId="/models"
               isActive={location.pathname.startsWith('/models')}
               onClick={() => void navigate('/models')}
@@ -198,52 +206,59 @@ export function AppLayout({ children }: AppLayoutProps) {
               {t('nav.models')}
             </NavItem>
             <NavItem
-              itemId="/workers"
-              isActive={location.pathname.startsWith('/workers')}
-              onClick={() => void navigate('/workers')}
-            >
-              {t('nav.workers')}
-            </NavItem>
-            <NavItem
-              itemId="/gpu-memory"
-              isActive={location.pathname.startsWith('/gpu-memory')}
-              onClick={() => void navigate('/gpu-memory')}
-            >
-              {t('nav.gpuMemory')}
-            </NavItem>
-            <NavItem
-              itemId="/catalog"
-              isActive={location.pathname.startsWith('/catalog')}
-              onClick={() => void navigate('/catalog')}
-            >
-              {t('nav.catalog')}
-            </NavItem>
-            {(authMode === 'none' ||
-              user?.roles.includes('admin') ||
-              user?.roles.includes('admin-readonly')) && (
-              <NavItem
-                itemId="/weights"
-                isActive={location.pathname.startsWith('/weights')}
-                onClick={() => void navigate('/weights')}
-              >
-                {t('nav.weights')}
-              </NavItem>
-            )}
-            <NavItem
-              itemId="/metrics"
-              isActive={location.pathname.startsWith('/metrics')}
-              onClick={() => void navigate('/metrics')}
-            >
-              {t('nav.metrics')}
-            </NavItem>
-            <NavItem
+              style={NAV_ITEM_STYLE}
               itemId="/playground"
               isActive={location.pathname.startsWith('/playground')}
               onClick={() => void navigate('/playground')}
             >
               {t('nav.playground')}
             </NavItem>
-          </NavList>
+          </NavGroup>
+          <NavGroup title={t('nav.groups.fleet')}>
+            <NavItem
+              style={NAV_ITEM_STYLE}
+              itemId="/workers"
+              isActive={
+                location.pathname.startsWith('/workers') ||
+                location.pathname.startsWith('/gpu-memory')
+              }
+              onClick={() => void navigate('/workers')}
+            >
+              {t('nav.workers')}
+            </NavItem>
+          </NavGroup>
+          <NavGroup title={t('nav.groups.insight')}>
+            <NavItem
+              style={NAV_ITEM_STYLE}
+              itemId="/metrics"
+              isActive={location.pathname.startsWith('/metrics')}
+              onClick={() => void navigate('/metrics')}
+            >
+              {t('nav.metrics')}
+            </NavItem>
+          </NavGroup>
+          {(authMode === 'none' ||
+            user?.roles.includes('admin') ||
+            user?.roles.includes('admin-readonly')) && (
+            <NavGroup title={t('nav.groups.admin')}>
+              <NavItem
+                style={NAV_ITEM_STYLE}
+                itemId="/catalog"
+                isActive={location.pathname.startsWith('/catalog')}
+                onClick={() => void navigate('/catalog')}
+              >
+                {t('nav.catalog')}
+              </NavItem>
+              <NavItem
+                style={NAV_ITEM_STYLE}
+                itemId="/weights"
+                isActive={location.pathname.startsWith('/weights')}
+                onClick={() => void navigate('/weights')}
+              >
+                {t('nav.weights')}
+              </NavItem>
+            </NavGroup>
+          )}
         </Nav>
         <aside
           role="complementary"

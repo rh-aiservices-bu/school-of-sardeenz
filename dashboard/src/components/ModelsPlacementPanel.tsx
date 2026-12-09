@@ -97,12 +97,14 @@ type PlacementView = 'cards' | 'compact';
 
 const VIEW_STORAGE_KEY = 'sardeenz-placement-view';
 
-function readStoredView(): PlacementView {
+function readStoredView(fallback: PlacementView = 'cards'): PlacementView {
   try {
-    return localStorage.getItem(VIEW_STORAGE_KEY) === 'compact' ? 'compact' : 'cards';
+    const stored = localStorage.getItem(VIEW_STORAGE_KEY);
+    if (stored === 'cards' || stored === 'compact') return stored;
   } catch {
-    return 'cards';
+    // storage unavailable (private mode, SSR) — the context default wins
   }
+  return fallback;
 }
 
 const REFRESH_OPTIONS = [
@@ -1147,9 +1149,17 @@ function WorkerRow({
 // ---------------------------------------------------------------------------
 // Public component — "Models placement", used by both ClusterOverview and the GPU Memory page.
 // ---------------------------------------------------------------------------
-export function ModelsPlacementPanel() {
+export function ModelsPlacementPanel({
+  defaultView = 'cards',
+  fullViewTo,
+}: {
+  /** View used when the user has no stored preference; a stored choice still wins. */
+  defaultView?: PlacementView;
+  /** When set, the card header links to this route for the full-width view. */
+  fullViewTo?: string;
+} = {}) {
   const { t } = useTranslation('cluster');
-  const [view, setView] = useState<PlacementView>(readStoredView);
+  const [view, setView] = useState<PlacementView>(() => readStoredView(defaultView));
   const [refreshInterval, setRefreshInterval] = useState<number | null>(DEFAULT_REFRESH_MS);
   const [isSelectOpen, setIsSelectOpen] = useState(false);
   const [moveSource, setMoveSource] = useState<MoveSource | null>(null);
@@ -1257,7 +1267,28 @@ export function ModelsPlacementPanel() {
 
   return (
     <Card>
-      <CardHeader actions={{ actions: [viewToggle, refreshSelect] }}>
+      <CardHeader
+        actions={{
+          actions: [
+            viewToggle,
+            refreshSelect,
+            ...(fullViewTo
+              ? [
+                  <Link
+                    key="full-view"
+                    to={fullViewTo}
+                    style={{
+                      fontSize: 'var(--pf-t--global--font--size--sm)',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {t('overview.modelsPlacement.fullView')}
+                  </Link>,
+                ]
+              : []),
+          ],
+        }}
+      >
         <CardTitle>
           <Content component="h2">{t('overview.modelsPlacement.title')}</Content>
         </CardTitle>
