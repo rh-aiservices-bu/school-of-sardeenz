@@ -190,10 +190,18 @@ function WorkerInlineBar({
         />
       ))}
       {otherBytes > 0 && (
-        <div style={{ width: pct(otherBytes), background: 'var(--sdz-bar-other)', borderRadius: '3px' }} />
+        <div
+          style={{
+            width: pct(otherBytes),
+            background: 'var(--sdz-bar-other)',
+            borderRadius: '3px',
+          }}
+        />
       )}
       {freeBytes > 0 && (
-        <div style={{ width: pct(freeBytes), background: 'var(--sdz-bar-free)', borderRadius: '3px' }} />
+        <div
+          style={{ width: pct(freeBytes), background: 'var(--sdz-bar-free)', borderRadius: '3px' }}
+        />
       )}
     </div>
   );
@@ -243,16 +251,26 @@ function StackedBar({
   /** Per-segment sheen for model segments; neutral (CSS-var) segments stay flat. */
   gradient?: boolean;
 }) {
-  const [containerRef, width] = useMeasuredWidth<HTMLDivElement>();
   const gradientPrefix = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const total = segments.reduce((sum, segment) => sum + segment.bytes, 0);
   const filled = (segment: StackedBarSegment, index: number) =>
     gradient && lightenHex(segment.color) !== segment.color
       ? `url(#${gradientPrefix}-${index})`
       : segment.color;
+  const pct = (bytes: number) => (total > 0 ? `${(bytes / total) * 100}%` : '0%');
 
   return (
-    <div ref={containerRef} style={{ height: `${height}px`, borderRadius: '6px', overflow: 'hidden' }}>
+    <div
+      style={{
+        height: `${height}px`,
+        borderRadius: '6px',
+        overflow: 'hidden',
+        display: 'flex',
+        gap: '2px',
+        padding: '2px',
+        background: 'var(--pf-t--global--background--color--secondary--default)',
+      }}
+    >
       {gradient && (
         <svg aria-hidden="true" width="0" height="0" style={{ position: 'absolute' }}>
           <defs>
@@ -274,37 +292,20 @@ function StackedBar({
           </defs>
         </svg>
       )}
-      {width > 0 && total > 0 && (
-        <ChartStack horizontal width={width} height={height} padding={0}>
-          {segments.map((segment, index) => (
-            <ChartBar
-              key={segment.key}
-              data={[{ x: 'segment', y: segment.bytes }]}
-              barWidth={height}
-              cornerRadius={0}
-              style={{
-                data: { fill: filled(segment, index), opacity: segment.sleeping ? 0.55 : 1, borderRadius: '6px' } as Record<string, unknown>,
-              }}
-              labels={() => `${segment.key.split('#')[0]}: ${formatBytes(segment.bytes)}`}
-              labelComponent={<ChartTooltip constrainToVisibleArea />}
-              {...(onSegmentClick && {
-                events: [
-                  {
-                    target: 'data',
-                    eventHandlers: {
-                      // Empty mutation list: the click is a navigation side effect, not chart state.
-                      onClick: () => {
-                        onSegmentClick(segment);
-                        return [];
-                      },
-                    },
-                  },
-                ],
-              })}
-            />
-          ))}
-        </ChartStack>
-      )}
+      {segments.map((segment, index) => (
+        <div
+          key={segment.key}
+          title={`${segment.key.split('#')[0]}: ${formatBytes(segment.bytes)}`}
+          onClick={() => onSegmentClick?.(segment)}
+          style={{
+            width: pct(segment.bytes),
+            background: filled(segment, index),
+            opacity: segment.sleeping ? 0.55 : 1,
+            borderRadius: `${cornerRadius}px`,
+            cursor: onSegmentClick ? 'pointer' : undefined,
+          }}
+        />
+      ))}
     </div>
   );
 }
