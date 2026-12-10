@@ -1036,6 +1036,19 @@ export class MockControlPlane {
     return this.state.importRequests.length;
   }
 
+  /** Current model inventory held by the mock control plane (test inspection, read-only). */
+  getModels(): readonly MockModelInfo[] {
+    return this.state.models;
+  }
+
+  /**
+   * Most recently submitted import job, including the plan the mock derived from the request
+   * body (test inspection, read-only). `undefined` before the first submission.
+   */
+  lastImport(): MockModelImport | undefined {
+    return this.state.imports[0];
+  }
+
   /** Reset to default empty state. */
   reset(): void {
     this.state = MockControlPlane.defaultState();

@@ -1,5 +1,6 @@
 import { test, expect, bffUrl } from './fixtures.js';
-import type { MockModelInfo } from './fixtures.js';
+import type { MockModelInfo, MockControlPlane } from './fixtures.js';
+import type { Page } from '@playwright/test';
 
 const ACTIVE_MODEL: MockModelInfo = {
   modelName: 'meta-llama/Llama-3.1-8B-Instruct',
@@ -542,6 +543,93 @@ models:
     requiredMemory: 1024
 `;
 
+  const duplicateKeepDoc = `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: models/a
+    runnerType: vllm
+    modelPath: /weights/models/a
+    requiredMemory: 1024
+`;
+
+  const mergeReplaceDoc = `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: models/a
+    runnerType: vllm
+    modelPath: /weights/models/a
+    requiredMemory: 1024
+  - modelName: models/b
+    runnerType: vllm
+    modelPath: /weights/models/b
+    requiredMemory: 1024
+`;
+
+  const replaceAllDoc = `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: models/fresh-one
+    runnerType: vllm
+    modelPath: /weights/models/fresh-one
+    requiredMemory: 1024
+  - modelName: models/fresh-two
+    runnerType: vllm
+    modelPath: /weights/models/fresh-two
+    requiredMemory: 1024
+`;
+
+  /** Open the import dialog, load `document`, choose the mode, and start the job. */
+  async function startImport(
+    page: Page,
+    document: string,
+    mode: 'keep' | 'merge-replace' | 'replace-all',
+  ): Promise<void> {
+    await page.getByRole('button', { name: 'Import models' }).click();
+    if (mode === 'replace-all') {
+      await page.getByRole('radio', { name: /Replace all existing models/ }).click();
+    } else if (mode === 'merge-replace') {
+      await page
+        .getByRole('checkbox', { name: /Replace existing models with the same name/ })
+        .click();
+    }
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'models.yaml',
+      mimeType: 'application/yaml',
+      buffer: Buffer.from(document),
+    });
+    if (mode !== 'keep') {
+      await page
+        .getByRole('checkbox', { name: /I understand that existing models will be stopped/ })
+        .click();
+    }
+    const start = page.getByRole('button', { name: /^Start import$/ });
+    await expect(start).toBeEnabled();
+    await start.click();
+    // Observe RUNNING before completing the job: the list invalidation on the terminal transition
+    // only fires for a job this view watched run (adopting an already-terminal job is silent).
+    await expect(page.getByText(/Import running/)).toBeVisible({ timeout: 10_000 });
+  }
+
+  /** The plan the mock control plane derived from the submitted body, in execution order. */
+  function dispatchedPlan(mock: MockControlPlane): string[] | undefined {
+    return mock.lastImport()?.operations.map((op) => `${op.action}:${op.modelName}`);
+  }
+
+  /** The rendered operation rows of the terminal import result view. */
+  async function resultRows(page: Page): Promise<string[]> {
+    const rows = await page
+      .getByRole('grid', { name: 'Import result' })
+      .locator('tbody tr')
+      .allInnerTexts();
+    return rows.map((text) => text.replace(/\s+/g, ' ').trim());
+  }
+
+  /** Wait for the terminal result view and assert the plan it renders. */
+  async function expectResult(page: Page, expected: string[]): Promise<void> {
+    await expect(page.getByText(/Import result/)).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => resultRows(page)).toEqual(expected);
+  }
+
   test('export menu offers YAML and JSON', async ({ page, bffPort, mockControlPlane }) => {
     mockControlPlane.setModels([ACTIVE_MODEL]);
     await page.goto(bffUrl(bffPort, '/models'));
@@ -610,6 +698,98 @@ models:
     await expect(page.getByText(/Import result/)).toBeVisible();
     // Scoped to the result table: the Models list behind the dialog also shows the name.
     await expect(page.getByRole('grid', { name: 'Import result' })).toContainText('fresh/model');
+  });
+
+  test('duplicate KEEP plans a SKIP and leaves the existing model untouched', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setModels([
+      { modelName: 'models/a', state: 'ACTIVE', runnerType: 'vllm', requiredMemory: 4096 },
+    ]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    await startImport(page, duplicateKeepDoc, 'keep');
+
+    // The mock derives its plan from the submitted body, so these assertions prove what the
+    // browser actually dispatched — not just what the dialog later displays.
+    await expect.poll(() => dispatchedPlan(mockControlPlane)).toEqual(['SKIP:models/a']);
+    expect(mockControlPlane.lastImport()?.mode).toBe('MERGE');
+    expect(mockControlPlane.lastImport()?.onExisting).toBe('KEEP');
+    expect(mockControlPlane.importRequestCount()).toBe(1);
+
+    mockControlPlane.completeImport();
+    await expectResult(page, ['models/a Skip Skipped']);
+    const inventory = mockControlPlane.getModels();
+    expect(inventory.map((m) => m.modelName)).toEqual(['models/a']);
+    expect(inventory[0]?.state).toBe('ACTIVE');
+  });
+
+  test('merge/replace dispatches DELETE for the overlapping model, then CREATEs both', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setModels([
+      { modelName: 'models/a', state: 'ACTIVE', runnerType: 'vllm', requiredMemory: 4096 },
+    ]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    await startImport(page, mergeReplaceDoc, 'merge-replace');
+
+    await expect
+      .poll(() => dispatchedPlan(mockControlPlane))
+      .toEqual(['DELETE:models/a', 'CREATE:models/a', 'CREATE:models/b']);
+    expect(mockControlPlane.lastImport()?.mode).toBe('MERGE');
+    expect(mockControlPlane.lastImport()?.onExisting).toBe('REPLACE');
+    expect(mockControlPlane.importRequestCount()).toBe(1);
+
+    mockControlPlane.completeImport();
+    await expectResult(page, [
+      'models/a Delete Succeeded',
+      'models/a Create Succeeded',
+      'models/b Create Succeeded',
+    ]);
+    const inventory = mockControlPlane.getModels();
+    expect(inventory.map((m) => m.modelName).sort()).toEqual(['models/a', 'models/b']);
+    // The overlapping name was re-created (STARTING), not kept as the original ACTIVE deployment.
+    expect(inventory.find((m) => m.modelName === 'models/a')?.state).toBe('STARTING');
+  });
+
+  test('replace-all dispatches DELETE for the whole inventory, then CREATEs the document', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setModels([
+      { modelName: 'models/old-one', state: 'ACTIVE', runnerType: 'vllm', requiredMemory: 4096 },
+      { modelName: 'models/old-two', state: 'SLEEPING', runnerType: 'vllm', requiredMemory: 2048 },
+    ]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    await startImport(page, replaceAllDoc, 'replace-all');
+
+    await expect
+      .poll(() => dispatchedPlan(mockControlPlane))
+      .toEqual([
+        'DELETE:models/old-one',
+        'DELETE:models/old-two',
+        'CREATE:models/fresh-one',
+        'CREATE:models/fresh-two',
+      ]);
+    expect(mockControlPlane.lastImport()?.mode).toBe('REPLACE_ALL');
+    expect(mockControlPlane.importRequestCount()).toBe(1);
+
+    mockControlPlane.completeImport();
+    await expectResult(page, [
+      'models/old-one Delete Succeeded',
+      'models/old-two Delete Succeeded',
+      'models/fresh-one Create Succeeded',
+      'models/fresh-two Create Succeeded',
+    ]);
+    // Every inventory name was deleted before the document's two names were created.
+    expect(mockControlPlane.getModels().map((m) => m.modelName)).toEqual([
+      'models/fresh-one',
+      'models/fresh-two',
+    ]);
   });
 
   test('replace-all requires the confirmation checkbox', async ({ page, bffPort }) => {
