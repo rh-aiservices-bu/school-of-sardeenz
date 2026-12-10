@@ -1459,15 +1459,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         : { ok: false, message: result.message ?? 'model could not be removed' };
     },
 
-    create: async (entry, requestId) => {
+    create: async (entry) => {
       if (deployingInFlight.has(entry.modelName)) {
         return { ok: false, message: 'a deployment is already in progress' };
       }
       deployingInFlight.add(entry.modelName);
       try {
-        let record: ModelRecord;
         try {
-          record = await deps.modelRepository.create({
+          await deps.modelRepository.create({
             name: entry.modelName,
             runnerType: entry.runnerType,
             modelPath: entry.modelPath,
