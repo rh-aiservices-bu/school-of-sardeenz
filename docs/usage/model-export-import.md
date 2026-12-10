@@ -75,6 +75,73 @@ rejected.
 Execution order: every `DELETE` in inventory order, then every `CREATE` in document order, then
 every `SKIP`. The run is sequential.
 
+## Worked examples
+
+Each example assumes the cluster already has `llama` (configuration row plus one instance) and
+`mistral` (row only, stopped); `qwen` is new. The JSON form of the same object behaves
+identically — only the file extension changes.
+
+### Merge, keep duplicates (default)
+
+```yaml
+kind: SardeenzModelList
+version: 1
+models:
+  - modelName: llama
+    runnerType: vllm
+    modelPath: /weights/llama
+    requiredMemory: 17179869184
+  - modelName: qwen
+    runnerType: vllm
+    modelPath: /weights/qwen
+    requiredMemory: 17179869184
+```
+
+Plan: `CREATE qwen`, then `SKIP llama`. Nothing is stopped or deleted; `mistral` is untouched
+because it is not in the document.
+
+```bash
+jq -Rs '{mode:"MERGE", onExisting:"KEEP", document:.}' models.yaml \
+  | curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d @- "$CP_URL/api/v1/model-imports"
+```
+
+### Merge, replace duplicates
+
+The same document with the replace checkbox on:
+
+```bash
+jq -Rs '{mode:"MERGE", onExisting:"REPLACE", document:.}' models.yaml \
+  | curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d @- "$CP_URL/api/v1/model-imports"
+```
+
+Plan: `DELETE llama`, then `CREATE llama` and `CREATE qwen`. `mistral` is untouched (not in the
+document). If the `llama` teardown cannot be confirmed, its `DELETE` fails, the configuration
+row is retained, and the paired `CREATE llama` fails with `existing model could not be removed`
+(the job ends `PARTIAL`) — no second process is started behind an unconfirmed one.
+
+### Replace all
+
+`onExisting` is ignored; every name in the inventory at accept time is deleted first.
+
+```yaml
+kind: SardeenzModelList
+version: 1
+models:
+  - modelName: qwen
+    runnerType: vllm
+    modelPath: /weights/qwen
+    requiredMemory: 17179869184
+```
+
+```bash
+jq -Rs '{mode:"REPLACE_ALL", document:.}' models.yaml \
+  | curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d @- "$CP_URL/api/v1/model-imports"
+```
+
+Plan: `DELETE llama`, `DELETE mistral`, then `CREATE qwen`. An empty `models: []` is the valid
+explicit “delete everything” (the dialog requires the confirmation checkbox); the same empty
+list under `MERGE` is a `400` (“nothing to merge”).
+
 ## Validation and the 400 / 409 split
 
 Validation precedes destruction — nothing is stopped, deleted or created unless the whole
@@ -113,12 +180,16 @@ Export:
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" "$CP_URL/api/v1/model-export?format=yaml" -o models.yaml
+curl -H "Authorization: Bearer $TOKEN" "$CP_URL/api/v1/model-export?format=json" -o models.json
 ```
 
-Import (embed the file text as one string):
+Import (embed the file text as one string; the same recipe works for either download):
 
 ```bash
 jq -Rs '{mode:"MERGE", onExisting:"KEEP", document:.}' models.yaml \
+  | curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d @- "$CP_URL/api/v1/model-imports"
+
+jq -Rs '{mode:"MERGE", onExisting:"KEEP", document:.}' models.json \
   | curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d @- "$CP_URL/api/v1/model-imports"
 ```
 

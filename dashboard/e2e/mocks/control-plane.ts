@@ -683,12 +683,21 @@ export class MockControlPlane {
             state: ModelImportOperationState.PENDING,
           });
       } else if (onExisting === 'KEEP') {
+        // CREATEs first in document order, then SKIPs in document order (spec §2).
         for (const e of entries)
-          ops.push({
-            modelName: e.modelName,
-            action: inventory.has(e.modelName) ? ModelImportAction.SKIP : ModelImportAction.CREATE,
-            state: ModelImportOperationState.PENDING,
-          });
+          if (!inventory.has(e.modelName))
+            ops.push({
+              modelName: e.modelName,
+              action: ModelImportAction.CREATE,
+              state: ModelImportOperationState.PENDING,
+            });
+        for (const e of entries)
+          if (inventory.has(e.modelName))
+            ops.push({
+              modelName: e.modelName,
+              action: ModelImportAction.SKIP,
+              state: ModelImportOperationState.PENDING,
+            });
       } else {
         for (const name of inventory)
           if (entries.some((e) => e.modelName === name))

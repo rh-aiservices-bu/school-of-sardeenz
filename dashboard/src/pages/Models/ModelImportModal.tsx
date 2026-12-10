@@ -141,8 +141,19 @@ export function ModelImportModal({
     const body: ModelImportRequest = { mode, onExisting, document: documentText };
     startImport.mutate(body, {
       onSuccess: (started) => setTrackedId(started.importId),
-      onError: (err) =>
-        setSubmitError(err instanceof ApiError ? err : new ApiError(0, err.message)),
+      onError: (err) => {
+        const error = err instanceof ApiError ? err : new ApiError(0, err.message);
+        // Matrix row 23: a concurrent import answers 409 with the running job's id. Adopt that
+        // job's progress view instead of a form error the operator cannot act on; the get query
+        // serves its terminal result if it finished before this poll.
+        const runningId = error.status === 409 ? error.details?.['importId'] : undefined;
+        if (typeof runningId === 'string') {
+          setTrackedId(runningId);
+          void queryClient.invalidateQueries({ queryKey: ['models'] });
+          return;
+        }
+        setSubmitError(error);
+      },
     });
   };
 

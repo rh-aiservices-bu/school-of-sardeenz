@@ -100,6 +100,13 @@ const MAX_ENGINE_ARG_LENGTH = 512;
  */
 const IMPORT_OPERATION_FAILED = 'operation failed; see control-plane logs';
 
+/**
+ * Wording stored in an import DELETE operation whose runner teardown could not be confirmed
+ * (matrix row 21). Fixed text: the shared ledger is admin-readonly-visible, so the raw worker
+ * error stays in the route's log line.
+ */
+const TEARDOWN_UNCONFIRMED = 'runner teardown could not be confirmed';
+
 // STARTING is deliberately stoppable: teardown resolves the worker's pending runner by instanceId
 // and cancels its retained launch handle. PENDING remains excluded because placement/reclamation
 // may still be running without a worker target. ERROR is included because sleepWake.stopModel knows
@@ -435,6 +442,20 @@ interface ModelRemovalStart {
   state: ModelLifecycleState;
   message: string;
   completion: Promise<RemoveModelResult>;
+}
+
+/**
+ * Per-caller policies of the shared removal pipeline. The DELETE route keeps its historical
+ * best-effort cleanup; the import executor opts into the stricter contract of matrix row 21.
+ */
+interface ModelRemovalOptions {
+  /**
+   * An unconfirmed runner teardown must retain the model row and fail the removal instead of
+   * deleting the configuration: the import job may immediately recreate the same name, and a
+   * process that might still be alive must not be replaced behind the operator's back. The
+   * DELETE route does not set this (its 202 already answered and cleanup is best-effort).
+   */
+  retainRowOnTeardownFailure?: boolean;
 }
 
 /**
@@ -1197,6 +1218,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
     modelName: string,
     instances: InstanceState[],
     requestId?: string,
+    options: ModelRemovalOptions = {},
   ): Promise<RemoveModelResult> => {
     try {
       // Isolated per instance (Promise.allSettled over teardownInstance, which never throws) —
@@ -1213,6 +1235,16 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           { modelName, failures, total: instances.length },
           'Some instances failed teardown during model delete',
         );
+        // Matrix row 21 (import only): a runner whose stop is unconfirmed may still hold VRAM and
+        // serve traffic. Retain the row so the paired CREATE fails instead of racing a live process.
+        if (options.retainRowOnTeardownFailure) {
+          return {
+            ok: false,
+            removed: false,
+            reason: 'teardown-failed',
+            message: TEARDOWN_UNCONFIRMED,
+          };
+        }
       }
 
       // A lost startRunner reply is qualitatively different from an ordinary teardown failure:
@@ -1268,6 +1300,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
   const beginModelRemoval = async (
     modelName: string,
     requestId?: string,
+    options: ModelRemovalOptions = {},
   ): Promise<ModelRemovalStart> => {
     const [instances, record] = await Promise.all([
       deps.lifecycle.getInstancesForModel(modelName),
@@ -1318,7 +1351,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         app.log.debug({ err, modelName }, 'Failed to create delete notification');
       });
 
-    const completion = finishModelTeardown(modelName, instances, requestId);
+    const completion = finishModelTeardown(modelName, instances, requestId, options);
     return {
       previousState: deriveAggregateState(instances),
       state: ModelLifecycleState.STOPPING,
@@ -1333,7 +1366,11 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
     requestId?: string,
   ): Promise<RemoveModelResult> => {
     try {
-      const start = await beginModelRemoval(modelName, requestId);
+      // Matrix row 21: a teardown that cannot be confirmed retains the row and fails the op, so
+      // the service fails the paired CREATE (`existing model could not be removed`).
+      const start = await beginModelRemoval(modelName, requestId, {
+        retainRowOnTeardownFailure: true,
+      });
       return await start.completion;
     } catch (error) {
       if (error instanceof ControlPlaneError) {

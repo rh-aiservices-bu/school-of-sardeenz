@@ -8,7 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Models can be exported and imported as a YAML or JSON document.** The Models page gains an **Export** menu (YAML or JSON; configuration only — no lifecycle state, instances, placement or measured memory) and an admin **Import** dialog. An import validates the whole document, every weights path and every model it would destroy before touching anything, then either merges (per-`modelName`: keep and skip, or stop-delete-recreate) or replaces every model. Import runs as a leader-owned asynchronous job with a shared, replica-safe status ledger (poll `GET /api/v1/model-imports/{importId}`; a leader change resolves it to `INTERRUPTED`), duplicates are decided on the configuration name only, and failures after execution starts are reported per operation and never rolled back.
+- **Models can be exported and imported as a YAML or JSON document.** The Models page gains an **Export** menu (YAML or JSON; configuration only — no lifecycle state, instances, placement or measured memory) and an admin **Import** dialog. An import validates the whole document, every weights path and every model it would destroy before touching anything, then either merges (per-`modelName`: keep and skip, or stop-delete-recreate) or replaces every model. Import runs as a leader-owned asynchronous job with a shared, replica-safe status ledger (poll `GET /api/v1/model-imports/{importId}`; a leader change resolves it to `INTERRUPTED`), duplicates are decided on the configuration name only, and failures after execution starts are reported per operation and never rolled back. A second
+  submission while one runs answers `409` with that job's id and the dialog opens its progress; an
+  import replacement whose runner teardown cannot be confirmed fails without deleting the
+  configuration row or starting a second process; and a merge/keep plan lists its creates before
+  its skips.
 
 - **The Weights page can place a model directory and show where it came from (#373).** Admins get a
   **Place weights** action that submits a digest-pinned `oras://…@sha256:…` reference and a target

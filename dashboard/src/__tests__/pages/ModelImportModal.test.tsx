@@ -170,6 +170,43 @@ describe('ModelImportModal', () => {
     await waitFor(() => expect(screen.getByText(/The document was rejected/)).toBeInTheDocument());
   });
 
+  it('a 409 import-in-progress adopts that job’s progress instead of a form error', async () => {
+    const running: Record<string, unknown> = {
+      ...BASE,
+      importId: 'i2',
+      state: ModelImportState.RUNNING,
+      operations: [{ modelName: 'm1', action: 'CREATE', state: 'RUNNING' }],
+      summary: {
+        delete: { planned: 0, succeeded: 0, failed: 0 },
+        create: { planned: 1, succeeded: 0, failed: 0 },
+        skip: 0,
+      },
+    };
+    vi.mocked(api.models.getImport).mockImplementation((importId: string) =>
+      Promise.resolve((importId === 'i2' ? running : undefined) as never),
+    );
+    vi.mocked(api.models.startImport).mockRejectedValue(
+      new ApiError(409, 'An import is already running: i2', 'INVALID_STATE', {
+        reason: 'import-in-progress',
+        importId: 'i2',
+      }),
+    );
+    renderWithQuery(<ModelImportModal isOpen onClose={() => {}} onFinished={() => {}} />);
+    fireEvent.change(screen.getByRole('textbox', { name: /Model list document/ }), {
+      target: { value: 'doc' },
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /^Start import$/ })).not.toBeDisabled(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: /^Start import$/ }));
+
+    await waitFor(() => expect(screen.getAllByText(/Import running/).length).toBeGreaterThan(0));
+    expect(screen.queryByText(/Import could not be started/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: /Model list document/ })).not.toBeInTheDocument();
+    // The adopted conflict id is the job the modal polls.
+    expect(api.models.getImport).toHaveBeenCalledWith('i2', expect.anything());
+  });
+
   it('the progress view renders operations and the summary and only a terminal state enables Close', async () => {
     const running: Record<string, unknown> = {
       ...BASE,

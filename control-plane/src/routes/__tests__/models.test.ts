@@ -18,7 +18,12 @@ import { registerModelRoutes } from '../models.js';
 import type { RouteDeps } from '../deps.js';
 import type { InstanceState, MoveOperation } from '../../services/model-lifecycle.js';
 import type { NormalizedImportEntry } from '../../services/model-import-document.js';
-import type { ModelImportExecutor } from '../../services/model-import.js';
+import {
+  EXISTING_REMOVAL_FAILED,
+  ModelImportService,
+  type ModelImportExecutor,
+} from '../../services/model-import.js';
+import { createFakeRedis } from '../../services/__tests__/fake-redis.js';
 import { WorkerHttpError } from '../../clients/worker.js';
 import { StateConflictError } from '../../errors.js';
 import { registry } from '../../health/metrics.js';
@@ -80,6 +85,7 @@ interface Overrides {
   modelImport?: Partial<RouteDeps['modelImport']>;
   isLeader?: boolean;
   resolveRunnerMetadata?: Mock;
+  createModelRecord?: Mock;
 }
 
 function buildApp(over: Overrides = {}): {
@@ -147,6 +153,7 @@ function buildApp(over: Overrides = {}): {
       update: over.updateModel ?? vi.fn(() => Promise.resolve({ name: 'm1' })),
       findByName: over.findByName ?? vi.fn(() => Promise.resolve({ name: 'm1' })),
       findAll: over.findAll ?? vi.fn(() => Promise.resolve([])),
+      create: over.createModelRecord ?? vi.fn(() => Promise.resolve({ name: 'm1' })),
     },
     instanceRepository: {
       delete: over.deleteInstance ?? vi.fn(() => Promise.resolve(true)),
@@ -4962,6 +4969,69 @@ models:
     expect(logError).toHaveBeenCalledWith(
       expect.objectContaining({ modelName: 'm1' }),
       'Model import row create failed',
+    );
+  });
+
+  it('fails the import delete and keeps the row when the runner teardown is unconfirmed', async () => {
+    // Matrix row 21 through the real executor and the real service: an ordinary (non-404)
+    // stopRunner failure must fail the DELETE, retain the configuration row, and fail the paired
+    // CREATE without dispatching it, leaving the job PARTIAL.
+    const weightsDir = await importMakeTempDir('sardeenz-import-teardown-');
+    const markerDir = join(weightsDir, 'm1');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    const fake = createFakeRedis();
+    const service = new ModelImportService(
+      fake.client,
+      'sardeenz',
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      () => true,
+      { maxModels: 50 },
+      { createNotification: vi.fn(() => Promise.resolve()) },
+    );
+    const deleteModelRecord = vi.fn(() => Promise.resolve());
+    const createModelRecord = vi.fn(() => Promise.resolve({}));
+    const { app, logError } = buildApp({
+      weightsDir,
+      stopRunner: vi.fn(() => Promise.reject(new Error('worker exploded'))),
+      findByName: vi.fn(() => Promise.resolve({ name: 'm1', runnerType: 'vllm' })),
+      findAll: vi.fn(() => Promise.resolve([{ name: 'm1' }])),
+      deleteModel: deleteModelRecord,
+      createModelRecord,
+      modelImport: { start: service.start.bind(service) },
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: { ...importDocFor(markerDir), onExisting: 'REPLACE' },
+    });
+    expect(res.statusCode).toBe(202);
+    const { importId } = res.json<{ importId: string }>();
+    await service.settled(importId);
+
+    const final = await service.get(importId);
+    expect(final?.state).toBe(ModelImportState.PARTIAL);
+    expect(final?.operations).toEqual([
+      {
+        modelName: 'm1',
+        action: 'DELETE',
+        state: 'FAILED',
+        message: 'runner teardown could not be confirmed',
+      },
+      {
+        modelName: 'm1',
+        action: 'CREATE',
+        state: 'FAILED',
+        message: EXISTING_REMOVAL_FAILED,
+      },
+    ]);
+    expect(deleteModelRecord).not.toHaveBeenCalled();
+    expect(createModelRecord).not.toHaveBeenCalled();
+    expect(logError).toHaveBeenCalledWith(
+      expect.objectContaining({ modelName: 'm1', failures: 1, total: 1 }),
+      'Some instances failed teardown during model delete',
     );
   });
 

@@ -111,7 +111,7 @@ function sharedRows(fake: FakeRedis): Record<string, unknown>[] {
 }
 
 describe('ModelImportService — planning', () => {
-  it('plans merge/keep as SKIP+CREATE', async () => {
+  it('plans merge/keep as CREATEs then SKIPs', async () => {
     const create = vi.fn<
       (
         entry: NormalizedImportEntry,
@@ -131,12 +131,12 @@ describe('ModelImportService — planning', () => {
       },
       executor,
     );
-    // start() returns a submission-time snapshot (run mutates its own copy); check the plan shape
-    // (SKIP vs CREATE) rather than any later op state.
+    // start() returns a submission-time snapshot (run mutates its own copy); the plan shape is
+    // CREATEs in document order first, then SKIPs in document order (spec §2).
     expect(status.operations.map((op) => ({ modelName: op.modelName, action: op.action }))).toEqual(
       [
-        { modelName: 'a', action: 'SKIP' },
         { modelName: 'b', action: 'CREATE' },
+        { modelName: 'a', action: 'SKIP' },
       ],
     );
     await service.settled(status.importId);
@@ -225,6 +225,119 @@ describe('ModelImportService — planning', () => {
 
     release();
     await service.settled(first.importId);
+  });
+
+  it('admits only one of two concurrent starts (the second gets the first real importId)', async () => {
+    // Both calls are in flight before the first leaves its awaited inventory: the serialized
+    // admission is what makes the check meaningful, not the check alone.
+    let releaseInventory!: () => void;
+    const inventoryGate = new Promise<void>((resolve) => {
+      releaseInventory = resolve;
+    });
+    const inventory = vi.fn(async () => {
+      await inventoryGate;
+      return [] as string[];
+    });
+    const create = vi.fn<
+      (
+        entry: NormalizedImportEntry,
+      ) => Promise<{ ok: true; instanceId: string; state: ModelLifecycleState }>
+    >(async () => ({
+      ok: true,
+      instanceId: 'inst-1',
+      state: ModelLifecycleState.STARTING,
+    }));
+    const executor = makeExecutor({ inventory, create });
+    const { service } = makeService();
+
+    const first = service.start(
+      {
+        mode: ModelImportMode.MERGE,
+        onExisting: ModelImportExistingPolicy.KEEP,
+        entries: [entry('a')],
+      },
+      executor,
+    );
+    const second = service.start(
+      {
+        mode: ModelImportMode.MERGE,
+        onExisting: ModelImportExistingPolicy.KEEP,
+        entries: [entry('b')],
+      },
+      executor,
+    );
+    releaseInventory();
+
+    const firstStatus = await first;
+    await expect(second).rejects.toMatchObject({
+      statusCode: 409,
+      code: 'INVALID_STATE',
+      details: { reason: 'import-in-progress', importId: firstStatus.importId },
+    });
+    // One admission, one registration, one job: the second never reached inventory or dispatch.
+    expect(inventory).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0]?.[0]).toMatchObject({ modelName: 'a' });
+    await service.settled(firstStatus.importId);
+  });
+
+  it('releases admission when a start is refused, so the next concurrent start proceeds', async () => {
+    const blockers: ImportBlocker[] = [
+      { modelName: 'a', reason: 'transient-state', state: 'DRAINING', instanceId: 'inst-1' },
+    ];
+    let releaseInventory!: () => void;
+    const inventoryGate = new Promise<void>((resolve) => {
+      releaseInventory = resolve;
+    });
+    const firstExecutor = makeExecutor({
+      inventory: vi.fn(async () => {
+        await inventoryGate;
+        return ['a'];
+      }),
+      preflightBlockers: vi.fn(async () => blockers),
+    });
+    const create = vi.fn<
+      (
+        entry: NormalizedImportEntry,
+      ) => Promise<{ ok: true; instanceId: string; state: ModelLifecycleState }>
+    >(async () => ({
+      ok: true,
+      instanceId: 'inst-2',
+      state: ModelLifecycleState.STARTING,
+    }));
+    const secondExecutor = makeExecutor({ inventory: vi.fn(async () => [] as string[]), create });
+    const { service } = makeService();
+
+    const first = service.start(
+      {
+        mode: ModelImportMode.MERGE,
+        onExisting: ModelImportExistingPolicy.REPLACE,
+        entries: [entry('a')],
+      },
+      firstExecutor,
+    );
+    const second = service.start(
+      {
+        mode: ModelImportMode.MERGE,
+        onExisting: ModelImportExistingPolicy.KEEP,
+        entries: [entry('b')],
+      },
+      secondExecutor,
+    );
+    releaseInventory();
+
+    await expect(first).rejects.toMatchObject({
+      statusCode: 409,
+      details: { reason: 'import-blocked', blockers },
+    });
+    // The refused admission left `activeId` null and released the gate.
+    const secondStatus = await second;
+    expect(secondStatus.operations).toEqual([
+      { modelName: 'b', action: 'CREATE', state: 'PENDING' },
+    ]);
+    await service.settled(secondStatus.importId);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect((await service.get(secondStatus.importId))?.state).toBe(ModelImportState.SUCCEEDED);
   });
 
   it('refuses on preflight blockers and never dispatches', async () => {
@@ -493,6 +606,46 @@ describe('ModelImportService — execution', () => {
 
     expect(fake.commands.filter((c) => c.startsWith('set:')).length).toBe(setsAtDemotion);
     expect(executor.create).not.toHaveBeenCalled();
+  });
+
+  it('fences the executor call when leadership is lost during the RUNNING progress write', async () => {
+    let leader = true;
+    const fake = createFakeRedis();
+    const realSet = fake.client.set.bind(fake.client) as unknown as (
+      key: string,
+      value: string,
+      ...args: unknown[]
+    ) => Promise<unknown>;
+    let sets = 0;
+    const client = {
+      ...fake.client,
+      // SET #1 registers the job; SET #2 is the DELETE op's RUNNING progress write. The verdict
+      // flips while that write is in flight, so the step boundary after the await is the fence.
+      set: vi.fn((key: string, value: string, ...args: unknown[]) => {
+        sets += 1;
+        if (sets === 2) leader = false;
+        return realSet(key, value, ...args);
+      }),
+    };
+    const executor = makeExecutor({ inventory: vi.fn(async () => ['x']) });
+    const { service, notifications } = makeService({ fake, client, isLeader: () => leader });
+
+    const status = await service.start(
+      {
+        mode: ModelImportMode.REPLACE_ALL,
+        onExisting: ModelImportExistingPolicy.KEEP,
+        entries: [],
+      },
+      executor,
+    );
+    await service.settled(status.importId);
+
+    // The DELETE was never dispatched, and the demotion did not let this process write again.
+    expect(executor.destroy).not.toHaveBeenCalled();
+    expect(executor.create).not.toHaveBeenCalled();
+    expect(notifications.createNotification).not.toHaveBeenCalled();
+    expect(sets).toBe(2);
+    expect(sharedRows(fake)[0]).toMatchObject({ state: ModelImportState.RUNNING });
   });
 
   it('writes the terminal notification', async () => {

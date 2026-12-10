@@ -86,6 +86,16 @@ export interface ModelImportRecord {
   actor?: string;
 }
 
+/** One submission, already parsed and weights-validated by the route. */
+export interface ModelImportStartInput {
+  mode: ModelImportMode;
+  onExisting: ModelImportExistingPolicy;
+  entries: NormalizedImportEntry[];
+  requestId?: string;
+  /** The submitting identity as audited (`assertedActor`); `service` when absent. */
+  actor?: string;
+}
+
 /** Abort reason of a demotion: the job is resolved locally, never written by this process. */
 export class ModelImportLeaderChanged extends Error {
   constructor() {
@@ -143,6 +153,12 @@ export class ModelImportService {
   private readonly settlementResolvers = new Map<string, () => void>();
   /** Serializes shared writes so rapid progress snapshots cannot land out of order. */
   private writeChain: Promise<void> = Promise.resolve();
+  /**
+   * Serializes admission: two concurrent `start()` calls cannot both pass the `activeId` check
+   * while the first is still inside its awaited inventory/preflight. The gate is released when
+   * an admission settles, so a refused or failed submission never wedges the next one.
+   */
+  private admissionChain: Promise<void> = Promise.resolve();
   private leader: boolean;
   /** The shared ledger has been adopted for this leadership epoch. */
   private adopted = false;
@@ -166,20 +182,28 @@ export class ModelImportService {
    * parsed and weights-validated the document (one parse, one I/O pass), so nothing here re-parses.
    */
   async start(
-    input: {
-      mode: ModelImportMode;
-      onExisting: ModelImportExistingPolicy;
-      entries: NormalizedImportEntry[];
-      requestId?: string;
-      /** The submitting identity as audited (`assertedActor`); `service` when absent. */
-      actor?: string;
-    },
+    input: ModelImportStartInput,
+    executor: ModelImportExecutor,
+  ): Promise<ModelImportStatus> {
+    if (!this.canWrite()) throw ControlPlaneError.notLeader();
+    // The admission link is installed synchronously (inside `admit`, before its first await), so a
+    // second concurrent submission waits for this one's entire admission before re-checking
+    // `activeId`: a check that precedes an await does not reserve the job during awaited preflight.
+    return this.admit(() => this.admitStart(input, executor));
+  }
+
+  /**
+   * The admission body, run holding the admission gate. Both re-checks happen after the previous
+   * admission settled: a still-RUNNING job yields the documented 409 with its real importId, while
+   * a previous admission that failed (validation, preflight, registration, leadership change)
+   * leaves `activeId` null and this request proceeds.
+   */
+  private async admitStart(
+    input: ModelImportStartInput,
     executor: ModelImportExecutor,
   ): Promise<ModelImportStatus> {
     const { mode, onExisting, entries } = input;
     if (!this.canWrite()) throw ControlPlaneError.notLeader();
-    // Synchronous, before the first await: closes the same-leader double-start race (only one
-    // leader writes, so no cross-process race exists).
     if (this.activeId !== null) throw ControlPlaneError.modelImportInProgress(this.activeId);
 
     if (entries.length > this.limits.maxModels) {
@@ -338,6 +362,25 @@ export class ModelImportService {
   }
 
   /**
+   * Run one admission with this leader's admissions serialized. The link is installed before the
+   * first await, so callers queue at call time, and the gate is released in `finally` whatever the
+   * admission did — a refused submission must never wedge the next legitimate one.
+   */
+  private async admit(work: () => Promise<ModelImportStatus>): Promise<ModelImportStatus> {
+    const previous = this.admissionChain;
+    let release!: () => void;
+    this.admissionChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
+
+  /**
    * Execution order: every DELETE (inventory order), then every CREATE (document order), then
    * every SKIP (document order). A MERGE/REPLACE plan interleaves nothing: all destructive work
    * precedes creation, and every operation is awaited sequentially — a bulk destructive job must
@@ -360,11 +403,12 @@ export class ModelImportService {
       for (const entry of entries) push(entry.modelName, ModelImportAction.CREATE);
     } else if (onExisting === ModelImportExistingPolicy.KEEP) {
       const inventorySet = new Set(inventory);
+      // Execution order (spec §2): the CREATEs first, in document order, then the SKIPs.
       for (const entry of entries) {
-        push(
-          entry.modelName,
-          inventorySet.has(entry.modelName) ? ModelImportAction.SKIP : ModelImportAction.CREATE,
-        );
+        if (!inventorySet.has(entry.modelName)) push(entry.modelName, ModelImportAction.CREATE);
+      }
+      for (const entry of entries) {
+        if (inventorySet.has(entry.modelName)) push(entry.modelName, ModelImportAction.SKIP);
       }
     } else {
       for (const name of inventory) {
@@ -404,6 +448,10 @@ export class ModelImportService {
         record.status.updatedAt = now();
         this.recomputeSummary(record);
         await this.persistOrWarn('op');
+        // The progress write is an await: a demotion while it was queued/pending must not let
+        // this (now former) leader start the executor call. This is not the deliberately
+        // non-abortable already-dispatched operation (matrix row 24) — nothing has run yet.
+        if (!this.canWrite()) throw new ModelImportLeaderChanged();
 
         const result =
           op.action === ModelImportAction.DELETE
@@ -425,6 +473,9 @@ export class ModelImportService {
       record.status.updatedAt = record.status.finishedAt;
       record.status.message = `${record.status.summary.delete.succeeded} deleted, ${record.status.summary.create.succeeded} created, ${record.status.summary.skip} skipped, ${failed} failed`;
       await this.persistOrWarn('terminal');
+      // The terminal persist is an await too: a demotion here means the new leader owns the
+      // ledger, so emit neither the success audit line nor the notification.
+      if (!this.canWrite()) throw new ModelImportLeaderChanged();
       executor.audit(
         {
           audit: true,
