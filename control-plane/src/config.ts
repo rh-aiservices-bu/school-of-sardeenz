@@ -60,7 +60,7 @@ export interface Config {
    */
   readonly modelImportMaxModels: number;
   /**
-   * `SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES`: characters accepted in one import document.
+   * `SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES`: UTF-8 bytes accepted in one import document.
    * Integer 1024–1048576, default 1048576; the JSON-wrapped HTTP body is bounded at 4 MiB on
    * both hops, and the contract's `document.maxLength` is 1048576, so the knob can only tighten
    * the contract's cap — a larger value could never be carried.
@@ -303,7 +303,7 @@ function modelImportMaxModelsEnv(): number {
 }
 
 /**
- * `SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES`: characters per import document, 1024–1048576
+ * `SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES`: UTF-8 bytes per import document, 1024–1048576
  * (default 1048576). The ceiling is the contract's `document.maxLength`: the body carrying it is
  * JSON-escaped and bounded at 4 MiB on both hops, so a larger configured value could never be
  * transmitted — and a body the transport itself rejects would surface as a bare 413.

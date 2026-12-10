@@ -74,7 +74,7 @@ export async function buildServer(deps: ServerDeps) {
             field: 'document',
             message:
               'request body exceeds the transport limit; a document may be at most ' +
-              `${deps.config.modelImportMaxDocumentBytes} characters`,
+              `${deps.config.modelImportMaxDocumentBytes} bytes`,
           },
         ]);
         return reply.code(400).send(oversized.toResponse());

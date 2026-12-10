@@ -283,7 +283,7 @@ describe('loadConfig', () => {
 
   it('refuses an import document cap the transport could never carry', () => {
     // The JSON-wrapped body is bounded at 4 MiB on both hops and the contract caps `document` at
-    // 1048576 characters: a larger configured value would only turn a document error into a
+    // 1048576 bytes: a larger configured value would only turn a document error into a
     // transport 413.
     process.env['SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES'] = '16777216';
     expect(() => loadConfig()).toThrow(

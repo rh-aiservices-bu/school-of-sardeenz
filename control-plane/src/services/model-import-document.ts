@@ -55,12 +55,16 @@ export function parseModelImportDocument(
   raw: string,
   limits: { maxModels: number; maxBytes: number; mode: ModelImportMode },
 ): ParsedImportDocument {
-  // Never parse an over-size payload: the cap bounds the parser's own work.
-  if (raw.length > limits.maxBytes) {
+  // Never parse an over-size payload: the cap bounds the parser's own work. The cap is UTF-8
+  // bytes — `raw.length` counts UTF-16 code units, which would admit a multibyte document the
+  // dashboard (`File.size`) and the contract's byte cap reject.
+  if (Buffer.byteLength(raw, 'utf8') > limits.maxBytes) {
     return {
       ok: false,
       reason: 'too-large',
-      errors: [{ index: -1, message: `document exceeds ${limits.maxBytes} characters` }],
+      errors: [
+        { index: -1, field: 'document', message: `document exceeds ${limits.maxBytes} bytes` },
+      ],
     };
   }
 

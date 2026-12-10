@@ -116,7 +116,7 @@ spec:
                   name: sardeenz-service-tokens
                   key: SARDEENZ_WEIGHTS_API_TOKEN
             # Model export/import caps: entries per document (1-200) and document text size
-            # in characters (1024-1048576, the contract's own ceiling). The HTTP body is bounded
+            # in UTF-8 bytes (1024-1048576, the contract's own ceiling). The HTTP body is bounded
             # at 4 MiB on both hops, so a larger document cap could never be carried.
             - name: SARDEENZ_MODEL_IMPORT_MAX_MODELS
               value: '50'

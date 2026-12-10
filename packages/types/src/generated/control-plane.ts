@@ -1263,7 +1263,7 @@ export type components = {
             onExisting: components["schemas"]["ModelImportExistingPolicy"];
             /**
              * @description Raw YAML or JSON export document (`kind: SardeenzModelList`, `version: 1`). Capped at
-             *     1048576 characters; the HTTP body is bounded at 4 MiB on both hops so the JSON-escaped
+             *     1048576 UTF-8 bytes; the HTTP body is bounded at 4 MiB on both hops so the JSON-escaped
              *     text fits.
              * @example kind: SardeenzModelList
              *     version: 1

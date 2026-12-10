@@ -153,6 +153,31 @@ describe('parseModelImportDocument', () => {
     expect(result.reason).toBe('too-large');
   });
 
+  it('measures the size cap in UTF-8 bytes, not UTF-16 code units', () => {
+    // Each 4-byte scalar is two UTF-16 code units: 40 units, 80 bytes.
+    const raw = '😀'.repeat(20);
+    expect(raw.length).toBeLessThan(60);
+    expect(Buffer.byteLength(raw, 'utf8')).toBeGreaterThan(60);
+
+    const result = parseModelImportDocument(raw, { ...LIMITS, maxBytes: 60 });
+    expectInvalid(result);
+    expect(result.reason).toBe('too-large');
+  });
+
+  it('admits a multibyte document at the byte cap', () => {
+    const yaml = documentYaml(`  - modelName: m
+    displayName: 🚀🚀
+    runnerType: vllm
+    modelPath: /weights/m
+    requiredMemory: 1024`);
+    const result = parseModelImportDocument(yaml, {
+      ...LIMITS,
+      maxBytes: Buffer.byteLength(yaml, 'utf8'),
+    });
+    if (!result.ok) throw new Error(JSON.stringify(result));
+    expect(result.entries[0]?.displayName).toBe('🚀🚀');
+  });
+
   it('rejects unparseable text', () => {
     const result = parseModelImportDocument('kind: [unclosed', LIMITS);
     expectInvalid(result);

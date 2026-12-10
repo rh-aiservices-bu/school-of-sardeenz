@@ -161,8 +161,9 @@ instanceId? }` per planned delete that cannot proceed; `reason` is `transient-st
 ## Limits
 
 - At most `SARDEENZ_MODEL_IMPORT_MAX_MODELS` entries (default 50, 1–200).
-- Document text at most `SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES` characters (default 1048576,
-  1024–1048576). The HTTP body is 4 MiB on both hops so the JSON-escaped document fits; a larger
+- Document text at most `SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES` UTF-8 bytes (default
+  1048576, 1024–1048576); the dashboard also refuses a file over 1 MiB before upload
+  (`File.size`). The HTTP body is 4 MiB on both hops so the JSON-escaped document fits; a larger
   configured cap could never be carried, so the knob can only tighten the contract's 1 MiB limit.
 
 ## Failure semantics
