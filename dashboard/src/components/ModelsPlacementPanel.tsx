@@ -171,8 +171,6 @@ function WorkerInlineBar({
         display: 'flex',
         width: '100%',
         height: '10px',
-        gap: '2px',
-        padding: '2px',
         borderRadius: '3px',
         overflow: 'hidden',
         background: 'var(--pf-t--global--background--color--secondary--default)',
@@ -185,23 +183,14 @@ function WorkerInlineBar({
             width: pct(segment.bytes),
             background: segmentFill(segment.color),
             opacity: segment.sleeping ? 0.55 : 1,
-            borderRadius: '3px',
           }}
         />
       ))}
       {otherBytes > 0 && (
-        <div
-          style={{
-            width: pct(otherBytes),
-            background: 'var(--sdz-bar-other)',
-            borderRadius: '3px',
-          }}
-        />
+        <div style={{ width: pct(otherBytes), background: 'var(--sdz-bar-other)' }} />
       )}
       {freeBytes > 0 && (
-        <div
-          style={{ width: pct(freeBytes), background: 'var(--sdz-bar-free)', borderRadius: '3px' }}
-        />
+        <div style={{ width: pct(freeBytes), background: 'var(--sdz-bar-free)' }} />
       )}
     </div>
   );
@@ -251,26 +240,16 @@ function StackedBar({
   /** Per-segment sheen for model segments; neutral (CSS-var) segments stay flat. */
   gradient?: boolean;
 }) {
+  const [containerRef, width] = useMeasuredWidth<HTMLDivElement>();
   const gradientPrefix = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const total = segments.reduce((sum, segment) => sum + segment.bytes, 0);
   const filled = (segment: StackedBarSegment, index: number) =>
     gradient && lightenHex(segment.color) !== segment.color
       ? `url(#${gradientPrefix}-${index})`
       : segment.color;
-  const pct = (bytes: number) => (total > 0 ? `${(bytes / total) * 100}%` : '0%');
 
   return (
-    <div
-      style={{
-        height: `${height}px`,
-        borderRadius: '6px',
-        overflow: 'hidden',
-        display: 'flex',
-        gap: '2px',
-        padding: '2px',
-        background: 'var(--pf-t--global--background--color--secondary--default)',
-      }}
-    >
+    <div ref={containerRef} style={{ height: `${height}px`, borderRadius: '6px', overflow: 'hidden' }}>
       {gradient && (
         <svg aria-hidden="true" width="0" height="0" style={{ position: 'absolute' }}>
           <defs>
@@ -292,20 +271,37 @@ function StackedBar({
           </defs>
         </svg>
       )}
-      {segments.map((segment, index) => (
-        <div
-          key={segment.key}
-          title={`${segment.key.split('#')[0]}: ${formatBytes(segment.bytes)}`}
-          onClick={() => onSegmentClick?.(segment)}
-          style={{
-            width: pct(segment.bytes),
-            background: filled(segment, index),
-            opacity: segment.sleeping ? 0.55 : 1,
-            borderRadius: `${cornerRadius}px`,
-            cursor: onSegmentClick ? 'pointer' : undefined,
-          }}
-        />
-      ))}
+      {width > 0 && total > 0 && (
+        <ChartStack horizontal width={width} height={height} padding={0}>
+          {segments.map((segment, index) => (
+            <ChartBar
+              key={segment.key}
+              data={[{ x: 'segment', y: segment.bytes }]}
+              barWidth={height}
+              cornerRadius={cornerRadius}
+              style={{
+                data: { fill: filled(segment, index), opacity: segment.sleeping ? 0.55 : 1 },
+              }}
+              labels={() => `${segment.key.split('#')[0]}: ${formatBytes(segment.bytes)}`}
+              labelComponent={<ChartTooltip constrainToVisibleArea />}
+              {...(onSegmentClick && {
+                events: [
+                  {
+                    target: 'data',
+                    eventHandlers: {
+                      // Empty mutation list: the click is a navigation side effect, not chart state.
+                      onClick: () => {
+                        onSegmentClick(segment);
+                        return [];
+                      },
+                    },
+                  },
+                ],
+              })}
+            />
+          ))}
+        </ChartStack>
+      )}
     </div>
   );
 }
