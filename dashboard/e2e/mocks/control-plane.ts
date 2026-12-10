@@ -1011,20 +1011,14 @@ export class MockControlPlane {
         if (!this.state.models.some((m) => m.modelName === op.modelName)) {
           const info = {
             modelName: op.modelName,
-            state: 'STARTING',
+            state: 'STOPPED',
+            displayName: op.modelName,
             runnerType: 'vllm',
             requiredMemory: 1 << 30,
             createdAt: now,
           } as never;
           this.state.models.push(info);
-          this.state.modelInstances[op.modelName] = [
-            {
-              instanceId: `inst-mock${Math.random().toString(36).slice(2, 6)}`,
-              state: 'STARTING',
-              workerId: 'worker-a1b2',
-              createdAt: now,
-            },
-          ];
+          this.state.modelInstances[op.modelName] = [];
         }
       }
     }

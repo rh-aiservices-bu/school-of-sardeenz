@@ -751,8 +751,8 @@ models:
     ]);
     const inventory = mockControlPlane.getModels();
     expect(inventory.map((m) => m.modelName).sort()).toEqual(['models/a', 'models/b']);
-    // The overlapping name was re-created (STARTING), not kept as the original ACTIVE deployment.
-    expect(inventory.find((m) => m.modelName === 'models/a')?.state).toBe('STARTING');
+    // The overlapping name was re-created as stopped configuration, not kept.
+    expect(inventory.find((m) => m.modelName === 'models/a')?.state).toBe('STOPPED');
   });
 
   test('replace-all dispatches DELETE for the whole inventory, then CREATEs the document', async ({

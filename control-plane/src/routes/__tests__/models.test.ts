@@ -4841,7 +4841,7 @@ models:
     expect(res.statusCode).toBe(202);
     expect(destroyResult).toEqual({ ok: true });
     // Without the claim release this is refused by `assertLaunchAllowed` (delete-in-progress).
-    expect(createResult).toMatchObject({ ok: true, state: 'STARTING' });
+    expect(createResult).toMatchObject({ ok: true, state: 'STOPPED' });
   });
 
   it('reports a transient instance as transient-state for an import delete, with state and id', async () => {

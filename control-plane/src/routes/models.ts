@@ -1491,23 +1491,10 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           return { ok: false, message: IMPORT_OPERATION_FAILED };
         }
 
-        const instanceId = mintInstanceId();
-        try {
-          // No `skipWeightsValidation`: the launch re-checks containment/existence with
-          // `checkContents:false, allowUnmarked:true` (the import already ran the strict check).
-          const launch = await deployFromRecord(app, deps, claims, record, instanceId, {
-            ...(requestId !== undefined ? { requestId } : {}),
-          });
-          return { ok: true, instanceId, state: launch.state };
-        } catch (err) {
-          await deps.modelRepository.delete(record.name).catch(() => {});
-          // A ControlPlaneError is an intentional refusal (placement, validation, weights): its
-          // message is the operator-facing reason and stays. Anything else is unexpected and is
-          // reduced to a fixed message for the shared ledger.
-          if (err instanceof ControlPlaneError) return { ok: false, message: err.message };
-          app.log.error({ err, modelName: record.name }, 'Model import create failed');
-          return { ok: false, message: IMPORT_OPERATION_FAILED };
-        }
+        // Imported models are restored as stopped configuration (no instance is started).
+        // The operator must start them explicitly, so an import never triggers placement or a
+        // potential star-storm of concurrent starts.
+        return { ok: true, instanceId: '', state: ModelLifecycleState.STOPPED };
       } finally {
         deployingInFlight.delete(entry.modelName);
       }

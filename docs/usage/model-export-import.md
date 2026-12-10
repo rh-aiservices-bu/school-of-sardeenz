@@ -61,11 +61,14 @@ The file is a wrapper object (not a bare array) so `kind`/`version` gate forward
 ## Import modes
 
 - `MERGE` + `KEEP` (default): for each entry, if the name already exists the entry is skipped
-  (`SKIP`); otherwise it is created.
+  (`SKIP`); otherwise it is created as a stopped model.
 - `MERGE` + `REPLACE`: for each matching name stop and delete the existing model, then create
-  the entry.
+  the entry as a stopped model.
 - `REPLACE_ALL` (ignores `onExisting`): stop and delete **every** existing model, then create
-  every entry.
+  every entry as stopped models.
+
+Imported models are always created in `STOPPED` state — they are not started automatically.
+Starting them (individually or in bulk) is an explicit operator action.
 
 `REPLACE_ALL` is a snapshot: a model another operator creates during the run is not in the plan
 and is left alone. `REPLACE_ALL` with an empty `models: []` is a valid explicit “delete
@@ -74,7 +77,6 @@ rejected.
 
 Execution order: every `DELETE` in inventory order, then every `CREATE` in document order, then
 every `SKIP`. The run is sequential.
-
 ## Worked examples
 
 Each example assumes the cluster already has `llama` (configuration row plus one instance) and
