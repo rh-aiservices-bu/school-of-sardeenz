@@ -3,7 +3,7 @@
  *
  * Replaces the old ledger-based PlacementBoard/WorkerGpuSection/MemoryVisualization trio.
  * Renders every worker's GPUs as a v1-style card: a stacked bar (per-model colored segments +
- * Other + Free; PatternFly charts / victory — the app's single charting stack, #255), a model chip
+ * Other + Free, each segment a rounded pill — pure CSS, like the compact view), a model chip
  * row with colored dots and sleeping-moon icons, and a GPU header showing device name/utilization/
  * temperature when the worker reports them.
  *
@@ -25,7 +25,7 @@
  *  - KVCache mini-bar: activated (#165) — renders a Prealloc/Used/Free sub-bar per GPU when the
  *    worker reports a kvcached pool for that device (DeviceInfo.kvCache), v1 parity.
  */
-import { createContext, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createContext, useContext, useMemo, useState } from 'react';
 import {
   Card,
   CardHeader,
@@ -58,7 +58,6 @@ import {
   ServerIcon,
   ThLargeIcon,
 } from '@patternfly/react-icons';
-import { ChartBar, ChartStack, ChartTooltip } from '@patternfly/react-charts/victory';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ModelLifecycleState, WorkerStatus, type ControlPlaneComponents } from '@sardeenz/types';
@@ -164,67 +163,62 @@ function WorkerInlineBar({
 }) {
   const total = segments.reduce((sum, s) => sum + s.bytes, 0) + otherBytes + freeBytes;
   if (total <= 0) return null;
-  const pct = (bytes: number) => `${(bytes / total) * 100}%`;
+  const pill = (bytes: number) => ({ flex: `${bytes} 1 0px` });
   return (
     <div
       style={{
         display: 'flex',
         width: '100%',
         height: '10px',
-        borderRadius: '3px',
-        overflow: 'hidden',
+        gap: '2px',
         background: 'var(--pf-t--global--background--color--secondary--default)',
       }}
     >
-      {segments.map((segment) => (
+      {segments
+        .filter((segment) => segment.bytes > 0)
+        .map((segment) => (
+          <div
+            key={segment.key}
+            style={{
+              ...pill(segment.bytes),
+              background: segmentFill(segment.color),
+              opacity: segment.sleeping ? 0.55 : 1,
+              borderRadius: '3px',
+            }}
+          />
+        ))}
+      {otherBytes > 0 && (
         <div
-          key={segment.key}
           style={{
-            width: pct(segment.bytes),
-            background: segmentFill(segment.color),
-            opacity: segment.sleeping ? 0.55 : 1,
+            ...pill(otherBytes),
+            background: 'var(--sdz-bar-other)',
+            borderRadius: '3px',
           }}
         />
-      ))}
-      {otherBytes > 0 && (
-        <div style={{ width: pct(otherBytes), background: 'var(--sdz-bar-other)' }} />
       )}
       {freeBytes > 0 && (
-        <div style={{ width: pct(freeBytes), background: 'var(--sdz-bar-free)' }} />
+        <div
+          style={{
+            ...pill(freeBytes),
+            background: 'var(--sdz-bar-free)',
+            borderRadius: '3px',
+          }}
+        />
       )}
     </div>
   );
 }
 
 /**
- * Measures a bar container's pixel width. Victory lays out in user units and scales its svg
- * `viewBox` to the container, so the chart has to be told the container's real width or the
- * stacked segments letterbox inside it. jsdom has no ResizeObserver: the width stays 0 there and
- * the chart is not rendered (the wrapper keeps its fixed height, so nothing shifts).
- */
-function useMeasuredWidth<T extends HTMLElement>(): [React.RefObject<T>, number] {
-  const containerRef = useRef<T>(null);
-  const [width, setWidth] = useState(0);
-
-  useEffect(() => {
-    const element = containerRef.current;
-    if (!element || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver((entries) => {
-      const next = Math.floor(entries[0].contentRect.width);
-      setWidth((current) => (current === next ? current : next));
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  return [containerRef, width];
-}
-
-/**
- * One horizontal stacked bar rendered with PatternFly charts (victory), the app's single charting
- * stack (#255). Each segment is one `ChartBar` series with a single datum, so victory stacks them
- * along the value axis; the tooltip label keeps the #206 rule — served name (the `#instanceId`
- * suffix stripped from the segment key) plus the measured byte figure.
+ * One horizontal stacked bar: every segment is its own rounded pill, separated by a 2 px gap so
+ * each keeps both end corners (the previous victory stack could only round the trailing corners —
+ * victory maps a scalar `cornerRadius` to the top corners, which become the right end of a
+ * horizontal bar — leaving interior segments flat on the left).
+ *
+ * Pure CSS instead of a chart: the bar is a proportional strip with no axes, and `flex-grow`
+ * divides the space left after the gaps, so pills never overflow the container (percentage widths
+ * plus gaps did). The tooltip label keeps the #206 rule — served name (the `#instanceId` suffix
+ * stripped from the segment key) plus the measured byte figure.
  */
 function StackedBar({
   segments,
@@ -240,68 +234,49 @@ function StackedBar({
   /** Per-segment sheen for model segments; neutral (CSS-var) segments stay flat. */
   gradient?: boolean;
 }) {
-  const [containerRef, width] = useMeasuredWidth<HTMLDivElement>();
-  const gradientPrefix = useId().replace(/[^a-zA-Z0-9_-]/g, '');
-  const total = segments.reduce((sum, segment) => sum + segment.bytes, 0);
-  const filled = (segment: StackedBarSegment, index: number) =>
-    gradient && lightenHex(segment.color) !== segment.color
-      ? `url(#${gradientPrefix}-${index})`
-      : segment.color;
+  const visible = segments.filter((segment) => segment.bytes > 0);
+  if (visible.length === 0) return null;
+  const radius = `${cornerRadius}px`;
 
   return (
-    <div ref={containerRef} style={{ height: `${height}px`, borderRadius: '6px', overflow: 'hidden' }}>
-      {gradient && (
-        <svg aria-hidden="true" width="0" height="0" style={{ position: 'absolute' }}>
-          <defs>
-            {segments.map((segment, index) =>
-              gradient && lightenHex(segment.color) !== segment.color ? (
-                <linearGradient
-                  key={segment.key}
-                  id={`${gradientPrefix}-${index}`}
-                  x1="0"
-                  y1="0"
-                  x2="1"
-                  y2="0"
-                >
-                  <stop offset="0%" stopColor={lightenHex(segment.color)} />
-                  <stop offset="100%" stopColor={segment.color} />
-                </linearGradient>
-              ) : null,
-            )}
-          </defs>
-        </svg>
-      )}
-      {width > 0 && total > 0 && (
-        <ChartStack horizontal width={width} height={height} padding={0}>
-          {segments.map((segment, index) => (
-            <ChartBar
-              key={segment.key}
-              data={[{ x: 'segment', y: segment.bytes }]}
-              barWidth={height}
-              cornerRadius={cornerRadius}
-              style={{
-                data: { fill: filled(segment, index), opacity: segment.sleeping ? 0.55 : 1 },
-              }}
-              labels={() => `${segment.key.split('#')[0]}: ${formatBytes(segment.bytes)}`}
-              labelComponent={<ChartTooltip constrainToVisibleArea />}
-              {...(onSegmentClick && {
-                events: [
-                  {
-                    target: 'data',
-                    eventHandlers: {
-                      // Empty mutation list: the click is a navigation side effect, not chart state.
-                      onClick: () => {
-                        onSegmentClick(segment);
-                        return [];
-                      },
-                    },
-                  },
-                ],
-              })}
-            />
-          ))}
-        </ChartStack>
-      )}
+    <div
+      style={{
+        display: 'flex',
+        gap: '2px',
+        height: `${height}px`,
+        background: 'var(--pf-t--global--background--color--secondary--default)',
+      }}
+    >
+      {visible.map((segment) => {
+        const label = `${segment.key.split('#')[0]}: ${formatBytes(segment.bytes)}`;
+        return (
+          <div
+            key={segment.key}
+            title={label}
+            aria-label={onSegmentClick ? label : undefined}
+            role={onSegmentClick ? 'button' : undefined}
+            tabIndex={onSegmentClick ? 0 : undefined}
+            onClick={onSegmentClick ? () => onSegmentClick(segment) : undefined}
+            onKeyDown={
+              onSegmentClick
+                ? (event) => {
+                    if (event.key !== 'Enter' && event.key !== ' ') return;
+                    event.preventDefault();
+                    onSegmentClick(segment);
+                  }
+                : undefined
+            }
+            style={{
+              flex: `${segment.bytes} 1 0px`,
+              minWidth: 0,
+              background: gradient ? segmentFill(segment.color) : segment.color,
+              opacity: segment.sleeping ? 0.55 : 1,
+              borderRadius: radius,
+              cursor: onSegmentClick ? 'pointer' : undefined,
+            }}
+          />
+        );
+      })}
     </div>
   );
 }

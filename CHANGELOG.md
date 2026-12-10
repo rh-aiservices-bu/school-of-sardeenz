@@ -24,6 +24,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **GPU memory bars draw every segment as its own rounded pill.** Model, Other, Free and KVCache
+  segments (cards and compact views) now round both ends instead of only the bar's outer edges,
+  with a small gap between them; widths stay proportional to the measured bytes.
+
 - **Navigation and list pages got a usability pass.** The masthead wordmark links home, a
   keyboard skip link jumps straight to the page content, and the sidebar footer no longer clips
   its GitHub link or star/fork counters. Models and Workers gain search (Workers also a status
