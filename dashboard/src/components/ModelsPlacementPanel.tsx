@@ -249,7 +249,7 @@ function StackedBar({
       : segment.color;
 
   return (
-    <div ref={containerRef} style={{ height: `${height}px` }}>
+    <div ref={containerRef} style={{ height: `${height}px`, borderRadius: '6px', overflow: 'hidden' }}>
       {gradient && (
         <svg aria-hidden="true" width="0" height="0" style={{ position: 'absolute' }}>
           <defs>
