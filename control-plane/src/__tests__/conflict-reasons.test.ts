@@ -60,16 +60,26 @@ function collectReasonLiterals(): ReasonLiteral[] {
 }
 
 /**
- * Documented exception (ADR-042, #372): the weights placement 409s are answered with
- * `ErrorResponse`, not `ConflictErrorResponse` — their `details.reason` is a free-form placement
- * reason (`placement-in-progress` / `directory-exists` / `placement-terminal`), deliberately not a
- * member of the contract's closed `ConflictReason` enum. The exemption is scoped to the exact
- * value *and* the modules that own it, so the same literal anywhere else still fails the guard.
+ * Documented exceptions, all answered with `ErrorResponse` rather than `ConflictErrorResponse`, so
+ * their `details.reason` is a free-form string deliberately outside the contract's closed
+ * `ConflictReason` enum:
+ *
+ * - weights placements (ADR-042, #372): `placement-in-progress` / `directory-exists` /
+ *   `placement-terminal` (only the enum-shaped one is collected by the walk);
+ * - model imports: `import-in-progress` (the sibling `import-blocked` does not match the walk's
+ *   reason shape). Their 409 is documented as free-form on `POST /api/v1/model-imports`.
+ *
+ * Each exemption is scoped to the exact value *and* the modules that own it, so the same literal
+ * anywhere else still fails the guard.
  */
-const FREE_FORM_PLACEMENT_REASONS: ReadonlyArray<{ value: string; where: RegExp }> = [
+const FREE_FORM_REASONS: ReadonlyArray<{ value: string; where: RegExp }> = [
   {
     value: 'placement-in-progress',
     where: /^(errors\.ts|services\/weights-placement\.ts)$/,
+  },
+  {
+    value: 'import-in-progress',
+    where: /^errors\.ts$/,
   },
 ];
 
@@ -87,7 +97,7 @@ describe('ConflictReason drift', () => {
       .filter((entry) => !enumValues.includes(entry.value))
       .filter((entry) => {
         const file = entry.where.slice(0, entry.where.lastIndexOf(':'));
-        return !FREE_FORM_PLACEMENT_REASONS.some(
+        return !FREE_FORM_REASONS.some(
           (exempt) => exempt.value === entry.value && exempt.where.test(file),
         );
       })

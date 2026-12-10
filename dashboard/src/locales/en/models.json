@@ -327,5 +327,69 @@
     "successBody": "The model is now active.",
     "failureTitle": "Model failed to start",
     "failureBodyFallback": "The model entered an error state. Check the logs above for details."
+  },
+  "export": {
+    "menuLabel": "Export models",
+    "yaml": "Export as YAML",
+    "json": "Export as JSON",
+    "failed": "Export failed"
+  },
+  "import": {
+    "openButton": "Import models",
+    "title": "Import models",
+    "intro": "Upload a Sardeenz model-list document (YAML or JSON). Nothing changes until the whole document validates.",
+    "fileLabel": "Model list document",
+    "browse": "Browse",
+    "fileTooLarge": "The document is larger than 1 MiB.",
+    "loading": "Loading the import status",
+    "mode": "Mode",
+    "modeMerge": "Merge with existing models",
+    "modeMergeHint": "Deploy the document's models; duplicates are decided by model name.",
+    "modeReplaceAll": "Replace all existing models",
+    "modeReplaceAllHint": "Stop and delete every existing model first, then deploy the document.",
+    "replaceExisting": "Replace existing models with the same name",
+    "replaceExistingHint": "Matching models are stopped and deleted before the document's version is deployed.",
+    "confirmDestructive": "I understand that existing models will be stopped and deleted, and that a failure after execution starts is not rolled back.",
+    "warningMergeReplace": "Models whose name matches the document will be stopped and deleted before they are re-created.",
+    "warningReplaceAll": "Every existing model will be stopped and deleted. Models created by another operator during the import are left alone.",
+    "start": "Start import",
+    "running": "Import running — it continues if you close this dialog.",
+    "progress": "Progress",
+    "operations": {
+      "modelName": "Model",
+      "action": "Action",
+      "state": "State"
+    },
+    "actions": {
+      "delete": "Delete",
+      "create": "Create",
+      "skip": "Skip"
+    },
+    "states": {
+      "pending": "Pending",
+      "running": "Running",
+      "succeeded": "Succeeded",
+      "failed": "Failed",
+      "skipped": "Skipped",
+      "importRunning": "Running",
+      "importSucceeded": "Succeeded",
+      "importPartial": "Completed with failures",
+      "importFailed": "Failed",
+      "importInterrupted": "Interrupted by a leader change"
+    },
+    "summary": {
+      "deleted_one": "{{count}} model deleted",
+      "deleted_other": "{{count}} models deleted",
+      "created_one": "{{count}} model created",
+      "created_other": "{{count}} models created",
+      "skipped_one": "{{count}} model skipped",
+      "skipped_other": "{{count}} models skipped",
+      "failed_one": "{{count}} operation failed",
+      "failed_other": "{{count}} operations failed"
+    },
+    "resultTitle": "Import result",
+    "blockedTitle": "The import was refused: these models cannot be removed right now",
+    "errorsTitle": "The document was rejected",
+    "failed": "Import could not be started"
   }
 }

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   PageSection,
   Content,
@@ -51,6 +52,8 @@ import { StateLabel } from '../../components/StateLabel';
 import { formatBytes, formatRelativeTime } from '../../utils/format';
 import { useAuth } from '../../contexts/AuthContext';
 import { canDeleteModelRow } from './deleteGating';
+import { ModelExportMenu } from './ModelExportMenu';
+import { ModelImportModal } from './ModelImportModal';
 
 type SortField = 'modelName' | 'state' | 'currentMemory' | 'lastInferenceAt';
 type SortDirection = 'asc' | 'desc';
@@ -106,6 +109,7 @@ export function ModelList() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { isAdmin } = useAuth();
+  const queryClient = useQueryClient();
   const { data: models, isLoading, error } = useModels();
   const sleepModel = useSleepModel();
   const wakeModel = useWakeModel();
@@ -155,6 +159,7 @@ export function ModelList() {
 
   // Mutation error
   const [mutationError, setMutationError] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -628,6 +633,20 @@ export function ModelList() {
             </ToolbarItem>
           )}
 
+          {!isEmpty && (
+            <ToolbarItem align={{ default: 'alignEnd' }}>
+              <ModelExportMenu onError={setMutationError} />
+            </ToolbarItem>
+          )}
+
+          {isAdmin && (
+            <ToolbarItem align={{ default: 'alignEnd' }}>
+              <Button variant="secondary" onClick={() => setImportOpen(true)}>
+                {t('import.openButton')}
+              </Button>
+            </ToolbarItem>
+          )}
+
           {isAdmin && (
             <ToolbarItem align={{ default: 'alignEnd' }}>
               <Button variant="primary" onClick={() => void navigate('/models/deploy')}>
@@ -652,6 +671,7 @@ export function ModelList() {
                 <Button variant="primary" onClick={() => void navigate('/models/deploy')}>
                   {t('deploy.title')}
                 </Button>
+                <ModelExportMenu onError={setMutationError} />
               </EmptyStateActions>
             </EmptyStateFooter>
           )}
@@ -1009,6 +1029,12 @@ export function ModelList() {
           </Button>
         </ModalFooter>
       </Modal>
+
+      <ModelImportModal
+        isOpen={importOpen}
+        onClose={() => setImportOpen(false)}
+        onFinished={() => void queryClient.invalidateQueries({ queryKey: ['models'] })}
+      />
 
       {/* Bulk delete confirmation modal */}
       <Modal

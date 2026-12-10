@@ -211,6 +211,10 @@ interface MockDeps {
   notifications: {
     createNotification: Mock;
   };
+  // #406-pattern import ledger: opt-in via createService({ withModelImport: true }).
+  modelImport: {
+    syncLeadership: Mock;
+  };
 }
 
 function makeModelRecord(overrides: Partial<ModelRecord> & { name: string }): ModelRecord {
@@ -351,6 +355,9 @@ function createMocks(): MockDeps {
     notifications: {
       createNotification: vi.fn().mockResolvedValue({ id: 'n1' }),
     },
+    modelImport: {
+      syncLeadership: vi.fn().mockResolvedValue(undefined),
+    },
   };
 }
 
@@ -367,6 +374,8 @@ function createService(
     /** #241: the tick's recovery step. Unwired (undefined) = the pre-#241 posture, where the
      * instance-table step has no evidence and must prune nothing. */
     stateRecovery?: FakeStateRecovery;
+    /** Model import ledger sync: opt-in so pre-existing harnesses stay unaffected. */
+    withModelImport?: boolean;
   } = {},
 ): ReconciliationService {
   return new ReconciliationService(
@@ -407,6 +416,13 @@ function createService(
     // #241: the recovery step runs between reconcileMissingRunners and reconcileInstanceTable and
     // hands the tick its evidence snapshot.
     options.stateRecovery as unknown as StateRecoverySlot,
+    // weightsPlacement slot: not exercised in this file.
+    undefined,
+    options.withModelImport
+      ? ({
+          syncLeadership: mocks.modelImport.syncLeadership,
+        } as unknown as { syncLeadership(isLeader: boolean): Promise<void> })
+      : undefined,
   );
 }
 
@@ -447,6 +463,28 @@ describe('ReconciliationService', () => {
       expect(mocks.workerPool.discoverWorkers).toHaveBeenCalledOnce();
       expect(mocks.workerPool.checkHeartbeats).toHaveBeenCalledOnce();
       expect(mocks.memoryBudget.refreshAll).toHaveBeenCalledOnce();
+    });
+
+    it('calls modelImport.syncLeadership every tick for leader and follower', async () => {
+      const svc = createService(mocks, { withModelImport: true });
+      mocks.leaderElection.isLeader = true;
+      await svc.tick();
+      expect(mocks.modelImport.syncLeadership).toHaveBeenCalledWith(true);
+
+      mocks.leaderElection.isLeader = false;
+      await svc.tick();
+      expect(mocks.modelImport.syncLeadership).toHaveBeenLastCalledWith(false);
+    });
+
+    it('isolates a throwing import sync step', async () => {
+      mocks.modelImport.syncLeadership.mockRejectedValueOnce(new Error('redis down'));
+      const svc = createService(mocks, { withModelImport: true });
+
+      await expect(svc.tick()).resolves.toBeUndefined();
+      expect(mocks.logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ step: 'syncModelImportLeadership' }),
+        'Reconciliation step failed',
+      );
     });
 
     it('runs no leader-only step when not leader', async () => {

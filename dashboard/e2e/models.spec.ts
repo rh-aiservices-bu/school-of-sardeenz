@@ -530,3 +530,144 @@ test.describe('Model Management', () => {
     });
   });
 });
+
+test.describe('Export / Import', () => {
+  const yamlDoc = `kind: SardeenzModelList
+version: 1
+exportedAt: '2026-12-10T12:34:56.789Z'
+models:
+  - modelName: fresh/model
+    runnerType: vllm
+    modelPath: /weights/fresh/model
+    requiredMemory: 1024
+`;
+
+  test('export menu offers YAML and JSON', async ({ page, bffPort, mockControlPlane }) => {
+    mockControlPlane.setModels([ACTIVE_MODEL]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    await expect(page.getByRole('button', { name: 'Export models' })).toBeVisible();
+    await page.getByRole('button', { name: 'Export models' }).click();
+    await expect(page.getByRole('menuitem', { name: 'Export as JSON' })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'Export as YAML' })).toBeVisible();
+  });
+
+  test('exporting JSON downloads a configuration-only document', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    const { readFile } = await import('node:fs/promises');
+    mockControlPlane.setModels([ACTIVE_MODEL]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page
+        .getByRole('button', { name: 'Export models' })
+        .click()
+        .then(() => page.getByRole('menuitem', { name: 'Export as JSON' }).click()),
+    ]);
+    const text = await readFile((await download.path()) as string, 'utf8');
+    expect(text).toContain(ACTIVE_MODEL.modelName);
+    expect(text).not.toContain('"state"');
+    expect(text).not.toContain('"currentMemory"');
+  });
+
+  test('exporting YAML downloads a .yaml file', async ({ page, bffPort, mockControlPlane }) => {
+    const { readFile } = await import('node:fs/promises');
+    mockControlPlane.setModels([ACTIVE_MODEL]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page
+        .getByRole('button', { name: 'Export models' })
+        .click()
+        .then(() => page.getByRole('menuitem', { name: 'Export as YAML' }).click()),
+    ]);
+    const text = await readFile((await download.path()) as string, 'utf8');
+    expect(text.split('\n')[0]).toBe('kind: SardeenzModelList');
+    expect(await download.suggestedFilename()).toMatch(/\.yaml$/);
+  });
+
+  test('importing a YAML file shows the running view, then the result', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setModels([]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    await page.getByRole('button', { name: 'Import models' }).click();
+
+    const fileInput = page.locator('input[type="file"]');
+    await fileInput.setInputFiles({
+      name: 'models.yaml',
+      mimeType: 'application/yaml',
+      buffer: Buffer.from(yamlDoc),
+    });
+    await page.getByRole('button', { name: /^Start import$/ }).click();
+    await expect(page.getByText(/Import running/)).toBeVisible();
+
+    mockControlPlane.completeImport();
+    await expect(page.getByText(/Import result/)).toBeVisible();
+    // Scoped to the result table: the Models list behind the dialog also shows the name.
+    await expect(page.getByRole('grid', { name: 'Import result' })).toContainText('fresh/model');
+  });
+
+  test('replace-all requires the confirmation checkbox', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    await page.goto(bffUrl(bffPort, '/models'));
+    await page.getByRole('button', { name: 'Import models' }).click();
+    await page.getByRole('radio', { name: /Replace all existing models/ }).click();
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'models.yaml',
+      mimeType: 'application/yaml',
+      buffer: Buffer.from(yamlDoc),
+    });
+    expect(await page.getByRole('button', { name: /^Start import$/ }).isDisabled()).toBe(true);
+    await page
+      .getByRole('checkbox', { name: /I understand that existing models will be stopped/ })
+      .click();
+    expect(await page.getByRole('button', { name: /^Start import$/ }).isDisabled()).toBe(false);
+  });
+
+  test('an over-limit file is refused client-side and posts nothing', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    await page.goto(bffUrl(bffPort, '/models'));
+    await page.getByRole('button', { name: 'Import models' }).click();
+    const tooLarge = 'not a document: ' + 'x'.repeat(1_100_000);
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'models.yaml',
+      mimeType: 'application/yaml',
+      buffer: Buffer.from(tooLarge),
+    });
+    await expect(page.getByText('The document is larger than 1 MiB.')).toBeVisible();
+    expect(await page.getByRole('button', { name: /^Start import$/ }).isDisabled()).toBe(true);
+    expect(mockControlPlane.importRequestCount()).toBe(0);
+  });
+
+  test('an invalid document is rejected by the server and renders the error', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    await page.goto(bffUrl(bffPort, '/models'));
+    await page.getByRole('button', { name: 'Import models' }).click();
+    // Small enough to pass the client-side size check; the mock control plane rejects any
+    // document without the SardeenzModelList marker with 400 IMPORT_DOCUMENT_INVALID.
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'models.yaml',
+      mimeType: 'application/yaml',
+      buffer: Buffer.from('kind: [unclosed'),
+    });
+    const start = page.getByRole('button', { name: /^Start import$/ });
+    await expect(start).toBeEnabled();
+    await start.click();
+    await expect(page.getByText('The document was rejected')).toBeVisible();
+    expect(mockControlPlane.importRequestCount()).toBe(1);
+  });
+});

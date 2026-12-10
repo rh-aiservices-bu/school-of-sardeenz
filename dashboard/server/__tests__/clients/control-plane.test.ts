@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unnecessary-type-assertion, @typescript-eslint/unbound-method */
 // @vitest-environment node
 import { Headers } from 'undici';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -831,5 +832,75 @@ describe('ControlPlaneClient weights placement token split', () => {
     await client.startWeightsPlacement({ reference: 'oras://r/x@sha256:a', name: 'm' });
 
     expect(authorization()).toBeNull();
+  });
+});
+
+describe('ControlPlaneClient text mode (model export)', () => {
+  let localClient: InstanceType<typeof ControlPlaneClient>;
+  beforeEach(() => {
+    fetchSpy.mockReset();
+    vi.stubGlobal('fetch', fetchSpy);
+    localClient = new ControlPlaneClient(mockConfig, { delaysMs: ZERO_DELAYS });
+  });
+  it('requestText returns status, contentType and body', async () => {
+    const text = 'kind: SardeenzModelList';
+    const spy = fetchSpy as never;
+    (spy as unknown as { mockResolvedValue(v: unknown): void }).mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: () => Promise.resolve(text),
+      json: () => Promise.resolve(JSON.parse('{}')),
+      headers: new Headers({ 'content-type': 'application/yaml; charset=utf-8' }),
+    } as unknown as Response);
+
+    const res = await localClient.requestText('GET', '/api/v1/model-export?format=yaml');
+    expect(res).toEqual({ status: 200, contentType: 'application/yaml; charset=utf-8', body: text });
+    expect(firstCallUrl()).toContain('/api/v1/model-export');
+  });
+
+  it('requestText retries a 503 NOT_LEADER and returns the later body', async () => {
+    const yaml = 'kind: SardeenzModelList';
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
+    fetchSpy
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        text: () => Promise.resolve(JSON.stringify({ code: 'NOT_LEADER' })),
+        json: () => Promise.resolve({ code: 'NOT_LEADER' }),
+        headers: new Headers({ 'content-type': 'application/json' }),
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: () => Promise.resolve(yaml),
+        json: () => Promise.resolve({}),
+        headers: new Headers({ 'content-type': 'application/yaml' }),
+      } as unknown as Response);
+
+    const res = await localClient.requestText('GET', '/api/v1/model-export?format=yaml');
+    expect(res.body).toBe(yaml);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('requestText hands back a residual NOT_LEADER text once the budget is spent', async () => {
+    const body = JSON.stringify({ code: 'NOT_LEADER' });
+    fetchSpy.mockResolvedValue({
+      ok: false,
+      status: 503,
+      text: () => Promise.resolve(body),
+      json: () => Promise.resolve(JSON.parse(body)),
+      headers: new Headers({ 'content-type': 'application/json' }),
+    } as unknown as Response);
+
+    const res = await localClient.requestText('GET', '/api/v1/model-export?format=yaml');
+    expect(res.status).toBe(503);
+    expect(res.body).toBe(body);
+  });
+
+  it('request is unchanged for JSON', async () => {
+    const payload = { models: [{ modelName: 'm1' }] };
+    fetchSpy.mockResolvedValue(makeFetchResponse(200, payload));
+    const result = await localClient.listModels();
+    expect(result).toEqual({ status: 200, data: payload });
   });
 });

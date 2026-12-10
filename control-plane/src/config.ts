@@ -54,6 +54,18 @@ export interface Config {
    * lapsed `info` key).
    */
   readonly workerVanishedAfterTicks: number;
+  /**
+   * `SARDEENZ_MODEL_IMPORT_MAX_MODELS`: entries accepted in one import document. Integer 1–200,
+   * default 50 — a bulk destructive job is deliberately bounded.
+   */
+  readonly modelImportMaxModels: number;
+  /**
+   * `SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES`: characters accepted in one import document.
+   * Integer 1024–1048576, default 1048576; the JSON-wrapped HTTP body is bounded at 4 MiB on
+   * both hops, and the contract's `document.maxLength` is 1048576, so the knob can only tighten
+   * the contract's cap — a larger value could never be carried.
+   */
+  readonly modelImportMaxDocumentBytes: number;
   // Runner catalog + SIF import
   readonly runnerCatalogUrl: string;
   readonly allowInsecureCatalog: boolean;
@@ -277,6 +289,37 @@ function workerVanishedAfterTicksEnv(): number {
   return parsed;
 }
 
+/** `SARDEENZ_MODEL_IMPORT_MAX_MODELS`: entries per import document, 1–200 (default 50). */
+function modelImportMaxModelsEnv(): number {
+  const raw = process.env['SARDEENZ_MODEL_IMPORT_MAX_MODELS'];
+  if (raw === undefined) return 50;
+  const parsed = /^-?\d+$/.test(raw.trim()) ? parseInt(raw, 10) : NaN;
+  if (Number.isNaN(parsed) || parsed < 1 || parsed > 200) {
+    throw new Error(
+      `Environment variable SARDEENZ_MODEL_IMPORT_MAX_MODELS must be an integer between 1 and 200, got: ${raw}`,
+    );
+  }
+  return parsed;
+}
+
+/**
+ * `SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES`: characters per import document, 1024–1048576
+ * (default 1048576). The ceiling is the contract's `document.maxLength`: the body carrying it is
+ * JSON-escaped and bounded at 4 MiB on both hops, so a larger configured value could never be
+ * transmitted — and a body the transport itself rejects would surface as a bare 413.
+ */
+function modelImportMaxDocumentBytesEnv(): number {
+  const raw = process.env['SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES'];
+  if (raw === undefined) return 1_048_576;
+  const parsed = /^-?\d+$/.test(raw.trim()) ? parseInt(raw, 10) : NaN;
+  if (Number.isNaN(parsed) || parsed < 1024 || parsed > 1_048_576) {
+    throw new Error(
+      `Environment variable SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES must be an integer between 1024 and 1048576, got: ${raw}`,
+    );
+  }
+  return parsed;
+}
+
 const DEFAULT_CATALOG_URL =
   'https://raw.githubusercontent.com/rh-aiservices-bu/school-of-sardeenz/refs/heads/main/runners.yaml';
 
@@ -403,6 +446,8 @@ export function loadConfig(): Config {
     reconciliationIntervalSecs: intEnv('SARDEENZ_RECONCILIATION_INTERVAL_SECS', 30),
     recoveryStalledAfterTicks: recoveryStalledAfterTicksEnv(),
     workerVanishedAfterTicks: workerVanishedAfterTicksEnv(),
+    modelImportMaxModels: modelImportMaxModelsEnv(),
+    modelImportMaxDocumentBytes: modelImportMaxDocumentBytesEnv(),
     runnerCatalogUrl: optionalEnv('SARDEENZ_RUNNER_CATALOG_URL', DEFAULT_CATALOG_URL),
     // Plaintext http:// catalog sources are rejected by default (see CatalogService); this is an
     // explicit opt-in for trusted-network / dev setups that can't use https.

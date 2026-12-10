@@ -1191,6 +1191,230 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/model-export:
+    get:
+      operationId: exportModels
+      summary: Export every model configuration as a portable document
+      description: |
+        Builds a `SardeenzModelList` document from the model records: configuration only
+        (`modelName`, `displayName`, `servedModelName`, `runnerType`, `modelPath`,
+        `requiredMemory`, `deviceType`, `tensorParallel`, `engineConfig`, `engineArgs`,
+        `runtimeModule`, `pinned`, `allowCoLocation`, `allowUnsafeWeights`). Lifecycle state,
+        instances, placement, measured memory and timestamps are never exported. Instance-only
+        names (Redis instances with no configuration row) carry no configuration and are omitted.
+
+        `requiredMemory` is a placement input, never a measured or reserved figure. A legacy row
+        without one is exported as `0` and logged; importing that entry is rejected (the deploy
+        rule is `requiredMemory > 0`).
+
+        A read: any replica answers, including a follower. Not leader-gated.
+      tags:
+        - Models
+      parameters:
+        - name: format
+          in: query
+          required: false
+          description: Serialization of the document. Defaults to `json`.
+          schema:
+            type: string
+            enum:
+              - json
+              - yaml
+            default: json
+      responses:
+        "200":
+          description: The export document in the requested format
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelExportDocument"
+            application/yaml:
+              schema:
+                type: string
+                description: The same document serialized as YAML (`kind` first).
+        "400":
+          description: Unknown `format` (only `json` and `yaml` are accepted)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The model records could not be read
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/model-imports:
+    post:
+      operationId: startModelImport
+      summary: Validate and start one model import job (leader only)
+      description: |
+        Validates the whole document before touching anything: the structural pass (`kind`,
+        `version`, entry field rules, duplicate `modelName`, caps), then every entry's weights
+        path (containment, refusal scan, marker check), then a preflight over every model the
+        plan would destroy. Nothing is stopped, deleted or created on a `400` or `409`.
+
+        On `202` the job runs detached and is observed by polling
+        `GET /api/v1/model-imports/{importId}` (no SSE event type exists for imports). Execution
+        is sequential; a failure after execution starts is reported per operation and is never
+        rolled back. At most one import may be `RUNNING` cluster-wide.
+
+        `400` `IMPORT_DOCUMENT_INVALID` with `details.reason` one of `unparseable`, `too-large`,
+        `too-many-models`, `invalid`; entry failures are in `details.errors` (all of them, up to
+        50). A request body over the 4 MiB transport limit is answered as `too-large`. A malformed
+        envelope (`mode`, `document`, `onExisting`) is `400` `INVALID_REQUEST` and nothing is
+        parsed. `409` `INVALID_STATE` with `details.reason` `import-in-progress` (plus
+        `details.importId`) or `import-blocked` (plus `details.blockers[]`). Leader-only: a
+        follower answers the retryable `503` `NOT_LEADER` before validating anything.
+      tags:
+        - Models
+      parameters:
+        - $ref: "#/components/parameters/ActorHeader"
+        - $ref: "#/components/parameters/ActorRolesHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ModelImportRequest"
+      responses:
+        "202":
+          description: Import accepted and running; poll its status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelImportStatus"
+        "400":
+          description: |
+            Unparseable, over-size, over-count or invalid document, or a malformed request
+            envelope. `code` is `IMPORT_DOCUMENT_INVALID` for a document problem — `details.reason`
+            is `unparseable`, `too-large` (including a request body over the 4 MiB transport
+            limit), `too-many-models` or `invalid`, and `details.errors` lists every entry
+            failure — and `INVALID_REQUEST` for an envelope-level check (`mode`, `document`,
+            `onExisting`) that fails before the document is parsed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: |
+            Refused before any work. `code` is `INVALID_STATE`; `details.reason` is a free-form
+            string: `import-in-progress` (with `details.importId` of the running job) or
+            `import-blocked` (with `details.blockers[]`, one
+            `{ modelName, reason, state?, instanceId? }` per planned delete that cannot proceed;
+            `reason` is `transient-state`, `operation-in-progress` or `move-in-progress`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Unexpected failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: |
+            `NOT_LEADER` when the serving replica does not hold the leader Lease (thrown before
+            any work, safe to retry), or `MODEL_IMPORT_FAILED` when the job could not be
+            registered in the shared ledger (nothing ran).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    get:
+      operationId: listModelImports
+      summary: In-flight imports plus the last 20 terminal ones, newest first
+      description: Read-only; any replica answers from the shared Redis ledger.
+      tags:
+        - Models
+      responses:
+        "200":
+          description: Import jobs, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - imports
+                properties:
+                  imports:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ModelImportStatus"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The shared ledger could not be read
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/model-imports/{importId}:
+    parameters:
+      - name: importId
+        in: path
+        required: true
+        description: Import id returned by `startModelImport`.
+        schema:
+          type: string
+          pattern: '^[A-Za-z0-9-]{1,64}$'
+    get:
+      operationId: getModelImport
+      summary: Status of one import job (any replica)
+      description: Read-only from the shared ledger; id validation happens before any Redis read.
+      tags:
+        - Models
+      responses:
+        "200":
+          description: Import status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelImportStatus"
+        "400":
+          description: Malformed `importId` (characters outside `[A-Za-z0-9-]`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No import with that id (`code` is `MODEL_IMPORT_NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The shared ledger could not be read
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   # ---------------------------------------------------------------------------
   # Workers
   # ---------------------------------------------------------------------------
@@ -2473,6 +2697,290 @@ components:
         message:
           type: string
           description: Human-readable status message.
+
+    ModelExportDocument:
+      type: object
+      description: |
+        Portable model-list document. A wrapper object (not a bare array) so `kind` and `version`
+        gate forward compatibility: an importer refuses a different discriminator or version.
+      required:
+        - kind
+        - version
+        - exportedAt
+        - models
+      properties:
+        kind:
+          type: string
+          enum:
+            - SardeenzModelList
+          description: Fixed document discriminator.
+        version:
+          type: integer
+          enum:
+            - 1
+          description: Document format version.
+        exportedAt:
+          type: string
+          format: date-time
+          description: When the document was built. Informational; an import ignores it.
+        models:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelExportEntry"
+
+    ModelExportEntry:
+      type: object
+      description: |
+        The deployable configuration of one model — exactly the fields `POST /api/v1/models`
+        accepts, and nothing about runtime state, instances, placement, measured memory or
+        timestamps. Absent optional fields are omitted, never `null`.
+      required:
+        - modelName
+        - runnerType
+        - modelPath
+        - requiredMemory
+      properties:
+        modelName:
+          type: string
+          pattern: '^[A-Za-z0-9._/-]{1,200}$'
+          maxLength: 200
+          description: |
+            Configuration name and the duplicate key for an import. Uniqueness is decided on this
+            field only (exact, case-sensitive); `displayName` and `servedModelName` are never
+            uniqueness inputs.
+        displayName:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/displayName"
+        servedModelName:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/servedModelName"
+        runnerType:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/runnerType"
+        modelPath:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/modelPath"
+        requiredMemory:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/requiredMemory"
+        deviceType:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/deviceType"
+        tensorParallel:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/tensorParallel"
+        engineConfig:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/engineConfig"
+        engineArgs:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/engineArgs"
+        runtimeModule:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/runtimeModule"
+        pinned:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/pinned"
+        allowCoLocation:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/allowCoLocation"
+        allowUnsafeWeights:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/allowUnsafeWeights"
+
+    ModelImportMode:
+      type: string
+      description: |
+        How an import treats the existing inventory.
+
+        - `MERGE` — apply the document to the current models, honouring `onExisting`
+        - `REPLACE_ALL` — stop and delete every existing model, then deploy the document
+      enum:
+        - MERGE
+        - REPLACE_ALL
+
+    ModelImportExistingPolicy:
+      type: string
+      description: |
+        Merge behaviour for a `modelName` that already exists. Ignored for `REPLACE_ALL`.
+        `KEEP` skips the entry (the existing model is untouched); `REPLACE` stops and deletes it
+        before creating the entry.
+      enum:
+        - KEEP
+        - REPLACE
+
+    ModelImportRequest:
+      type: object
+      description: |
+        One import submission. `document` is the raw export document (YAML or JSON), not an
+        object: the control plane owns the format, parses it once and normalizes it.
+      required:
+        - mode
+        - document
+      properties:
+        mode:
+          $ref: "#/components/schemas/ModelImportMode"
+        onExisting:
+          allOf:
+            - $ref: "#/components/schemas/ModelImportExistingPolicy"
+          default: KEEP
+          description: |
+            Merge duplicate policy. Defaults to `KEEP`; ignored for `REPLACE_ALL`.
+
+            Note for generated clients: a property carrying `default` is emitted as **required**
+            by the generator (openapi-typescript), the same as `tensorParallel` in
+            `ModelDeploymentRequest`. The control plane still accepts an omitted value and applies
+            `KEEP`; only the generated type insists on it.
+        document:
+          type: string
+          minLength: 1
+          maxLength: 1048576
+          description: |
+            Raw YAML or JSON export document (`kind: SardeenzModelList`, `version: 1`). Capped at
+            1048576 characters; the HTTP body is bounded at 4 MiB on both hops so the JSON-escaped
+            text fits.
+          examples:
+            - |
+              kind: SardeenzModelList
+              version: 1
+              exportedAt: '2026-12-10T12:34:56.789Z'
+              models:
+                - modelName: meta-llama/Llama-3.1-8B-Instruct
+                  runnerType: vllm
+                  modelPath: /weights/meta-llama/Llama-3.1-8B-Instruct
+                  requiredMemory: 17179869184
+
+    ModelImportState:
+      type: string
+      description: |
+        State of one import job.
+
+        - `RUNNING` — the plan is executing
+        - `SUCCEEDED` — every operation succeeded (skips count as success)
+        - `PARTIAL` — the run completed with at least one failed operation
+        - `FAILED` — the run aborted before completing every operation
+        - `INTERRUPTED` — a leader change resolved the job; completed operations keep their result
+      enum:
+        - RUNNING
+        - SUCCEEDED
+        - PARTIAL
+        - FAILED
+        - INTERRUPTED
+
+    ModelImportAction:
+      type: string
+      description: |
+        One planned operation. `DELETE` stops and deletes an existing model, `CREATE` deploys one
+        document entry (exactly one instance), `SKIP` leaves a merge duplicate untouched.
+      enum:
+        - DELETE
+        - CREATE
+        - SKIP
+
+    ModelImportOperationState:
+      type: string
+      description: |
+        Per-operation state. `SKIPPED` is the terminal state of a `SKIP` operation; a `DELETE` or
+        `CREATE` ends `SUCCEEDED` or `FAILED`.
+      enum:
+        - PENDING
+        - RUNNING
+        - SUCCEEDED
+        - FAILED
+        - SKIPPED
+
+    ModelImportOperation:
+      type: object
+      required:
+        - modelName
+        - action
+        - state
+      properties:
+        modelName:
+          type: string
+          description: The configuration name this operation acts on.
+        action:
+          $ref: "#/components/schemas/ModelImportAction"
+        state:
+          $ref: "#/components/schemas/ModelImportOperationState"
+        message:
+          type: string
+          description: Failure reason or other human-readable detail; absent on success.
+
+    ModelImportSummary:
+      type: object
+      description: Planned and settled counts. `skip` counts skip operations (always successful).
+      required:
+        - delete
+        - create
+        - skip
+      properties:
+        delete:
+          type: object
+          required:
+            - planned
+            - succeeded
+            - failed
+          properties:
+            planned:
+              type: integer
+              minimum: 0
+            succeeded:
+              type: integer
+              minimum: 0
+            failed:
+              type: integer
+              minimum: 0
+        create:
+          type: object
+          required:
+            - planned
+            - succeeded
+            - failed
+          properties:
+            planned:
+              type: integer
+              minimum: 0
+            succeeded:
+              type: integer
+              minimum: 0
+            failed:
+              type: integer
+              minimum: 0
+        skip:
+          type: integer
+          minimum: 0
+
+    ModelImportStatus:
+      type: object
+      description: |
+        One import job. Published by the shared Redis ledger: in-flight jobs plus the last 20
+        terminal ones are served to every replica.
+      required:
+        - importId
+        - state
+        - mode
+        - onExisting
+        - startedAt
+        - updatedAt
+        - operations
+        - summary
+      properties:
+        importId:
+          type: string
+          description: Import id (uuid).
+        state:
+          $ref: "#/components/schemas/ModelImportState"
+        mode:
+          $ref: "#/components/schemas/ModelImportMode"
+        onExisting:
+          $ref: "#/components/schemas/ModelImportExistingPolicy"
+        startedAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+          description: Set when the job reaches a terminal state.
+        message:
+          type: string
+          description: Terminal summary ("3 deleted, 4 created, 2 skipped, 1 failed") or interruption note.
+        operations:
+          type: array
+          items:
+            $ref: "#/components/schemas/ModelImportOperation"
+        summary:
+          $ref: "#/components/schemas/ModelImportSummary"
 
     # -------------------------------------------------------------------------
     # Models — Info / Detail

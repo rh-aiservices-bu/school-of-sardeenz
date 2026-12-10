@@ -187,6 +187,42 @@ describe('global error handler — client disconnect', () => {
   });
 });
 
+describe('global error handler — request body too large', () => {
+  const jsonPost = (url: string, body: unknown) => ({
+    method: 'POST' as const,
+    url,
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify(body),
+  });
+
+  it('answers an over-size import submission with 400 IMPORT_DOCUMENT_INVALID/too-large', async () => {
+    const app = await buildApp(buildDeps());
+    const res = await app.inject(
+      jsonPost('/api/model-imports', { mode: 'MERGE', document: 'x'.repeat(5 * 1024 * 1024) }),
+    );
+    await app.close();
+
+    // The 4 MiB route body limit rejects before the handler: the client gets the control
+    // plane's document-error envelope in the same shape, never a 500.
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ code: string; details: { reason: string } }>()).toMatchObject({
+      code: 'IMPORT_DOCUMENT_INVALID',
+      details: { reason: 'too-large' },
+    });
+  });
+
+  it('keeps other routes at 413 in the project envelope', async () => {
+    const app = await buildApp(buildDeps());
+    const res = await app.inject(
+      jsonPost('/api/models', { modelName: 'm1', pad: 'x'.repeat(2 * 1024 * 1024) }),
+    );
+    await app.close();
+
+    expect(res.statusCode).toBe(413);
+    expect(res.json<{ code: string }>().code).toBe('INVALID_REQUEST');
+  });
+});
+
 describe('graceful shutdown — hijacked streams', () => {
   /**
    * Regression for the #256 e2e teardown hang: a hijacked response is invisible to Fastify's

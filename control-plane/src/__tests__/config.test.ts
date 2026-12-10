@@ -19,6 +19,8 @@ describe('loadConfig', () => {
     'SARDEENZ_POOL_PRESSURE_RELEASE_TARGET_PERCENT',
     'SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS',
     'SARDEENZ_WORKER_VANISHED_AFTER_TICKS',
+    'SARDEENZ_MODEL_IMPORT_MAX_MODELS',
+    'SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES',
     'SARDEENZ_SLEEP_TIMEOUT_SECS',
     'SARDEENZ_SIF_IMPORTER',
     'SARDEENZ_API_TOKEN',
@@ -274,6 +276,20 @@ describe('loadConfig', () => {
       );
     },
   );
+
+  it('defaults the import document cap to the contract maximum (1 MiB)', () => {
+    expect(loadConfig().modelImportMaxDocumentBytes).toBe(1_048_576);
+  });
+
+  it('refuses an import document cap the transport could never carry', () => {
+    // The JSON-wrapped body is bounded at 4 MiB on both hops and the contract caps `document` at
+    // 1048576 characters: a larger configured value would only turn a document error into a
+    // transport 413.
+    process.env['SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES'] = '16777216';
+    expect(() => loadConfig()).toThrow(
+      'SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES must be an integer between 1024 and 1048576',
+    );
+  });
 
   it('allows the placeholder importer only when explicitly requested', () => {
     process.env['SARDEENZ_SIF_IMPORTER'] = 'stub';

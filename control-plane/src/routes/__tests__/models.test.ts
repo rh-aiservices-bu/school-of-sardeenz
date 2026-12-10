@@ -6,10 +6,19 @@ import { join } from 'node:path';
 import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Mock } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { ClusterEventType, ModelLifecycleState, Protocol } from '@sardeenz/types';
+import {
+  ClusterEventType,
+  ModelImportExistingPolicy,
+  ModelImportMode,
+  ModelImportState,
+  ModelLifecycleState,
+  Protocol,
+} from '@sardeenz/types';
 import { registerModelRoutes } from '../models.js';
 import type { RouteDeps } from '../deps.js';
 import type { InstanceState, MoveOperation } from '../../services/model-lifecycle.js';
+import type { NormalizedImportEntry } from '../../services/model-import-document.js';
+import type { ModelImportExecutor } from '../../services/model-import.js';
 import { WorkerHttpError } from '../../clients/worker.js';
 import { StateConflictError } from '../../errors.js';
 import { registry } from '../../health/metrics.js';
@@ -68,6 +77,9 @@ interface Overrides {
   clusterEvents?: Mock;
   weightsPolicy?: Pick<RouteDeps['weightsPolicy'], 'findRefusedWeightFiles'>;
   weightsDir?: string;
+  modelImport?: Partial<RouteDeps['modelImport']>;
+  isLeader?: boolean;
+  resolveRunnerMetadata?: Mock;
 }
 
 function buildApp(over: Overrides = {}): {
@@ -105,8 +117,12 @@ function buildApp(over: Overrides = {}): {
   const createWorkerClient = vi.fn(() => ({ stopRunner, getRunnerByInstance }));
 
   const deps = {
-    config: { weightsDir: over.weightsDir ?? '/weights' },
-    leaderElection: { isLeader: true },
+    config: {
+      weightsDir: over.weightsDir ?? '/weights',
+      modelImportMaxModels: 50,
+      modelImportMaxDocumentBytes: 1048576,
+    },
+    leaderElection: { isLeader: over.isLeader ?? true },
     lifecycle: {
       getInstance,
       getInstancesForModel,
@@ -142,6 +158,30 @@ function buildApp(over: Overrides = {}): {
     weightsPolicy: over.weightsPolicy ?? {
       findRefusedWeightFiles: vi.fn(() => Promise.resolve([])),
     },
+    catalogService: {
+      resolveRunnerMetadata:
+        over.resolveRunnerMetadata ?? vi.fn(() => Promise.resolve({ protocol: Protocol.openai })),
+    },
+    modelImport: {
+      start: vi.fn(async () => ({
+        importId: 'import-1',
+        state: 'RUNNING',
+        mode: 'MERGE',
+        onExisting: 'KEEP',
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        operations: [],
+        summary: {
+          delete: { planned: 0, succeeded: 0, failed: 0 },
+          create: { planned: 0, succeeded: 0, failed: 0 },
+          skip: 0,
+        },
+      })),
+      list: vi.fn(async () => []),
+      get: vi.fn(async () => undefined),
+      syncLeadership: vi.fn(() => Promise.resolve()),
+      ...(over.modelImport ?? {}),
+    } as unknown as RouteDeps['modelImport'],
     workerPool: {
       getWorker:
         over.getWorker ??
@@ -206,6 +246,7 @@ interface DeployOverrides {
   findAll?: Mock;
   findByName?: Mock;
   createModelRecord?: Mock;
+  deleteModelRecord?: Mock;
   setModelState?: Mock;
   createInstanceRecord?: Mock;
   resolveRunnerMetadata?: Mock;
@@ -221,6 +262,8 @@ interface DeployOverrides {
   getEntry?: Mock;
   weightsPolicy?: Pick<RouteDeps['weightsPolicy'], 'findRefusedWeightFiles'>;
   weightsDir?: string;
+  modelImport?: Partial<RouteDeps['modelImport']>;
+  isLeader?: boolean;
 }
 
 function buildDeployApp(over: DeployOverrides = {}): {
@@ -252,8 +295,12 @@ function buildDeployApp(over: DeployOverrides = {}): {
   });
 
   const deps = {
-    config: { weightsDir: over.weightsDir ?? '/weights' },
-    leaderElection: { isLeader: true },
+    config: {
+      weightsDir: over.weightsDir ?? '/weights',
+      modelImportMaxModels: 50,
+      modelImportMaxDocumentBytes: 1048576,
+    },
+    leaderElection: { isLeader: over.isLeader ?? true },
     modelRepository: {
       // Default mirrors ModelRepository.create: echoes params back as a ModelRecord, filling in
       // column defaults for anything the caller didn't set. deployFromRecord (shared by deploy and
@@ -281,7 +328,7 @@ function buildDeployApp(over: DeployOverrides = {}): {
         ),
       findAll: over.findAll ?? vi.fn(() => Promise.resolve([])),
       findByName: over.findByName ?? vi.fn(() => Promise.resolve(null)),
-      delete: vi.fn(() => Promise.resolve()),
+      delete: over.deleteModelRecord ?? vi.fn(() => Promise.resolve()),
     },
     instanceRepository: {
       create: over.createInstanceRecord ?? vi.fn(() => Promise.resolve({})),
@@ -352,6 +399,26 @@ function buildDeployApp(over: DeployOverrides = {}): {
       resolveRunnerMetadata:
         over.resolveRunnerMetadata ?? vi.fn(() => Promise.resolve({ protocol: Protocol.openai })),
     },
+    modelImport: {
+      start: vi.fn(async () => ({
+        importId: 'import-1',
+        state: 'RUNNING',
+        mode: 'MERGE',
+        onExisting: 'KEEP',
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        operations: [],
+        summary: {
+          delete: { planned: 0, succeeded: 0, failed: 0 },
+          create: { planned: 0, succeeded: 0, failed: 0 },
+          skip: 0,
+        },
+      })),
+      list: vi.fn(async () => []),
+      get: vi.fn(async () => undefined),
+      syncLeadership: vi.fn(() => Promise.resolve()),
+      ...(over.modelImport ?? {}),
+    } as unknown as RouteDeps['modelImport'],
     createRunnerClient: vi.fn(() => ({})),
     createWorkerClient: vi.fn(() => ({ stopRunner: vi.fn(() => Promise.resolve()) })),
   } as unknown as RouteDeps;
@@ -4315,5 +4382,608 @@ describe('#303 wake claim loop', () => {
     expect(wakeModel).toHaveBeenCalledWith('m1', INSTANCE_ID, expect.anything(), {
       claimed: true,
     });
+  });
+});
+
+describe('model export / import', () => {
+  const importTempDirs: string[] = [];
+  async function importMakeTempDir(prefix: string): Promise<string> {
+    const d = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+    importTempDirs.push(d);
+    return d;
+  }
+  afterEach(async () => {
+    await Promise.all(importTempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+  });
+
+  const MODEL_RECORD = {
+    id: 'rec-1',
+    name: 'meta-llama/Llama-3.1-8B-Instruct',
+    runnerType: 'vllm',
+    modelPath: '/weights/meta-llama',
+    requiredMemory: 1024,
+    deviceType: 'CUDA',
+    tensorParallel: 1,
+    engineConfig: { hello: 'world' },
+    engineArgs: ['--max-model-len=8192'],
+    runtimeModule: 'vllm-0.21',
+    servedModelName: 'meta-llama/Llama-3.1-8B-Instruct',
+    displayName: 'Llama 8B',
+    pinned: false,
+    allowCoLocation: false,
+    allowUnsafeWeights: false,
+    createdAt: new Date('2026-12-10T12:00:00.000Z'),
+    updatedAt: new Date('2026-12-10T12:00:00.000Z'),
+  };
+
+  it('GET /api/v1/model-export returns configuration only', async () => {
+    const { app } = buildApp({
+      findAll: vi.fn(async () => [MODEL_RECORD]),
+      getAllInstances: vi.fn(async () => []),
+    });
+    const res = await app.inject({ method: 'GET', url: '/api/v1/model-export?format=json' });
+    expect(res.statusCode).toBe(200);
+    const doc = res.json<{
+      kind: string;
+      version: number;
+      exportedAt: string;
+      models: Array<Record<string, unknown>>;
+    }>();
+    expect(doc.models[0]).toMatchObject({
+      modelName: MODEL_RECORD.name,
+      runnerType: MODEL_RECORD.runnerType,
+      engineConfig: { hello: 'world' },
+      engineArgs: ['--max-model-len=8192'],
+    });
+    const text = res.body;
+    expect(text).not.toContain('currentMemory');
+    expect(text).not.toContain('lastInferenceAt');
+    expect(text).not.toContain('"state"');
+    expect(text).not.toContain('createdAt');
+  });
+
+  it('serves application/yaml when asked', async () => {
+    const { app } = buildApp({
+      findAll: vi.fn(async () => [MODEL_RECORD]),
+      getAllInstances: vi.fn(async () => []),
+    });
+    const res = await app.inject({ method: 'GET', url: '/api/v1/model-export?format=yaml' });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toMatch(/^application\/yaml/);
+    expect(res.body).toContain('kind: SardeenzModelList');
+  });
+
+  it('400 on an unknown format', async () => {
+    const { app } = buildApp({ findAll: vi.fn(async () => []) });
+    const res = await app.inject({ method: 'GET', url: '/api/v1/model-export?format=toml' });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('logs a warn for an instance-only name', async () => {
+    const { app, logWarn } = buildApp({
+      findAll: vi.fn(async () => []),
+      getAllInstances: vi.fn(async () => [
+        { modelName: 'instance-only', instanceId: 'inst-1', state: 'ACTIVE' } as never,
+      ]),
+    });
+    await app.inject({ method: 'GET', url: '/api/v1/model-export?format=json' });
+    expect(logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({ modelName: 'instance-only' }),
+      expect.stringContaining('no configuration row'),
+    );
+  });
+
+  it('POST /api/v1/model-imports returns 400 with entry errors and writes nothing', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-400-');
+    const createModel = vi.fn();
+    const { app } = buildDeployApp({
+      weightsDir,
+      createModelRecord: createModel,
+      findAll: vi.fn(async () => []),
+      getAllInstances: vi.fn(async () => []),
+    });
+
+    const payload = {
+      mode: 'MERGE',
+      document: `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: bad-name
+    runnerType: vllm
+    modelPath: /weights/bad
+    requiredMemory: 1024
+    servedModelName: "bad name"
+`,
+    };
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ code: string }>().code).toBe('IMPORT_DOCUMENT_INVALID');
+    expect(res.json<{ details: { errors: unknown[] } }>().details.errors.length).toBeGreaterThan(0);
+    expect(createModel).not.toHaveBeenCalled();
+  });
+
+  it('400 on an unparseable document', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-unparseable-');
+    const { app } = buildDeployApp({
+      weightsDir,
+      findAll: vi.fn(async () => []),
+      getAllInstances: vi.fn(async () => []),
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: {
+        mode: 'MERGE',
+        document: 'kind: [unclosed',
+      },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ code: string }>().code).toBe('IMPORT_DOCUMENT_INVALID');
+    expect(res.json<{ details: { reason: string } }>().details.reason).toBe('unparseable');
+  });
+
+  it('409 with blockers', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-blocked-');
+    const markerDir = join(weightsDir, 'ok-model');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    const { app } = buildDeployApp({
+      weightsDir,
+      modelImport: {
+        start: vi.fn(async () => {
+          throw Object.assign(new Error('blocked'), {
+            statusCode: 409,
+            code: 'INVALID_STATE',
+            details: {
+              reason: 'import-blocked',
+              blockers: [
+                {
+                  modelName: 'a',
+                  reason: 'transient-state',
+                  state: 'DRAINING',
+                  instanceId: 'inst-1',
+                },
+              ],
+            },
+          });
+          return undefined as never;
+        }),
+      },
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: {
+        mode: 'MERGE',
+        onExisting: 'REPLACE',
+        document: `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: a
+    runnerType: vllm
+    modelPath: ${markerDir}
+    requiredMemory: 1024
+`,
+      },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(
+      res.json<{ code: string; details: { reason: string; blockers: unknown[] } }>().details.reason,
+    ).toBe('import-blocked');
+    expect(
+      res.json<{ code: string; details: { reason: string; blockers: unknown[] } }>().details
+        .blockers[0],
+    ).toMatchObject({ modelName: 'a' });
+  });
+
+  it('409 import-in-progress', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-in-progress-');
+    const markerDir = join(weightsDir, 'ok-model-2');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    const { app } = buildDeployApp({
+      isLeader: true,
+      weightsDir,
+      modelImport: {
+        start: vi.fn(async () => {
+          throw Object.assign(new Error('in progress'), {
+            statusCode: 409,
+            code: 'INVALID_STATE',
+            details: { reason: 'import-in-progress', importId: 'running-1' },
+          });
+          return undefined as never;
+        }),
+      },
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: {
+        mode: 'MERGE',
+        document: `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: a
+    runnerType: vllm
+    modelPath: ${markerDir}
+    requiredMemory: 1024
+`,
+      },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json<{ details: { importId: string } }>().details.importId).toBe('running-1');
+  });
+
+  it('202 + plan for merge/keep, merge/replace and replace-all', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-202-');
+    const markerDir = join(weightsDir, 'm1');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    const start = vi.fn(
+      async (input: {
+        mode: ModelImportMode;
+        onExisting: ModelImportExistingPolicy;
+        entries: NormalizedImportEntry[];
+      }) =>
+        ({
+          importId: 'import-1',
+          state: ModelImportState.RUNNING,
+          mode: input.mode,
+          onExisting: input.onExisting,
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          operations: input.entries.map(
+            (entry: NormalizedImportEntry) =>
+              ({
+                modelName: entry.modelName,
+                action: ModelImportState.RUNNING, // placeholder; typed loosely — the route renders 202 after the call
+                state: ModelImportState.RUNNING,
+              }) as never,
+          ),
+          summary: {
+            delete: { planned: 0, succeeded: 0, failed: 0 },
+            create: { planned: input.entries.length, succeeded: 0, failed: 0 },
+            skip: 0,
+          },
+        }) as never,
+    );
+
+    for (const [mode, onExisting] of [
+      ['MERGE', 'KEEP'],
+      ['MERGE', 'REPLACE'],
+      ['REPLACE_ALL', 'KEEP'],
+    ] as const) {
+      const { app } = buildDeployApp({
+        weightsDir,
+        modelImport: { start },
+      });
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/model-imports',
+        payload: {
+          mode,
+          onExisting,
+          document: `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: m1
+    runnerType: vllm
+    modelPath: ${markerDir}
+    requiredMemory: 1024
+`,
+        },
+      });
+      expect(res.statusCode).toBe(202);
+      expect(start.mock.calls.at(-1)?.[0]).toMatchObject({ mode, entries: [{ modelName: 'm1' }] });
+    }
+  });
+
+  it('503 NOT_LEADER on a follower while export still 200', async () => {
+    const { app } = buildDeployApp({
+      isLeader: false,
+      modelImport: {
+        start: vi.fn(async () => ({ importId: 'x', state: ModelImportState.RUNNING })) as never,
+      },
+      findAll: vi.fn(async () => []),
+      getAllInstances: vi.fn(async () => []),
+    });
+
+    const postRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: { mode: 'MERGE', document: 'x' },
+    });
+    expect(postRes.statusCode).toBe(503);
+    expect(postRes.json<{ code: string }>().code).toBe('NOT_LEADER');
+
+    const getRes = await app.inject({ method: 'GET', url: '/api/v1/model-export?format=json' });
+    expect(getRes.statusCode).toBe(200);
+  });
+
+  it('GET /api/v1/model-imports/:id returns the ledger row and 404s with MODEL_IMPORT_NOT_FOUND', async () => {
+    const status = {
+      importId: 'id-1',
+      state: ModelImportState.SUCCEEDED,
+      mode: ModelImportMode.MERGE,
+      onExisting: ModelImportExistingPolicy.KEEP,
+      startedAt: '2026-12-10T00:00:00.000Z',
+      updatedAt: '2026-12-10T00:00:00.000Z',
+      operations: [],
+      summary: {
+        delete: { planned: 0, succeeded: 0, failed: 0 },
+        create: { planned: 0, succeeded: 0, failed: 0 },
+        skip: 0,
+      },
+    };
+    const { app } = buildApp({
+      modelImport: {
+        get: vi.fn(async (id: string) => (id === 'id-1' ? status : undefined)),
+      },
+    });
+
+    const ok = await app.inject({ method: 'GET', url: '/api/v1/model-imports/id-1' });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json<{ importId: string }>().importId).toBe('id-1');
+
+    const miss = await app.inject({ method: 'GET', url: '/api/v1/model-imports/missing' });
+    expect(miss.statusCode).toBe(404);
+    expect(miss.json<{ code: string }>().code).toBe('MODEL_IMPORT_NOT_FOUND');
+  });
+
+  it('rejects an importId with a path separator/glob char', async () => {
+    const get = vi.fn();
+    const { app } = buildApp({ modelImport: { get } as never });
+    const ids = ['bad*id', 'bad?id', 'bad[id', 'bad:id', 'bad/id', ' '];
+    for (const id of ids) {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/v1/model-imports/${encodeURIComponent(id)}`,
+      });
+      expect(res.statusCode).toBe(400);
+    }
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  // The route hands the real executor to `modelImport.start`; these cases drive it directly so
+  // the executor's refusal classification, claim lifetime and ledger wording are covered.
+  type StartInput = Parameters<RouteDeps['modelImport']['start']>[0];
+
+  const IMPORT_STATUS = {
+    importId: 'import-1',
+    state: ModelImportState.RUNNING,
+    mode: ModelImportMode.MERGE,
+    onExisting: ModelImportExistingPolicy.KEEP,
+    startedAt: '2026-12-10T00:00:00.000Z',
+    updatedAt: '2026-12-10T00:00:00.000Z',
+    operations: [],
+    summary: {
+      delete: { planned: 0, succeeded: 0, failed: 0 },
+      create: { planned: 0, succeeded: 0, failed: 0 },
+      skip: 0,
+    },
+  };
+
+  function importDocFor(modelPath: string): { mode: string; document: string } {
+    return {
+      mode: 'MERGE',
+      document: `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: m1
+    runnerType: vllm
+    modelPath: ${modelPath}
+    requiredMemory: 1024
+`,
+    };
+  }
+
+  it('a row-only delete releases the claim so the same import can recreate the model', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-rowonly-');
+    const markerDir = join(weightsDir, 'm1');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    let destroyResult: { ok: boolean; removed?: boolean } | undefined;
+    let createResult: { ok: boolean; state?: string } | undefined;
+    const { app } = buildDeployApp({
+      weightsDir,
+      findByName: vi.fn(() => Promise.resolve({ ...MODEL_RECORD, name: 'm1' })),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+      place: vi.fn(() => ({ workerId: 'w1', devices: [{ deviceIndex: 0 }] })),
+      modelImport: {
+        start: vi.fn(async (_input: unknown, executor: ModelImportExecutor) => {
+          const entry: NormalizedImportEntry = {
+            modelName: 'm1',
+            runnerType: 'vllm',
+            modelPath: markerDir,
+            requiredMemory: 1024,
+            tensorParallel: 1,
+            pinned: false,
+            allowCoLocation: false,
+            allowUnsafeWeights: false,
+          };
+          destroyResult = await executor.destroy('m1', 'req-1');
+          createResult = await executor.create(entry, 'req-1');
+          return IMPORT_STATUS as never;
+        }),
+      },
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: importDocFor(markerDir),
+    });
+    expect(res.statusCode).toBe(202);
+    expect(destroyResult).toEqual({ ok: true });
+    // Without the claim release this is refused by `assertLaunchAllowed` (delete-in-progress).
+    expect(createResult).toMatchObject({ ok: true, state: 'STARTING' });
+  });
+
+  it('reports a transient instance as transient-state for an import delete, with state and id', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-transient-');
+    const markerDir = join(weightsDir, 'm1');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    let destroyResult: { ok: boolean; message?: string } | undefined;
+    const { app, logWarn } = buildDeployApp({
+      weightsDir,
+      findByName: vi.fn(() => Promise.resolve({ ...MODEL_RECORD, name: 'm1' })),
+      getInstancesForModel: vi.fn(() =>
+        Promise.resolve([
+          { ...ACTIVE_STATE, modelName: 'm1', state: ModelLifecycleState.DRAINING },
+        ]),
+      ),
+      modelImport: {
+        start: vi.fn(async (_input: unknown, executor: ModelImportExecutor) => {
+          destroyResult = await executor.destroy('m1', 'req-1');
+          return IMPORT_STATUS as never;
+        }),
+      },
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: importDocFor(markerDir),
+    });
+    expect(res.statusCode).toBe(202);
+    expect(destroyResult?.ok).toBe(false);
+    expect(destroyResult?.message).toContain('is in DRAINING state');
+    expect(logWarn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelName: 'm1',
+        reason: 'transient-state',
+        state: 'DRAINING',
+        instanceId: INSTANCE_ID,
+      }),
+      'Model import delete refused',
+    );
+  });
+
+  it('stores a generic message, never the raw error, when an import destroy fails unexpectedly', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-destroy-raw-');
+    const markerDir = join(weightsDir, 'm1');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    let destroyResult: { ok: boolean; message?: string } | undefined;
+    const { app, logError } = buildDeployApp({
+      weightsDir,
+      findByName: vi.fn(() => Promise.resolve({ ...MODEL_RECORD, name: 'm1' })),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+      deleteModelRecord: vi.fn(() =>
+        Promise.reject(new Error('connect ECONNREFUSED 10.0.0.9:5432')),
+      ),
+      modelImport: {
+        start: vi.fn(async (_input: unknown, executor: ModelImportExecutor) => {
+          destroyResult = await executor.destroy('m1', 'req-1');
+          return IMPORT_STATUS as never;
+        }),
+      },
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: importDocFor(markerDir),
+    });
+    expect(res.statusCode).toBe(202);
+    expect(destroyResult).toEqual({
+      ok: false,
+      message: 'operation failed; see control-plane logs',
+    });
+    expect(JSON.stringify(destroyResult)).not.toContain('10.0.0.9');
+    expect(logError).toHaveBeenCalledWith(
+      expect.objectContaining({ modelName: 'm1' }),
+      'Model import delete failed',
+    );
+  });
+
+  it('stores a generic message, never the raw error, when an import row create fails unexpectedly', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-create-raw-');
+    const markerDir = join(weightsDir, 'm1');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    let createResult: { ok: boolean; message?: string } | undefined;
+    const { app, logError } = buildDeployApp({
+      weightsDir,
+      createModelRecord: vi.fn(() =>
+        Promise.reject(new Error('connection terminated unexpectedly host=10.0.0.9')),
+      ),
+      modelImport: {
+        start: vi.fn(async (_input: unknown, executor: ModelImportExecutor) => {
+          const entry: NormalizedImportEntry = {
+            modelName: 'm1',
+            runnerType: 'vllm',
+            modelPath: markerDir,
+            requiredMemory: 1024,
+            tensorParallel: 1,
+            pinned: false,
+            allowCoLocation: false,
+            allowUnsafeWeights: false,
+          };
+          createResult = await executor.create(entry, 'req-1');
+          return IMPORT_STATUS as never;
+        }),
+      },
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: importDocFor(markerDir),
+    });
+    expect(res.statusCode).toBe(202);
+    expect(createResult).toEqual({
+      ok: false,
+      message: 'operation failed; see control-plane logs',
+    });
+    expect(JSON.stringify(createResult)).not.toContain('10.0.0.9');
+    expect(logError).toHaveBeenCalledWith(
+      expect.objectContaining({ modelName: 'm1' }),
+      'Model import row create failed',
+    );
+  });
+
+  it('forwards the asserted actor to the import job (service when none is asserted)', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-actor-');
+    const markerDir = join(weightsDir, 'm1');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    const start = vi.fn((input: StartInput) =>
+      Promise.resolve({ ...IMPORT_STATUS, mode: input.mode } as never),
+    );
+    const { app } = buildDeployApp({ weightsDir, modelImport: { start } });
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      headers: { 'x-sardeenz-actor': 'alice' },
+      payload: importDocFor(markerDir),
+    });
+    expect(start.mock.calls[0]?.[0]).toMatchObject({ actor: 'alice' });
+
+    const second = vi.fn((input: StartInput) =>
+      Promise.resolve({ ...IMPORT_STATUS, mode: input.mode } as never),
+    );
+    const { app: app2 } = buildDeployApp({ weightsDir, modelImport: { start: second } });
+    await app2.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: importDocFor(markerDir),
+    });
+    expect(second.mock.calls[0]?.[0]).toMatchObject({ actor: 'service' });
   });
 });

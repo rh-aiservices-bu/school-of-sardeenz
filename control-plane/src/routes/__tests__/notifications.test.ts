@@ -45,6 +45,7 @@ function toDeps(mockNotifications: MockNotifications): RouteDeps {
     weightsBrowser: {} as RouteDeps['weightsBrowser'],
     weightsPolicy: {} as RouteDeps['weightsPolicy'],
     weightsPlacement: {} as RouteDeps['weightsPlacement'],
+    modelImport: {} as RouteDeps['modelImport'],
     proxyProtocols: {} as RouteDeps['proxyProtocols'],
     createRunnerClient: vi.fn(),
     createWorkerClient: vi.fn(),

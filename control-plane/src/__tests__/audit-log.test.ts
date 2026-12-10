@@ -38,6 +38,8 @@ function makeConfig(apiToken: string): Config {
     reconciliationIntervalSecs: 30,
     recoveryStalledAfterTicks: 10,
     workerVanishedAfterTicks: 3,
+    modelImportMaxModels: 50,
+    modelImportMaxDocumentBytes: 1048576,
     runnerCatalogUrl: 'http://catalog.test/runners.yaml',
     modulesDir: '/modules',
     weightsDir: '/weights',
@@ -415,6 +417,14 @@ describe('control plane audit log', () => {
   it('builds with the real route set, including the proxy-only wake route', async () => {
     const { app } = await buildApp('secret-token');
     expect(app.hasRoute({ method: 'POST', url: '/api/v1/wake' })).toBe(true);
+    await app.close();
+  });
+
+  it('builds with the tabled model-import route (the boot guard covers it)', async () => {
+    // `onRoute` throws for an untabled mutating /api/v1 route, so this is the proof the import
+    // submission route carries an ACTION_NAMES entry: buildServer completes.
+    const { app } = await buildApp('secret-token');
+    expect(app.hasRoute({ method: 'POST', url: '/api/v1/model-imports' })).toBe(true);
     await app.close();
   });
 });

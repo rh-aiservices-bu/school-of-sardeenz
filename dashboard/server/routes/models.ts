@@ -299,4 +299,102 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       }
     },
   );
+
+  // ---------------------------------------------------------------------------
+  // Model list export / import — transport only: the control plane owns the document format.
+  // ---------------------------------------------------------------------------
+
+  // GET /api/model-export — relay the document text with a download filename.
+  app.get<{ Querystring: { format?: string | string[] } }>(
+    '/api/model-export',
+    { preHandler: [app.authenticate, app.requireRole('admin-readonly')] },
+    async (request, reply) => {
+      const raw = request.query.format;
+      if (raw !== undefined && (typeof raw !== 'string' || !['yaml', 'json'].includes(raw))) {
+        throw BffError.invalidRequest('format must be yaml or json');
+      }
+      const format: 'json' | 'yaml' = raw === 'yaml' ? 'yaml' : 'json';
+      const upstream = composeUpstreamSignal(deps.config.upstreamTimeoutMs, reply);
+      try {
+        const { status, contentType, body } = await deps.controlPlane.exportModels(
+          format,
+          upstream.signal,
+        );
+        if (status < 200 || status >= 300) {
+          // Relay the upstream JSON envelope verbatim; fall back to the BFF error only when the
+          // body was not JSON at all.
+          let data: unknown;
+          try {
+            data = JSON.parse(body);
+          } catch {
+            throw BffError.upstreamError('Control plane returned a non-JSON export error', {
+              status,
+            });
+          }
+          return reply.code(status).send(data);
+        }
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        return reply
+          .type(contentType || (format === 'yaml' ? 'application/yaml' : 'application/json'))
+          .header(
+            'Content-Disposition',
+            `attachment; filename="sardeenz-models-${stamp}.${format}"`,
+          )
+          .send(body);
+      } finally {
+        upstream.done();
+      }
+    },
+  );
+
+  // POST /api/model-imports — forward the submission body verbatim.
+  app.post(
+    '/api/model-imports',
+    { preHandler: [app.authenticate, app.requireRole('admin')], bodyLimit: 4 * 1024 * 1024 },
+    async (request, reply) => {
+      const upstream = composeUpstreamSignal(deps.config.upstreamTimeoutMs, reply);
+      try {
+        const { status, data } = await deps.controlPlane.startModelImport(
+          request.body,
+          upstream.signal,
+        );
+        return reply.code(status).send(data);
+      } finally {
+        upstream.done();
+      }
+    },
+  );
+
+  // GET /api/model-imports — list in-flight plus terminal jobs (any replica).
+  app.get(
+    '/api/model-imports',
+    { preHandler: [app.authenticate, app.requireRole('admin-readonly')] },
+    async (_request, reply) => {
+      const upstream = composeUpstreamSignal(deps.config.upstreamTimeoutMs, reply);
+      try {
+        const { status, data } = await deps.controlPlane.listModelImports(upstream.signal);
+        return reply.code(status).send(data);
+      } finally {
+        upstream.done();
+      }
+    },
+  );
+
+  // GET /api/model-imports/:id — one job's status (any replica).
+  app.get<{ Params: { id: string } }>(
+    '/api/model-imports/:id',
+    { preHandler: [app.authenticate, app.requireRole('admin-readonly')] },
+    async (request, reply) => {
+      const upstream = composeUpstreamSignal(deps.config.upstreamTimeoutMs, reply);
+      try {
+        const { status, data } = await deps.controlPlane.getModelImport(
+          request.params.id,
+          upstream.signal,
+        );
+        return reply.code(status).send(data);
+      } finally {
+        upstream.done();
+      }
+    },
+  );
 }

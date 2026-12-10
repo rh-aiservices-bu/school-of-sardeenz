@@ -19,6 +19,9 @@ export type ErrorCode =
   | 'PROXY_PROTOCOL_UNSUPPORTED'
   | 'WEIGHTS_PLACEMENT_NOT_FOUND'
   | 'WEIGHTS_PROVENANCE_NOT_FOUND'
+  | 'MODEL_IMPORT_NOT_FOUND'
+  | 'MODEL_IMPORT_FAILED'
+  | 'IMPORT_DOCUMENT_INVALID'
   | 'UNAUTHORIZED'
   | 'INTERNAL_ERROR';
 
@@ -26,6 +29,28 @@ export interface ErrorDetail {
   readonly error: string;
   readonly code: ErrorCode;
   readonly details?: Record<string, unknown>;
+}
+
+/** Why an import document was rejected (400 `IMPORT_DOCUMENT_INVALID`). */
+export type ImportDocumentReason = 'unparseable' | 'too-large' | 'too-many-models' | 'invalid';
+
+/** One bad entry or document field, reported in `details.errors`. */
+export interface ImportValidationError {
+  index: number;
+  modelName?: string;
+  field?: string;
+  message: string;
+}
+
+/**
+ * One model the plan's DELETE targets that cannot be destroyed right now, reported in
+ * `details.blockers` on the 409 `import-blocked`.
+ */
+export interface ImportBlocker {
+  modelName: string;
+  reason: 'transient-state' | 'operation-in-progress' | 'move-in-progress';
+  state?: string;
+  instanceId?: string;
 }
 
 /**
@@ -272,6 +297,61 @@ export class ControlPlaneError extends Error {
       `No weights provenance recorded for: ${path}`,
       { path },
     );
+  }
+
+  static modelImportNotFound(importId: string): ControlPlaneError {
+    return new ControlPlaneError(
+      404,
+      'MODEL_IMPORT_NOT_FOUND',
+      `Model import not found: ${importId}`,
+      {
+        importId,
+      },
+    );
+  }
+
+  /**
+   * A second import was submitted while one is RUNNING. Free-form `details.reason` like the
+   * weights 409s — deliberately not `operationInProgress`, whose reason parameter is the
+   * contract's closed `ConflictReason` lifecycle enum.
+   */
+  static modelImportInProgress(importId: string): ControlPlaneError {
+    return new ControlPlaneError(
+      409,
+      'INVALID_STATE',
+      `An import is already running: ${importId}`,
+      {
+        reason: 'import-in-progress',
+        importId,
+      },
+    );
+  }
+
+  /** A planned delete cannot proceed right now; every blocker is named. */
+  static modelImportBlocked(blockers: ImportBlocker[]): ControlPlaneError {
+    return new ControlPlaneError(
+      409,
+      'INVALID_STATE',
+      `Import refused: ${blockers.length} model(s) cannot be removed right now`,
+      { reason: 'import-blocked', blockers },
+    );
+  }
+
+  static importDocumentInvalid(
+    reason: ImportDocumentReason,
+    errors: ImportValidationError[] = [],
+  ): ControlPlaneError {
+    return new ControlPlaneError(400, 'IMPORT_DOCUMENT_INVALID', `Import document is ${reason}`, {
+      reason,
+      errors,
+    });
+  }
+
+  /** The job could not be registered in the shared ledger; nothing ran. */
+  static modelImportFailed(reason: string): ControlPlaneError {
+    return new ControlPlaneError(503, 'MODEL_IMPORT_FAILED', `Model import failed: ${reason}`, {
+      reason,
+    });
   }
 }
 
