@@ -171,6 +171,8 @@ function WorkerInlineBar({
         display: 'flex',
         width: '100%',
         height: '10px',
+        gap: '2px',
+        padding: '2px',
         borderRadius: '3px',
         overflow: 'hidden',
         background: 'var(--pf-t--global--background--color--secondary--default)',
@@ -183,14 +185,15 @@ function WorkerInlineBar({
             width: pct(segment.bytes),
             background: segmentFill(segment.color),
             opacity: segment.sleeping ? 0.55 : 1,
+            borderRadius: '3px',
           }}
         />
       ))}
       {otherBytes > 0 && (
-        <div style={{ width: pct(otherBytes), background: 'var(--sdz-bar-other)' }} />
+        <div style={{ width: pct(otherBytes), background: 'var(--sdz-bar-other)', borderRadius: '3px' }} />
       )}
       {freeBytes > 0 && (
-        <div style={{ width: pct(freeBytes), background: 'var(--sdz-bar-free)' }} />
+        <div style={{ width: pct(freeBytes), background: 'var(--sdz-bar-free)', borderRadius: '3px' }} />
       )}
     </div>
   );
@@ -278,9 +281,9 @@ function StackedBar({
               key={segment.key}
               data={[{ x: 'segment', y: segment.bytes }]}
               barWidth={height}
-              cornerRadius={cornerRadius}
+              cornerRadius={0}
               style={{
-                data: { fill: filled(segment, index), opacity: segment.sleeping ? 0.55 : 1 },
+                data: { fill: filled(segment, index), opacity: segment.sleeping ? 0.55 : 1, borderRadius: '6px' } as Record<string, unknown>,
               }}
               labels={() => `${segment.key.split('#')[0]}: ${formatBytes(segment.bytes)}`}
               labelComponent={<ChartTooltip constrainToVisibleArea />}
