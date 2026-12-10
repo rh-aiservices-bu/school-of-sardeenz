@@ -163,22 +163,24 @@ function buildApp(over: Overrides = {}): {
         over.resolveRunnerMetadata ?? vi.fn(() => Promise.resolve({ protocol: Protocol.openai })),
     },
     modelImport: {
-      start: vi.fn(async () => ({
-        importId: 'import-1',
-        state: 'RUNNING',
-        mode: 'MERGE',
-        onExisting: 'KEEP',
-        startedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        operations: [],
-        summary: {
-          delete: { planned: 0, succeeded: 0, failed: 0 },
-          create: { planned: 0, succeeded: 0, failed: 0 },
-          skip: 0,
-        },
-      })),
-      list: vi.fn(async () => []),
-      get: vi.fn(async () => undefined),
+      start: vi.fn(() =>
+        Promise.resolve({
+          importId: 'import-1',
+          state: 'RUNNING',
+          mode: 'MERGE',
+          onExisting: 'KEEP',
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          operations: [],
+          summary: {
+            delete: { planned: 0, succeeded: 0, failed: 0 },
+            create: { planned: 0, succeeded: 0, failed: 0 },
+            skip: 0,
+          },
+        }),
+      ),
+      list: vi.fn(() => Promise.resolve([])),
+      get: vi.fn(() => Promise.resolve(undefined)),
       syncLeadership: vi.fn(() => Promise.resolve()),
       ...(over.modelImport ?? {}),
     } as unknown as RouteDeps['modelImport'],
@@ -400,22 +402,24 @@ function buildDeployApp(over: DeployOverrides = {}): {
         over.resolveRunnerMetadata ?? vi.fn(() => Promise.resolve({ protocol: Protocol.openai })),
     },
     modelImport: {
-      start: vi.fn(async () => ({
-        importId: 'import-1',
-        state: 'RUNNING',
-        mode: 'MERGE',
-        onExisting: 'KEEP',
-        startedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        operations: [],
-        summary: {
-          delete: { planned: 0, succeeded: 0, failed: 0 },
-          create: { planned: 0, succeeded: 0, failed: 0 },
-          skip: 0,
-        },
-      })),
-      list: vi.fn(async () => []),
-      get: vi.fn(async () => undefined),
+      start: vi.fn(() =>
+        Promise.resolve({
+          importId: 'import-1',
+          state: 'RUNNING',
+          mode: 'MERGE',
+          onExisting: 'KEEP',
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          operations: [],
+          summary: {
+            delete: { planned: 0, succeeded: 0, failed: 0 },
+            create: { planned: 0, succeeded: 0, failed: 0 },
+            skip: 0,
+          },
+        }),
+      ),
+      list: vi.fn(() => Promise.resolve([])),
+      get: vi.fn(() => Promise.resolve(undefined)),
       syncLeadership: vi.fn(() => Promise.resolve()),
       ...(over.modelImport ?? {}),
     } as unknown as RouteDeps['modelImport'],
@@ -4418,8 +4422,8 @@ describe('model export / import', () => {
 
   it('GET /api/v1/model-export returns configuration only', async () => {
     const { app } = buildApp({
-      findAll: vi.fn(async () => [MODEL_RECORD]),
-      getAllInstances: vi.fn(async () => []),
+      findAll: vi.fn(() => Promise.resolve([MODEL_RECORD])),
+      getAllInstances: vi.fn(() => Promise.resolve([])),
     });
     const res = await app.inject({ method: 'GET', url: '/api/v1/model-export?format=json' });
     expect(res.statusCode).toBe(200);
@@ -4444,8 +4448,8 @@ describe('model export / import', () => {
 
   it('serves application/yaml when asked', async () => {
     const { app } = buildApp({
-      findAll: vi.fn(async () => [MODEL_RECORD]),
-      getAllInstances: vi.fn(async () => []),
+      findAll: vi.fn(() => Promise.resolve([MODEL_RECORD])),
+      getAllInstances: vi.fn(() => Promise.resolve([])),
     });
     const res = await app.inject({ method: 'GET', url: '/api/v1/model-export?format=yaml' });
     expect(res.statusCode).toBe(200);
@@ -4454,17 +4458,19 @@ describe('model export / import', () => {
   });
 
   it('400 on an unknown format', async () => {
-    const { app } = buildApp({ findAll: vi.fn(async () => []) });
+    const { app } = buildApp({ findAll: vi.fn(() => Promise.resolve([])) });
     const res = await app.inject({ method: 'GET', url: '/api/v1/model-export?format=toml' });
     expect(res.statusCode).toBe(400);
   });
 
   it('logs a warn for an instance-only name', async () => {
     const { app, logWarn } = buildApp({
-      findAll: vi.fn(async () => []),
-      getAllInstances: vi.fn(async () => [
-        { modelName: 'instance-only', instanceId: 'inst-1', state: 'ACTIVE' } as never,
-      ]),
+      findAll: vi.fn(() => Promise.resolve([])),
+      getAllInstances: vi.fn(() =>
+        Promise.resolve([
+          { modelName: 'instance-only', instanceId: 'inst-1', state: 'ACTIVE' } as never,
+        ]),
+      ),
     });
     await app.inject({ method: 'GET', url: '/api/v1/model-export?format=json' });
     expect(logWarn).toHaveBeenCalledWith(
@@ -4479,8 +4485,8 @@ describe('model export / import', () => {
     const { app } = buildDeployApp({
       weightsDir,
       createModelRecord: createModel,
-      findAll: vi.fn(async () => []),
-      getAllInstances: vi.fn(async () => []),
+      findAll: vi.fn(() => Promise.resolve([])),
+      getAllInstances: vi.fn(() => Promise.resolve([])),
     });
 
     const payload = {
@@ -4510,8 +4516,8 @@ models:
     const weightsDir = await importMakeTempDir('sardeenz-import-unparseable-');
     const { app } = buildDeployApp({
       weightsDir,
-      findAll: vi.fn(async () => []),
-      getAllInstances: vi.fn(async () => []),
+      findAll: vi.fn(() => Promise.resolve([])),
+      getAllInstances: vi.fn(() => Promise.resolve([])),
     });
     const res = await app.inject({
       method: 'POST',
@@ -4535,7 +4541,7 @@ models:
     const { app } = buildDeployApp({
       weightsDir,
       modelImport: {
-        start: vi.fn(async () => {
+        start: vi.fn(() => {
           throw Object.assign(new Error('blocked'), {
             statusCode: 409,
             code: 'INVALID_STATE',
@@ -4592,7 +4598,7 @@ models:
       isLeader: true,
       weightsDir,
       modelImport: {
-        start: vi.fn(async () => {
+        start: vi.fn(() => {
           throw Object.assign(new Error('in progress'), {
             statusCode: 409,
             code: 'INVALID_STATE',
@@ -4629,12 +4635,12 @@ models:
     await writeFile(join(markerDir, 'config.json'), '{}');
 
     const start = vi.fn(
-      async (input: {
+      (input: {
         mode: ModelImportMode;
         onExisting: ModelImportExistingPolicy;
         entries: NormalizedImportEntry[];
       }) =>
-        ({
+        Promise.resolve({
           importId: 'import-1',
           state: ModelImportState.RUNNING,
           mode: input.mode,
@@ -4654,7 +4660,7 @@ models:
             create: { planned: input.entries.length, succeeded: 0, failed: 0 },
             skip: 0,
           },
-        }) as never,
+        } as never),
     );
 
     for (const [mode, onExisting] of [
@@ -4691,10 +4697,12 @@ models:
     const { app } = buildDeployApp({
       isLeader: false,
       modelImport: {
-        start: vi.fn(async () => ({ importId: 'x', state: ModelImportState.RUNNING })) as never,
+        start: vi.fn(() =>
+          Promise.resolve({ importId: 'x', state: ModelImportState.RUNNING }),
+        ) as never,
       },
-      findAll: vi.fn(async () => []),
-      getAllInstances: vi.fn(async () => []),
+      findAll: vi.fn(() => Promise.resolve([])),
+      getAllInstances: vi.fn(() => Promise.resolve([])),
     });
 
     const postRes = await app.inject({
@@ -4726,7 +4734,7 @@ models:
     };
     const { app } = buildApp({
       modelImport: {
-        get: vi.fn(async (id: string) => (id === 'id-1' ? status : undefined)),
+        get: vi.fn((id: string) => Promise.resolve(id === 'id-1' ? status : undefined)),
       },
     });
 
@@ -4741,7 +4749,7 @@ models:
 
   it('rejects an importId with a path separator/glob char', async () => {
     const get = vi.fn();
-    const { app } = buildApp({ modelImport: { get } as never });
+    const { app } = buildApp({ modelImport: { get } });
     const ids = ['bad*id', 'bad?id', 'bad[id', 'bad:id', 'bad/id', ' '];
     for (const id of ids) {
       const res = await app.inject({

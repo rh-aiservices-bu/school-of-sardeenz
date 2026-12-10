@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unnecessary-type-assertion, @typescript-eslint/unbound-method */
+/* eslint-disable @typescript-eslint/no-unnecessary-type-assertion */
 // @vitest-environment node
 import { Headers } from 'undici';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -797,7 +797,9 @@ describe('ControlPlaneClient weights placement token split', () => {
     await client.startWeightsPlacement({ reference: 'oras://r/x@sha256:a', name: 'm' });
     expect(firstCallUrl()).toBe('http://cp.test/api/v1/weights/placements');
     expect(firstCallInit().method).toBe('POST');
-    expect(firstCallInit().body).toBe(JSON.stringify({ reference: 'oras://r/x@sha256:a', name: 'm' }));
+    expect(firstCallInit().body).toBe(
+      JSON.stringify({ reference: 'oras://r/x@sha256:a', name: 'm' }),
+    );
 
     fetchSpy.mockClear();
     await client.listWeightsPlacements();
@@ -854,13 +856,17 @@ describe('ControlPlaneClient text mode (model export)', () => {
     } as unknown as Response);
 
     const res = await localClient.requestText('GET', '/api/v1/model-export?format=yaml');
-    expect(res).toEqual({ status: 200, contentType: 'application/yaml; charset=utf-8', body: text });
+    expect(res).toEqual({
+      status: 200,
+      contentType: 'application/yaml; charset=utf-8',
+      body: text,
+    });
     expect(firstCallUrl()).toContain('/api/v1/model-export');
   });
 
   it('requestText retries a 503 NOT_LEADER and returns the later body', async () => {
     const yaml = 'kind: SardeenzModelList';
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
+
     fetchSpy
       .mockResolvedValueOnce({
         ok: false,

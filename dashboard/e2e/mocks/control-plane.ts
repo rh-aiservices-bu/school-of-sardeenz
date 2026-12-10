@@ -281,8 +281,8 @@ export class MockControlPlane {
 
   private toExportYaml(doc: Record<string, unknown>): string {
     const lines: string[] = [
-      `kind: ${doc.kind}`,
-      `version: ${doc.version}`,
+      `kind: ${String(doc.kind)}`,
+      `version: ${String(doc.version)}`,
       `exportedAt: ${JSON.stringify(doc.exportedAt)}`,
       'models:',
     ];
@@ -652,11 +652,18 @@ export class MockControlPlane {
       }
       let entries: { modelName: string }[] = [];
       try {
-        const json = JSON.parse(doc);
-        if (json?.models?.length) entries = json.models as { modelName: string }[];
+        const json: unknown = JSON.parse(doc);
+        if (
+          json !== null &&
+          typeof json === 'object' &&
+          'models' in json &&
+          Array.isArray(json.models)
+        ) {
+          entries = json.models as { modelName: string }[];
+        }
       } catch {
         for (const m of doc.matchAll(/^\s*-\s*modelName:\s*"?([^"\n]+)"?\s*$/gm))
-          entries.push({ modelName: m[1]!.trim() });
+          entries.push({ modelName: m[1].trim() });
       }
       const inventory = new Set(this.state.models.map((m) => m.modelName));
       const ops: MockModelImport['operations'] = [];
@@ -702,7 +709,7 @@ export class MockControlPlane {
       const skips = ops.filter((op) => op.action === ModelImportAction.SKIP).length;
       const rec: MockModelImport = {
         importId: `import-${++this.importSeq}`,
-        state: ModelImportState.RUNNING as never,
+        state: ModelImportState.RUNNING,
         mode: mode as never,
         onExisting: onExisting as never,
         startedAt: new Date().toISOString(),
@@ -714,7 +721,7 @@ export class MockControlPlane {
           delete: { planned: deletes, succeeded: 0, failed: 0 },
           create: { planned: creates, succeeded: 0, failed: 0 },
           skip: skips,
-        } as MockModelImport['summary'],
+        },
       };
       this.state.imports = [rec, ...this.state.imports];
       return reply.code(202).send(rec);
@@ -951,29 +958,33 @@ export class MockControlPlane {
   }
 
   completeImport(failures: string[] = []): MockModelImport | undefined {
-    const rec = this.state.imports.find((row) => row.state === 'RUNNING');
+    const rec = this.state.imports.find((row) => row.state === ModelImportState.RUNNING);
     if (!rec) return undefined;
     const now = new Date().toISOString();
     for (const op of rec.operations) {
-      if (op.state !== 'PENDING' && op.state !== 'RUNNING') continue;
+      if (
+        op.state !== ModelImportOperationState.PENDING &&
+        op.state !== ModelImportOperationState.RUNNING
+      )
+        continue;
       op.state = (failures.includes(op.modelName) ? 'FAILED' : 'SUCCEEDED') as never;
       if (op.state === 'FAILED') (op as { message?: string }).message = 'failed';
     }
-    const d = rec.operations.filter((op) => op.action === 'DELETE');
+    const d = rec.operations.filter((op) => op.action === ModelImportAction.DELETE);
     const c = rec.operations.filter((op) => op.action === ModelImportAction.CREATE);
     rec.summary = {
       delete: {
         planned: d.length,
-        succeeded: d.filter((op) => op.state === 'SUCCEEDED').length,
-        failed: d.filter((op) => op.state === 'FAILED').length,
+        succeeded: d.filter((op) => op.state === ModelImportOperationState.SUCCEEDED).length,
+        failed: d.filter((op) => op.state === ModelImportOperationState.FAILED).length,
       },
       create: {
         planned: c.length,
-        succeeded: c.filter((op) => op.state === 'SUCCEEDED').length,
-        failed: c.filter((op) => op.state === 'FAILED').length,
+        succeeded: c.filter((op) => op.state === ModelImportOperationState.SUCCEEDED).length,
+        failed: c.filter((op) => op.state === ModelImportOperationState.FAILED).length,
       },
       skip: rec.operations.filter((op) => op.action === ModelImportAction.SKIP).length,
-    } as MockModelImport['summary'];
+    };
     rec.state =
       rec.summary.delete.failed + rec.summary.create.failed > 0
         ? ('PARTIAL' as never)
@@ -983,8 +994,8 @@ export class MockControlPlane {
     (rec as { message?: string }).message = rec.state === 'SUCCEEDED' ? 'succeeded' : 'partial';
     // apply model mutations
     for (const op of rec.operations) {
-      if (op.state !== 'SUCCEEDED') continue;
-      if (op.action === 'DELETE') {
+      if (op.state !== ModelImportOperationState.SUCCEEDED) continue;
+      if (op.action === ModelImportAction.DELETE) {
         this.state.models = this.state.models.filter((m) => m.modelName !== op.modelName);
         delete this.state.modelInstances[op.modelName];
       } else if (op.action === ModelImportAction.CREATE) {
@@ -1003,7 +1014,7 @@ export class MockControlPlane {
               state: 'STARTING',
               workerId: 'worker-a1b2',
               createdAt: now,
-            } as never,
+            },
           ];
         }
       }

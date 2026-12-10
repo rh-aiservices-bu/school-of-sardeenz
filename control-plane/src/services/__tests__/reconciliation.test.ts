@@ -419,9 +419,9 @@ function createService(
     // weightsPlacement slot: not exercised in this file.
     undefined,
     options.withModelImport
-      ? ({
+      ? {
           syncLeadership: mocks.modelImport.syncLeadership,
-        } as unknown as { syncLeadership(isLeader: boolean): Promise<void> })
+        }
       : undefined,
   );
 }

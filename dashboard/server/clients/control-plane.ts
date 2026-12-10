@@ -440,7 +440,8 @@ export class ControlPlaneClient {
 
   /** The budget is spent: hand back the last upstream answer, or throw its terminal error. */
   private exhaust<R>(retry: Retryable<R>): R {
-    if (retry.lastResponse) return retry.lastResponse;
+    // Discriminate on `error`: `R` itself may be nullable, so `lastResponse` cannot narrow.
+    if (retry.error === null) return retry.lastResponse;
     throw retry.error;
   }
 

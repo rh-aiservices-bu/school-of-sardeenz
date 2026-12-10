@@ -1,12 +1,8 @@
-/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access */
 // @vitest-environment node
 import { describe, it, expect } from 'vitest';
 
 import { ModelImportMode } from '@sardeenz/types';
-import {
-  parseModelImportDocument,
-  type ParsedImportDocument,
-} from '../model-import-document.js';
+import { parseModelImportDocument, type ParsedImportDocument } from '../model-import-document.js';
 
 const LIMITS = {
   maxModels: 50,
@@ -113,7 +109,10 @@ describe('parseModelImportDocument', () => {
   });
 
   it('rejects a wrong version', () => {
-    const result = parseModelImportDocument(validYaml().replace('version: 1', 'version: 2'), LIMITS);
+    const result = parseModelImportDocument(
+      validYaml().replace('version: 1', 'version: 2'),
+      LIMITS,
+    );
     expectInvalid(result);
     expect(result.errors[0]?.field).toBe('version');
   });
@@ -292,7 +291,7 @@ describe('parseModelImportDocument', () => {
     );
     const result = parseModelImportDocument(yaml, LIMITS);
     if (!result.ok) throw new Error(JSON.stringify(result));
-    const entry = result.entries[0]!;
+    const entry = result.entries[0];
     expect(entry.tensorParallel).toBe(1);
     expect(entry.pinned).toBe(false);
     expect(entry.allowCoLocation).toBe(false);

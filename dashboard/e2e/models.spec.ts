@@ -566,7 +566,7 @@ models:
         .click()
         .then(() => page.getByRole('menuitem', { name: 'Export as JSON' }).click()),
     ]);
-    const text = await readFile((await download.path()) as string, 'utf8');
+    const text = await readFile(await download.path(), 'utf8');
     expect(text).toContain(ACTIVE_MODEL.modelName);
     expect(text).not.toContain('"state"');
     expect(text).not.toContain('"currentMemory"');
@@ -583,9 +583,9 @@ models:
         .click()
         .then(() => page.getByRole('menuitem', { name: 'Export as YAML' }).click()),
     ]);
-    const text = await readFile((await download.path()) as string, 'utf8');
+    const text = await readFile(await download.path(), 'utf8');
     expect(text.split('\n')[0]).toBe('kind: SardeenzModelList');
-    expect(await download.suggestedFilename()).toMatch(/\.yaml$/);
+    expect(download.suggestedFilename()).toMatch(/\.yaml$/);
   });
 
   test('importing a YAML file shows the running view, then the result', async ({
@@ -612,11 +612,7 @@ models:
     await expect(page.getByRole('grid', { name: 'Import result' })).toContainText('fresh/model');
   });
 
-  test('replace-all requires the confirmation checkbox', async ({
-    page,
-    bffPort,
-    mockControlPlane,
-  }) => {
+  test('replace-all requires the confirmation checkbox', async ({ page, bffPort }) => {
     await page.goto(bffUrl(bffPort, '/models'));
     await page.getByRole('button', { name: 'Import models' }).click();
     await page.getByRole('radio', { name: /Replace all existing models/ }).click();

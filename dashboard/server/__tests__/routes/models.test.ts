@@ -518,7 +518,9 @@ describe('GET /api/model-export', () => {
     expect(res.statusCode).toBe(200);
     expect(res.headers['content-type']).toMatch(/application\/yaml/);
     expect(res.body).toBe(yaml);
-    expect(res.headers['content-disposition']).toMatch(/attachment; filename="sardeenz-models-.*\.yaml"/);
+    expect(res.headers['content-disposition']).toMatch(
+      /attachment; filename="sardeenz-models-.*\.yaml"/,
+    );
     expect(exportModelsFn).toHaveBeenCalledWith('yaml', expect.anything());
   });
 
@@ -567,12 +569,20 @@ describe('POST /api/model-imports', () => {
       startedAt: '2026-12-10T00:00:00.000Z',
       updatedAt: '2026-12-10T00:00:00.000Z',
       operations: [],
-      summary: { delete: { planned: 0, succeeded: 0, failed: 0 }, create: { planned: 1, succeeded: 0, failed: 0 }, skip: 0 },
+      summary: {
+        delete: { planned: 0, succeeded: 0, failed: 0 },
+        create: { planned: 1, succeeded: 0, failed: 0 },
+        skip: 0,
+      },
     };
     startModelImportFn.mockResolvedValue({ status: 202, data: status });
 
     const app = await buildApp(buildDeps());
-    const payload = { mode: 'MERGE', onExisting: 'KEEP', document: 'kind: SardeenzModelList\nversion: 1\nmodels: []' };
+    const payload = {
+      mode: 'MERGE',
+      onExisting: 'KEEP',
+      document: 'kind: SardeenzModelList\nversion: 1\nmodels: []',
+    };
     const res = await app.inject({ method: 'POST', url: '/api/model-imports', payload });
     await app.close();
 
@@ -581,7 +591,12 @@ describe('POST /api/model-imports', () => {
   });
 
   it('a read-only user gets 403 on POST', async () => {
-    const readOnlyConfig: Config = { ...mockConfig, authMode: 'simple', jwtSecret: 'test-jwt-secret-that-is-long-enough', adminUsername: 'admin' };
+    const readOnlyConfig: Config = {
+      ...mockConfig,
+      authMode: 'simple',
+      jwtSecret: 'test-jwt-secret-that-is-long-enough',
+      adminUsername: 'admin',
+    };
     const deps = buildDeps();
     const app = Fastify({ logger: false });
     app.setErrorHandler((error, _req, reply) => {
@@ -592,7 +607,10 @@ describe('POST /api/model-imports', () => {
     registerModelRoutes(app, deps);
     await app.ready();
 
-    const token = app.jwt.sign({ username: 'viewer', roles: [], authMode: 'simple' } as never, { expiresIn: 3600 });
+    const token = app.jwt.sign(
+      { username: 'viewer', roles: [], authMode: 'simple' },
+      { expiresIn: 3600 },
+    );
     const res = await app.inject({
       method: 'POST',
       url: '/api/model-imports',
