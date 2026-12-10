@@ -732,6 +732,68 @@ describe('ModelImportService — leadership', () => {
     expect(row?.finishedAt).toEqual(expect.any(String));
   });
 
+  it('does not resurrect a job a peer resolved while this replica was demoted (A→B→A)', async () => {
+    let aLeader = true;
+    const fake = createFakeRedis();
+    let releaseDestroy!: () => void;
+    const destroyGate = new Promise<void>((resolve) => {
+      releaseDestroy = resolve;
+    });
+    // The DELETE is deliberately not abortable: it parks until the test releases it, exactly as a
+    // slow teardown does while the leadership handoff happens underneath it.
+    const destroy = vi.fn(async () => {
+      await destroyGate;
+      return { ok: true as const };
+    });
+    const executor = makeExecutor({ inventory: vi.fn(async () => ['a']), destroy });
+    const a = makeService({ fake, isLeader: () => aLeader });
+
+    // A leads and starts a REPLACE_ALL (DELETE a, then CREATE a); the DELETE parks mid-flight.
+    const status = await a.service.start(
+      {
+        mode: ModelImportMode.REPLACE_ALL,
+        onExisting: ModelImportExistingPolicy.KEEP,
+        entries: [entry('a')],
+      },
+      executor,
+    );
+    await vi.waitFor(() => {
+      expect(destroy).toHaveBeenCalledTimes(1);
+    });
+    // A observes its demotion; the parked job cannot be aborted mid-operation.
+    await a.service.syncLeadership(false);
+
+    // B adopts the shared ledger, resolves A's RUNNING row to INTERRUPTED, then loses the lease.
+    const b = makeService({ fake, isLeader: () => true });
+    await b.service.syncLeadership(true);
+    expect(sharedRows(fake)[0]).toMatchObject({
+      state: ModelImportState.INTERRUPTED,
+      message: LEADER_CHANGE_ERROR,
+    });
+    await b.service.syncLeadership(false);
+
+    // A regains the lease *before* its DELETE returns: adoption must keep B's terminal row.
+    aLeader = true;
+    await a.service.syncLeadership(true);
+    expect(sharedRows(fake)[0]).toMatchObject({
+      state: ModelImportState.INTERRUPTED,
+      message: LEADER_CHANGE_ERROR,
+    });
+
+    // The DELETE settles; the superseded job aborts instead of dispatching the paired CREATE.
+    releaseDestroy();
+    await a.service.settled(status.importId);
+
+    expect(executor.destroy).toHaveBeenCalledTimes(1);
+    expect(executor.create).not.toHaveBeenCalled();
+    expect(sharedRows(fake)).toHaveLength(1);
+    expect(sharedRows(fake)[0]).toMatchObject({
+      state: ModelImportState.INTERRUPTED,
+      message: LEADER_CHANGE_ERROR,
+    });
+    expect((await a.service.get(status.importId))?.state).toBe(ModelImportState.INTERRUPTED);
+  });
+
   it('retries adoption on the next tick after a Redis read failure', async () => {
     const fake = createFakeRedis();
     seedRow(fake, runningRow());

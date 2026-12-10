@@ -149,6 +149,13 @@ export class ModelImportService {
    * not abortable mid-operation by design (an interrupted DELETE must finish its teardown).
    */
   private readonly running = new Set<string>();
+  /**
+   * Jobs the shared ledger already resolved terminally while this replica's parked executor call
+   * was still in flight (A→B→A: A demoted mid-DELETE, B adopted and wrote INTERRUPTED, A regained
+   * the lease before the DELETE returned). Such a job aborts at its next step boundary instead of
+   * resurrecting its RUNNING row and dispatching the paired CREATE.
+   */
+  private readonly superseded = new Set<string>();
   private readonly settlements = new Map<string, Promise<void>>();
   private readonly settlementResolvers = new Map<string, () => void>();
   /** Serializes shared writes so rapid progress snapshots cannot land out of order. */
@@ -356,8 +363,13 @@ export class ModelImportService {
     await this.writeChain.catch(() => {});
   }
 
-  /** The write gate: this epoch is lead, and the live verdict still says so. */
-  private canWrite(): boolean {
+  /**
+   * The write gate: this epoch is lead, and the live verdict still says so. A job id passed in is
+   * also gated on the shared ledger never having resolved it terminally from another leader, so a
+   * parked run loop stops even when this replica is lead again (A→B→A re-promotion).
+   */
+  private canWrite(importId?: string): boolean {
+    if (importId !== undefined && this.superseded.has(importId)) return false;
     return this.leader && this.isLeader();
   }
 
@@ -433,7 +445,7 @@ export class ModelImportService {
     if (!record) return;
     try {
       for (const op of record.status.operations) {
-        if (!this.canWrite()) throw new ModelImportLeaderChanged();
+        if (!this.canWrite(importId)) throw new ModelImportLeaderChanged();
         if (op.action === ModelImportAction.SKIP) {
           op.state = ModelImportOperationState.SKIPPED;
           continue;
@@ -451,12 +463,17 @@ export class ModelImportService {
         // The progress write is an await: a demotion while it was queued/pending must not let
         // this (now former) leader start the executor call. This is not the deliberately
         // non-abortable already-dispatched operation (matrix row 24) — nothing has run yet.
-        if (!this.canWrite()) throw new ModelImportLeaderChanged();
+        if (!this.canWrite(importId)) throw new ModelImportLeaderChanged();
 
         const result =
           op.action === ModelImportAction.DELETE
             ? await executor.destroy(op.modelName, record.requestId)
             : await executor.create(plan.entries.get(op.modelName)!, record.requestId);
+
+        // The already-dispatched operation finishes its teardown, but a peer may have adopted and
+        // terminally resolved this job while it was in flight (A→B→A). Nothing more may run, and
+        // the shared terminal row stays authoritative: abort before mutating or persisting.
+        if (!this.canWrite(importId)) throw new ModelImportLeaderChanged();
 
         op.state = result.ok
           ? ModelImportOperationState.SUCCEEDED
@@ -475,7 +492,7 @@ export class ModelImportService {
       await this.persistOrWarn('terminal');
       // The terminal persist is an await too: a demotion here means the new leader owns the
       // ledger, so emit neither the success audit line nor the notification.
-      if (!this.canWrite()) throw new ModelImportLeaderChanged();
+      if (!this.canWrite(importId)) throw new ModelImportLeaderChanged();
       executor.audit(
         {
           audit: true,
@@ -530,6 +547,7 @@ export class ModelImportService {
     } finally {
       if (this.activeId === importId) this.activeId = null;
       this.running.delete(importId);
+      this.superseded.delete(importId);
       this.settlementResolvers.get(importId)?.();
       this.settlementResolvers.delete(importId);
       this.trimTerminal();
@@ -631,9 +649,11 @@ export class ModelImportService {
 
   /**
    * Promotion: adopt the shared ledger as truth. Order is read → merge → resolve → install →
-   * persist. Local jobs of this epoch are newer than anything the shared value holds and win.
-   * Returns false (leaving the write gate closed) when Redis could not be read or written, so the
-   * next tick retries instead of leaving RUNNING rows forever.
+   * persist. Local jobs of this epoch are newer than anything the shared value holds and win,
+   * except a job whose shared row is already terminal: a peer resolved it while this replica was
+   * demoted, so the row is kept and the parked local job is superseded (A→B→A). Returns false
+   * (leaving the write gate closed) when Redis could not be read or written, so the next tick
+   * retries instead of leaving RUNNING rows forever.
    */
   private async adoptSharedLedger(): Promise<boolean> {
     let shared: ModelImportStatus[];
@@ -654,10 +674,19 @@ export class ModelImportService {
     for (const id of localInflight) next.set(id, this.records.get(id)!);
 
     const sharedOldestFirst: string[] = [];
+    const supersededLocal = new Set<string>();
     // `order` stays oldest-first; the shared rows arrive newest-first.
     for (const entry of [...shared].reverse()) {
-      if (this.running.has(entry.importId)) continue; // a live local job wins
-      if (!TERMINAL_STATES.has(entry.state)) {
+      if (this.running.has(entry.importId)) {
+        // A live local job normally wins. But a terminal shared row for it means a peer adopted
+        // while this replica was demoted and resolved the job: the shared terminal row is truth.
+        // Keep the job parked in `running` (its executor call is not abortable) but supersede it
+        // so its run loop aborts and writes nothing after the call returns — A→B→A re-promotion
+        // must not resurrect the RUNNING row nor dispatch the paired CREATE.
+        if (!TERMINAL_STATES.has(entry.state)) continue;
+        supersededLocal.add(entry.importId);
+        this.superseded.add(entry.importId);
+      } else if (!TERMINAL_STATES.has(entry.state)) {
         entry.state = ModelImportState.INTERRUPTED;
         entry.message = LEADER_CHANGE_ERROR;
         entry.finishedAt = now();
@@ -675,7 +704,12 @@ export class ModelImportService {
 
     this.records.clear();
     for (const [id, record] of next) this.records.set(id, record);
-    this.order.splice(0, this.order.length, ...sharedOldestFirst, ...localInflight);
+    this.order.splice(
+      0,
+      this.order.length,
+      ...sharedOldestFirst,
+      ...localInflight.filter((id) => !supersededLocal.has(id)),
+    );
     for (const id of [...this.settlements.keys()]) {
       if (!next.has(id)) {
         this.settlements.delete(id);
