@@ -9,7 +9,7 @@ import {
   attributeModelsToDevice,
   buildDeviceBarData,
   buildKvcacheData,
-  buildWorkerBarData,
+  modelBelongsToDevice,
   summarizeWorkerVram,
   KVCACHE_COLORS,
 } from '../../utils/gpuMemoryPanel';
@@ -69,6 +69,17 @@ describe('attributeModelsToDevice', () => {
     const models = [makeModel({ memoryUsedBytes: 3 * 1024 ** 3 })];
     const attributed = attributeModelsToDevice(device, 2, models);
     expect(attributed).toHaveLength(0);
+  });
+
+  it('returns nothing for a device no model names (a GPU 0 model must not repeat on GPU 1)', () => {
+    const models = [
+      makeModel({ modelName: 'llama', deviceIndices: [0], memoryUsedBytes: 8 * 1024 ** 3 }),
+      makeModel({ modelName: 'mistral', deviceIndices: [0], memoryUsedBytes: 4 * 1024 ** 3 }),
+    ];
+    const gpu0 = attributeModelsToDevice(makeDevice({ deviceIndex: 0 }), 2, models);
+    const gpu1 = attributeModelsToDevice(makeDevice({ deviceIndex: 1 }), 2, models);
+    expect(gpu0.map((m) => m.modelName)).toEqual(['llama', 'mistral']);
+    expect(gpu1).toEqual([]);
   });
 
   it('returns an empty array when there are no models', () => {
@@ -182,57 +193,6 @@ describe('buildDeviceBarData', () => {
   });
 });
 
-describe('buildWorkerBarData (compact view)', () => {
-  it('aggregates replicas of the same model into one segment with summed bytes', () => {
-    const devices = [makeDevice()];
-    const models = [
-      makeModel({ instanceId: 'inst-a', memoryUsedBytes: 2 * 1024 ** 3 }),
-      makeModel({ instanceId: 'inst-b', memoryUsedBytes: 3 * 1024 ** 3 }),
-    ];
-    const bar = buildWorkerBarData(devices, models);
-    expect(bar.segments).toHaveLength(1);
-    expect(bar.segments[0].key).toBe('llama-3-8b');
-    expect(bar.segments[0].bytes).toBe(5 * 1024 ** 3);
-  });
-
-  it('propagates displayName, falling back to the bare model name', () => {
-    const devices = [makeDevice()];
-    const models = [
-      makeModel({ modelName: 'm-with', displayName: 'Llama 3 8B Instruct', memoryUsedBytes: 1024 }),
-      makeModel({ modelName: 'm-without', memoryUsedBytes: 1024 }),
-    ];
-    const bar = buildWorkerBarData(devices, models);
-    expect(bar.segments.map((s) => [s.key, s.displayName])).toEqual([
-      ['m-with', 'Llama 3 8B Instruct'],
-      ['m-without', 'm-without'],
-    ]);
-  });
-
-  it('marks a segment sleeping when any replica sleeps and omits zero-byte models', () => {
-    const devices = [makeDevice()];
-    const models = [
-      makeModel({
-        instanceId: 'sleepy',
-        state: ModelLifecycleState.SLEEPING,
-        memoryUsedBytes: 1024,
-      }),
-      makeModel({ modelName: 'zero-model', memoryUsedBytes: 0 }),
-    ];
-    const bar = buildWorkerBarData(devices, models);
-    expect(bar.segments).toHaveLength(1);
-    expect(bar.segments[0].key).toBe('llama-3-8b');
-    expect(bar.segments[0].sleeping).toBe(true);
-  });
-
-  it('computes Other and Free from the worker devices', () => {
-    const devices = [makeDevice({ memoryUsedBytes: 8 * 1024 ** 3 })];
-    const models = [makeModel({ memoryUsedBytes: 5 * 1024 ** 3 })];
-    const bar = buildWorkerBarData(devices, models);
-    expect(bar.otherBytes).toBe(3 * 1024 ** 3);
-    expect(bar.freeBytes).toBe(8 * 1024 ** 3);
-  });
-});
-
 describe('deduped route figures (CP scope rule, issue #278)', () => {
   it('renders deduped figures without double-counting: a co-located instance absent from models[] surfaces in Other', () => {
     // Post-fix route output: the CP dropped the device-scope co-tenant row, so models[]
@@ -247,10 +207,6 @@ describe('deduped route figures (CP scope rule, issue #278)', () => {
     expect(deviceBar.entries.map((e) => e.instanceId)).toEqual(['inst-a']);
     expect(deviceBar.otherBytes).toBe(10 * 1024 ** 3); // the dropped co-tenant's bytes
     expect(deviceBar.freeBytes).toBe(2 * 1024 ** 3);
-
-    const workerBar = buildWorkerBarData([device], models);
-    expect(workerBar.segments.map((s) => s.bytes)).toEqual([4 * 1024 ** 3]);
-    expect(workerBar.otherBytes).toBe(10 * 1024 ** 3);
   });
 
   it('sole-resident promoted figure attributes cleanly and Other clamps to 0', () => {
@@ -266,10 +222,6 @@ describe('deduped route figures (CP scope rule, issue #278)', () => {
     expect(deviceBar.entries[0].bytes).toBe(14 * 1024 ** 3);
     expect(deviceBar.otherBytes).toBe(0);
     expect(deviceBar.segments.map((segment) => segment.key)).not.toContain('Other');
-
-    const workerBar = buildWorkerBarData([device], models);
-    expect(workerBar.segments[0].bytes).toBe(14 * 1024 ** 3);
-    expect(workerBar.otherBytes).toBe(0);
   });
 });
 
@@ -347,5 +299,32 @@ describe('summarizeWorkerVram', () => {
 
   it('returns 0% for a worker with no devices (divide-by-zero guard)', () => {
     expect(summarizeWorkerVram([]).usedPercent).toBe(0);
+  });
+});
+
+describe('modelBelongsToDevice', () => {
+  it('attaches a model only to the devices it names', () => {
+    const model = makeModel({ deviceIndices: [0] });
+    expect(modelBelongsToDevice(model, 0, 2, true)).toBe(true);
+    expect(modelBelongsToDevice(model, 1, 2, true)).toBe(false);
+  });
+
+  it('attaches a tensor-parallel model to every device it names', () => {
+    const model = makeModel({ deviceIndices: [0, 1] });
+    expect(modelBelongsToDevice(model, 0, 2, true)).toBe(true);
+    expect(modelBelongsToDevice(model, 1, 2, true)).toBe(true);
+  });
+
+  it('gives an unattributed model to a single-device worker when nothing carries attribution', () => {
+    expect(modelBelongsToDevice(makeModel(), 0, 1, false)).toBe(true);
+  });
+
+  it('claims an unattributed model for no device on a multi-device worker', () => {
+    expect(modelBelongsToDevice(makeModel(), 0, 2, false)).toBe(false);
+    expect(modelBelongsToDevice(makeModel(), 1, 2, false)).toBe(false);
+  });
+
+  it('does not fall back for an unattributed model once another model carries attribution', () => {
+    expect(modelBelongsToDevice(makeModel(), 0, 1, true)).toBe(false);
   });
 });

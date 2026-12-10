@@ -28,6 +28,7 @@ import { ModuleStoreService } from './services/module-store.js';
 import { WeightsBrowserService } from './services/weights-browser.js';
 import { WeightsPolicyService } from './services/weights-policy.js';
 import { WeightsPlacementService } from './services/weights-placement.js';
+import { ModelImportService } from './services/model-import.js';
 import { WeightsArtifactService } from './services/weights-artifact.js';
 import { RegistryClient } from './services/oci-registry.js';
 import { ProxyProtocolsService } from './services/proxy-protocols.js';
@@ -203,6 +204,16 @@ async function main(): Promise<void> {
     config.redisKeyPrefix,
     () => leaderElection.isLeader,
   );
+  // Bulk model export/import: the shared, replica-safe status ledger mirrors #406's placement
+  // ledger. Only the leader mutates; any replica serves the read routes.
+  const modelImport = new ModelImportService(
+    redis,
+    config.redisKeyPrefix,
+    notificationLogger,
+    () => leaderElection.isLeader,
+    { maxModels: config.modelImportMaxModels },
+    notifications,
+  );
   const moveOrchestration = new MoveOrchestrationService(
     lifecycle,
     routingMap,
@@ -246,6 +257,7 @@ async function main(): Promise<void> {
       weightsBrowser,
       weightsPolicy,
       weightsPlacement,
+      modelImport,
       proxyProtocols,
       createRunnerClient: (host, port, requestId) =>
         new RunnerClient({ host, port, ...(requestId ? { requestId } : {}) }),
@@ -318,6 +330,8 @@ async function main(): Promise<void> {
     stateRecovery,
     // #406: placements adoption/abort on leadership change.
     weightsPlacement,
+    // Import ledger adoption/abort on leadership change (same pattern).
+    modelImport,
   );
 
   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects
@@ -327,6 +341,9 @@ async function main(): Promise<void> {
   // before the staging sweep and before the listener serves a single request. Never throws;
   // any failure is logged and retried by the reconciliation tick.
   await weightsPlacement.syncLeadership(leaderElection.isLeader);
+  // Import ledger: a new leader resolves a dead leader's RUNNING import to INTERRUPTED before
+  // the listener serves a single request. Never throws; the tick retries any failure.
+  await modelImport.syncLeadership(leaderElection.isLeader);
   // Only the leader imports (the import route is leader-gated), so only the leader creates temp
   // files — and only the leader should sweep them. A non-leader sweeping the shared RWX module
   // store could unlink the leader's in-flight import temp file mid-download.

@@ -54,20 +54,20 @@ export function colorTokenForModel(modelName: string): string {
 
 // --- same palette, as concrete hex values (for SVG fills: chart segments) ---
 export const MODEL_PALETTE_HEX: readonly string[] = [
-  '#0066CC', // blue 200
-  '#63993D', // green 200
-  '#5E40BE', // purple 200
-  '#37A3A3', // teal 200
-  '#CA6C0F', // orange 200
-  '#B98412', // yellow 200
-  '#F0561D', // red-orange 200
-  '#003366', // blue 400
-  '#204D00', // green 400
-  '#21134D', // purple 400
-  '#004D4D', // teal 400
-  '#732E00', // orange 400
-  '#73480B', // yellow 400
-  '#731F00', // red-orange 400
+  '#3FC070', // green
+  '#F0A012', // orange
+  '#6573EC', // indigo
+  '#D9A406', // yellow
+  '#18BBD3', // cyan
+  '#A78BFA', // violet
+  '#EF6B6B', // red
+  '#EC4899', // pink
+  '#84CC16', // lime
+  '#14B8A6', // teal
+  '#F97316', // amber
+  '#0EA5E9', // sky
+  '#8B5CF6', // purple
+  '#22C55E', // emerald
 ];
 
 /** Stable string hash of a model name into the hex palette — same hash as colorTokenForModel,

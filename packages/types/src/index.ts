@@ -32,6 +32,13 @@ export {
   StartupLogSessionOutcome,
   WeightsManifestHintsFormat,
   WeightsPlacementState,
+  ModelExportDocumentKind,
+  ModelExportDocumentVersion,
+  ModelImportMode,
+  ModelImportExistingPolicy,
+  ModelImportState,
+  ModelImportAction,
+  ModelImportOperationState,
 } from './generated/control-plane.js';
 
 export type {

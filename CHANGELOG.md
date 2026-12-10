@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Models can be exported and imported as a YAML or JSON document.** The Models page gains an **Export** menu (YAML or JSON; configuration only — no lifecycle state, instances, placement or measured memory) and an admin **Import** dialog. An import validates the whole document, every weights path and every model it would destroy before touching anything, then either merges (per-`modelName`: keep and skip, or stop-delete-recreate) or replaces every model. Imported models are restored as stopped configuration — they are not started automatically. Import runs as a leader-owned asynchronous job with a shared, replica-safe status ledger (poll `GET /api/v1/model-imports/{importId}`; a leader change resolves it to `INTERRUPTED` and never lets the interrupted job resume mutating, not even when its own replica regains the lease before the in-flight teardown returns), duplicates are decided on the configuration name only, and failures after execution starts are reported per operation and never rolled back. A second
+  submission while one runs answers `409` with that job's id and the dialog opens its progress; an
+  import replacement whose runner teardown cannot be confirmed fails without deleting the
+  configuration row or starting a second process; and a merge/keep plan lists its creates before
+  its skips.
+
 - **The Weights page can place a model directory and show where it came from (#373).** Admins get a
   **Place weights** action that submits a digest-pinned `oras://…@sha256:…` reference and a target
   directory name; an in-page placements table follows each pull/extract to `PLACED`, `FAILED` (with
@@ -17,6 +23,85 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the write authorization.
 
 ### Changed
+
+- **GPU memory bars draw every segment as its own rounded pill.** Model, Other, Free and KVCache
+  segments (cards and compact views) now round both ends instead of only the bar's outer edges,
+  with a small gap between them; widths stay proportional to the measured bytes.
+
+- **Navigation and list pages got a usability pass.** The masthead wordmark links home, a
+  keyboard skip link jumps straight to the page content, and the sidebar footer no longer clips
+  its GitHub link or star/fork counters. Models and Workers gain search (Workers also a status
+  filter), single-page tables show one paginator, Models table headers no longer truncate, and
+  counts use proper singular/plural forms throughout (the remaining dead i18next v3 `_plural`
+  keys are migrated). Placement model names and model/worker references in Recent Events are
+  links, and periodic memory-update heartbeats no longer bury the event feed.
+
+- **The Cluster Overview's two-column split now starts at 1200 px, not 992 px.** Between 992 and
+  1200 px it stacks to one column instead of squeezing the placement card. The inference-URL
+  one-line hints hide below 1280 px (kept as the row's hover text) and are wide enough to render
+  in full above it; the placement refresh interval shows just its value with a tooltip, keeping
+  the card header on one line at 1280 px.
+
+- **Metrics shows a single empty state when Prometheus has no data**, instead of eight tall
+  placeholder cards; charts with data keep their 300 px height.
+
+- **Model bars share the donut's gradient treatment.** Every coloured VRAM segment now runs from a
+  16 %-toward-white leading edge to its full model colour (CSS gradient in the compact view,
+  generated SVG gradients in the card view), with a matching sheen in both themes. PatternFly's
+  1 px white chart-bar stroke is disabled (`--pf-v6-chart-bar--data--stroke: transparent`), which
+  also removed the hairlines that appeared between segments on dark cards. Other/Free stay flat.
+
+- **The sidebar navigation is denser.** Section gaps drop from 24 px to 8 px, item gaps from 8 px
+  to 2 px, links use 6 px block padding and group titles 8/2 px margins, so the menu occupies the
+  top third of the sidebar instead of stretching toward the footer.
+
+- **Surfaces are layered like the design reference.** Light cards are off-white `#f5f9fc` and the
+  inner elements — worker strip, GPU panels, URL inputs, model-state rows — are pure white with a
+  hairline `--sdz-shadow-inner`, so they read as raised instead of merging into the panel; form
+  controls got their own surface token (`#ffffff` light, `#0e1626` dark). Dark keeps the same
+  hierarchy (`#121a2c` cards, `#1b2538` inner elements). Model-state rows are now rounded white
+  cards inside the VRAM panel.
+
+- **Masthead wordmark and nav selection match the design reference.** The Sardeenz wordmark is now
+  set in the heading face (25 px bold, themed text colour) beside the unchanged fish icon, instead
+  of the red wordmark SVG; PatternFly's item-level nav indicator is suppressed so the active item
+  carries a single centered 3 px accent bar. Both tweaks are recorded in the design-system doc.
+
+- **The dashboard has a design system and a modern light/dark skin.** A single token layer
+  (`dashboard/src/styles/theme.css`, imported after PatternFly) now drives both themes: blue-tinted
+  page and navy card surfaces, soft 12–16 px geometry, tinted status pills, 8 px controls, framed
+  tables, a rounded active nav item with an accent bar, a cyan→blue gradient VRAM donut, CSS-variable
+  bar colours and a vivid model palette. `--sdz-accent-fill` is split from `--sdz-accent` so primary
+  buttons keep AA contrast in dark mode. The full specification — token tables, PatternFly mapping,
+  component recipes, measured contrast ratios and the add-a-component checklist — is in
+  [`docs/development/design-system.md`](docs/development/design-system.md), with the reference
+  mockups in `docs/assets/design/`.
+
+- **GPU Memory is no longer a separate nav destination (item 1 of the UI reorganization).** The
+  page rendered the exact Models placement panel already embedded in Cluster Overview, with its
+  own refresh timer. The overview now embeds that panel compact by default with an "Open full
+  view" link, and the sidebar loses the duplicate entry.
+
+- **Workers and GPU placement are one Fleet page (items 2 and 4).** `/workers` now carries
+  Workers / Placement tabs, backed by `?tab=placement` so the view is shareable and refresh-safe;
+  the Placement tab hosts the full-width measured placement panel, and `/gpu-memory` redirects
+  there. The sidebar is grouped into Runtime (Overview, Models, Playground), Fleet (Workers &
+  GPUs), Insight (Metrics) and Admin (Runner Catalog, Weights); Runner Catalog is now gated like
+  Weights, so non-admins no longer see either entry.
+
+- **The Cluster Overview is a health rail beside a placement canvas.** The rail at `lg` 5/12 opens
+  with three summary tiles (Workers, Models, Alerts) and then a compact VRAM card (180 px donut);
+  the duplicate GPU Memory tile is gone, so the VRAM card is the single memory surface and absorbs
+  the model-state breakdown as clickable rows instead of a near-empty card of its own. The remaining 7/12 is the
+  measured placement panel in card view, so a worker spans the canvas and its GPUs sit side by
+  side. The placement grids use `auto-fit` (a lone worker no longer collapses into one 360 px
+  column) and Recent events stays full width below both columns. The inference base URLs remain
+  two always-visible compact rows — bold label, copyable URL, one-line hint — instead of the tall
+  grid banner.
+
+- **The overview summary cards navigate (item 3).** Workers, Models, GPU Memory and Alerts are
+  whole-card links to `/workers`, `/models`, `/workers?tab=placement` and the matching alert view
+  (`/models?state=ERROR` for model errors, else `/workers`, else `/models`).
 
 - **The `zlib1g` `CVE-2023-45853` accepted risk is re-triaged and retained (#356).** The newest full
   publish's unfiltered inventory SARIF (run 47925425288, 2026-12-07, on `b78101d`; the 2026-11-28
@@ -541,6 +626,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The VRAM donut's center label follows the theme.** PatternFly's
+  `--pf-v6-chart-donut--label--title--Fill` is a fixed dark value, so the "64%" disappeared on the
+  dark card. The theme now maps the donut title/subtitle and global chart label fills to
+  `--sdz-text`/`--sdz-text-muted`. Link-style buttons also use the link tone (`#1d5ecf`), restoring
+  AA contrast on the off-white card (brand `#2f6fdb` sat at 4.49:1).
+
 - **The Runner Catalog page no longer alternates between the import view and the pre-import view
   on a two-replica control plane (#404).** The catalog snapshot and the leader's in-flight import
   state (including a failure) are kept in the shared Redis store instead of per-process memory, so
@@ -587,7 +678,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   deregistered, or whose `info` key lapsed while no control plane was running, is in no pool, so
   every pool-gated reconciliation step skipped its ACTIVE, STARTING and ERROR instances forever:
   stop and a non-forced delete answered `worker <id> is unknown` and the ledger row never cleared.
-  A new leader-only step treats a worker absent from *both* the pool and the tick's completed
+  A new leader-only step treats a worker absent from _both_ the pool and the tick's completed
   `info`-key scan for `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive ticks (default 3, about
   60–90 s) as gone: the instance becomes ERROR (`Worker <id> is no longer registered`), its
   endpoint and VRAM reservations are released, and its Postgres row is deleted. ERROR instances are
@@ -655,7 +746,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **A DELETE of a model whose deploy has committed its Postgres row but not yet created its first
   Redis instance no longer removes the row out from under the launch (#171).** `POST
-  /api/v1/models` now holds a process-local per-model deploy claim — symmetric to the #140 delete
+/api/v1/models` now holds a process-local per-model deploy claim — symmetric to the #140 delete
   claim — from just before `modelRepository.create` until `deployFromRecord` settles, and the
   DELETE record-only fast path (zero visible instances plus a row) answers `409 INVALID_STATE` with
   `details.reason: operation-in-progress` while that claim, or an add-instance/start launch claim,
@@ -1274,7 +1365,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `--cosign-key`; when either is given, `cosign verify` runs against the digest-pinned OCI image
   **before** `apptainer build`, and every failure — unsigned, wrong identity, tampered, or no
   `cosign` on `PATH` — aborts with nothing converted, signed or published. `worker-base` now ships
-  cosign 3.1.5 (version + SHA-256 pinned) because the librarian's conversion container *is*
+  cosign 3.1.5 (version + SHA-256 pinned) because the librarian's conversion container _is_
   worker-base; the OpenShift Job gained `COSIGN_VERIFY`, `COSIGN_IDENTITY_REGEXP`,
   `COSIGN_OIDC_ISSUER` and `COSIGN_KEY`, defaulting to this repository's keyless CI identity, and
   `build-runner-sif.sh` refuses a half-configured or doubly-configured trust anchor instead of
@@ -1306,10 +1397,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the change is lockfile-only. Re-resolving the graph also re-unified two wide-range dependencies:
   `hyper-util`, `quinn` and `quinn-udp` (all three declare `socket2 >=0.5,<0.7`) now share the
   `socket2` 0.5.10 that `redis` already pinned, and `quinn-udp`, `errno` and `ring` (`windows-sys
-  >=0.52,<=0.61`) share 0.52.0 — `tokio` itself keeps `socket2` 0.6.4 and `windows-sys` 0.61.2,
-  so both versions stay in the lock and the Windows-only entries are not compiled on Linux.
-  `cargo check`, clippy (`-D warnings`) and the full test suite pass, and `cargo audit` now reports
-  no vulnerabilities and a single warning: unmaintained `chrono`, which has no fixed upgrade.
+  > =0.52,<=0.61`) share 0.52.0 — `tokio`itself keeps`socket2`0.6.4 and`windows-sys`0.61.2,
+so both versions stay in the lock and the Windows-only entries are not compiled on Linux.`cargo check`, clippy (`-D warnings`) and the full test suite pass, and `cargo audit`now reports
+no vulnerabilities and a single warning: unmaintained`chrono`, which has no fixed upgrade.
 - **The security posture is published: a reporting policy and a one-page threat model (#337).**
   `SECURITY.md` states which line receives fixes (`dev`, released from `main`, latest tag `v0.2.0`,
   older tags not backported) and routes reports through GitHub private vulnerability reporting —
@@ -1820,7 +1910,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The two platform-token Service hops to the control plane are HTTPS (#369, ADR-041).** The
   control plane's API listener (`:3000`) now serves OpenShift's service serving certificate —
   `deployment/control-plane/service.yaml` carries `service.beta.openshift.io/serving-cert-secret-name:
-  sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mounts that required
+sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mounts that required
   Secret at `/etc/sardeenz/tls` — while the `:3001` admin listener stays plaintext and
   NetworkPolicy-restricted. The dashboard BFF's control-plane client and the proxy's wake client
   dial `https://sardeenz-control-plane.sardeenz.svc:3000` and trust one explicit bundle,
@@ -1883,6 +1973,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   URL is `rediss://` and the knob is set; a plaintext run never waits. ADR-041 §6 records the
   worker's wait, and ADR-031 §3 carries the pointer to ADR-041 §8, which supersedes its
   pre-#371 data-store text.
+
+### Fixed
+
+- **The Models placement panel lists a model only on the GPU that holds it.** GpuCard appended
+  every worker model without measured bytes on _that_ device as a 0-byte action row, so a
+  multi-GPU worker repeated each model on every GPU card — GPU 1 showed the models placed on
+  GPU 0, each at 0 B. Rows (and the bar/legend behind them) now share one ownership predicate
+  with `attributeModelsToDevice`: a model appears only on the devices its `deviceIndices` name,
+  with the single-device fallback unchanged; an instance with no attribution on a multi-device
+  worker is listed once at worker level as "Placement unknown" instead of on every card. An
+  empty GPU now renders only its Free legend (and Other when the device reports unattributed
+  usage), and 0-byte rows keep their model's assigned color instead of an unstyled dot.
+
+- **The Models placement compact view shows one line per GPU instead of one worker-wide bar.**
+  The single aggregate bar could not show which GPU held which model. The compact view now keeps
+  a per-worker header (status, worker link, GPU/model/VRAM summary, aggregate actions) and adds one
+  line per device with that device's own inline bar, tooltip and measured used/total — the same
+  per-device attribution as the card view, so an empty GPU renders just its Free bar. The
+  worker-level bar builder and its tests are gone with the aggregate row.
 
 ## [0.2.1] - 2026-10-29
 

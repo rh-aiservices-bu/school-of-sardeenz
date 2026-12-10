@@ -8,5 +8,6 @@
   Sardeenz admin/read-only access
 - [`deployment-security.md`](deployment-security.md) — Deployment security requirements and hardening guide
 - [`request-ids.md`](request-ids.md) — Follow one request through every hop's logs with `x-request-id`
+- [`model-export-import.md`](model-export-import.md) — Export and import the model catalogue as YAML or JSON
 - [`operations.md`](operations.md) — Operator runbook: upgrade order, migrations, and recovery
   from every stuck state (stalled recovery, leader loss, Redis loss, parking saturation)

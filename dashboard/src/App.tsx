@@ -19,9 +19,8 @@ import { ClusterOverview } from './pages/ClusterOverview/ClusterOverview';
 import { ModelList } from './pages/Models/ModelList';
 import { ModelDeploy } from './pages/Models/ModelDeploy';
 import { ModelDetail } from './pages/Models/ModelDetail';
-import { WorkerList } from './pages/Workers/WorkerList';
+import { WorkersPage } from './pages/Workers/WorkerList';
 import { WorkerDetail } from './pages/Workers/WorkerDetail';
-import { GpuMemory } from './pages/GpuMemory/GpuMemory';
 import { RunnerCatalog } from './pages/Catalog/RunnerCatalog';
 import { WeightsPage } from './pages/Weights/WeightsPage';
 import { Login } from './pages/Login/Login';
@@ -132,9 +131,12 @@ export function App() {
                                 }
                               />
                               <Route path="/models/:modelName" element={<ModelDetail />} />
-                              <Route path="/workers" element={<WorkerList />} />
+                              <Route path="/workers" element={<WorkersPage />} />
                               <Route path="/workers/:workerId" element={<WorkerDetail />} />
-                              <Route path="/gpu-memory" element={<GpuMemory />} />
+                              <Route
+                                path="/gpu-memory"
+                                element={<Navigate to="/workers?tab=placement" replace />}
+                              />
                               <Route path="/catalog" element={<RunnerCatalog />} />
                               <Route path="/weights" element={<WeightsPage />} />
                               <Route path="/metrics" element={<MetricsDashboard />} />

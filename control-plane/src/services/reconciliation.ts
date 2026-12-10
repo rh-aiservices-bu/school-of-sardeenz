@@ -240,6 +240,11 @@ export class ReconciliationService {
     private readonly weightsPlacement?: {
       syncLeadership(isLeader: boolean): Promise<void>;
     },
+    // Model import ledger (#406 pattern): resolves a dead leader's in-flight import on promotion
+    // and aborts the local job on demotion. Optional like the collaborators above.
+    private readonly modelImport?: {
+      syncLeadership(isLeader: boolean): Promise<void>;
+    },
   ) {
     this.clusterEventsChannel = redisKey(keyPrefix, CLUSTER_EVENTS_CHANNEL);
   }
@@ -304,6 +309,14 @@ export class ReconciliationService {
       await this.safeStep(
         'syncWeightsPlacementLeadership',
         () => this.weightsPlacement?.syncLeadership(isLeader) ?? Promise.resolve(),
+      );
+
+      // #406 pattern: the import ledger needs this replica's verdict every tick too — adoption on
+      // promotion resolves a dead leader's RUNNING import to INTERRUPTED before this replica
+      // serves; demotion aborts the local job.
+      await this.safeStep(
+        'syncModelImportLeadership',
+        () => this.modelImport?.syncLeadership(isLeader) ?? Promise.resolve(),
       );
 
       // #403: a worker this tick can still see registered is not absent, so its previous departure

@@ -3,7 +3,7 @@
  *
  * Replaces the old ledger-based PlacementBoard/WorkerGpuSection/MemoryVisualization trio.
  * Renders every worker's GPUs as a v1-style card: a stacked bar (per-model colored segments +
- * Other + Free; PatternFly charts / victory — the app's single charting stack, #255), a model chip
+ * Other + Free, each segment a rounded pill — pure CSS, like the compact view), a model chip
  * row with colored dots and sleeping-moon icons, and a GPU header showing device name/utilization/
  * temperature when the worker reports them.
  *
@@ -25,7 +25,7 @@
  *  - KVCache mini-bar: activated (#165) — renders a Prealloc/Used/Free sub-bar per GPU when the
  *    worker reports a kvcached pool for that device (DeviceInfo.kvCache), v1 parity.
  */
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useContext, useMemo, useState } from 'react';
 import {
   Card,
   CardHeader,
@@ -58,7 +58,6 @@ import {
   ServerIcon,
   ThLargeIcon,
 } from '@patternfly/react-icons';
-import { ChartBar, ChartStack, ChartTooltip } from '@patternfly/react-charts/victory';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ModelLifecycleState, WorkerStatus, type ControlPlaneComponents } from '@sardeenz/types';
@@ -73,8 +72,9 @@ import {
   attributeModelsToDevice,
   buildDeviceBarData,
   buildKvcacheData,
-  buildWorkerBarData,
+  modelBelongsToDevice,
   summarizeWorkerVram,
+  type AttributedModelBytes,
   type StackedBarSegment,
   type WorkerBarSegment,
 } from '../utils/gpuMemoryPanel';
@@ -130,6 +130,27 @@ function SleepingMoon() {
   );
 }
 
+/** Mix a hex colour toward white; returns the input unchanged for non-hex (e.g. CSS var) colours. */
+function lightenHex(hex: string, amount = 0.16): string {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) return hex;
+  const value = parseInt(hex.slice(1), 16);
+  const mix = (channel: number) => Math.round(channel + (255 - channel) * amount);
+  const r = mix((value >> 16) & 0xff);
+  const g = mix((value >> 8) & 0xff);
+  const b = mix(value & 0xff);
+  return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
+}
+
+/**
+ * Slight per-segment sheen: 16 % toward white at the leading edge, the model colour at the
+ * trailing edge — a bar-scale echo of the donut's cyan→blue gradient. Neutral Other/Free colours
+ * arrive as CSS variables and stay flat.
+ */
+function segmentFill(color: string): string {
+  const lighter = lightenHex(color);
+  return lighter === color ? color : `linear-gradient(90deg, ${lighter} 0%, ${color} 100%)`;
+}
+
 /** Pure-CSS stacked VRAM strip for the compact view — no chart library for a 10px bar. */
 function WorkerInlineBar({
   segments,
@@ -142,109 +163,120 @@ function WorkerInlineBar({
 }) {
   const total = segments.reduce((sum, s) => sum + s.bytes, 0) + otherBytes + freeBytes;
   if (total <= 0) return null;
-  const pct = (bytes: number) => `${(bytes / total) * 100}%`;
+  const pill = (bytes: number) => ({ flex: `${bytes} 1 0px` });
   return (
     <div
       style={{
         display: 'flex',
         width: '100%',
         height: '10px',
-        borderRadius: '3px',
-        overflow: 'hidden',
+        gap: '2px',
         background: 'var(--pf-t--global--background--color--secondary--default)',
       }}
     >
-      {segments.map((segment) => (
+      {segments
+        .filter((segment) => segment.bytes > 0)
+        .map((segment) => (
+          <div
+            key={segment.key}
+            style={{
+              ...pill(segment.bytes),
+              background: segmentFill(segment.color),
+              opacity: segment.sleeping ? 0.55 : 1,
+              borderRadius: '3px',
+            }}
+          />
+        ))}
+      {otherBytes > 0 && (
         <div
-          key={segment.key}
           style={{
-            width: pct(segment.bytes),
-            background: segment.color,
-            opacity: segment.sleeping ? 0.55 : 1,
+            ...pill(otherBytes),
+            background: 'var(--sdz-bar-other)',
+            borderRadius: '3px',
           }}
         />
-      ))}
-      {otherBytes > 0 && <div style={{ width: pct(otherBytes), background: '#8B8D8F' }} />}
-      {freeBytes > 0 && <div style={{ width: pct(freeBytes), background: '#D2D2D2' }} />}
+      )}
+      {freeBytes > 0 && (
+        <div
+          style={{
+            ...pill(freeBytes),
+            background: 'var(--sdz-bar-free)',
+            borderRadius: '3px',
+          }}
+        />
+      )}
     </div>
   );
 }
 
 /**
- * Measures a bar container's pixel width. Victory lays out in user units and scales its svg
- * `viewBox` to the container, so the chart has to be told the container's real width or the
- * stacked segments letterbox inside it. jsdom has no ResizeObserver: the width stays 0 there and
- * the chart is not rendered (the wrapper keeps its fixed height, so nothing shifts).
- */
-function useMeasuredWidth<T extends HTMLElement>(): [React.RefObject<T>, number] {
-  const containerRef = useRef<T>(null);
-  const [width, setWidth] = useState(0);
-
-  useEffect(() => {
-    const element = containerRef.current;
-    if (!element || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver((entries) => {
-      const next = Math.floor(entries[0].contentRect.width);
-      setWidth((current) => (current === next ? current : next));
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  return [containerRef, width];
-}
-
-/**
- * One horizontal stacked bar rendered with PatternFly charts (victory), the app's single charting
- * stack (#255). Each segment is one `ChartBar` series with a single datum, so victory stacks them
- * along the value axis; the tooltip label keeps the #206 rule — served name (the `#instanceId`
- * suffix stripped from the segment key) plus the measured byte figure.
+ * One horizontal stacked bar: every segment is its own rounded pill, separated by a 2 px gap so
+ * each keeps both end corners (the previous victory stack could only round the trailing corners —
+ * victory maps a scalar `cornerRadius` to the top corners, which become the right end of a
+ * horizontal bar — leaving interior segments flat on the left).
+ *
+ * Pure CSS instead of a chart: the bar is a proportional strip with no axes, and `flex-grow`
+ * divides the space left after the gaps, so pills never overflow the container (percentage widths
+ * plus gaps did). The tooltip label keeps the #206 rule — served name (the `#instanceId` suffix
+ * stripped from the segment key) plus the measured byte figure.
  */
 function StackedBar({
   segments,
   height,
   cornerRadius,
   onSegmentClick,
+  gradient = false,
 }: {
   segments: StackedBarSegment[];
   height: number;
   cornerRadius: number;
   onSegmentClick?: (segment: StackedBarSegment) => void;
+  /** Per-segment sheen for model segments; neutral (CSS-var) segments stay flat. */
+  gradient?: boolean;
 }) {
-  const [containerRef, width] = useMeasuredWidth<HTMLDivElement>();
-  const total = segments.reduce((sum, segment) => sum + segment.bytes, 0);
+  const visible = segments.filter((segment) => segment.bytes > 0);
+  if (visible.length === 0) return null;
+  const radius = `${cornerRadius}px`;
 
   return (
-    <div ref={containerRef} style={{ height: `${height}px` }}>
-      {width > 0 && total > 0 && (
-        <ChartStack horizontal width={width} height={height} padding={0}>
-          {segments.map((segment) => (
-            <ChartBar
-              key={segment.key}
-              data={[{ x: 'segment', y: segment.bytes }]}
-              barWidth={height}
-              cornerRadius={cornerRadius}
-              style={{ data: { fill: segment.color, opacity: segment.sleeping ? 0.55 : 1 } }}
-              labels={() => `${segment.key.split('#')[0]}: ${formatBytes(segment.bytes)}`}
-              labelComponent={<ChartTooltip constrainToVisibleArea />}
-              {...(onSegmentClick && {
-                events: [
-                  {
-                    target: 'data',
-                    eventHandlers: {
-                      // Empty mutation list: the click is a navigation side effect, not chart state.
-                      onClick: () => {
-                        onSegmentClick(segment);
-                        return [];
-                      },
-                    },
-                  },
-                ],
-              })}
-            />
-          ))}
-        </ChartStack>
-      )}
+    <div
+      style={{
+        display: 'flex',
+        gap: '2px',
+        height: `${height}px`,
+        background: 'var(--pf-t--global--background--color--secondary--default)',
+      }}
+    >
+      {visible.map((segment) => {
+        const label = `${segment.key.split('#')[0]}: ${formatBytes(segment.bytes)}`;
+        return (
+          <div
+            key={segment.key}
+            title={label}
+            aria-label={onSegmentClick ? label : undefined}
+            role={onSegmentClick ? 'button' : undefined}
+            tabIndex={onSegmentClick ? 0 : undefined}
+            onClick={onSegmentClick ? () => onSegmentClick(segment) : undefined}
+            onKeyDown={
+              onSegmentClick
+                ? (event) => {
+                    if (event.key !== 'Enter' && event.key !== ' ') return;
+                    event.preventDefault();
+                    onSegmentClick(segment);
+                  }
+                : undefined
+            }
+            style={{
+              flex: `${segment.bytes} 1 0px`,
+              minWidth: 0,
+              background: gradient ? segmentFill(segment.color) : segment.color,
+              opacity: segment.sleeping ? 0.55 : 1,
+              borderRadius: radius,
+              cursor: onSegmentClick ? 'pointer' : undefined,
+            }}
+          />
+        );
+      })}
     </div>
   );
 }
@@ -272,6 +304,160 @@ function ModelLegendRow({ color, children }: { color?: string; children: React.R
 }
 
 // ---------------------------------------------------------------------------
+// ModelActionRow — one model line with its admin action kebab
+// ---------------------------------------------------------------------------
+
+/**
+ * One model line (dot, name, bytes) with its action kebab. Shared by the per-GPU cards and the
+ * worker-level list of instances whose placement is unknown, so an instance stays actionable
+ * wherever the panel shows it. `moveDevices` is the source device set handed to the move modal;
+ * omit it when the instance names no device — the modal needs a source GPU set, so Move is not
+ * offered there.
+ */
+function ModelActionRow({
+  model,
+  color,
+  canMove,
+  moveDevices,
+  onMove,
+  onError,
+}: {
+  model: AttributedModelBytes;
+  color?: string;
+  canMove: boolean;
+  moveDevices?: number[];
+  onMove?: (source: MoveSource) => void;
+  onError: (message: string | null) => void;
+}) {
+  const { t } = useTranslation('cluster');
+  const sleepInstance = useSleepInstance();
+  const wakeInstance = useWakeInstance();
+  const stopInstance = useDeleteInstance();
+  const [isOpen, setIsOpen] = useState(false);
+
+  const hasInstance = Boolean(model.instanceId);
+  const canSleep = model.state === ModelLifecycleState.ACTIVE;
+  const canWake = model.state === ModelLifecycleState.SLEEPING;
+  const canStop =
+    model.state === ModelLifecycleState.ACTIVE ||
+    model.state === ModelLifecycleState.SLEEPING ||
+    model.state === ModelLifecycleState.ERROR;
+  const isPending =
+    (sleepInstance.isPending && sleepInstance.variables?.instanceId === model.instanceId) ||
+    (wakeInstance.isPending && wakeInstance.variables?.instanceId === model.instanceId) ||
+    (stopInstance.isPending && stopInstance.variables?.instanceId === model.instanceId);
+
+  const mutateInstance = (action: 'sleep' | 'wake' | 'stop') => {
+    if (!model.instanceId) return;
+    setIsOpen(false);
+    onError(null);
+    const variables = { modelName: model.modelName, instanceId: model.instanceId };
+    const mutation =
+      action === 'sleep' ? sleepInstance : action === 'wake' ? wakeInstance : stopInstance;
+    mutation.mutate(variables, {
+      onError: (error) =>
+        onError(
+          error instanceof Error ? error.message : t('overview.modelsPlacement.actions.failed'),
+        ),
+    });
+  };
+
+  return (
+    <div
+      style={{
+        minHeight: '28px',
+        display: 'flex',
+        alignItems: 'center',
+        gap: 'var(--pf-t--global--spacer--xs)',
+      }}
+    >
+      <span
+        style={{
+          fontSize: 'var(--pf-t--global--font--size--xs)',
+          flex: 1,
+          minWidth: 0,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          opacity: model.sleeping ? 0.7 : 1,
+        }}
+      >
+        <span style={{ color }}>●</span>{' '}
+        <Link to={`/models/${encodeURIComponent(model.modelName)}`} className="sdz-model-link">
+          {model.displayName ?? model.modelName}
+        </Link>
+        {model.sleeping && <SleepingMoon />} ({formatBytes(model.bytes)})
+      </span>
+      {canMove && (
+        <Dropdown
+          isOpen={isOpen}
+          onSelect={() => setIsOpen(false)}
+          onOpenChange={(open) => {
+            if (!open) setIsOpen(false);
+          }}
+          toggle={(toggleRef) => (
+            <MenuToggle
+              ref={toggleRef}
+              variant="plain"
+              isExpanded={isOpen}
+              isDisabled={!hasInstance || isPending}
+              aria-label={t('overview.modelsPlacement.actions.ariaLabel', {
+                model: model.displayName ?? model.modelName,
+              })}
+              onClick={() => setIsOpen(!isOpen)}
+            >
+              <EllipsisVIcon />
+            </MenuToggle>
+          )}
+          popperProps={{ position: 'right' }}
+        >
+          <DropdownList>
+            <DropdownItem
+              key={canWake ? 'wake' : 'sleep'}
+              isDisabled={!hasInstance || (!canSleep && !canWake)}
+              onClick={() => mutateInstance(canWake ? 'wake' : 'sleep')}
+            >
+              {t(
+                canWake
+                  ? 'overview.modelsPlacement.actions.wake'
+                  : 'overview.modelsPlacement.actions.sleep',
+              )}
+            </DropdownItem>
+            {moveDevices && moveDevices.length > 0 && (
+              <DropdownItem
+                key="move"
+                isDisabled={!hasInstance || model.state !== ModelLifecycleState.ACTIVE || !onMove}
+                onClick={() => {
+                  if (!model.instanceId || model.state !== ModelLifecycleState.ACTIVE || !onMove)
+                    return;
+                  setIsOpen(false);
+                  onMove({
+                    modelName: model.modelName,
+                    instanceId: model.instanceId,
+                    workerId: '',
+                    deviceIndices: moveDevices,
+                  });
+                }}
+              >
+                {t('overview.modelsPlacement.actions.move')}
+              </DropdownItem>
+            )}
+            <DropdownItem
+              key="stop"
+              isDanger
+              isDisabled={!hasInstance || !canStop}
+              onClick={() => mutateInstance('stop')}
+            >
+              {t('overview.modelsPlacement.actions.stop')}
+            </DropdownItem>
+          </DropdownList>
+        </Dropdown>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // GpuCard — one device's stacked VRAM bar + model chip row
 // ---------------------------------------------------------------------------
 
@@ -290,10 +476,6 @@ function GpuCard({
 }) {
   const { t } = useTranslation('cluster');
   const navigate = useNavigate();
-  const sleepInstance = useSleepInstance();
-  const wakeInstance = useWakeInstance();
-  const stopInstance = useDeleteInstance();
-  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const attributed = useMemo(
@@ -320,19 +502,29 @@ function GpuCard({
     return map;
   }, [bar.entries]);
 
-  /** Legend dot colors: the same color the segment renders with (undefined for a zero-byte row). */
+  const hasAnyAttribution = useMemo(
+    () => (models ?? []).some((model) => (model.deviceIndices?.length ?? 0) > 0),
+    [models],
+  );
+
+  /** Legend dot colors: the same color the segment renders with. */
   const colorByKey = useMemo(
     () => new Map(bar.segments.map((segment) => [segment.key, segment.color])),
     [bar.segments],
   );
 
-  // Every model with an instance — ERROR/STARTING models carry no NVML bytes (measured-only
-  // doctrine) but must still get action rows (Stop an ERROR instance).
+  // Every model placed on THIS device, including ones without measured bytes here (SLEEPING,
+  // ERROR, STARTING — measured-only doctrine) so they still get action rows. A model placed on
+  // another device must not be repeated here: 0-byte rows are per-device, not per-worker.
   const actionModels = useMemo(() => {
     const withBytes = new Set(bar.entries.map((entry) => entry.key));
     const extra = (models ?? []).filter((model) => {
-      const key = model.instanceId ? `${model.modelName}#${model.instanceId}` : model.modelName;
-      return model.instanceId && !withBytes.has(key);
+      if (!model.instanceId) return false;
+      const key = `${model.modelName}#${model.instanceId}`;
+      return (
+        !withBytes.has(key) &&
+        modelBelongsToDevice(model, device.deviceIndex, workerDeviceCount, hasAnyAttribution)
+      );
     });
     return [
       ...bar.entries,
@@ -351,7 +543,7 @@ function GpuCard({
         a.modelName.localeCompare(b.modelName) ||
         (a.instanceId ?? '').localeCompare(b.instanceId ?? ''),
     );
-  }, [bar.entries, models]);
+  }, [bar.entries, models, device.deviceIndex, workerDeviceCount, hasAnyAttribution]);
 
   const header = device.deviceName ?? `GPU ${device.deviceIndex} · ${device.deviceType}`;
   const hasUtilOrTemp = device.utilizationPercent != null || device.temperatureC != null;
@@ -359,10 +551,10 @@ function GpuCard({
   return (
     <div
       style={{
-        border: '1px solid var(--pf-t--global--border--color--default)',
-        borderRadius: '6px',
+        border: '1px solid var(--sdz-border-subtle)',
+        borderRadius: 'var(--sdz-radius-inset)',
         padding: '10px 12px',
-        background: 'var(--pf-t--global--background--color--primary--default)',
+        background: 'var(--sdz-surface-inset)',
       }}
     >
       {/* Header */}
@@ -417,6 +609,7 @@ function GpuCard({
         segments={bar.segments}
         height={24}
         cornerRadius={4}
+        gradient
         onSegmentClick={(segment) => {
           const model = keyToModel.get(segment.key);
           if (model) void navigate(`/models/${encodeURIComponent(model.modelName)}`);
@@ -428,152 +621,37 @@ function GpuCard({
         every user; the actions dropdown is admin-only. Other/Free ride at the bottom as
         legend rows without a kebab, same look as the model rows.
       */}
-      {(actionModels.length > 0 || bar.otherBytes > 0) && (
-        <div
-          style={{
-            marginTop: '4px',
-            display: 'flex',
-            flexDirection: 'column',
-          }}
-        >
-          {actionModels.map((model) => {
-            const hasInstance = Boolean(model.instanceId);
-            const canSleep = model.state === ModelLifecycleState.ACTIVE;
-            const canWake = model.state === ModelLifecycleState.SLEEPING;
-            const canStop =
-              model.state === ModelLifecycleState.ACTIVE ||
-              model.state === ModelLifecycleState.SLEEPING ||
-              model.state === ModelLifecycleState.ERROR;
-            const isPending =
-              (sleepInstance.isPending &&
-                sleepInstance.variables?.instanceId === model.instanceId) ||
-              (wakeInstance.isPending && wakeInstance.variables?.instanceId === model.instanceId) ||
-              (stopInstance.isPending && stopInstance.variables?.instanceId === model.instanceId);
-
-            const mutateInstance = (action: 'sleep' | 'wake' | 'stop') => {
-              if (!model.instanceId) return;
-              setOpenMenuKey(null);
-              setActionError(null);
-              const variables = { modelName: model.modelName, instanceId: model.instanceId };
-              const mutation =
-                action === 'sleep'
-                  ? sleepInstance
-                  : action === 'wake'
-                    ? wakeInstance
-                    : stopInstance;
-              mutation.mutate(variables, {
-                onError: (error) =>
-                  setActionError(
-                    error instanceof Error
-                      ? error.message
-                      : t('overview.modelsPlacement.actions.failed'),
-                  ),
-              });
-            };
-
-            return (
-              <div
-                key={model.key}
-                style={{
-                  minHeight: '28px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 'var(--pf-t--global--spacer--xs)',
-                }}
-              >
-                <span
-                  style={{
-                    fontSize: 'var(--pf-t--global--font--size--xs)',
-                    flex: 1,
-                    minWidth: 0,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                    opacity: model.sleeping ? 0.7 : 1,
-                  }}
-                >
-                  <span style={{ color: colorByKey.get(model.key) }}>●</span>{' '}
-                  {model.displayName ?? model.modelName}
-                  {model.sleeping && <SleepingMoon />} ({formatBytes(model.bytes)})
-                </span>
-                {canMove && (
-                  <Dropdown
-                    isOpen={openMenuKey === model.key}
-                    onSelect={() => setOpenMenuKey(null)}
-                    onOpenChange={(isOpen) => {
-                      if (!isOpen) setOpenMenuKey(null);
-                    }}
-                    toggle={(toggleRef) => (
-                      <MenuToggle
-                        ref={toggleRef}
-                        variant="plain"
-                        isExpanded={openMenuKey === model.key}
-                        isDisabled={!hasInstance || isPending}
-                        aria-label={t('overview.modelsPlacement.actions.ariaLabel', {
-                          model: model.displayName ?? model.modelName,
-                        })}
-                        onClick={() => setOpenMenuKey(openMenuKey === model.key ? null : model.key)}
-                      >
-                        <EllipsisVIcon />
-                      </MenuToggle>
-                    )}
-                    popperProps={{ position: 'right' }}
-                  >
-                    <DropdownList>
-                      <DropdownItem
-                        key={canWake ? 'wake' : 'sleep'}
-                        isDisabled={!hasInstance || (!canSleep && !canWake)}
-                        onClick={() => mutateInstance(canWake ? 'wake' : 'sleep')}
-                      >
-                        {t(
-                          canWake
-                            ? 'overview.modelsPlacement.actions.wake'
-                            : 'overview.modelsPlacement.actions.sleep',
-                        )}
-                      </DropdownItem>
-                      <DropdownItem
-                        key="move"
-                        isDisabled={!hasInstance || model.state !== ModelLifecycleState.ACTIVE}
-                        onClick={() => {
-                          if (!model.instanceId || model.state !== ModelLifecycleState.ACTIVE)
-                            return;
-                          setOpenMenuKey(null);
-                          onMove({
-                            modelName: model.modelName,
-                            instanceId: model.instanceId,
-                            workerId: '',
-                            deviceIndices: models?.find(
-                              (candidate) => candidate.instanceId === model.instanceId,
-                            )?.deviceIndices ?? [device.deviceIndex],
-                          });
-                        }}
-                      >
-                        {t('overview.modelsPlacement.actions.move')}
-                      </DropdownItem>
-                      <DropdownItem
-                        key="stop"
-                        isDanger
-                        isDisabled={!hasInstance || !canStop}
-                        onClick={() => mutateInstance('stop')}
-                      >
-                        {t('overview.modelsPlacement.actions.stop')}
-                      </DropdownItem>
-                    </DropdownList>
-                  </Dropdown>
-                )}
-              </div>
-            );
-          })}
-          {bar.otherBytes > 0 && (
-            <ModelLegendRow color={colorByKey.get('Other')}>
-              {t('overview.modelsPlacement.legend.other')} ({formatBytes(bar.otherBytes)})
-            </ModelLegendRow>
-          )}
-          <ModelLegendRow color={colorByKey.get('Free')}>
-            {t('overview.modelsPlacement.legend.free', { value: formatBytes(bar.freeBytes) })}
+      {/* Always rendered: an empty GPU still shows its Free legend (the whole device is free). */}
+      <div
+        style={{
+          marginTop: '4px',
+          display: 'flex',
+          flexDirection: 'column',
+        }}
+      >
+        {actionModels.map((model) => (
+          <ModelActionRow
+            key={model.key}
+            model={model}
+            color={colorByKey.get(model.key) ?? colorFor(model.modelName)}
+            canMove={canMove}
+            moveDevices={
+              models?.find((candidate) => candidate.instanceId === model.instanceId)
+                ?.deviceIndices ?? [device.deviceIndex]
+            }
+            onMove={onMove}
+            onError={setActionError}
+          />
+        ))}
+        {bar.otherBytes > 0 && (
+          <ModelLegendRow color={colorByKey.get('Other')}>
+            {t('overview.modelsPlacement.legend.other')} ({formatBytes(bar.otherBytes)})
           </ModelLegendRow>
-        </div>
-      )}
+        )}
+        <ModelLegendRow color={colorByKey.get('Free')}>
+          {t('overview.modelsPlacement.legend.free', { value: formatBytes(bar.freeBytes) })}
+        </ModelLegendRow>
+      </div>
 
       {actionError && (
         <Alert
@@ -635,10 +713,39 @@ function WorkerCard({
   canMove: boolean;
 }) {
   const { t } = useTranslation('cluster');
+  const colorFor = useContext(ModelColorContext);
+  const [actionError, setActionError] = useState<string | null>(null);
   const modelCount = worker.models?.length ?? 0;
   const { usedPercent } = summarizeWorkerVram(worker.devices);
   const statusColor = status ? getWorkerStatusColor(status) : undefined;
   const statusLabel = status ? status.charAt(0) + status.slice(1).toLowerCase() : null;
+
+  // Instances no device can claim (no `deviceIndices` once another model carries attribution, or
+  // on a multi-device worker) are listed once at worker level — never copied onto every GPU card,
+  // which would assert a placement the data does not support. A single-device worker owns every
+  // unattributed model when nothing is attributed, so only that case stays off this list.
+  const unknownModels = useMemo(() => {
+    const list = worker.models ?? [];
+    const hasAnyAttribution = list.some((model) => (model.deviceIndices?.length ?? 0) > 0);
+    if (worker.devices.length === 1 && !hasAnyAttribution) return [];
+    return list
+      .filter((model) => model.instanceId && (model.deviceIndices?.length ?? 0) === 0)
+      .map((model) => ({
+        key: `${model.modelName}#${model.instanceId}`,
+        modelName: model.modelName,
+        displayName: model.displayName,
+        instanceId: model.instanceId,
+        state: model.state,
+        bytes: model.memoryUsedBytes ?? 0,
+        sleeping: model.state === ModelLifecycleState.SLEEPING,
+      }))
+      .sort(
+        (a, b) =>
+          b.bytes - a.bytes ||
+          a.modelName.localeCompare(b.modelName) ||
+          (a.instanceId ?? '').localeCompare(b.instanceId ?? ''),
+      );
+  }, [worker.devices.length, worker.models]);
 
   return (
     <div>
@@ -649,9 +756,9 @@ function WorkerCard({
           alignItems: 'center',
           gap: 'var(--pf-t--global--spacer--sm)',
           padding: '8px 12px',
-          background: 'var(--pf-t--global--background--color--secondary--default)',
-          border: '1px solid var(--pf-t--global--border--color--default)',
-          borderRadius: '6px 6px 0 0',
+          background: 'var(--sdz-surface-inset)',
+          border: '1px solid var(--sdz-border-subtle)',
+          borderRadius: 'var(--sdz-radius-inset) var(--sdz-radius-inset) 0 0',
         }}
       >
         <ServerIcon style={{ color: 'var(--pf-t--global--text--color--subtle)' }} />
@@ -685,10 +792,10 @@ function WorkerCard({
           padding: 'var(--pf-t--global--spacer--sm)',
           border: '1px solid var(--pf-t--global--border--color--default)',
           borderTop: 'none',
-          borderRadius: '0 0 6px 6px',
+          borderRadius: '0 0 var(--sdz-radius-inset) var(--sdz-radius-inset)',
           display: 'grid',
           gridTemplateColumns:
-            worker.devices.length === 1 ? '1fr' : 'repeat(auto-fill, minmax(300px, 1fr))',
+            worker.devices.length === 1 ? '1fr' : 'repeat(auto-fit, minmax(300px, 1fr))',
           gap: 'var(--pf-t--global--spacer--sm)',
         }}
       >
@@ -714,6 +821,46 @@ function WorkerCard({
         )}
       </div>
 
+      {unknownModels.length > 0 && (
+        <div
+          style={{
+            marginTop: 'var(--pf-t--global--spacer--sm)',
+            padding: '0 var(--pf-t--global--spacer--sm)',
+          }}
+        >
+          <div
+            style={{
+              fontSize: 'var(--pf-t--global--font--size--xs)',
+              color: 'var(--pf-t--global--text--color--subtle)',
+            }}
+          >
+            {t('overview.modelsPlacement.worker.unknownPlacement')}
+          </div>
+          {unknownModels.map((model) => (
+            <ModelActionRow
+              key={model.key}
+              model={model}
+              color={colorFor(model.modelName)}
+              canMove={canMove}
+              onMove={(source) => onMove({ ...source, workerId: worker.workerId })}
+              onError={setActionError}
+            />
+          ))}
+        </div>
+      )}
+
+      {actionError && (
+        <Alert
+          variant="danger"
+          isInline
+          isPlain
+          title={t('overview.modelsPlacement.actions.failed')}
+          style={{ marginTop: 'var(--pf-t--global--spacer--xs)' }}
+        >
+          {actionError}
+        </Alert>
+      )}
+
       {/* Summary — under the card so the header line stays single-line */}
       <div
         style={{
@@ -733,7 +880,131 @@ function WorkerCard({
 }
 
 // ---------------------------------------------------------------------------
-// WorkerRow — one worker in the compact view: single ~48px row + aggregate kebab
+// DeviceCompactRow — one GPU line in the compact view
+// ---------------------------------------------------------------------------
+
+/**
+ * One GPU line in the compact view: device label, the inline bar for that device's models /
+ * Other / Free, and the device's measured used/total. Attribution is the same per-device rule as
+ * the cards (`attributeModelsToDevice`), so a model never shows on a GPU that does not hold it;
+ * a GPU with no models renders just its Free bar.
+ */
+function DeviceCompactRow({
+  workerId,
+  device,
+  workerDeviceCount,
+  models,
+  colorFor,
+}: {
+  workerId: string;
+  device: DeviceInfo;
+  workerDeviceCount: number;
+  models: WorkerModelInfo[] | undefined;
+  colorFor: (modelName: string) => string;
+}) {
+  const { t } = useTranslation('cluster');
+  const attributed = useMemo(
+    () => attributeModelsToDevice(device, workerDeviceCount, models),
+    [device, workerDeviceCount, models],
+  );
+  const bar = useMemo(
+    () => buildDeviceBarData(device, attributed, colorFor),
+    [device, attributed, colorFor],
+  );
+  const segments = useMemo<WorkerBarSegment[]>(
+    () =>
+      bar.entries
+        .map((model) => ({
+          key: model.key,
+          displayName: model.displayName ?? model.modelName,
+          color: colorFor(model.modelName),
+          bytes: model.bytes,
+          sleeping: model.sleeping,
+        }))
+        .sort((a, b) => b.bytes - a.bytes || a.key.localeCompare(b.key)),
+    [bar.entries, colorFor],
+  );
+  const usedPercent =
+    device.memoryTotalBytes > 0
+      ? Math.round((device.memoryUsedBytes / device.memoryTotalBytes) * 100)
+      : 0;
+  const label = device.deviceName ?? `GPU ${device.deviceIndex} · ${device.deviceType}`;
+
+  return (
+    <div
+      data-testid={`placement-device-${workerId}-${device.deviceIndex}`}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 'var(--pf-t--global--spacer--sm)',
+        padding: '2px 0 2px var(--pf-t--global--spacer--lg)',
+      }}
+    >
+      <span
+        title={label}
+        style={{
+          width: '140px',
+          flexShrink: 0,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          fontSize: 'var(--pf-t--global--font--size--xs)',
+          fontWeight: 'var(--pf-t--global--font--weight--bold)',
+        }}
+      >
+        {label}
+      </span>
+      <div style={{ flex: 1, minWidth: '80px' }}>
+        <Tooltip
+          content={
+            <div>
+              {segments.map((segment) => (
+                <div key={segment.key}>
+                  <span style={{ color: segment.color }}>●</span> {segment.displayName}
+                  {segment.sleeping && ' ☾'} — {formatBytes(segment.bytes)}
+                </div>
+              ))}
+              {bar.otherBytes > 0 && (
+                <div>
+                  <span style={{ color: 'var(--sdz-bar-other)' }}>●</span>{' '}
+                  {t('overview.modelsPlacement.legend.other')} — {formatBytes(bar.otherBytes)}
+                </div>
+              )}
+              <div>
+                <span style={{ color: 'var(--sdz-bar-free)' }}>●</span>{' '}
+                {t('overview.modelsPlacement.legend.free', {
+                  value: formatBytes(bar.freeBytes),
+                })}
+              </div>
+            </div>
+          }
+        >
+          <WorkerInlineBar
+            segments={segments}
+            otherBytes={bar.otherBytes}
+            freeBytes={bar.freeBytes}
+          />
+        </Tooltip>
+      </div>
+      <span
+        style={{
+          color: 'var(--pf-t--global--text--color--subtle)',
+          fontSize: 'var(--pf-t--global--font--size--xs)',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {t('overview.modelsPlacement.gpu.vramLine', {
+          used: formatBytes(device.memoryUsedBytes),
+          total: formatBytes(device.memoryTotalBytes),
+          percent: usedPercent,
+        })}
+      </span>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// WorkerRow — one worker in the compact view: header row + one line per GPU
 // ---------------------------------------------------------------------------
 
 function WorkerRow({
@@ -757,11 +1028,6 @@ function WorkerRow({
   const { usedPercent } = summarizeWorkerVram(worker.devices);
   const statusColor = status ? getWorkerStatusColor(status) : undefined;
   const statusLabel = status ? status.charAt(0) + status.slice(1).toLowerCase() : null;
-
-  const bar = useMemo(
-    () => buildWorkerBarData(worker.devices, worker.models, colorFor),
-    [worker.devices, worker.models, colorFor],
-  );
 
   const isPending = modelRows.some(
     (model) =>
@@ -801,15 +1067,14 @@ function WorkerRow({
   };
 
   return (
-    <div>
+    <div style={{ borderBottom: '1px solid var(--pf-t--global--border--color--default)' }}>
       <div
         style={{
-          minHeight: '44px',
+          minHeight: '36px',
           display: 'flex',
           alignItems: 'center',
           gap: 'var(--pf-t--global--spacer--sm)',
           padding: '6px 0',
-          borderBottom: '1px solid var(--pf-t--global--border--color--default)',
         }}
       >
         {statusLabel && (
@@ -830,43 +1095,12 @@ function WorkerRow({
         >
           {worker.workerId}
         </Link>
-        <div style={{ flex: 1, minWidth: '120px' }}>
-          <Tooltip
-            content={
-              <div>
-                {bar.segments.map((segment) => (
-                  <div key={segment.key}>
-                    <span style={{ color: segment.color }}>●</span> {segment.displayName}
-                    {segment.sleeping && ' ☾'} — {formatBytes(segment.bytes)}
-                  </div>
-                ))}
-                {bar.otherBytes > 0 && (
-                  <div>
-                    <span style={{ color: '#8B8D8F' }}>●</span>{' '}
-                    {t('overview.modelsPlacement.legend.other')} — {formatBytes(bar.otherBytes)}
-                  </div>
-                )}
-                <div>
-                  <span style={{ color: '#D2D2D2' }}>●</span>{' '}
-                  {t('overview.modelsPlacement.legend.free', {
-                    value: formatBytes(bar.freeBytes),
-                  })}
-                </div>
-              </div>
-            }
-          >
-            <WorkerInlineBar
-              segments={bar.segments}
-              otherBytes={bar.otherBytes}
-              freeBytes={bar.freeBytes}
-            />
-          </Tooltip>
-        </div>
         <span
           style={{
             color: 'var(--pf-t--global--text--color--subtle)',
             fontSize: 'var(--pf-t--global--font--size--xs)',
             whiteSpace: 'nowrap',
+            marginLeft: 'auto',
           }}
         >
           {[
@@ -921,6 +1155,16 @@ function WorkerRow({
           </DropdownList>
         </Dropdown>
       </div>
+      {worker.devices.map((device) => (
+        <DeviceCompactRow
+          key={device.deviceIndex}
+          workerId={worker.workerId}
+          device={device}
+          workerDeviceCount={worker.devices.length}
+          models={worker.models}
+          colorFor={colorFor}
+        />
+      ))}
       {actionError && (
         <Alert
           variant="danger"
@@ -931,10 +1175,6 @@ function WorkerRow({
           {actionError}
         </Alert>
       )}
-      {/*
-        Raw used/total bytes stay out of the single-line row; hovering the inline bar shows
-        every model, Other and Free with their measured figures (same tooltip as the card view).
-      */}
     </div>
   );
 }
@@ -942,7 +1182,7 @@ function WorkerRow({
 // ---------------------------------------------------------------------------
 // Public component — "Models placement", used by both ClusterOverview and the GPU Memory page.
 // ---------------------------------------------------------------------------
-export function ModelsPlacementPanel() {
+export function ModelsPlacementPanel({ fullViewTo }: { fullViewTo?: string } = {}) {
   const { t } = useTranslation('cluster');
   const [view, setView] = useState<PlacementView>(readStoredView);
   const [refreshInterval, setRefreshInterval] = useState<number | null>(DEFAULT_REFRESH_MS);
@@ -994,15 +1234,19 @@ export function ModelsPlacementPanel() {
   const refreshSelect = (
     <Select
       toggle={(toggleRef: React.Ref<MenuToggleElement>) => (
-        <MenuToggle
-          ref={toggleRef}
-          onClick={() => setIsSelectOpen(!isSelectOpen)}
-          isExpanded={isSelectOpen}
-          aria-label={t('overview.modelsPlacement.refresh.ariaLabel')}
-          style={{ minWidth: '100px' }}
+        <Tooltip
+          content={t('overview.modelsPlacement.refresh.toggleLabel', { label: selectedLabel })}
         >
-          {t('overview.modelsPlacement.refresh.toggleLabel', { label: selectedLabel })}
-        </MenuToggle>
+          <MenuToggle
+            ref={toggleRef}
+            aria-label={t('overview.modelsPlacement.refresh.toggleLabel', { label: selectedLabel })}
+            onClick={() => setIsSelectOpen(!isSelectOpen)}
+            isExpanded={isSelectOpen}
+            style={{ minWidth: '72px' }}
+          >
+            {selectedLabel}
+          </MenuToggle>
+        </Tooltip>
       )}
       onSelect={(_ev, value) => {
         setRefreshInterval(value === 'null' ? null : Number(value));
@@ -1052,7 +1296,31 @@ export function ModelsPlacementPanel() {
 
   return (
     <Card>
-      <CardHeader actions={{ actions: [viewToggle, refreshSelect] }}>
+      <CardHeader
+        actions={{
+          actions: [
+            viewToggle,
+            refreshSelect,
+            ...(fullViewTo
+              ? [
+                  <Link
+                    key="full-view"
+                    to={fullViewTo}
+                    style={{
+                      fontSize: 'var(--pf-t--global--font--size--sm)',
+                      fontWeight: 'var(--pf-t--global--font--weight--bold)',
+                      color: 'var(--sdz-link)',
+                      textDecoration: 'none',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {t('overview.modelsPlacement.fullView')}
+                  </Link>,
+                ]
+              : []),
+          ],
+        }}
+      >
         <CardTitle>
           <Content component="h2">{t('overview.modelsPlacement.title')}</Content>
         </CardTitle>
@@ -1086,7 +1354,7 @@ export function ModelsPlacementPanel() {
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
                   gap: 'var(--pf-t--global--spacer--md)',
                   alignItems: 'start',
                 }}

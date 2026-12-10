@@ -7,6 +7,7 @@ import './i18n';
 import { AuthProvider } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { App } from './App';
+import './styles/theme.css';
 
 const queryClient = new QueryClient({
   defaultOptions: {

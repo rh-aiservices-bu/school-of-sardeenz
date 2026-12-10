@@ -1,32 +1,51 @@
-import { Link } from 'react-router-dom';
+import { useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Alert,
+  Button,
   EmptyState,
+  EmptyStateActions,
   EmptyStateBody,
+  EmptyStateFooter,
   Flex,
   FlexItem,
   Label,
+  MenuToggle,
   PageSection,
   Content,
+  SearchInput,
+  Select,
+  SelectOption,
   Spinner,
+  Tab,
+  Tabs,
+  TabTitleText,
   Title,
+  Toolbar,
+  ToolbarContent,
+  ToolbarItem,
+  type MenuToggleElement,
 } from '@patternfly/react-core';
 import { Table, Thead, Tbody, Tr, Th, Td } from '@patternfly/react-table';
-import { ServerIcon } from '@patternfly/react-icons';
+import { SearchIcon, ServerIcon } from '@patternfly/react-icons';
 import { useTranslation } from 'react-i18next';
 import { WorkerStatus, type ControlPlaneComponents } from '@sardeenz/types';
 import { useWorkers } from '../../hooks/useWorkers';
 import { formatBytes, formatRelativeTime } from '../../utils/format';
 import { getWorkerStatusColor } from '../../utils/state-colors';
+import { ModelsPlacementPanel } from '../../components/ModelsPlacementPanel';
 
 type WorkerInfo = ControlPlaneComponents['schemas']['WorkerInfo'];
 
+/** Fleet tabs, URL-backed so `/workers?tab=placement` is shareable and survives a refresh. */
+type FleetTab = 'workers' | 'placement';
+
 function WorkerStatusLabel({ status }: { status: WorkerStatus }) {
+  const { t } = useTranslation('workers');
   const color = getWorkerStatusColor(status);
-  const label = status.charAt(0) + status.slice(1).toLowerCase();
   return (
     <Label color={color} isCompact>
-      {label}
+      {t(`list.filter.status.${status}`)}
     </Label>
   );
 }
@@ -62,34 +81,154 @@ function WorkerRow({ worker }: { worker: WorkerInfo }) {
   );
 }
 
-export function WorkerList() {
+const STATUS_FILTER_OPTIONS: WorkerStatus[] = [
+  WorkerStatus.ONLINE,
+  WorkerStatus.DEGRADED,
+  WorkerStatus.OFFLINE,
+];
+
+type StatusFilter = WorkerStatus | 'all';
+
+/** The Workers tab: the worker table with its loading / error / empty states. */
+function WorkerTable() {
   const { t } = useTranslation('workers');
   const { t: tCommon } = useTranslation('common');
   const { data: workers, isLoading, error } = useWorkers();
+  const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [statusOpen, setStatusOpen] = useState(false);
+
+  const filteredWorkers = useMemo(() => {
+    if (!workers) return [];
+    const term = searchTerm.trim().toLowerCase();
+    return workers.filter((worker) => {
+      if (statusFilter !== 'all' && worker.status !== statusFilter) return false;
+      return term === '' || worker.workerId.toLowerCase().includes(term);
+    });
+  }, [workers, searchTerm, statusFilter]);
+
+  const clearFilters = () => {
+    setSearchTerm('');
+    setStatusFilter('all');
+  };
 
   if (isLoading) {
     return (
-      <PageSection>
-        <Flex justifyContent={{ default: 'justifyContentCenter' }}>
-          <FlexItem>
-            <Spinner size="xl" aria-label={t('list.title')} />
-          </FlexItem>
-        </Flex>
-      </PageSection>
+      <Flex justifyContent={{ default: 'justifyContentCenter' }}>
+        <FlexItem>
+          <Spinner size="xl" aria-label={t('list.title')} />
+        </FlexItem>
+      </Flex>
     );
   }
 
   if (error) {
     return (
-      <PageSection>
-        <Alert variant="danger" title={t('list.errors.failedToLoad')} isInline>
-          <Content>{error instanceof Error ? error.message : tCommon('errors.unexpected')}</Content>
-        </Alert>
-      </PageSection>
+      <Alert variant="danger" title={t('list.errors.failedToLoad')} isInline>
+        <Content>{error instanceof Error ? error.message : tCommon('errors.unexpected')}</Content>
+      </Alert>
     );
   }
 
-  const isEmpty = !workers || workers.length === 0;
+  if (!workers || workers.length === 0) {
+    return (
+      <EmptyState headingLevel="h2" icon={ServerIcon} titleText={t('list.empty.title')}>
+        <EmptyStateBody>{t('list.empty.body')}</EmptyStateBody>
+      </EmptyState>
+    );
+  }
+
+  return (
+    <>
+      <Toolbar id="workers-toolbar">
+        <ToolbarContent>
+          <ToolbarItem>
+            <SearchInput
+              aria-label={t('list.search.ariaLabel')}
+              placeholder={t('list.search.placeholder')}
+              value={searchTerm}
+              onChange={(_event, value) => setSearchTerm(value)}
+              onClear={() => setSearchTerm('')}
+            />
+          </ToolbarItem>
+          <ToolbarItem>
+            <Select
+              aria-label={t('list.filter.ariaLabel')}
+              isOpen={statusOpen}
+              onOpenChange={(open) => setStatusOpen(open)}
+              selected={statusFilter}
+              onSelect={(_event, value) => {
+                setStatusFilter(value as StatusFilter);
+                setStatusOpen(false);
+              }}
+              toggle={(toggleRef: React.Ref<MenuToggleElement>) => (
+                <MenuToggle
+                  ref={toggleRef}
+                  onClick={() => setStatusOpen(!statusOpen)}
+                  isExpanded={statusOpen}
+                  style={{ minWidth: '170px' }}
+                >
+                  {statusFilter === 'all'
+                    ? t('list.filter.allStatuses')
+                    : t(`list.filter.status.${statusFilter}`)}
+                </MenuToggle>
+              )}
+            >
+              <SelectOption value="all">{t('list.filter.allStatuses')}</SelectOption>
+              {STATUS_FILTER_OPTIONS.map((status) => (
+                <SelectOption key={status} value={status}>
+                  {t(`list.filter.status.${status}`)}
+                </SelectOption>
+              ))}
+            </Select>
+          </ToolbarItem>
+        </ToolbarContent>
+      </Toolbar>
+
+      {filteredWorkers.length === 0 ? (
+        <EmptyState headingLevel="h2" icon={SearchIcon} titleText={t('list.emptyFiltered.title')}>
+          <EmptyStateBody>{t('list.emptyFiltered.body')}</EmptyStateBody>
+          <EmptyStateFooter>
+            <EmptyStateActions>
+              <Button variant="link" onClick={clearFilters}>
+                {tCommon('actions.clearFilters')}
+              </Button>
+            </EmptyStateActions>
+          </EmptyStateFooter>
+        </EmptyState>
+      ) : (
+        <Table aria-label={t('list.title')} variant="compact">
+          <Thead>
+            <Tr>
+              <Th>{t('list.table.workerId')}</Th>
+              <Th>{t('list.table.status')}</Th>
+              <Th>{t('list.table.devices')}</Th>
+              <Th>{t('list.table.memoryUsed')}</Th>
+              <Th>{t('list.table.memoryTotal')}</Th>
+              <Th>{t('list.table.models')}</Th>
+              <Th>{t('list.table.lastHeartbeat')}</Th>
+            </Tr>
+          </Thead>
+          <Tbody>
+            {filteredWorkers.map((worker) => (
+              <WorkerRow key={worker.workerId} worker={worker} />
+            ))}
+          </Tbody>
+        </Table>
+      )}
+    </>
+  );
+}
+
+/**
+ * Fleet page: the worker table and the measured GPU placement view as URL-backed tabs, so
+ * "which model runs on which GPU" lives one click from the worker that owns it. `/gpu-memory`
+ * redirects here (tab=placement) for old links.
+ */
+export function WorkersPage() {
+  const { t } = useTranslation('workers');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeKey: FleetTab = searchParams.get('tab') === 'placement' ? 'placement' : 'workers';
 
   return (
     <PageSection>
@@ -102,34 +241,31 @@ export function WorkerList() {
       >
         <Content>
           <Title headingLevel="h1" size="2xl">
-            {t('list.title')}
+            {t('fleet.title')}
           </Title>
         </Content>
 
-        {isEmpty ? (
-          <EmptyState headingLevel="h2" icon={ServerIcon} titleText={t('list.empty.title')}>
-            <EmptyStateBody>{t('list.empty.body')}</EmptyStateBody>
-          </EmptyState>
-        ) : (
-          <Table aria-label={t('list.title')} variant="compact">
-            <Thead>
-              <Tr>
-                <Th>{t('list.table.workerId')}</Th>
-                <Th>{t('list.table.status')}</Th>
-                <Th>{t('list.table.devices')}</Th>
-                <Th>{t('list.table.memoryUsed')}</Th>
-                <Th>{t('list.table.memoryTotal')}</Th>
-                <Th>{t('list.table.models')}</Th>
-                <Th>{t('list.table.lastHeartbeat')}</Th>
-              </Tr>
-            </Thead>
-            <Tbody>
-              {workers.map((worker) => (
-                <WorkerRow key={worker.workerId} worker={worker} />
-              ))}
-            </Tbody>
-          </Table>
-        )}
+        <Tabs
+          activeKey={activeKey}
+          onSelect={(_event, key) => {
+            // Push rather than replace so browser Back returns to the previous tab.
+            if (key === activeKey) return;
+            setSearchParams(key === 'placement' ? { tab: 'placement' } : {});
+          }}
+        >
+          {/* Children mount only for the active tab: the placement panel owns a 5 s poll and
+              must not run while the worker table is showing. The panels stay in the DOM as empty
+              tabpanels so each tab's aria-controls still resolves. */}
+          <Tab eventKey="workers" title={<TabTitleText>{t('fleet.tabs.workers')}</TabTitleText>}>
+            {activeKey === 'workers' ? <WorkerTable /> : null}
+          </Tab>
+          <Tab
+            eventKey="placement"
+            title={<TabTitleText>{t('fleet.tabs.placement')}</TabTitleText>}
+          >
+            {activeKey === 'placement' ? <ModelsPlacementPanel /> : null}
+          </Tab>
+        </Tabs>
       </div>
     </PageSection>
   );

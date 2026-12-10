@@ -58,6 +58,10 @@ const listModelsFn = vi.fn();
 const getModelFn = vi.fn();
 const deployModelFn = vi.fn();
 const moveInstanceFn = vi.fn();
+const exportModelsFn = vi.fn();
+const startModelImportFn = vi.fn();
+const listModelImportsFn = vi.fn();
+const getModelImportFn = vi.fn();
 const listRedisModelsFn = vi.fn();
 const getRedisModelFn = vi.fn();
 
@@ -70,6 +74,10 @@ function buildDeps(): RouteDeps {
       getModel: getModelFn,
       deployModel: deployModelFn,
       moveInstance: moveInstanceFn,
+      exportModels: exportModelsFn,
+      startModelImport: startModelImportFn,
+      listModelImports: listModelImportsFn,
+      getModelImport: getModelImportFn,
       deleteModel: vi.fn(),
       sleepModel: vi.fn(),
       wakeModel: vi.fn(),
@@ -489,5 +497,144 @@ describe('buffered upstream calls — timeout and client disconnect', () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.json()).toMatchObject({ source: 'redis-fallback' });
+  });
+});
+
+describe('GET /api/model-export', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('proxies YAML text with Content-Disposition', async () => {
+    const yaml = 'kind: SardeenzModelList';
+    exportModelsFn.mockResolvedValue({
+      status: 200,
+      contentType: 'application/yaml; charset=utf-8',
+      body: yaml,
+    });
+
+    const app = await buildApp(buildDeps());
+    const res = await app.inject({ method: 'GET', url: '/api/model-export?format=yaml' });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toMatch(/application\/yaml/);
+    expect(res.body).toBe(yaml);
+    expect(res.headers['content-disposition']).toMatch(
+      /attachment; filename="sardeenz-models-.*\.yaml"/,
+    );
+    expect(exportModelsFn).toHaveBeenCalledWith('yaml', expect.anything());
+  });
+
+  it('JSON passes the upstream body through', async () => {
+    const json = JSON.stringify({ kind: 'SardeenzModelList', models: [] });
+    exportModelsFn.mockResolvedValue({ status: 200, contentType: 'application/json', body: json });
+
+    const app = await buildApp(buildDeps());
+    const res = await app.inject({ method: 'GET', url: '/api/model-export' });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toBe(json);
+  });
+
+  it('non-2xx upstream is relayed as the JSON envelope', async () => {
+    const body = JSON.stringify({ code: 'NOT_LEADER', error: 'not leader' });
+    exportModelsFn.mockResolvedValue({ status: 503, contentType: 'application/json', body });
+
+    const app = await buildApp(buildDeps());
+    const res = await app.inject({ method: 'GET', url: '/api/model-export?format=json' });
+    await app.close();
+
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ code: 'NOT_LEADER' });
+  });
+
+  it('rejects a bad format', async () => {
+    const app = await buildApp(buildDeps());
+    const res = await app.inject({ method: 'GET', url: '/api/model-export?format=toml' });
+    await app.close();
+    expect(res.statusCode).toBe(400);
+    expect(exportModelsFn).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/model-imports', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('forwards the body verbatim', async () => {
+    const status = {
+      importId: 'id-1',
+      state: 'RUNNING',
+      mode: 'MERGE',
+      onExisting: 'KEEP',
+      startedAt: '2026-12-10T00:00:00.000Z',
+      updatedAt: '2026-12-10T00:00:00.000Z',
+      operations: [],
+      summary: {
+        delete: { planned: 0, succeeded: 0, failed: 0 },
+        create: { planned: 1, succeeded: 0, failed: 0 },
+        skip: 0,
+      },
+    };
+    startModelImportFn.mockResolvedValue({ status: 202, data: status });
+
+    const app = await buildApp(buildDeps());
+    const payload = {
+      mode: 'MERGE',
+      onExisting: 'KEEP',
+      document: 'kind: SardeenzModelList\nversion: 1\nmodels: []',
+    };
+    const res = await app.inject({ method: 'POST', url: '/api/model-imports', payload });
+    await app.close();
+
+    expect(res.statusCode).toBe(202);
+    expect(startModelImportFn).toHaveBeenCalledWith(payload, expect.anything());
+  });
+
+  it('a read-only user gets 403 on POST', async () => {
+    const readOnlyConfig: Config = {
+      ...mockConfig,
+      authMode: 'simple',
+      jwtSecret: 'test-jwt-secret-that-is-long-enough',
+      adminUsername: 'admin',
+    };
+    const deps = buildDeps();
+    const app = Fastify({ logger: false });
+    app.setErrorHandler((error, _req, reply) => {
+      if (error instanceof BffError) return reply.code(error.statusCode).send(error.toResponse());
+      return reply.code(500).send({ error: 'Internal error', code: 'INTERNAL_ERROR' });
+    });
+    await app.register(authPlugin, { config: readOnlyConfig });
+    registerModelRoutes(app, deps);
+    await app.ready();
+
+    const token = app.jwt.sign(
+      { username: 'viewer', roles: [], authMode: 'simple' },
+      { expiresIn: 3600 },
+    );
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/model-imports',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { mode: 'MERGE', document: 'x' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(403);
+    expect(startModelImportFn).not.toHaveBeenCalled();
+  });
+
+  it('list/get proxy status+body', async () => {
+    const imports = { imports: [] };
+    listModelImportsFn.mockResolvedValue({ status: 200, data: imports });
+    getModelImportFn.mockResolvedValue({ status: 200, data: imports['imports'] ?? [] });
+
+    const app = await buildApp(buildDeps());
+    const listRes = await app.inject({ method: 'GET', url: '/api/model-imports' });
+    expect(listRes.statusCode).toBe(200);
+
+    const getRes = await app.inject({ method: 'GET', url: '/api/model-imports/id-1' });
+    expect(getRes.statusCode).toBe(200);
+
+    await app.close();
   });
 });

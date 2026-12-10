@@ -427,6 +427,100 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/model-export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export every model configuration as a portable document
+         * @description Builds a `SardeenzModelList` document from the model records: configuration only
+         *     (`modelName`, `displayName`, `servedModelName`, `runnerType`, `modelPath`,
+         *     `requiredMemory`, `deviceType`, `tensorParallel`, `engineConfig`, `engineArgs`,
+         *     `runtimeModule`, `pinned`, `allowCoLocation`, `allowUnsafeWeights`). Lifecycle state,
+         *     instances, placement, measured memory and timestamps are never exported. Instance-only
+         *     names (Redis instances with no configuration row) carry no configuration and are omitted.
+         *
+         *     `requiredMemory` is a placement input, never a measured or reserved figure. A legacy row
+         *     without one is exported as `0` and logged; importing that entry is rejected (the deploy
+         *     rule is `requiredMemory > 0`).
+         *
+         *     A read: any replica answers, including a follower. Not leader-gated.
+         */
+        get: operations["exportModels"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-imports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * In-flight imports plus the last 20 terminal ones, newest first
+         * @description Read-only; any replica answers from the shared Redis ledger.
+         */
+        get: operations["listModelImports"];
+        put?: never;
+        /**
+         * Validate and start one model import job (leader only)
+         * @description Validates the whole document before touching anything: the structural pass (`kind`,
+         *     `version`, entry field rules, duplicate `modelName`, caps), then every entry's weights
+         *     path (containment, refusal scan, marker check), then a preflight over every model the
+         *     plan would destroy. Nothing is stopped, deleted or created on a `400` or `409`.
+         *
+         *     On `202` the job runs detached and is observed by polling
+         *     `GET /api/v1/model-imports/{importId}` (no SSE event type exists for imports). Execution
+         *     is sequential; a failure after execution starts is reported per operation and is never
+         *     rolled back. At most one import may be `RUNNING` cluster-wide.
+         *
+         *     `400` `IMPORT_DOCUMENT_INVALID` with `details.reason` one of `unparseable`, `too-large`,
+         *     `too-many-models`, `invalid`; entry failures are in `details.errors` (all of them, up to
+         *     50). A request body over the 4 MiB transport limit is answered as `too-large`. A malformed
+         *     envelope (`mode`, `document`, `onExisting`) is `400` `INVALID_REQUEST` and nothing is
+         *     parsed. `409` `INVALID_STATE` with `details.reason` `import-in-progress` (plus
+         *     `details.importId`) or `import-blocked` (plus `details.blockers[]`). Leader-only: a
+         *     follower answers the retryable `503` `NOT_LEADER` before validating anything.
+         */
+        post: operations["startModelImport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-imports/{importId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import id returned by `startModelImport`. */
+                importId: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Status of one import job (any replica)
+         * @description Read-only from the shared ledger; id validation happens before any Redis read.
+         */
+        get: operations["getModelImport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workers": {
         parameters: {
             query?: never;
@@ -1087,6 +1181,169 @@ export type components = {
             previousState?: components["schemas"]["ModelLifecycleState"];
             /** @description Human-readable status message. */
             message?: string;
+        };
+        /**
+         * @description Portable model-list document. A wrapper object (not a bare array) so `kind` and `version`
+         *     gate forward compatibility: an importer refuses a different discriminator or version.
+         */
+        ModelExportDocument: {
+            /**
+             * @description Fixed document discriminator.
+             * @enum {string}
+             */
+            kind: ModelExportDocumentKind;
+            /**
+             * @description Document format version.
+             * @enum {integer}
+             */
+            version: ModelExportDocumentVersion;
+            /**
+             * Format: date-time
+             * @description When the document was built. Informational; an import ignores it.
+             */
+            exportedAt: string;
+            models: components["schemas"]["ModelExportEntry"][];
+        };
+        /**
+         * @description The deployable configuration of one model — exactly the fields `POST /api/v1/models`
+         *     accepts, and nothing about runtime state, instances, placement, measured memory or
+         *     timestamps. Absent optional fields are omitted, never `null`.
+         */
+        ModelExportEntry: {
+            /**
+             * @description Configuration name and the duplicate key for an import. Uniqueness is decided on this
+             *     field only (exact, case-sensitive); `displayName` and `servedModelName` are never
+             *     uniqueness inputs.
+             */
+            modelName: string;
+            displayName?: components["schemas"]["ModelDeploymentRequest"]["displayName"];
+            servedModelName?: components["schemas"]["ModelDeploymentRequest"]["servedModelName"];
+            runnerType: components["schemas"]["ModelDeploymentRequest"]["runnerType"];
+            modelPath: components["schemas"]["ModelDeploymentRequest"]["modelPath"];
+            requiredMemory: components["schemas"]["ModelDeploymentRequest"]["requiredMemory"];
+            deviceType?: components["schemas"]["ModelDeploymentRequest"]["deviceType"];
+            tensorParallel?: components["schemas"]["ModelDeploymentRequest"]["tensorParallel"];
+            engineConfig?: components["schemas"]["ModelDeploymentRequest"]["engineConfig"];
+            engineArgs?: components["schemas"]["ModelDeploymentRequest"]["engineArgs"];
+            runtimeModule?: components["schemas"]["ModelDeploymentRequest"]["runtimeModule"];
+            pinned?: components["schemas"]["ModelDeploymentRequest"]["pinned"];
+            allowCoLocation?: components["schemas"]["ModelDeploymentRequest"]["allowCoLocation"];
+            allowUnsafeWeights?: components["schemas"]["ModelDeploymentRequest"]["allowUnsafeWeights"];
+        };
+        /**
+         * @description How an import treats the existing inventory.
+         *
+         *     - `MERGE` — apply the document to the current models, honouring `onExisting`
+         *     - `REPLACE_ALL` — stop and delete every existing model, then deploy the document
+         * @enum {string}
+         */
+        ModelImportMode: ModelImportMode;
+        /**
+         * @description Merge behaviour for a `modelName` that already exists. Ignored for `REPLACE_ALL`.
+         *     `KEEP` skips the entry (the existing model is untouched); `REPLACE` stops and deletes it
+         *     before creating the entry.
+         * @enum {string}
+         */
+        ModelImportExistingPolicy: ModelImportExistingPolicy;
+        /**
+         * @description One import submission. `document` is the raw export document (YAML or JSON), not an
+         *     object: the control plane owns the format, parses it once and normalizes it.
+         */
+        ModelImportRequest: {
+            mode: components["schemas"]["ModelImportMode"];
+            /**
+             * @description Merge duplicate policy. Defaults to `KEEP`; ignored for `REPLACE_ALL`.
+             *
+             *     Note for generated clients: a property carrying `default` is emitted as **required**
+             *     by the generator (openapi-typescript), the same as `tensorParallel` in
+             *     `ModelDeploymentRequest`. The control plane still accepts an omitted value and applies
+             *     `KEEP`; only the generated type insists on it.
+             * @default KEEP
+             */
+            onExisting: components["schemas"]["ModelImportExistingPolicy"];
+            /**
+             * @description Raw YAML or JSON export document (`kind: SardeenzModelList`, `version: 1`). Capped at
+             *     1048576 UTF-8 bytes; the HTTP body is bounded at 4 MiB on both hops so the JSON-escaped
+             *     text fits.
+             * @example kind: SardeenzModelList
+             *     version: 1
+             *     exportedAt: '2026-12-10T12:34:56.789Z'
+             *     models:
+             *       - modelName: meta-llama/Llama-3.1-8B-Instruct
+             *         runnerType: vllm
+             *         modelPath: /weights/meta-llama/Llama-3.1-8B-Instruct
+             *         requiredMemory: 17179869184
+             */
+            document: string;
+        };
+        /**
+         * @description State of one import job.
+         *
+         *     - `RUNNING` — the plan is executing
+         *     - `SUCCEEDED` — every operation succeeded (skips count as success)
+         *     - `PARTIAL` — the run completed with at least one failed operation
+         *     - `FAILED` — the run aborted before completing every operation
+         *     - `INTERRUPTED` — a leader change resolved the job; completed operations keep their result
+         * @enum {string}
+         */
+        ModelImportState: ModelImportState;
+        /**
+         * @description One planned operation. `DELETE` stops and deletes an existing model, `CREATE` deploys one
+         *     document entry (exactly one instance), `SKIP` leaves a merge duplicate untouched.
+         * @enum {string}
+         */
+        ModelImportAction: ModelImportAction;
+        /**
+         * @description Per-operation state. `SKIPPED` is the terminal state of a `SKIP` operation; a `DELETE` or
+         *     `CREATE` ends `SUCCEEDED` or `FAILED`.
+         * @enum {string}
+         */
+        ModelImportOperationState: ModelImportOperationState;
+        ModelImportOperation: {
+            /** @description The configuration name this operation acts on. */
+            modelName: string;
+            action: components["schemas"]["ModelImportAction"];
+            state: components["schemas"]["ModelImportOperationState"];
+            /** @description Failure reason or other human-readable detail; absent on success. */
+            message?: string;
+        };
+        /** @description Planned and settled counts. `skip` counts skip operations (always successful). */
+        ModelImportSummary: {
+            delete: {
+                planned: number;
+                succeeded: number;
+                failed: number;
+            };
+            create: {
+                planned: number;
+                succeeded: number;
+                failed: number;
+            };
+            skip: number;
+        };
+        /**
+         * @description One import job. Published by the shared Redis ledger: in-flight jobs plus the last 20
+         *     terminal ones are served to every replica.
+         */
+        ModelImportStatus: {
+            /** @description Import id (uuid). */
+            importId: string;
+            state: components["schemas"]["ModelImportState"];
+            mode: components["schemas"]["ModelImportMode"];
+            onExisting: components["schemas"]["ModelImportExistingPolicy"];
+            /** Format: date-time */
+            startedAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            /**
+             * Format: date-time
+             * @description Set when the job reaches a terminal state.
+             */
+            finishedAt?: string;
+            /** @description Terminal summary ("3 deleted, 4 created, 2 skipped, 1 failed") or interruption note. */
+            message?: string;
+            operations: components["schemas"]["ModelImportOperation"][];
+            summary: components["schemas"]["ModelImportSummary"];
         };
         /**
          * @description Summary information for a model in the list view. A model may have
@@ -3313,6 +3570,247 @@ export interface operations {
             };
         };
     };
+    exportModels: {
+        parameters: {
+            query?: {
+                /** @description Serialization of the document. Defaults to `json`. */
+                format?: PathsApiV1ModelExportGetParametersQueryFormat;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The export document in the requested format */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelExportDocument"];
+                    "application/yaml": string;
+                };
+            };
+            /** @description Unknown `format` (only `json` and `yaml` are accepted) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The model records could not be read */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listModelImports: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import jobs, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        imports: components["schemas"]["ModelImportStatus"][];
+                    };
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The shared ledger could not be read */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    startModelImport: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Import accepted and running; poll its status */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelImportStatus"];
+                };
+            };
+            /**
+             * @description Unparseable, over-size, over-count or invalid document, or a malformed request
+             *     envelope. `code` is `IMPORT_DOCUMENT_INVALID` for a document problem — `details.reason`
+             *     is `unparseable`, `too-large` (including a request body over the 4 MiB transport
+             *     limit), `too-many-models` or `invalid`, and `details.errors` lists every entry
+             *     failure — and `INVALID_REQUEST` for an envelope-level check (`mode`, `document`,
+             *     `onExisting`) that fails before the document is parsed.
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description Refused before any work. `code` is `INVALID_STATE`; `details.reason` is a free-form
+             *     string: `import-in-progress` (with `details.importId` of the running job) or
+             *     `import-blocked` (with `details.blockers[]`, one
+             *     `{ modelName, reason, state?, instanceId? }` per planned delete that cannot proceed;
+             *     `reason` is `transient-state`, `operation-in-progress` or `move-in-progress`).
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unexpected failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `NOT_LEADER` when the serving replica does not hold the leader Lease (thrown before
+             *     any work, safe to retry), or `MODEL_IMPORT_FAILED` when the job could not be
+             *     registered in the shared ledger (nothing ran).
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getModelImport: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import id returned by `startModelImport`. */
+                importId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelImportStatus"];
+                };
+            };
+            /** @description Malformed `importId` (characters outside `[A-Za-z0-9-]`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No import with that id (`code` is `MODEL_IMPORT_NOT_FOUND`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The shared ledger could not be read */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listWorkers: {
         parameters: {
             query?: never;
@@ -4336,6 +4834,10 @@ export interface operations {
         };
     };
 }
+export enum PathsApiV1ModelExportGetParametersQueryFormat {
+    json = "json",
+    yaml = "yaml"
+}
 export enum StartupLogSessionOutcome {
     IN_PROGRESS = "IN_PROGRESS",
     SUCCEEDED = "SUCCEEDED",
@@ -4391,6 +4893,39 @@ export enum NotificationSourceType {
     model = "model",
     worker = "worker",
     system = "system"
+}
+export enum ModelExportDocumentKind {
+    SardeenzModelList = "SardeenzModelList"
+}
+export enum ModelExportDocumentVersion {
+    Value1 = 1
+}
+export enum ModelImportMode {
+    MERGE = "MERGE",
+    REPLACE_ALL = "REPLACE_ALL"
+}
+export enum ModelImportExistingPolicy {
+    KEEP = "KEEP",
+    REPLACE = "REPLACE"
+}
+export enum ModelImportState {
+    RUNNING = "RUNNING",
+    SUCCEEDED = "SUCCEEDED",
+    PARTIAL = "PARTIAL",
+    FAILED = "FAILED",
+    INTERRUPTED = "INTERRUPTED"
+}
+export enum ModelImportAction {
+    DELETE = "DELETE",
+    CREATE = "CREATE",
+    SKIP = "SKIP"
+}
+export enum ModelImportOperationState {
+    PENDING = "PENDING",
+    RUNNING = "RUNNING",
+    SUCCEEDED = "SUCCEEDED",
+    FAILED = "FAILED",
+    SKIPPED = "SKIPPED"
 }
 export enum CatalogItemState {
     NOT_IMPORTED = "NOT_IMPORTED",

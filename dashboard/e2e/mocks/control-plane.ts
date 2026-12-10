@@ -8,7 +8,12 @@
 
 import Fastify, { type FastifyInstance } from 'fastify';
 import { EventEmitter } from 'node:events';
-import { WeightsPlacementState } from '@sardeenz/types';
+import {
+  ModelImportAction,
+  ModelImportOperationState,
+  ModelImportState,
+  WeightsPlacementState,
+} from '@sardeenz/types';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 
 // ---------------------------------------------------------------------------
@@ -171,6 +176,9 @@ export type MockWeightsPlacement = ControlPlaneComponents['schemas']['WeightsPla
 /** One directory's recorded placement provenance (#373). */
 export type MockWeightsProvenance = ControlPlaneComponents['schemas']['WeightsProvenance'];
 
+/** One model import job, mirroring ModelImportStatus. */
+export type MockModelImport = ControlPlaneComponents['schemas']['ModelImportStatus'];
+
 // ---------------------------------------------------------------------------
 // State store
 // ---------------------------------------------------------------------------
@@ -191,6 +199,8 @@ interface MockState {
   placements: MockWeightsPlacement[];
   /** Provenance sidecars keyed by root-relative directory path — #373. */
   provenance: Record<string, MockWeightsProvenance>;
+  imports: MockModelImport[];
+  importRequests: unknown[];
   notifications: MockNotification[];
   healthy: boolean;
   apiError: boolean;
@@ -206,6 +216,7 @@ export class MockControlPlane {
   private state: MockState;
   private _port = 0;
   private placementSeq = 0;
+  private importSeq = 0;
 
   constructor() {
     this.app = Fastify({ logger: false });
@@ -230,6 +241,8 @@ export class MockControlPlane {
       weights: {},
       placements: [],
       provenance: {},
+      imports: [],
+      importRequests: [],
       notifications: [],
       healthy: true,
       apiError: false,
@@ -265,6 +278,41 @@ export class MockControlPlane {
   // ---------------------------------------------------------------------------
   // Route registration
   // ---------------------------------------------------------------------------
+
+  private toExportYaml(doc: Record<string, unknown>): string {
+    const lines: string[] = [
+      `kind: ${String(doc.kind)}`,
+      `version: ${String(doc.version)}`,
+      `exportedAt: ${JSON.stringify(doc.exportedAt)}`,
+      'models:',
+    ];
+    for (const entry of (doc.models as Record<string, unknown>[]) ?? []) {
+      lines.push(`  - modelName: ${JSON.stringify(entry.modelName)}`);
+      for (const key of [
+        'displayName',
+        'servedModelName',
+        'runnerType',
+        'modelPath',
+        'requiredMemory',
+        'deviceType',
+        'tensorParallel',
+        'engineArgs',
+        'runtimeModule',
+        'pinned',
+        'allowCoLocation',
+        'allowUnsafeWeights',
+        'engineConfig',
+      ] as const) {
+        if (entry[key] !== undefined) {
+          const v = entry[key];
+          lines.push(
+            `    ${key}: ${typeof v === 'object' ? JSON.stringify(v) : JSON.stringify(v)}`,
+          );
+        }
+      }
+    }
+    return lines.join('\n') + '\n';
+  }
 
   private registerRoutes(): void {
     const app = this.app;
@@ -317,7 +365,7 @@ export class MockControlPlane {
         modelName: body.modelName,
         displayName: body.displayName,
         servedModelName: body.servedModelName,
-        state: 'PENDING',
+        state: ModelImportOperationState.PENDING,
         runnerType: body.runnerType ?? 'vllm',
         requiredMemory: body.requiredMemory ?? 0,
         // currentMemory intentionally absent (not 0) — mirrors the real contract, where it's
@@ -558,6 +606,154 @@ export class MockControlPlane {
       return reply.send(placement);
     });
 
+    // Model export / import (config-only; placement/metrics omitted)
+    app.get<{ Querystring: { format?: string | string[] } }>(
+      '/api/v1/model-export',
+      async (req, reply) => {
+        const format = req.query.format === 'yaml' ? 'yaml' : 'json';
+        const doc: Record<string, unknown> = {
+          kind: 'SardeenzModelList',
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          models: this.state.models.map((m) => ({
+            modelName: m.modelName,
+            displayName: m.displayName,
+            servedModelName: m.servedModelName,
+            runnerType: m.runnerType,
+            modelPath: `/weights/${m.modelName}`,
+            requiredMemory: m.requiredMemory,
+            tensorParallel: 1,
+            runtimeModule: 'vllm-0.21',
+            pinned: false,
+            allowCoLocation: false,
+            allowUnsafeWeights: false,
+          })),
+        };
+        return format === 'yaml'
+          ? reply.type('application/yaml; charset=utf-8').send(this.toExportYaml(doc))
+          : reply.send(doc);
+      },
+    );
+
+    app.post('/api/v1/model-imports', async (req, reply) => {
+      const body = req.body as { mode?: string; onExisting?: string; document?: string };
+      const doc = String(body?.document ?? '');
+      this.state.importRequests.push(body);
+      const kindOk = /\bkind:\s*SardeenzModelList\b/.test(doc) || doc.includes('"kind"');
+      if (!kindOk) {
+        return reply.code(400).send({
+          error: 'Import document is invalid',
+          code: 'IMPORT_DOCUMENT_INVALID',
+          details: {
+            reason: 'invalid',
+            errors: [{ index: -1, field: 'kind', message: 'kind must be SardeenzModelList' }],
+          },
+        });
+      }
+      let entries: { modelName: string }[] = [];
+      try {
+        const json: unknown = JSON.parse(doc);
+        if (
+          json !== null &&
+          typeof json === 'object' &&
+          'models' in json &&
+          Array.isArray(json.models)
+        ) {
+          entries = json.models as { modelName: string }[];
+        }
+      } catch {
+        for (const m of doc.matchAll(/^\s*-\s*modelName:\s*"?([^"\n]+)"?\s*$/gm))
+          entries.push({ modelName: m[1].trim() });
+      }
+      const inventory = new Set(this.state.models.map((m) => m.modelName));
+      const ops: MockModelImport['operations'] = [];
+      const mode = body?.mode ?? 'MERGE';
+      const onExisting = body?.onExisting ?? 'KEEP';
+      if (mode === 'REPLACE_ALL') {
+        for (const name of inventory)
+          ops.push({
+            modelName: name,
+            action: ModelImportAction.DELETE,
+            state: ModelImportOperationState.PENDING,
+          });
+        for (const e of entries)
+          ops.push({
+            modelName: e.modelName,
+            action: ModelImportAction.CREATE,
+            state: ModelImportOperationState.PENDING,
+          });
+      } else if (onExisting === 'KEEP') {
+        // CREATEs first in document order, then SKIPs in document order (spec §2).
+        for (const e of entries)
+          if (!inventory.has(e.modelName))
+            ops.push({
+              modelName: e.modelName,
+              action: ModelImportAction.CREATE,
+              state: ModelImportOperationState.PENDING,
+            });
+        for (const e of entries)
+          if (inventory.has(e.modelName))
+            ops.push({
+              modelName: e.modelName,
+              action: ModelImportAction.SKIP,
+              state: ModelImportOperationState.PENDING,
+            });
+      } else {
+        for (const name of inventory)
+          if (entries.some((e) => e.modelName === name))
+            ops.push({
+              modelName: name,
+              action: ModelImportAction.DELETE,
+              state: ModelImportOperationState.PENDING,
+            });
+        for (const e of entries)
+          ops.push({
+            modelName: e.modelName,
+            action: ModelImportAction.CREATE,
+            state: ModelImportOperationState.PENDING,
+          });
+      }
+      const deletes = ops.filter((op) => op.action === ModelImportAction.DELETE).length;
+      const creates = ops.filter((op) => op.action === ModelImportAction.CREATE).length;
+      const skips = ops.filter((op) => op.action === ModelImportAction.SKIP).length;
+      const rec: MockModelImport = {
+        importId: `import-${++this.importSeq}`,
+        state: ModelImportState.RUNNING,
+        mode: mode as never,
+        onExisting: onExisting as never,
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        operations: ops.map((op) =>
+          op.action === ModelImportAction.SKIP ? { ...op, state: 'SKIPPED' as never } : op,
+        ),
+        summary: {
+          delete: { planned: deletes, succeeded: 0, failed: 0 },
+          create: { planned: creates, succeeded: 0, failed: 0 },
+          skip: skips,
+        },
+      };
+      this.state.imports = [rec, ...this.state.imports];
+      return reply.code(202).send(rec);
+    });
+
+    app.get('/api/v1/model-imports', async (_req, reply) => {
+      return reply.send({ imports: this.state.imports });
+    });
+
+    app.get<{ Params: { importId: string } }>(
+      '/api/v1/model-imports/:importId',
+      async (req, reply) => {
+        const found = this.state.imports.find((row) => row.importId === req.params.importId);
+        if (!found)
+          return reply.code(404).send({
+            error: 'not found',
+            code: 'MODEL_IMPORT_NOT_FOUND',
+            details: { importId: req.params.importId },
+          });
+        return reply.send(found);
+      },
+    );
+
     app.get<{ Querystring: { path?: string } }>(
       '/api/v1/weights/provenance',
       async (req, reply) => {
@@ -768,6 +964,83 @@ export class MockControlPlane {
   /** Push an SSE event to all connected clients. */
   pushEvent(event: MockSseEvent): void {
     this.sseEmitter.emit('event', event);
+  }
+
+  completeImport(failures: string[] = []): MockModelImport | undefined {
+    const rec = this.state.imports.find((row) => row.state === ModelImportState.RUNNING);
+    if (!rec) return undefined;
+    const now = new Date().toISOString();
+    for (const op of rec.operations) {
+      if (
+        op.state !== ModelImportOperationState.PENDING &&
+        op.state !== ModelImportOperationState.RUNNING
+      )
+        continue;
+      op.state = (failures.includes(op.modelName) ? 'FAILED' : 'SUCCEEDED') as never;
+      if (op.state === 'FAILED') (op as { message?: string }).message = 'failed';
+    }
+    const d = rec.operations.filter((op) => op.action === ModelImportAction.DELETE);
+    const c = rec.operations.filter((op) => op.action === ModelImportAction.CREATE);
+    rec.summary = {
+      delete: {
+        planned: d.length,
+        succeeded: d.filter((op) => op.state === ModelImportOperationState.SUCCEEDED).length,
+        failed: d.filter((op) => op.state === ModelImportOperationState.FAILED).length,
+      },
+      create: {
+        planned: c.length,
+        succeeded: c.filter((op) => op.state === ModelImportOperationState.SUCCEEDED).length,
+        failed: c.filter((op) => op.state === ModelImportOperationState.FAILED).length,
+      },
+      skip: rec.operations.filter((op) => op.action === ModelImportAction.SKIP).length,
+    };
+    rec.state =
+      rec.summary.delete.failed + rec.summary.create.failed > 0
+        ? ('PARTIAL' as never)
+        : ('SUCCEEDED' as never);
+    (rec as { finishedAt?: string; message?: string }).finishedAt = now;
+    rec.updatedAt = now;
+    (rec as { message?: string }).message = rec.state === 'SUCCEEDED' ? 'succeeded' : 'partial';
+    // apply model mutations
+    for (const op of rec.operations) {
+      if (op.state !== ModelImportOperationState.SUCCEEDED) continue;
+      if (op.action === ModelImportAction.DELETE) {
+        this.state.models = this.state.models.filter((m) => m.modelName !== op.modelName);
+        delete this.state.modelInstances[op.modelName];
+      } else if (op.action === ModelImportAction.CREATE) {
+        if (!this.state.models.some((m) => m.modelName === op.modelName)) {
+          const info = {
+            modelName: op.modelName,
+            state: 'STOPPED',
+            displayName: op.modelName,
+            runnerType: 'vllm',
+            requiredMemory: 1 << 30,
+            createdAt: now,
+          } as never;
+          this.state.models.push(info);
+          this.state.modelInstances[op.modelName] = [];
+        }
+      }
+    }
+    this.syncClusterStatus();
+    return rec;
+  }
+
+  importRequestCount(): number {
+    return this.state.importRequests.length;
+  }
+
+  /** Current model inventory held by the mock control plane (test inspection, read-only). */
+  getModels(): readonly MockModelInfo[] {
+    return this.state.models;
+  }
+
+  /**
+   * Most recently submitted import job, including the plan the mock derived from the request
+   * body (test inspection, read-only). `undefined` before the first submission.
+   */
+  lastImport(): MockModelImport | undefined {
+    return this.state.imports[0];
   }
 
   /** Reset to default empty state. */

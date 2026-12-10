@@ -134,9 +134,9 @@ The frontend never constructs PromQL queries. The BFF owns the query templates a
 | `/models`            | `ModelList`        | Model management table (configured models, running or not) with filtering/sorting |
 | `/models/deploy`     | `ModelDeploy`      | Deploy form (full page)                                                           |
 | `/models/:modelName` | `ModelDetail`      | Model detail with progress/error display                                          |
-| `/workers`           | `WorkerList`       | Worker list table                                                                 |
+| `/workers`           | `WorkersPage`      | Fleet: worker table and measured GPU placement as URL-backed tabs                 |
 | `/workers/:workerId` | `WorkerDetail`     | Per-worker GPU memory breakdown                                                   |
-| `/gpu-memory`        | `GpuMemory`        | Cluster-wide measured GPU memory view                                             |
+| `/gpu-memory`        | — (redirect)       | Redirects to `/workers?tab=placement`                                             |
 | `/catalog`           | `RunnerCatalog`    | Runner catalog: browse and import runner SIFs                                     |
 | `/playground`        | `Playground`       | Chat playground against the inference endpoint (admin only; lazy chunk)           |
 | `/metrics`           | `MetricsDashboard` | Prometheus-backed performance charts (lazy chunk)                                 |

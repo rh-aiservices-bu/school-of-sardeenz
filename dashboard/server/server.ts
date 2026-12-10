@@ -53,6 +53,29 @@ export async function buildServer(deps: ServerDeps) {
   });
 
   app.setErrorHandler((error, request, reply) => {
+    if (isBodyTooLarge(error)) {
+      // The transport refused the body before any route handler ran. For the import submission
+      // answer the control plane's own document-error envelope; every other route keeps the 413
+      // status in the project's envelope instead of a 500.
+      if (request.method === 'POST' && request.url.startsWith('/api/model-imports')) {
+        return reply.code(400).send({
+          error: 'Import document is too large',
+          code: 'IMPORT_DOCUMENT_INVALID',
+          details: {
+            reason: 'too-large',
+            errors: [
+              {
+                index: -1,
+                field: 'document',
+                message: 'request body exceeds the transport limit',
+              },
+            ],
+          },
+        });
+      }
+      return reply.code(413).send({ error: 'Request body too large', code: 'INVALID_REQUEST' });
+    }
+
     if (error instanceof BffError) {
       return reply.code(error.statusCode).send(error.toResponse());
     }
@@ -146,4 +169,17 @@ export async function buildServer(deps: ServerDeps) {
   }
 
   return app;
+}
+
+/**
+ * Fastify's content-type-parser body-limit rejection (`FST_ERR_CTP_BODY_TOO_LARGE`), thrown
+ * before any route handler runs.
+ */
+function isBodyTooLarge(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'FST_ERR_CTP_BODY_TOO_LARGE'
+  );
 }

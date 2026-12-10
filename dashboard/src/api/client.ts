@@ -29,6 +29,10 @@ type WeightsEntry = ControlPlaneComponents['schemas']['WeightsEntry'];
 type WeightsPlacementRequest = ControlPlaneComponents['schemas']['WeightsPlacementRequest'];
 type WeightsPlacementStatus = ControlPlaneComponents['schemas']['WeightsPlacementStatus'];
 type WeightsProvenance = ControlPlaneComponents['schemas']['WeightsProvenance'];
+type ModelExportDocument = ControlPlaneComponents['schemas']['ModelExportDocument'];
+type ModelImportRequest = ControlPlaneComponents['schemas']['ModelImportRequest'];
+type ModelImportStatus = ControlPlaneComponents['schemas']['ModelImportStatus'];
+type ModelImportListResponse = { imports: ModelImportStatus[] };
 
 export {
   type ModelInfo,
@@ -52,6 +56,10 @@ export {
   type WeightsPlacementRequest,
   type WeightsPlacementStatus,
   type WeightsProvenance,
+  type ModelExportDocument,
+  type ModelImportRequest,
+  type ModelImportStatus,
+  type ModelImportListResponse,
 };
 
 export const BASE_URL = import.meta.env.VITE_API_URL ?? '/api';
@@ -125,6 +133,58 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   if (res.status === 204 || res.status === 205) return undefined as T;
 
   return res.json() as T;
+}
+
+export type ExportFormat = 'yaml' | 'json';
+
+export interface ExportText {
+  text: string;
+  contentType: string;
+}
+
+/**
+ * Buffered text fetch for the export document. Mirrors `request()`'s auth, 401 and error
+ * envelope handling, but hands the body back as text (the control plane owns the format).
+ */
+async function requestText(path: string, options?: RequestInit): Promise<ExportText> {
+  const url = `${BASE_URL}${path}`;
+  const headers: Record<string, string> = { ...(options?.headers as Record<string, string>) };
+
+  const token = getToken();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const res = await fetch(url, { ...options, headers });
+
+  if (res.status === 401) {
+    try {
+      sessionStorage.removeItem(SESSION_KEY);
+    } catch {
+      /* ignore */
+    }
+    window.dispatchEvent(new Event('auth:unauthorized'));
+  }
+
+  if (!res.ok) {
+    let errorMessage = `HTTP ${res.status}`;
+    let code: string | undefined;
+    let details: Record<string, unknown> | undefined;
+    try {
+      const body = (await res.json()) as ErrorResponse;
+      errorMessage = body.error ?? errorMessage;
+      code = body.code;
+      details = body.details;
+    } catch {
+      // Ignore parse errors
+    }
+    throw new ApiError(res.status, errorMessage, code, details);
+  }
+
+  return {
+    text: await res.text(),
+    contentType: res.headers.get('content-type') ?? '',
+  };
 }
 
 export interface ChatStreamCallbacks {
@@ -326,6 +386,17 @@ export const api = {
         `/models/${encodeURIComponent(name)}/instances/${encodeURIComponent(instanceId)}/move`,
         { method: 'POST', body: JSON.stringify(body) },
       ),
+    /** Configuration-only export document as text (YAML or JSON). */
+    exportDocument: (format: ExportFormat) => requestText(`/model-export?format=${format}`),
+    startImport: (body: ModelImportRequest) =>
+      request<ModelImportStatus>('/model-imports', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    listImports: (signal?: AbortSignal) =>
+      request<ModelImportListResponse>('/model-imports', { signal }),
+    getImport: (id: string, signal?: AbortSignal) =>
+      request<ModelImportStatus>(`/model-imports/${encodeURIComponent(id)}`, { signal }),
   },
   workers: {
     list: (signal?: AbortSignal) => request<{ workers: WorkerInfo[] }>('/workers', { signal }),

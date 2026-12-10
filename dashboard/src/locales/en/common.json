@@ -2,12 +2,17 @@
   "nav": {
     "clusterOverview": "Cluster Overview",
     "models": "Models",
-    "workers": "Workers",
-    "gpuMemory": "GPU Memory",
+    "workers": "Workers & GPUs",
     "catalog": "Runner Catalog",
     "weights": "Weights",
     "metrics": "Metrics",
-    "playground": "Playground"
+    "playground": "Playground",
+    "groups": {
+      "runtime": "Runtime",
+      "fleet": "Fleet",
+      "insight": "Insight",
+      "admin": "Admin"
+    }
   },
   "brand": "Sardeenz",
   "actions": {
@@ -69,6 +74,8 @@
     "logout": "Logout"
   },
   "sidebar": {
-    "sourceOnGitHub": "Source on GitHub"
-  }
+    "sourceOnGitHub": "Source on GitHub",
+    "about": "About Sardeenz"
+  },
+  "skipToContent": "Skip to content"
 }

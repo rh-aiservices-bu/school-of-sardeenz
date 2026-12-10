@@ -1,9 +1,19 @@
 import type { FastifyInstance } from 'fastify';
 import { randomUUID } from 'node:crypto';
-import { ClusterEventType, ModelLifecycleState } from '@sardeenz/types';
+import {
+  ClusterEventType,
+  ModelImportExistingPolicy,
+  ModelImportMode,
+  ModelLifecycleState,
+} from '@sardeenz/types';
 
 import type { RouteDeps } from './deps.js';
-import { ControlPlaneError, StateConflictError } from '../errors.js';
+import {
+  ControlPlaneError,
+  StateConflictError,
+  type ImportBlocker,
+  type ImportValidationError,
+} from '../errors.js';
 import { wakeClaimFailuresTotal } from '../health/metrics.js';
 import { isContainedIn } from '../utils/path-containment.js';
 import {
@@ -12,7 +22,18 @@ import {
   MODEL_NAME_PATTERN,
 } from '../utils/model-name.js';
 import { assertValidInstanceId } from '../utils/instance-id.js';
+import { assertValidImportId } from '../utils/import-id.js';
+import { assertedActor } from '../utils/audit-log.js';
 import type { ModelRecord } from '../services/model-repository.js';
+import {
+  buildModelExportDocument,
+  serializeModelExportDocument,
+} from '../services/model-export.js';
+import {
+  parseModelImportDocument,
+  type NormalizedImportEntry,
+} from '../services/model-import-document.js';
+import type { ModelImportExecutor } from '../services/model-import.js';
 import {
   deriveAggregateState,
   type InstanceState,
@@ -71,6 +92,21 @@ const RUNTIME_MODULE_PATTERN = /^[A-Za-z0-9_.-]+$/;
 const MAX_ENGINE_ARGS_COUNT = 128;
 const MAX_ENGINE_ARG_LENGTH = 512;
 
+/**
+ * Wording stored in an import operation for an *unexpected* failure. The operation ledger is
+ * served to `admin-readonly` readers on every replica (and persists for 24 h), so raw exception
+ * text (connection strings, paths, constraint names) never enters it: the full error is logged
+ * server-side and the operator correlates it by request id.
+ */
+const IMPORT_OPERATION_FAILED = 'operation failed; see control-plane logs';
+
+/**
+ * Wording stored in an import DELETE operation whose runner teardown could not be confirmed
+ * (matrix row 21). Fixed text: the shared ledger is admin-readonly-visible, so the raw worker
+ * error stays in the route's log line.
+ */
+const TEARDOWN_UNCONFIRMED = 'runner teardown could not be confirmed';
+
 // STARTING is deliberately stoppable: teardown resolves the worker's pending runner by instanceId
 // and cancels its retained launch handle. PENDING remains excluded because placement/reclamation
 // may still be running without a worker target. ERROR is included because sleepWake.stopModel knows
@@ -98,6 +134,10 @@ const TRANSIENT_FOR_DELETE: ReadonlySet<ModelLifecycleState> = new Set([
 /** Mint a fresh instance identity. Control-plane-assigned, no coordination needed (ADR-019 §0). */
 function mintInstanceId(): string {
   return `inst-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -379,6 +419,54 @@ interface DeployFromRecordOptions {
   moveOperationId?: string;
   /** Same-request POST only: its path was just validated with the full marker check. */
   skipWeightsValidation?: boolean;
+}
+
+/** Outcome of one awaited model removal (the DELETE route ignores it; the import executor reads it). */
+interface RemoveModelResult {
+  ok: boolean;
+  /** The model was actually removed. */
+  removed: boolean;
+  previousState?: ModelLifecycleState;
+  instanceCount?: number;
+  reason?: 'transient-state' | 'operation-in-progress' | 'move-in-progress' | 'teardown-failed';
+  /** The offending instance's state, when the refusal was a transient instance (#174). */
+  state?: string;
+  instanceId?: string;
+  message?: string;
+}
+
+/** What a started removal reports immediately, plus the promise that settles it. */
+interface ModelRemovalStart {
+  previousState: ModelLifecycleState;
+  /** STOPPED for the row-only path, STOPPING for a backgrounded teardown. */
+  state: ModelLifecycleState;
+  message: string;
+  completion: Promise<RemoveModelResult>;
+}
+
+/**
+ * Per-caller policies of the shared removal pipeline. The DELETE route keeps its historical
+ * best-effort cleanup; the import executor opts into the stricter contract of matrix row 21.
+ */
+interface ModelRemovalOptions {
+  /**
+   * An unconfirmed runner teardown must retain the model row and fail the removal instead of
+   * deleting the configuration: the import job may immediately recreate the same name, and a
+   * process that might still be alive must not be replaced behind the operator's back. The
+   * DELETE route does not set this (its 202 already answered and cleanup is best-effort).
+   */
+  retainRowOnTeardownFailure?: boolean;
+}
+
+/**
+ * A refused removal, carrying both the wire blocker (preflight `details.blockers`) and the exact
+ * `ControlPlaneError` the DELETE route has always thrown for that refusal. One reason string is
+ * not enough to reproduce the route's distinct `details.reason` values, so the error travels
+ * alongside.
+ */
+interface RemovalBlocker {
+  blocker: ImportBlocker;
+  error: ControlPlaneError;
 }
 
 /**
@@ -984,6 +1072,481 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       );
     }
   };
+
+  // ---------------------------------------------------------------------------
+  // Model removal (DELETE route + import executor)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * The DELETE route's non-force refusal checks that need no I/O, in its historical order.
+   * Read-only: returns the blocker (wire shape) plus the exact error the route throws. The
+   * durable-move check is deliberately separate: `beginModelRemoval` must add its claim
+   * synchronously after these checks (nothing awaited in between), and `clearMoveForDelete`
+   * performs the move refusal with the same 409 afterwards.
+   */
+  const syncRemovalBlocker = (
+    modelName: string,
+    instances: InstanceState[],
+  ): RemovalBlocker | undefined => {
+    if (configurationUpdateInFlight.has(modelName)) {
+      return {
+        blocker: { modelName, reason: 'operation-in-progress' },
+        error: ControlPlaneError.operationInProgress(
+          modelName,
+          'delete',
+          'configuration-update-in-progress',
+          'a configuration update is in progress',
+        ),
+      };
+    }
+    if (instances.length === 0) {
+      if (deletingInFlight.has(modelName)) {
+        return {
+          blocker: { modelName, reason: 'operation-in-progress' },
+          error: ControlPlaneError.operationInProgress(
+            modelName,
+            'delete',
+            'delete-in-progress',
+            'a delete is already in progress',
+          ),
+        };
+      }
+      if (deployingInFlight.has(modelName) || launchingInFlight.has(modelName)) {
+        return {
+          blocker: { modelName, reason: 'operation-in-progress' },
+          error: ControlPlaneError.operationInProgress(
+            modelName,
+            'delete',
+            'operation-in-progress',
+            'a deployment is already in progress',
+          ),
+        };
+      }
+    }
+    // #174: report the specific transient instance (state + id), not the aggregate.
+    const transientInstance = instances.find((i) => TRANSIENT_FOR_DELETE.has(i.state));
+    if (transientInstance) {
+      return {
+        blocker: {
+          modelName,
+          reason: 'transient-state',
+          state: transientInstance.state,
+          instanceId: transientInstance.instanceId,
+        },
+        error: ControlPlaneError.invalidInstanceState(
+          modelName,
+          transientInstance.instanceId,
+          transientInstance.state,
+          'delete',
+        ),
+      };
+    }
+    if (deletingInFlight.has(modelName)) {
+      return {
+        blocker: { modelName, reason: 'operation-in-progress' },
+        error: ControlPlaneError.operationInProgress(
+          modelName,
+          'delete',
+          'delete-in-progress',
+          'a delete is already in progress',
+        ),
+      };
+    }
+    if (stoppingInFlight.has(modelName)) {
+      return {
+        blocker: { modelName, reason: 'operation-in-progress' },
+        error: ControlPlaneError.operationInProgress(
+          modelName,
+          'delete',
+          'stop-in-progress',
+          'a stop is already in progress',
+        ),
+      };
+    }
+    const busyInstance = instances.find((i) =>
+      instanceOpInFlight.has(`${modelName}:${i.instanceId}`),
+    );
+    if (busyInstance) {
+      return {
+        blocker: {
+          modelName,
+          reason: 'operation-in-progress',
+          instanceId: busyInstance.instanceId,
+        },
+        error: ControlPlaneError.operationInProgress(
+          modelName,
+          'delete',
+          'instance-operation-in-progress',
+          `an operation is already in progress on instance ${busyInstance.instanceId}`,
+        ),
+      };
+    }
+    return undefined;
+  };
+
+  /**
+   * The full non-force refusal set, for the import preflight (which runs outside any claim): the
+   * synchronous checks plus the durable-move lookup, both in the DELETE route's historical order.
+   */
+  const removalBlocker = async (
+    modelName: string,
+    instances: InstanceState[],
+  ): Promise<RemovalBlocker | undefined> => {
+    const sync = syncRemovalBlocker(modelName, instances);
+    if (sync) return sync;
+    const move = await deps.lifecycle.getMoveOperation(modelName);
+    if (move && (movingInFlight.has(modelName) || move.phase !== 'REPLACEMENT_CLEANUP')) {
+      return {
+        blocker: { modelName, reason: 'move-in-progress' },
+        error: ControlPlaneError.operationInProgress(
+          modelName,
+          'delete',
+          'move-in-progress',
+          'a move is already in progress',
+        ),
+      };
+    }
+    return undefined;
+  };
+
+  /**
+   * The DELETE route's backgrounded teardown, extracted verbatim so the import executor can await
+   * it. Releases the model claim (`deletingInFlight`) in its own `finally`, after the awaited
+   * teardown completes — exactly the lifetime the inline route used to own.
+   */
+  const finishModelTeardown = async (
+    modelName: string,
+    instances: InstanceState[],
+    requestId?: string,
+    options: ModelRemovalOptions = {},
+  ): Promise<RemoveModelResult> => {
+    try {
+      // Isolated per instance (Promise.allSettled over teardownInstance, which never throws) —
+      // one instance's teardown failure must not strand the others, and the model row / routing
+      // map cleanup below must still run so the record doesn't survive a partial delete.
+      const results = await Promise.allSettled(
+        instances.map((instance) =>
+          teardownInstance(app, deps, modelName, instance, 'Delete', requestId),
+        ),
+      );
+      const failures = results.filter((r) => r.status === 'rejected' || r.value === false).length;
+      if (failures > 0) {
+        app.log.error(
+          { modelName, failures, total: instances.length },
+          'Some instances failed teardown during model delete',
+        );
+        // Matrix row 21 (import only): a runner whose stop is unconfirmed may still hold VRAM and
+        // serve traffic. Retain the row so the paired CREATE fails instead of racing a live process.
+        if (options.retainRowOnTeardownFailure) {
+          return {
+            ok: false,
+            removed: false,
+            reason: 'teardown-failed',
+            message: TEARDOWN_UNCONFIRMED,
+          };
+        }
+      }
+
+      // A lost startRunner reply is qualitatively different from an ordinary teardown failure:
+      // there may be an unaddressable live process. Do not CASCADE its SQL row or remove the
+      // observable lifecycle record/capacity hold; reconciliation/manual cleanup needs those
+      // facts to find it again.
+      const hasAmbiguousStart = (
+        await Promise.all(
+          instances.map(async (instance) =>
+            deps.lifecycle.getInstance(modelName, instance.instanceId),
+          ),
+        )
+      ).some((instance) => instance?.runnerStartAmbiguous);
+      if (hasAmbiguousStart) {
+        app.log.warn(
+          { modelName },
+          'Model delete deferred because a runner start reply is ambiguous',
+        );
+        return {
+          ok: false,
+          removed: false,
+          reason: 'teardown-failed',
+          message: 'a runner start reply is ambiguous',
+        };
+      }
+
+      try {
+        // CASCADE on the FK cleans up any instance rows this loop didn't reach (e.g. one created
+        // concurrently after the snapshot above, or one whose teardown failed above).
+        await deps.modelRepository.delete(modelName);
+        await deps.routingMap.removeModel(modelName);
+        app.log.info({ modelName }, 'Model removed');
+        return { ok: true, removed: true };
+      } catch (err: unknown) {
+        app.log.error({ err, modelName }, 'Background model deletion failed');
+        return {
+          ok: false,
+          removed: false,
+          reason: 'teardown-failed',
+          message: IMPORT_OPERATION_FAILED,
+        };
+      }
+    } finally {
+      deletingInFlight.delete(modelName);
+    }
+  };
+
+  /**
+   * Snapshot → refusal → claim → move-clear → (row-only delete | backgrounded teardown). The
+   * DELETE route returns the same 202 body from the result and backgrounds `completion`; the
+   * import executor awaits it.
+   */
+  const beginModelRemoval = async (
+    modelName: string,
+    requestId?: string,
+    options: ModelRemovalOptions = {},
+  ): Promise<ModelRemovalStart> => {
+    const [instances, record] = await Promise.all([
+      deps.lifecycle.getInstancesForModel(modelName),
+      deps.modelRepository.findByName(modelName),
+    ]);
+    if (instances.length === 0 && !record) {
+      throw ControlPlaneError.modelNotFound(modelName);
+    }
+    const blocker = syncRemovalBlocker(modelName, instances);
+    if (blocker) throw blocker.error;
+
+    // Claim synchronously right after the checks (nothing awaited in between): a second DELETE
+    // landing here must see the claim. The durable-move refusal comes from
+    // `clearMoveForDelete` — the same `move-in-progress` 409, and a throw releases the claim.
+    deletingInFlight.add(modelName);
+    try {
+      await clearMoveForDelete(modelName, false);
+    } catch (err) {
+      deletingInFlight.delete(modelName);
+      throw err;
+    }
+
+    if (instances.length === 0) {
+      try {
+        await deps.modelRepository.delete(modelName);
+        return {
+          previousState: ModelLifecycleState.STOPPED,
+          state: ModelLifecycleState.STOPPED,
+          message: 'Model record removed',
+          completion: Promise.resolve({ ok: true, removed: true }),
+        };
+      } finally {
+        // The row-only delete is synchronous (no detached teardown to own the claim), so the
+        // claim must be released here on success as well as on failure: a leaked claim would
+        // refuse every later launch of the name (`assertLaunchAllowed`) until a restart.
+        deletingInFlight.delete(modelName);
+      }
+    }
+
+    deps.notifications
+      .createNotification({
+        title: 'Model deleted',
+        description: `${modelName} removal initiated (${instances.length} instance(s))`,
+        variant: 'info',
+        source: { type: 'model', name: modelName },
+      })
+      .catch((err: unknown) => {
+        app.log.debug({ err, modelName }, 'Failed to create delete notification');
+      });
+
+    const completion = finishModelTeardown(modelName, instances, requestId, options);
+    return {
+      previousState: deriveAggregateState(instances),
+      state: ModelLifecycleState.STOPPING,
+      message: 'Model removal initiated',
+      completion,
+    };
+  };
+
+  /** Await one removal; never throws. Used by the import executor's DELETE operation. */
+  const removeModelAwaiting = async (
+    modelName: string,
+    requestId?: string,
+  ): Promise<RemoveModelResult> => {
+    try {
+      // Matrix row 21: a teardown that cannot be confirmed retains the row and fails the op, so
+      // the service fails the paired CREATE (`existing model could not be removed`).
+      const start = await beginModelRemoval(modelName, requestId, {
+        retainRowOnTeardownFailure: true,
+      });
+      return await start.completion;
+    } catch (error) {
+      if (error instanceof ControlPlaneError) {
+        // #174 carries `{modelName, instanceId, currentState, action}` rather than a `reason`;
+        // classify on the shape so a model that turned transient between the preflight and this
+        // operation is reported as transient-state, not as an operation conflict.
+        const state = error.details?.['currentState'];
+        if (error.code === 'INVALID_STATE' && typeof state === 'string') {
+          const instanceId = error.details?.['instanceId'];
+          const detail = {
+            ok: false,
+            removed: false,
+            reason: 'transient-state' as const,
+            state,
+            ...(typeof instanceId === 'string' ? { instanceId } : {}),
+            message: error.message,
+          };
+          app.log.warn({ modelName, ...detail }, 'Model import delete refused');
+          return detail;
+        }
+        return {
+          ok: false,
+          removed: false,
+          reason: 'operation-in-progress',
+          message: error.message,
+        };
+      }
+      // An unexpected throw (repository/Redis failure) is logged in full here and reduced to a
+      // fixed message for the shared operation ledger.
+      app.log.error({ err: error, modelName }, 'Model import delete failed');
+      return {
+        ok: false,
+        removed: false,
+        reason: 'teardown-failed',
+        message: IMPORT_OPERATION_FAILED,
+      };
+    }
+  };
+
+  /**
+   * The import job's executor: the same inventory union the list route serves, the same refusal
+   * checks the DELETE route runs, the awaited teardown above, and the deploy route's row-create →
+   * one-instance launch pipeline.
+   */
+  const createModelImportExecutor = (): ModelImportExecutor => ({
+    // The job's audit lines go through the request-independent Fastify logger: `notificationLogger`
+    // (the service's logger) is console-based, so its objects would never reach the documented
+    // `| json | audit = true` collection.
+    audit: (event, message) => {
+      app.log.info(event, message);
+    },
+
+    inventory: async () => {
+      const [records, instances] = await Promise.all([
+        deps.modelRepository.findAll(),
+        deps.lifecycle.getAllInstances(),
+      ]);
+      const names = records.map((r) => r.name);
+      const seen = new Set(names);
+      const instanceOnly = [...new Set(instances.map((i) => i.modelName))]
+        .filter((n) => !seen.has(n))
+        .sort();
+      return [...names, ...instanceOnly];
+    },
+
+    preflightBlockers: async (modelNames) => {
+      const all = await deps.lifecycle.getAllInstances();
+      const byModel = new Map<string, InstanceState[]>();
+      for (const instance of all) {
+        const list = byModel.get(instance.modelName) ?? [];
+        list.push(instance);
+        byModel.set(instance.modelName, list);
+      }
+      const blockers: ImportBlocker[] = [];
+      for (const name of modelNames) {
+        const found = await removalBlocker(name, byModel.get(name) ?? []);
+        if (found) blockers.push(found.blocker);
+      }
+      return blockers;
+    },
+
+    destroy: async (name, requestId) => {
+      const result = await removeModelAwaiting(name, requestId);
+      return result.ok
+        ? { ok: true }
+        : { ok: false, message: result.message ?? 'model could not be removed' };
+    },
+
+    create: async (entry) => {
+      if (deployingInFlight.has(entry.modelName)) {
+        return { ok: false, message: 'a deployment is already in progress' };
+      }
+      deployingInFlight.add(entry.modelName);
+      try {
+        try {
+          await deps.modelRepository.create({
+            name: entry.modelName,
+            runnerType: entry.runnerType,
+            modelPath: entry.modelPath,
+            requiredMemory: entry.requiredMemory,
+            deviceType: entry.deviceType,
+            tensorParallel: entry.tensorParallel,
+            engineConfig: entry.engineConfig,
+            engineArgs: entry.engineArgs,
+            runtimeModule: entry.runtimeModule,
+            servedModelName: entry.servedModelName,
+            displayName: entry.displayName,
+            pinned: entry.pinned,
+            allowCoLocation: entry.allowCoLocation,
+            allowUnsafeWeights: entry.allowUnsafeWeights,
+          });
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('unique')) {
+            return { ok: false, message: 'a model with this name already exists' };
+          }
+          app.log.error({ err, modelName: entry.modelName }, 'Model import row create failed');
+          return { ok: false, message: IMPORT_OPERATION_FAILED };
+        }
+
+        // Imported models are restored as stopped configuration (no instance is started).
+        // The operator must start them explicitly, so an import never triggers placement or a
+        // potential star-storm of concurrent starts.
+        return { ok: true, instanceId: '', state: ModelLifecycleState.STOPPED };
+      } finally {
+        deployingInFlight.delete(entry.modelName);
+      }
+    },
+  });
+
+  /**
+   * The deploy route's filesystem-only entry checks, restated for one import entry. Sequential
+   * calls are deliberate (≤50 stat/readdir pairs against a shared FS). One error per entry is
+   * enough to reject it; the pure structural pass already reported every bad field.
+   */
+  const validateImportEntry = async (
+    index: number,
+    entry: NormalizedImportEntry,
+  ): Promise<ImportValidationError[]> => {
+    const out: ImportValidationError[] = [];
+    const err = (field: string, message: string): void => {
+      out.push({ index, modelName: entry.modelName, field, message });
+    };
+    if (!isContainedIn(entry.modelPath, deps.config.weightsDir)) {
+      err('modelPath', 'modelPath must be an absolute path inside the weights directory');
+    }
+    const meta = await deps.catalogService.resolveRunnerMetadata(entry.runnerType);
+    try {
+      assertModelNameRoutableForProtocol(entry.modelName, meta.protocol);
+    } catch (e) {
+      err('modelName', errorMessage(e));
+    }
+    if (!entry.allowUnsafeWeights && out.length === 0) {
+      const refused = await deps.weightsPolicy.findRefusedWeightFiles(entry.modelPath);
+      if (refused.length > 0) {
+        err(
+          'modelPath',
+          `modelPath contains pickle-based weight files (${refused.join(', ')}) that can ` +
+            'execute arbitrary code on workers. Convert to safetensors, or deploy with ' +
+            'allowUnsafeWeights (SARDEENZ_ALLOW_UNSAFE_WEIGHTS=1) if you trust their source',
+        );
+      }
+    }
+    if (out.length === 0) {
+      const verdict = await validateModelPath({
+        modelPath: entry.modelPath,
+        weightsDir: deps.config.weightsDir,
+        checkContents: true,
+        allowUnmarked: entry.allowUnsafeWeights,
+        logger: app.log,
+      });
+      if (verdict.outcome === 'refused') err('modelPath', verdict.message);
+    }
+    return out;
+  };
+
+  const importExecutor = createModelImportExecutor();
 
   app.post<{ Body: DeployBody }>('/api/v1/models', async (request, reply) => {
     if (!deps.leaderElection.isLeader) {
@@ -1676,6 +2239,21 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       const force = request.query.force === true || request.query.force === 'true';
       assertValidModelName(modelName);
 
+      if (!force) {
+        // One implementation, shared with the import executor: snapshot → refusal ladder → claim
+        // → move-clear → notification → teardown, with the same 202/409 surface. The teardown is
+        // detached exactly as the inline route detached it, and `finishModelTeardown` owns the
+        // claim release after the drain.
+        const start = await beginModelRemoval(modelName, request.id);
+        void start.completion;
+        return reply.code(202).send({
+          modelName,
+          state: start.state,
+          previousState: start.previousState,
+          message: start.message,
+        });
+      }
+
       const [instances, record] = await Promise.all([
         deps.lifecycle.getInstancesForModel(modelName),
         deps.modelRepository.findByName(modelName),
@@ -1693,117 +2271,6 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         );
       }
 
-      if (force) {
-        if (deletingInFlight.has(modelName)) {
-          throw ControlPlaneError.operationInProgress(
-            modelName,
-            'delete',
-            'delete-in-progress',
-            'a delete is already in progress',
-          );
-        }
-        if (stoppingInFlight.has(modelName)) {
-          throw ControlPlaneError.operationInProgress(
-            modelName,
-            'delete',
-            'stop-in-progress',
-            'a stop is already in progress',
-          );
-        }
-        const busyInstance = instances.find((instance) =>
-          instanceOpInFlight.has(`${modelName}:${instance.instanceId}`),
-        );
-        if (busyInstance) {
-          throw ControlPlaneError.operationInProgress(
-            modelName,
-            'delete',
-            'instance-operation-in-progress',
-            `an operation is already in progress on instance ${busyInstance.instanceId}`,
-          );
-        }
-
-        deletingInFlight.add(modelName);
-        try {
-          await clearMoveForDelete(modelName, true);
-          await Promise.all(
-            instances.map((instance) =>
-              deps.lifecycle.removeInstance(modelName, instance.instanceId, 'operator-forced'),
-            ),
-          );
-          for (const instance of instances) {
-            deps.memoryBudget.releaseInstanceReservations(instance.instanceId);
-          }
-          await deps.routingMap.removeModel(modelName);
-          await deps.modelRepository.delete(modelName);
-          app.log.warn(
-            { modelName, instanceIds: instances.map((instance) => instance.instanceId) },
-            'Model force-deleted without runner teardown',
-          );
-        } finally {
-          deletingInFlight.delete(modelName);
-        }
-
-        return reply.code(202).send({
-          modelName,
-          state: ModelLifecycleState.STOPPED,
-          previousState: deriveAggregateState(instances),
-          message: 'Model force-deleted without runner teardown',
-        });
-      }
-
-      if (instances.length === 0 && record) {
-        if (deletingInFlight.has(modelName)) {
-          throw ControlPlaneError.operationInProgress(
-            modelName,
-            'delete',
-            'delete-in-progress',
-            'a delete is already in progress',
-          );
-        }
-        // #171: the row can exist with zero visible instances while a launch is mid-flight — a
-        // deploy's row commit, which precedes its first Redis instance, or an add-instance/start
-        // claimed in `launchingInFlight` but not yet past `lifecycle.createInstance`. Deleting the
-        // row here would let that launch proceed to a runner with no model row.
-        if (deployingInFlight.has(modelName) || launchingInFlight.has(modelName)) {
-          throw ControlPlaneError.operationInProgress(
-            modelName,
-            'delete',
-            'operation-in-progress',
-            'a deployment is already in progress',
-          );
-        }
-        deletingInFlight.add(modelName);
-        try {
-          await clearMoveForDelete(modelName, false);
-          await deps.modelRepository.delete(modelName);
-        } finally {
-          deletingInFlight.delete(modelName);
-        }
-        return reply.code(202).send({
-          modelName,
-          state: ModelLifecycleState.STOPPED,
-          previousState: ModelLifecycleState.STOPPED,
-          message: 'Model record removed',
-        });
-      }
-
-      const aggregateState = deriveAggregateState(instances);
-
-      // #174: report the specific transient instance (state + id), not the aggregate. For a
-      // mixed-state model (e.g. ACTIVE + STARTING) the aggregate can be a settled value, which
-      // would misleadingly claim the model is deletable and give the operator nothing to act on.
-      const transientInstance = instances.find((i) => TRANSIENT_FOR_DELETE.has(i.state));
-      if (transientInstance) {
-        throw ControlPlaneError.invalidInstanceState(
-          modelName,
-          transientInstance.instanceId,
-          transientInstance.state,
-          'delete',
-        );
-      }
-
-      // #174: distinct message + `details.reason` from the transient-state case above, so a client
-      // can tell "a delete is already running, do nothing" from "wait for a launch to settle".
       if (deletingInFlight.has(modelName)) {
         throw ControlPlaneError.operationInProgress(
           modelName,
@@ -1812,11 +2279,6 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           'a delete is already in progress',
         );
       }
-      // #173: a Stop or an instance-scoped op (delete/sleep/wake) can be claimed but not yet past
-      // its first state transition, so its instances still read as settled and slip past the
-      // transient guard above. Both that op and this delete would then run teardown on the same
-      // instance while the model row and routing map are removed underneath the in-flight op.
-      // Refuse until it settles.
       if (stoppingInFlight.has(modelName)) {
         throw ControlPlaneError.operationInProgress(
           modelName,
@@ -1825,8 +2287,8 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           'a stop is already in progress',
         );
       }
-      const busyInstance = instances.find((i) =>
-        instanceOpInFlight.has(`${modelName}:${i.instanceId}`),
+      const busyInstance = instances.find((instance) =>
+        instanceOpInFlight.has(`${modelName}:${instance.instanceId}`),
       );
       if (busyInstance) {
         throw ControlPlaneError.operationInProgress(
@@ -1839,83 +2301,30 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
 
       deletingInFlight.add(modelName);
       try {
-        await clearMoveForDelete(modelName, false);
-      } catch (err) {
-        deletingInFlight.delete(modelName);
-        throw err;
-      }
-
-      deps.notifications
-        .createNotification({
-          title: 'Model deleted',
-          description: `${modelName} removal initiated (${instances.length} instance(s))`,
-          variant: 'info',
-          source: { type: 'model', name: modelName },
-        })
-        .catch((err: unknown) => {
-          app.log.debug({ err, modelName }, 'Failed to create delete notification');
-        });
-
-      void (async () => {
-        try {
-          // Isolated per instance (Promise.allSettled over teardownInstance, which never
-          // throws) — one instance's teardown failure must not strand the others, and the
-          // model row / routing map cleanup below must still run so the record doesn't
-          // survive a partial delete.
-          const results = await Promise.allSettled(
-            instances.map((instance) =>
-              teardownInstance(app, deps, modelName, instance, 'Delete', request.id),
-            ),
-          );
-          const failures = results.filter(
-            (r) => r.status === 'rejected' || r.value === false,
-          ).length;
-          if (failures > 0) {
-            app.log.error(
-              { modelName, failures, total: instances.length },
-              'Some instances failed teardown during model delete',
-            );
-          }
-
-          // A lost startRunner reply is qualitatively different from an ordinary teardown
-          // failure: there may be an unaddressable live process. Do not CASCADE its SQL row or
-          // remove the observable lifecycle record/capacity hold; reconciliation/manual cleanup
-          // needs those facts to find it again.
-          const hasAmbiguousStart = (
-            await Promise.all(
-              instances.map(async (instance) =>
-                deps.lifecycle.getInstance(modelName, instance.instanceId),
-              ),
-            )
-          ).some((instance) => instance?.runnerStartAmbiguous);
-          if (hasAmbiguousStart) {
-            app.log.warn(
-              { modelName },
-              'Model delete deferred because a runner start reply is ambiguous',
-            );
-            return;
-          }
-
-          try {
-            // CASCADE on the FK cleans up any instance rows this loop didn't reach (e.g. one
-            // created concurrently after the snapshot above, or one whose teardown failed
-            // above).
-            await deps.modelRepository.delete(modelName);
-            await deps.routingMap.removeModel(modelName);
-            app.log.info({ modelName }, 'Model removed');
-          } catch (err: unknown) {
-            app.log.error({ err, modelName }, 'Background model deletion failed');
-          }
-        } finally {
-          deletingInFlight.delete(modelName);
+        await clearMoveForDelete(modelName, true);
+        await Promise.all(
+          instances.map((instance) =>
+            deps.lifecycle.removeInstance(modelName, instance.instanceId, 'operator-forced'),
+          ),
+        );
+        for (const instance of instances) {
+          deps.memoryBudget.releaseInstanceReservations(instance.instanceId);
         }
-      })();
+        await deps.routingMap.removeModel(modelName);
+        await deps.modelRepository.delete(modelName);
+        app.log.warn(
+          { modelName, instanceIds: instances.map((instance) => instance.instanceId) },
+          'Model force-deleted without runner teardown',
+        );
+      } finally {
+        deletingInFlight.delete(modelName);
+      }
 
       return reply.code(202).send({
         modelName,
-        state: ModelLifecycleState.STOPPING,
-        previousState: aggregateState,
-        message: 'Model removal initiated',
+        state: ModelLifecycleState.STOPPED,
+        previousState: deriveAggregateState(instances),
+        message: 'Model force-deleted without runner teardown',
       });
     },
   );
@@ -2686,6 +3095,131 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         previousState: ModelLifecycleState.SLEEPING,
         message: 'Wake initiated',
       });
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Model list export / import
+  // ---------------------------------------------------------------------------
+
+  // GET /api/v1/model-export — configuration only, YAML or JSON. A read: any replica answers.
+  app.get<{ Querystring: { format?: string | string[] } }>(
+    '/api/v1/model-export',
+    async (request, reply) => {
+      const { format } = request.query;
+      if (
+        format !== undefined &&
+        (typeof format !== 'string' || !['json', 'yaml'].includes(format))
+      ) {
+        throw ControlPlaneError.invalidRequest('format must be json or yaml');
+      }
+      const chosen: 'json' | 'yaml' = format === 'yaml' ? 'yaml' : 'json';
+      const [records, instances] = await Promise.all([
+        deps.modelRepository.findAll(),
+        deps.lifecycle.getAllInstances(),
+      ]);
+      const names = new Set(records.map((r) => r.name));
+      for (const name of new Set(instances.map((i) => i.modelName))) {
+        if (!names.has(name)) {
+          app.log.warn(
+            { modelName: name },
+            'Model has no configuration row; it cannot be exported',
+          );
+        }
+      }
+      for (const record of records) {
+        if (record.requiredMemory === null) {
+          app.log.warn(
+            { modelName: record.name },
+            'Exported model has no requiredMemory; an import will reject this entry',
+          );
+        }
+      }
+      const body = serializeModelExportDocument(
+        buildModelExportDocument(records, new Date()),
+        chosen,
+      );
+      return reply
+        .code(200)
+        .type(
+          chosen === 'yaml' ? 'application/yaml; charset=utf-8' : 'application/json; charset=utf-8',
+        )
+        .send(body);
+    },
+  );
+
+  // POST /api/v1/model-imports — validate the whole document, then start one detached job.
+  app.post<{ Body: unknown }>(
+    '/api/v1/model-imports',
+    { bodyLimit: 4 * 1024 * 1024 },
+    async (request, reply) => {
+      if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
+
+      const body = request.body as
+        { mode?: unknown; onExisting?: unknown; document?: unknown } | null | undefined;
+      const mode = body?.mode;
+      if (mode !== ModelImportMode.MERGE && mode !== ModelImportMode.REPLACE_ALL) {
+        throw ControlPlaneError.invalidRequest('mode must be MERGE or REPLACE_ALL');
+      }
+      if (typeof body?.document !== 'string' || body.document.length === 0) {
+        throw ControlPlaneError.invalidRequest('document must be a non-empty string');
+      }
+      const onExisting = body.onExisting ?? ModelImportExistingPolicy.KEEP;
+      if (
+        onExisting !== ModelImportExistingPolicy.KEEP &&
+        onExisting !== ModelImportExistingPolicy.REPLACE
+      ) {
+        throw ControlPlaneError.invalidRequest('onExisting must be KEEP or REPLACE');
+      }
+
+      const parsed = parseModelImportDocument(body.document, {
+        maxModels: deps.config.modelImportMaxModels,
+        maxBytes: deps.config.modelImportMaxDocumentBytes,
+        mode,
+      });
+      if (!parsed.ok) throw ControlPlaneError.importDocumentInvalid(parsed.reason, parsed.errors);
+
+      // Filesystem-only checks, sequentially and only once the structural pass is clean: nothing
+      // is stopped, deleted or created until every entry's weights path has passed.
+      const errors: ImportValidationError[] = [];
+      for (const [index, entry] of parsed.entries.entries()) {
+        if (errors.length >= 50) break;
+        const entryErrors = await validateImportEntry(index, entry);
+        errors.push(...entryErrors);
+      }
+      if (errors.length > 0) {
+        throw ControlPlaneError.importDocumentInvalid('invalid', errors.slice(0, 50));
+      }
+
+      const status = await deps.modelImport.start(
+        {
+          mode,
+          onExisting,
+          entries: parsed.entries,
+          requestId: request.id,
+          // The job outlives this request and its audit line, so the asserted identity travels
+          // with it (capped by `assertedActor`, same policy as the audit line).
+          actor: assertedActor(request),
+        },
+        importExecutor,
+      );
+      return reply.code(202).send(status);
+    },
+  );
+
+  // GET /api/v1/model-imports — in-flight plus the last 20 terminal jobs, newest first.
+  app.get('/api/v1/model-imports', async (_request, reply) => {
+    return reply.code(200).send({ imports: await deps.modelImport.list() });
+  });
+
+  // GET /api/v1/model-imports/:importId — one job from the shared ledger (any replica).
+  app.get<{ Params: { importId: string } }>(
+    '/api/v1/model-imports/:importId',
+    async (request, reply) => {
+      assertValidImportId(request.params.importId);
+      const status = await deps.modelImport.get(request.params.importId);
+      if (!status) throw ControlPlaneError.modelImportNotFound(request.params.importId);
+      return reply.code(200).send(status);
     },
   );
 }

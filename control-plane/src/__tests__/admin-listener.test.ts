@@ -35,6 +35,8 @@ function makeConfig(apiToken: string): Config {
     reconciliationIntervalSecs: 30,
     recoveryStalledAfterTicks: 10,
     workerVanishedAfterTicks: 3,
+    modelImportMaxModels: 50,
+    modelImportMaxDocumentBytes: 1048576,
     runnerCatalogUrl: 'http://catalog.test/runners.yaml',
     modulesDir: '/modules',
     weightsDir: '/weights',

@@ -14,6 +14,13 @@ export interface ProxyResult {
   data: unknown;
 }
 
+/** A buffered upstream answer whose body must stay text (the model export document). */
+export interface TextResponse {
+  status: number;
+  contentType: string;
+  body: string;
+}
+
 /**
  * Delays applied after every retryable failure — the same schedule for a `503 NOT_LEADER`, a
  * `502`/`504` and a transport error. A follower answers before doing any work, but a leaderless
@@ -69,8 +76,10 @@ function isNotLeaderBody(data: unknown): boolean {
 }
 
 /** What one attempt produced: an answer to return, or a retryable failure. */
-type AttemptOutcome =
-  { kind: 'response'; result: ProxyResult } | { kind: 'retry'; retry: Retryable };
+type AttemptOutcome<R> = { kind: 'response'; result: R } | { kind: 'retry'; retry: Retryable<R> };
+
+/** Decode one response body; `notLeader` feeds the 503 retry classification. */
+type Decoder<R> = (res: Response) => Promise<{ result: R; notLeader: boolean }>;
 
 /**
  * A retryable failure, and what the caller gets if the budget runs out: either the last upstream
@@ -78,8 +87,8 @@ type AttemptOutcome =
  * machine-readable) or, when no answer was ever produced, a terminal `BffError` — the union makes
  * "retry with neither" impossible.
  */
-type Retryable =
-  | { readonly lastResponse: ProxyResult; readonly error: null }
+type Retryable<R> =
+  | { readonly lastResponse: R; readonly error: null }
   | { readonly lastResponse: null; readonly error: BffError };
 
 function delayMs(ms: number): Promise<void> {
@@ -243,8 +252,59 @@ export class ControlPlaneClient {
     signal?: AbortSignal,
     tokenOverride?: string,
   ): Promise<ProxyResult> {
+    return this.runWithRetry(
+      (remainingMs) =>
+        this.attemptOnce(
+          method,
+          path,
+          body,
+          signal,
+          remainingMs,
+          (res) => this.decodeJson(res),
+          tokenOverride,
+        ),
+      path,
+      signal,
+    );
+  }
+
+  /**
+   * The export document: the same leader-aware retry, but the body is handed back as text with
+   * its content type. A non-2xx body is parsed best effort only to keep the `503 NOT_LEADER` /
+   * `502` / `504` retry classification working; the caller still receives the raw text and
+   * re-parses it to relay the JSON envelope.
+   */
+  async requestText(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    tokenOverride?: string,
+  ): Promise<TextResponse> {
+    return this.runWithRetry(
+      (remainingMs) =>
+        this.attemptOnce(
+          method,
+          path,
+          body,
+          signal,
+          remainingMs,
+          (res) => this.decodeText(res),
+          tokenOverride,
+        ),
+      path,
+      signal,
+    );
+  }
+
+  /** The shared leader-aware retry loop (ADR-037) around one generic attempt. */
+  private async runWithRetry<R>(
+    attempt: (remainingMs: number) => Promise<AttemptOutcome<R>>,
+    path: string,
+    signal: AbortSignal | undefined,
+  ): Promise<R> {
     const deadline = Date.now() + this.upstreamTimeoutMs;
-    for (let attempt = 1; ; attempt++) {
+    for (let attemptNo = 1; ; attemptNo++) {
       if (signal?.aborted) {
         // The caller gave up between attempts: keep today's classification instead of issuing a
         // request that is already dead.
@@ -252,18 +312,11 @@ export class ControlPlaneClient {
         throw BffError.upstreamError('Control plane unreachable', { path });
       }
 
-      const outcome = await this.attemptOnce(
-        method,
-        path,
-        body,
-        signal,
-        deadline - Date.now(),
-        tokenOverride,
-      );
+      const outcome = await attempt(deadline - Date.now());
       if (outcome.kind === 'response') return outcome.result;
 
       // The schedule doubles as the attempt counter: one delay per retry, so `len + 1` attempts.
-      const delay = this.retryDelaysMs[attempt - 1];
+      const delay = this.retryDelaysMs[attemptNo - 1];
       if (delay === undefined) return this.exhaust(outcome.retry);
       if (deadline - Date.now() < delay + RETRY_BUDGET_MARGIN_MS) {
         return this.exhaust(outcome.retry);
@@ -273,14 +326,15 @@ export class ControlPlaneClient {
   }
 
   /** One buffered attempt on a fresh dispatcher, classified for the retry loop. */
-  private async attemptOnce(
+  private async attemptOnce<R>(
     method: string,
     path: string,
     body: unknown,
     signal: AbortSignal | undefined,
     remainingMs: number,
+    decode: Decoder<R>,
     tokenOverride?: string,
-  ): Promise<AttemptOutcome> {
+  ): Promise<AttemptOutcome<R>> {
     const perAttemptMs = perAttemptTimeoutMs(remainingMs, this.retryPerAttemptMs);
     const attemptController = new AbortController();
     const attemptTimer = setTimeout(() => {
@@ -312,15 +366,9 @@ export class ControlPlaneClient {
         );
       }
 
-      // 204 and 205 responses are intentionally bodyless. Trying to decode them as JSON turns a
-      // successful mutation into a spurious 502 at the BFF boundary.
-      if (res.status === 204 || res.status === 205) {
-        return { kind: 'response', result: { status: res.status, data: undefined } };
-      }
-
-      let data: unknown;
+      let decoded: { result: R; notLeader: boolean };
       try {
-        data = await res.json();
+        decoded = await decode(res);
       } catch (cause) {
         // The composed signal covers the body read too: a timeout or client disconnect that
         // lands mid-body must keep its timeout/502-vs-disconnect classification.
@@ -340,8 +388,8 @@ export class ControlPlaneClient {
         });
       }
 
-      const result: ProxyResult = { status: res.status, data };
-      if (res.status === 503 && isNotLeaderBody(data)) {
+      const { result } = decoded;
+      if (res.status === 503 && decoded.notLeader) {
         return { kind: 'retry', retry: { lastResponse: result, error: null } };
       }
       if (res.status === 502 || res.status === 504) {
@@ -354,20 +402,79 @@ export class ControlPlaneClient {
     }
   }
 
+  /** JSON decoding, unchanged: 204/205 are bodyless; everything else is the contract envelope. */
+  private async decodeJson(res: Response): Promise<{ result: ProxyResult; notLeader: boolean }> {
+    // 204 and 205 responses are intentionally bodyless. Trying to decode them as JSON turns a
+    // successful mutation into a spurious 502 at the BFF boundary.
+    if (res.status === 204 || res.status === 205) {
+      return { result: { status: res.status, data: undefined }, notLeader: false };
+    }
+    const data: unknown = await res.json();
+    return {
+      result: { status: res.status, data },
+      notLeader: res.status === 503 && isNotLeaderBody(data),
+    };
+  }
+
+  /** Text decoding: the raw body plus its content type, JSON-parsed only for classification. */
+  private async decodeText(res: Response): Promise<{ result: TextResponse; notLeader: boolean }> {
+    const body = await res.text();
+    let notLeader = false;
+    if (res.status === 503) {
+      try {
+        notLeader = isNotLeaderBody(JSON.parse(body));
+      } catch {
+        // Non-JSON 503: a plain retryable refusal, not a leader signal.
+      }
+    }
+    return {
+      result: { status: res.status, contentType: res.headers.get('content-type') ?? '', body },
+      notLeader,
+    };
+  }
+
   /** A retryable failure with no upstream answer: `error` is terminal if the budget runs out. */
-  private retryWithoutAnswer(error: BffError): AttemptOutcome {
+  private retryWithoutAnswer<R>(error: BffError): AttemptOutcome<R> {
     return { kind: 'retry', retry: { lastResponse: null, error } };
   }
 
   /** The budget is spent: hand back the last upstream answer, or throw its terminal error. */
-  private exhaust(retry: Retryable): ProxyResult {
-    if (retry.lastResponse) return retry.lastResponse;
+  private exhaust<R>(retry: Retryable<R>): R {
+    // Discriminate on `error`: `R` itself may be nullable, so `lastResponse` cannot narrow.
+    if (retry.error === null) return retry.lastResponse;
     throw retry.error;
   }
 
   async listModels(state?: string, signal?: AbortSignal): Promise<ProxyResult> {
     const path = state ? `/api/v1/models?state=${encodeURIComponent(state)}` : '/api/v1/models';
     return this.request('GET', path, undefined, signal);
+  }
+
+  /** The export document as text; the BFF relays it with its content type. */
+  async exportModels(format: 'json' | 'yaml', signal?: AbortSignal): Promise<TextResponse> {
+    return this.requestText(
+      'GET',
+      `/api/v1/model-export?format=${encodeURIComponent(format)}`,
+      undefined,
+      signal,
+    );
+  }
+
+  async startModelImport(body: unknown, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('POST', '/api/v1/model-imports', body, signal);
+  }
+
+  async listModelImports(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', '/api/v1/model-imports', undefined, signal);
+  }
+
+  async getModelImport(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'GET',
+      `/api/v1/model-imports/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+    );
   }
 
   async getModel(name: string, signal?: AbortSignal): Promise<ProxyResult> {
@@ -495,13 +602,7 @@ export class ControlPlaneClient {
   }
 
   async startWeightsPlacement(body: unknown, signal?: AbortSignal): Promise<ProxyResult> {
-    return this.request(
-      'POST',
-      '/api/v1/weights/placements',
-      body,
-      signal,
-      this.weightsApiToken,
-    );
+    return this.request('POST', '/api/v1/weights/placements', body, signal, this.weightsApiToken);
   }
 
   async listWeightsPlacements(signal?: AbortSignal): Promise<ProxyResult> {

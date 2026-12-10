@@ -7,6 +7,9 @@ Redis fallback when the control plane is down).
 **Design doc:** [`docs/architecture/components/dashboard.md`](../docs/architecture/components/dashboard.md)
 — BFF rationale, data flow, SSE/degraded mode, auth modes, env vars, testing strategy.
 **PatternFly rules:** [`docs/development/patternfly.md`](../docs/development/patternfly.md).
+**Design system (tokens, components, light/dark):**
+[`docs/development/design-system.md`](../docs/development/design-system.md) — style through
+`src/styles/theme.css` tokens (`--sdz-*` or PatternFly semantic tokens), never raw hex.
 **i18n:** [`docs/development/i18n.md`](../docs/development/i18n.md).
 **Accessibility:** [`docs/development/accessibility-audit.md`](../docs/development/accessibility-audit.md).
 
