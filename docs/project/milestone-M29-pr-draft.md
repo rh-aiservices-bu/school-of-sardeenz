@@ -3,30 +3,19 @@
 > Draft PR description for `milestone-M29` → `dev`. Delete this file before (or right after)
 > opening the PR. The branch is pushed as `claude/hopeful-mendel-ie15z6`.
 
-## ⚠️ Merge blocker: O27 needs project-lead ratification
+## O27 ratified (project lead, 2026-12-11)
 
-ADR-045 is marked Accepted, but its Decision 7 is implemented differently from the lead's
-original decision 7 ("Postgres down: the tick treats mode as `off`"). As implemented (O27), a failed
-settings read **freezes** the balancer instead:
+ADR-045 Decision 7 is implemented as O27: a failed settings read (Postgres down) **freezes** the
+balancer instead of treating the mode as `off`.
 
-- it proposes, starts and expires nothing;
-- in-flight `APPLYING` moves still settle;
-- episodes, dismissals and debounce counters are kept;
-- the mode API answers 503.
+- It proposes, starts and expires nothing; in-flight `APPLYING` moves still settle.
+- Open recommendations, dismissals, pressure episodes and debounce counters are kept.
+- The mode API answers 503, and the mode gauge reports `off` while the store is unreachable.
+- Only an explicitly stored `off` expires records.
 
-Only an explicitly stored `off` expires records. The reason: one Postgres blip should not throw
-away an administrator's dismissal or re-send no-target warnings, while "no moves while the mode is
-unknown" still holds.
-
-**Before merging, the lead must either:**
-
-- **Ratify O27:** remove the "pending project-lead ratification" clause from ADR-045 D7 and the
-  matching sentence in `docs/project/status.md`. Fix the stale comment at
-  `control-plane/src/services/reconciliation.ts:360-366` and the
-  `sardeenz_control_plane_rebalance_mode` help text in `control-plane/src/health/metrics.ts`, both
-  already tracked in #429.
-- **Or revert to "treat as off":** change `rebalancer.ts`/`reconciliation.ts` and update ADR-045 D7,
-  `docs/usage/operations.md`, `control-plane/AGENTS.md`, `docs/project/status.md` and the CHANGELOG.
+The project lead ratified this on 2026-12-11: wiping current data would have worse effects than the
+database outage itself. ADR-045, `docs/project/status.md`, the `reconciliation.ts` comment and the
+`sardeenz_control_plane_rebalance_mode` help text were updated to match.
 
 ## Summary
 
@@ -161,7 +150,7 @@ orchestrator. Per-issue status comments carry the evidence.
   - O2: escalation keeps the dismissal.
   - O3: min-active is bounded 0..86400.
   - O4–O26: ledger and recommendation mechanics.
-  - **O27: freeze on outage — awaiting ratification, see the top of this description.**
+  - O27: freeze on a settings-store outage (ratified by the project lead, 2026-12-11).
   - O28: non-retryable 500 after a started apply.
   - O29: one move at a time.
   - O30–O40: #424 test and recipe design.
@@ -177,7 +166,6 @@ orchestrator. Per-issue status comments carry the evidence.
 - #429: rebalancer follow-ups.
   - Refused-start backoff, and the one-tick false no-target warning (N1).
   - Breaker announcements while frozen (N2).
-  - Mode metric help text and the stale comment.
   - DISMISSED → EXPIRED accounting.
 - #430: Rebalancing page follow-ups: table layout, notice wording, test gaps.
 - Smaller notes on the gate doc and tests:
