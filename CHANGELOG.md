@@ -8,139 +8,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Rebalancing verification gates (M29, #424).** A new blocking integration file,
-  `rebalancing-failover.integration.test.ts`, runs five scenarios over two control-plane graphs
-  sharing one Postgres/Valkey (ADR-037 two-graph harness): an automatic move resumed and settled
-  `APPLIED` by the new leader after a mid-transaction leader change, a dismissal that survives a
-  leader change until its episode closes, a mode change on a follower obeyed by the leader's next
-  tick, mode `off` writing nothing on either graph, and the balancer running before the ADR-029
-  pool-pressure stop in one tick with the record settling instead of hanging. The CI
-  executed-count gate now covers 92 integration tests. New `docs/project/m29-rebalancing-gate.md`:
-  the CI gate, a stub-worker dev recipe (advisory apply, no-target, automatic) with captured output
-  and dashboard screenshots, and the owner-run GPU cluster procedure (physical and pool triggers,
-  mixed vLLM/MLServer fleet, no target, threshold tuning).
-
-- **Dashboard Rebalancing page (M29, #422).**
-  - **BFF routes:**
-    - `GET /api/rebalancing` requires `admin-readonly`.
-    - `PUT /api/rebalancing/mode` and `POST /api/rebalancing/recommendations/:id/{apply,dismiss}`
-      require `admin`.
-    - The BFF validates the mode and the recommendation UUID and builds the upstream body itself. The
-      upstream status and `details.reason` pass through, and the actor comes only from the verified
-      session.
-  - **`/rebalancing` page**, in the Fleet nav:
-    - an Off/Advisory/Automatic switch, with a confirmation step for Automatic;
-    - read-only thresholds, a breaker alert, devices under pressure with their remedy, and
-      recommendations with Apply (confirmed) and Dismiss plus their history;
-    - a notice for workers whose memory is not NVML-measured.
-  - Confirm buttons are disabled while a request is pending. The page refetches on
-    `REBALANCE_STATE_CHANGED`.
-  - New `rebalancing` i18n namespace.
-  - e2e specs for the page, navigation and an axe scan. The read-only role is covered by BFF and
-    component tests, because the e2e harness runs `AUTH_MODE=none`.
-
-- **Rebalancer: recommendation ledger, tick step, apply/dismiss and breaker (M29, #421).** Wires the
-  #420 policy into the leader's reconciliation tick (ADR-045 Decisions 5–7).
-  - New services `rebalancing-ledger.ts` and `rebalancer.ts`. The ledger is one shared Redis value
-    (`{prefix}:rebalancing:state`) that only the leader writes. Writes are serialised under an
-    in-process lock and a Lua compare-and-set on a revision. The ledger holds the open episodes and the
-    recommendation records: every non-terminal record, the 50 newest terminal ones, and the records the
-    cooldowns and breaker still need.
-  - `evaluateRebalancing` runs after `publishMemoryHolds` and before `evaluatePoolPressure`:
-    - It settles `APPLYING` moves, using the move's finish event.
-    - It expires stale proposals and proposes in `advisory` mode.
-    - In `automatic` mode it starts at most one move cluster-wide, only while no move operation exists,
-      under `actor: system:rebalancer`.
-    - It warns once per episode when no model can be relocated.
-    - It never stops, sleeps or evicts anything.
-  - Mode `off` expires proposals and dismissals but still settles an in-flight move. If the settings
-    store cannot be read, rebalancing freezes instead: nothing new is proposed or started, and nothing
-    is expired.
-  - Cooldowns and the failure breaker are derived from the records, so a new leader reconstructs them.
-  - `GET /api/v1/rebalancing` is served from the ledger and config.
-  - New `POST /api/v1/rebalancing/recommendations/{id}/apply` (202) and `…/dismiss` routes. The leader
-    gate comes first, and the id is validated as a UUID before any Redis read. Both are audited as
-    `applyRebalanceRecommendation` and `dismissRebalanceRecommendation`, with a `recommendationId`
-    target.
-  - A move that started but whose record could not be updated answers a non-retryable 500 naming the
-    replacement instance.
-  - New metrics: `sardeenz_control_plane_rebalance_pressured_devices`,
-    `…_rebalance_recommendations_total{signal,outcome}` and `…_rebalance_breaker_open`.
-  - New boot-validated variables: `SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS` (900),
-    `_FAILURE_COOLDOWN_SECS` (1800), `_BREAKER_THRESHOLD` (3) and `_BREAKER_WINDOW_SECS` (1800).
-  - Contract: `RebalanceStateChangedData.recommendationId` gains `format: uuid`.
-
-- **Rebalancing policy: pressure detection and move selection (M29, #420).** New pure module
-  `control-plane/src/services/rebalance-policy.ts` (ADR-045 Decisions 1–4). Nothing calls it yet
-  (#421).
-  - `PressureDetector` opens a device episode after `SARDEENZ_REBALANCE_DEBOUNCE_TICKS` consecutive
-    ticks at or above the device-memory or kvcached-pool threshold. The device must be fresh,
-    NVML-measured, and shared by at least two instances.
-  - An episode closes at the release target, on lost telemetry, or when the device no longer has two
-    tenants. An open `kv-pool` episode escalates to `device-memory` when the device crosses the memory
-    threshold, keeping its start time. Duplicate ledger rows for a device are reported separately.
-  - `PressureReliefPolicy` picks the smallest sufficient candidate (ties within 10% go to the least
-    recently used), sized by its runner-scope measured bytes only.
-  - The target goes through `PlacementPipeline` by plain byte-fit. Two new optional `PlacementOptions`
-    hooks (`deviceFilter`, `deviceOrder`) are used only by the rebalancer, so other callers are
-    unchanged. The emptiest device wins.
-  - The target filter excludes source devices, pressured devices, and non-measured or stale workers. It
-    also excludes devices whose committed bytes (used plus in-flight holds) plus the footprint would
-    exceed the release target.
-  - ADR-045 D1/D4 are amended to match.
-  - New boot-validated variables:
-    - `SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT` (80)
-    - `_MEMORY_RELEASE_TARGET_PERCENT` (70)
-    - `_POOL_THRESHOLD_PERCENT` (80). When the pool-pressure stop is enabled, it must be below
-      `SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT`. An install with that stop enabled at a threshold of
-      80 or less now fails to boot.
-    - `_POOL_RELEASE_TARGET_PERCENT` (70)
-    - `_DEBOUNCE_TICKS` (3)
-    - `_MIN_ACTIVE_SECS` (300, capped at 86400)
-    - the dev-only `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY` (false)
-- **Per-model `allowAutoMove` flag (M29, #418).** Migration `011-add-allow-auto-move.sql` adds
-  `models.allow_auto_move` (default true; existing rows read true). Deploy accepts it (non-boolean →
-  400), `GET /api/v1/models/{name}` returns it, a configuration update takes it optionally (absent
-  keeps the stored value), export emits it only when false and import defaults it to true. The
-  deploy/edit form has an **Allow Automatic Moves** switch (default on) and the model detail page
-  shows it next to Pinned. Independent of `pinned`; nothing acts on it until the rebalancer (#421).
-
-- **Runtime settings store and the rebalancing mode API (M29, #417).** Migration `010-settings.sql`
-  adds `updated_by` to the long-unused `settings` table (it already existed from `001`, so the
-  migration alters rather than creates it). A generic `SettingsRepository` (get/upsert) backs
-  `RebalancingSettingsService` for `rebalancing.mode`: the default comes from the new
-  `SARDEENZ_REBALANCE_DEFAULT_MODE` (`off`; an invalid value fails at boot), an invalid stored row
-  reads as the default with a warning, and nothing is written at boot.
-  `GET /api/v1/rebalancing` returns the settings, the `pressure-relief` policy with its default
-  thresholds, a closed breaker and empty episode and recommendation lists (#421 completes it);
-  `PUT /api/v1/rebalancing/mode` is served by any replica, audited as `setRebalancingMode`, and emits
-  `REBALANCE_STATE_CHANGED` (`mode-changed`) plus an info notification. Both answer
-  `503 DATABASE_ERROR` when Postgres is unreachable, and the reconciliation tick then freezes
-  rebalancing (#421). The `sardeenz_control_plane_rebalance_mode{mode}` gauge is refreshed every
-  tick on every replica. No balancing behaviour yet (#421).
-
-- **Worker memory reports state their source (M29, #419).** The worker stamps each
-  `WorkerMemoryReport` with `source: nvml` only when its device fleet was itself detected by NVML
-  and every device's figure in that report came from an NVML sample; otherwise (configured fleet,
-  empty fleet, failed or partial NVML read) it is `simulated`, decided per report. The control plane
-  parses it into `WorkerBudget.measurementSource` (absent or unrecognised → unknown, report kept),
-  exposes `isMeasured()` as the single "real measurement" check for the upcoming balancer, and
-  returns `memorySource` on `GET /api/v1/cluster/memory` workers (and the BFF fallback snapshot)
-  when known.
-
-- **Contracts for automatic GPU rebalancing (M29, #415).** `control-plane.yaml` gains a
-  `Rebalancing` tag with `GET /api/v1/rebalancing` (`RebalancingStatus`: settings, the
-  `pressure-relief` policy's thresholds, breaker, pressured devices and recommendation history),
-  `PUT /api/v1/rebalancing/mode` (`off | advisory | automatic`, not leader-gated) and the
-  leader-gated `POST …/recommendations/{recommendationId}/apply` / `…/dismiss`; a model
-  configuration flag `allowAutoMove` (default true, independent of `pinned`; optional on update,
-  where absent keeps the stored value); the `REBALANCE_STATE_CHANGED` cluster event with a
-  documented `RebalanceStateChangedData` shape; and an optional `memorySource` (`nvml | simulated`)
-  on `GET /api/v1/cluster/memory` workers. `worker-agent.yaml`'s `WorkerMemoryReport` gains an
-  optional `source`, and the `X-Sardeenz-Actor` description reserves the `system:` prefix. All
-  additive; types are regenerated, and no route or behaviour exists yet (#416–#422). No Rust mirror
-  is affected.
-
 - **Automatic GPU rebalancing (ADR-045, M29, #415–#424).** A leader-only rebalancer relieves
   measured memory pressure (NVML device ratio, kvcached pool ratio) on a shared GPU by moving one
   model with the existing make-before-break move transaction; it never stops, sleeps or evicts a
@@ -156,6 +23,134 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT` before upgrading; workers older than this release send
   no `source` and are not acted on until rolled. Operator guide:
   `docs/usage/operations.md#automatic-rebalancing` (#423).
+
+  - **Contracts for automatic GPU rebalancing (M29, #415).** `control-plane.yaml` gains a
+    `Rebalancing` tag with `GET /api/v1/rebalancing` (`RebalancingStatus`: settings, the
+    `pressure-relief` policy's thresholds, breaker, pressured devices and recommendation history),
+    `PUT /api/v1/rebalancing/mode` (`off | advisory | automatic`, not leader-gated) and the
+    leader-gated `POST …/recommendations/{recommendationId}/apply` / `…/dismiss`; a model
+    configuration flag `allowAutoMove` (default true, independent of `pinned`; optional on update,
+    where absent keeps the stored value); the `REBALANCE_STATE_CHANGED` cluster event with a
+    documented `RebalanceStateChangedData` shape; and an optional `memorySource` (`nvml | simulated`)
+    on `GET /api/v1/cluster/memory` workers. `worker-agent.yaml`'s `WorkerMemoryReport` gains an
+    optional `source`, and the `X-Sardeenz-Actor` description reserves the `system:` prefix. All
+    additive; types are regenerated. No Rust mirror is affected.
+  - **Worker memory reports state their source (M29, #419).** The worker stamps each
+    `WorkerMemoryReport` with `source: nvml` only when its device fleet was itself detected by NVML
+    and every device's figure in that report came from an NVML sample; otherwise (configured fleet,
+    empty fleet, failed or partial NVML read) it is `simulated`, decided per report. The control plane
+    parses it into `WorkerBudget.measurementSource` (absent or unrecognised → unknown, report kept),
+    exposes `isMeasured()` as the single "real measurement" check the balancer uses, and
+    returns `memorySource` on `GET /api/v1/cluster/memory` workers (and the BFF fallback snapshot)
+    when known.
+  - **Runtime settings store and the rebalancing mode API (M29, #417).** Migration `010-settings.sql`
+    adds `updated_by` to the long-unused `settings` table (it already existed from `001`, so the
+    migration alters rather than creates it). A generic `SettingsRepository` (get/upsert) backs
+    `RebalancingSettingsService` for `rebalancing.mode`: the default comes from the new
+    `SARDEENZ_REBALANCE_DEFAULT_MODE` (`off`; an invalid value fails at boot), an invalid stored row
+    reads as the default with a warning, and nothing is written at boot.
+    `GET /api/v1/rebalancing` returns the settings, the `pressure-relief` policy with its default
+    thresholds, the breaker state and the live episodes and recommendations (#421);
+    `PUT /api/v1/rebalancing/mode` is served by any replica, audited as `setRebalancingMode`, and emits
+    `REBALANCE_STATE_CHANGED` (`mode-changed`) plus an info notification. Both answer
+    `503 DATABASE_ERROR` when Postgres is unreachable, and the reconciliation tick then freezes
+    rebalancing (#421). The `sardeenz_control_plane_rebalance_mode{mode}` gauge is refreshed every
+    tick on every replica.
+  - **Per-model `allowAutoMove` flag (M29, #418).** Migration `011-add-allow-auto-move.sql` adds
+    `models.allow_auto_move` (default true; existing rows read true). Deploy accepts it (non-boolean →
+    400), `GET /api/v1/models/{name}` returns it, a configuration update takes it optionally (absent
+    keeps the stored value), export emits it only when false and import defaults it to true. The
+    deploy/edit form has an **Allow Automatic Moves** switch (default on) and the model detail page
+    shows it next to Pinned. Independent of `pinned`; the rebalancer never picks a model whose flag
+    is false.
+  - **Rebalancing policy: pressure detection and move selection (M29, #420).** New pure module
+    `control-plane/src/services/rebalance-policy.ts` (ADR-045 Decisions 1–4). The rebalancer
+    (#421) calls it every leader tick.
+    - `PressureDetector` opens a device episode after `SARDEENZ_REBALANCE_DEBOUNCE_TICKS` consecutive
+      ticks at or above the device-memory or kvcached-pool threshold. The device must be fresh,
+      NVML-measured, and shared by at least two instances.
+    - An episode closes at the release target, on lost telemetry, or when the device no longer has two
+      tenants. An open `kv-pool` episode escalates to `device-memory` when the device crosses the memory
+      threshold, keeping its start time. Duplicate ledger rows for a device are reported separately.
+    - `PressureReliefPolicy` picks the smallest sufficient candidate (ties within 10% go to the least
+      recently used), sized by its runner-scope measured bytes only.
+    - The target goes through `PlacementPipeline` by plain byte-fit. Two new optional `PlacementOptions`
+      hooks (`deviceFilter`, `deviceOrder`) are used only by the rebalancer, so other callers are
+      unchanged. The emptiest device wins.
+    - The target filter excludes source devices, pressured devices, and non-measured or stale workers. It
+      also excludes devices whose committed bytes (used plus in-flight holds) plus the footprint would
+      exceed the release target.
+    - ADR-045 D1/D4 are amended to match.
+    - New boot-validated variables:
+      - `SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT` (80)
+      - `_MEMORY_RELEASE_TARGET_PERCENT` (70)
+      - `_POOL_THRESHOLD_PERCENT` (80). When the pool-pressure stop is enabled, it must be below
+        `SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT`. An install with that stop enabled at a threshold of
+        80 or less now fails to boot.
+      - `_POOL_RELEASE_TARGET_PERCENT` (70)
+      - `_DEBOUNCE_TICKS` (3)
+      - `_MIN_ACTIVE_SECS` (300, capped at 86400)
+      - the dev-only `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY` (false)
+  - **Rebalancer: recommendation ledger, tick step, apply/dismiss and breaker (M29, #421).** Wires the
+    #420 policy into the leader's reconciliation tick (ADR-045 Decisions 5–7).
+    - New services `rebalancing-ledger.ts` and `rebalancer.ts`. The ledger is one shared Redis value
+      (`{prefix}:rebalancing:state`) that only the leader writes. Writes are serialised under an
+      in-process lock and a Lua compare-and-set on a revision. The ledger holds the open episodes and the
+      recommendation records: every non-terminal record, the 50 newest terminal ones, and the records the
+      cooldowns and breaker still need.
+    - `evaluateRebalancing` runs after `publishMemoryHolds` and before `evaluatePoolPressure`:
+      - It settles `APPLYING` moves, using the move's finish event.
+      - It expires stale proposals and proposes in `advisory` mode.
+      - In `automatic` mode it starts at most one move cluster-wide, only while no move operation exists,
+        under `actor: system:rebalancer`.
+      - It warns once per episode when no model can be relocated.
+      - It never stops, sleeps or evicts anything.
+    - Mode `off` expires proposals and dismissals but still settles an in-flight move. If the settings
+      store cannot be read, rebalancing freezes instead: nothing new is proposed or started, and nothing
+      is expired.
+    - Cooldowns and the failure breaker are derived from the records, so a new leader reconstructs them.
+    - `GET /api/v1/rebalancing` is served from the ledger and config.
+    - New `POST /api/v1/rebalancing/recommendations/{id}/apply` (202) and `…/dismiss` routes. The leader
+      gate comes first, and the id is validated as a UUID before any Redis read. Both are audited as
+      `applyRebalanceRecommendation` and `dismissRebalanceRecommendation`, with a `recommendationId`
+      target.
+    - A move that started but whose record could not be updated answers a non-retryable 500 naming the
+      replacement instance.
+    - New metrics: `sardeenz_control_plane_rebalance_pressured_devices`,
+      `…_rebalance_recommendations_total{signal,outcome}` and `…_rebalance_breaker_open`.
+    - New boot-validated variables: `SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS` (900),
+      `_FAILURE_COOLDOWN_SECS` (1800), `_BREAKER_THRESHOLD` (3) and `_BREAKER_WINDOW_SECS` (1800).
+    - Contract: `RebalanceStateChangedData.recommendationId` gains `format: uuid`.
+  - **Dashboard Rebalancing page (M29, #422).**
+    - **BFF routes:**
+      - `GET /api/rebalancing` requires `admin-readonly`.
+      - `PUT /api/rebalancing/mode` and `POST /api/rebalancing/recommendations/:id/{apply,dismiss}`
+        require `admin`.
+      - The BFF validates the mode and the recommendation UUID and builds the upstream body itself. The
+        upstream status and `details.reason` pass through, and the actor comes only from the verified
+        session.
+    - **`/rebalancing` page**, in the Fleet nav:
+      - an Off/Advisory/Automatic switch, with a confirmation step for Automatic;
+      - read-only thresholds, a breaker alert, devices under pressure with their remedy, and
+        recommendations with Apply (confirmed) and Dismiss plus their history;
+      - a notice for workers whose memory is not NVML-measured.
+    - Confirm buttons are disabled while a request is pending. The page refetches on
+      `REBALANCE_STATE_CHANGED`.
+    - New `rebalancing` i18n namespace.
+    - e2e specs for the page, navigation and an axe scan. The read-only role is covered by BFF and
+      component tests, because the e2e harness runs `AUTH_MODE=none`.
+  - **Rebalancing verification gates (M29, #424).** A new blocking integration file,
+    `rebalancing-failover.integration.test.ts`, runs five scenarios over two control-plane graphs
+    sharing one Postgres/Valkey (ADR-037 two-graph harness): an automatic move resumed and settled
+    `APPLIED` by the new leader after a mid-transaction leader change, a dismissal that survives a
+    leader change until its episode closes, a mode change on a follower obeyed by the leader's next
+    tick, mode `off` writing nothing on either graph, and the balancer running before the ADR-029
+    pool-pressure stop in one tick with the record settling instead of hanging. With it the
+    integration suite counts 92 tests for the CI executed-count gate. New
+    `docs/project/m29-rebalancing-gate.md`:
+    the CI gate, a stub-worker dev recipe (advisory apply, no-target, automatic) with captured output
+    and dashboard screenshots, and the owner-run GPU cluster procedure (physical and pool triggers,
+    mixed vLLM/MLServer fleet, no target, threshold tuning).
 
 - **Models can be exported and imported as a YAML or JSON document.** The Models page gains an **Export** menu (YAML or JSON; configuration only — no lifecycle state, instances, placement or measured memory) and an admin **Import** dialog. An import validates the whole document, every weights path and every model it would destroy before touching anything, then either merges (per-`modelName`: keep and skip, or stop-delete-recreate) or replaces every model. Imported models are restored as stopped configuration — they are not started automatically. Import runs as a leader-owned asynchronous job with a shared, replica-safe status ledger (poll `GET /api/v1/model-imports/{importId}`; a leader change resolves it to `INTERRUPTED` and never lets the interrupted job resume mutating, not even when its own replica regains the lease before the in-flight teardown returns), duplicates are decided on the configuration name only, and failures after execution starts are reported per operation and never rolled back. A second
   submission while one runs answers `409` with that job's id and the dialog opens its progress; an
