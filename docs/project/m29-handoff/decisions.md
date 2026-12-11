@@ -27,3 +27,4 @@ Plan facts: migrations — #417 takes `010-settings.sql`, #418 takes `011-add-al
 - Flake #427: if weights-extract is the sole `make test` failure and passes on isolated re-run, count the gate as pass, stated explicitly.
 - O1 (orchestrator, #420 r2 L3): with tensorParallel>1 the rebalancer ranks a worker by the free-byte sum of its N emptiest eligible devices (as implemented); no overshoot because each device still passes the projection. ADR-045 D4 wording clarified accordingly.
 - O2 (orchestrator, #420 r2 L2 → #421): escalation kv-pool→device-memory does NOT clear a DISMISSED record; a dismissal suppresses proposals until the episode closes, and escalation keeps the same episode (same `since`). Escalation stays immediate/one-way as implemented.
+- O3 (orchestrator, #420): SARDEENZ_REBALANCE_MIN_ACTIVE_SECS is bounded 0..86400 (issue said ">= 0"); fail-loud bound on a reviewer's suggestion.

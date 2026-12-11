@@ -16,3 +16,5 @@
 - (#418 accept) ModelDetail RTL test for both allowAutoMove branches + e2e mock echoing false (→ #423 or later); fallback-data flags show defaults (LOW, sibling flags too); audit log lacks boolean flag changes (pre-existing).
 - (#420 r3 → #421) pass ledger episodes to the detector oldest-first (first row per device survives); rebuild the stored episode list from `open` (which includes `opened`) rather than deleting rows by match; `duplicates` = rows to drop, records untouched; survivor may be in `closed` on the same tick. Handle `escalated` (update the row's signal/figures; dismissal persists per O2).
 - CHANGELOG prettier nit at the #417 entry line ~56 (pre-existing; fix at wrap-up consolidation).
+- (#420 accept → #421) fix DetectorResult doc comment (rebalance-policy.ts ~:80-82): survivor may be in `closed` on the same tick; document "first row per device in input order survives".
+- (#420 accept → #423 + lead) upgrade note: installs with SARDEENZ_POOL_PRESSURE_ENABLED=true and threshold ≤80 fail to boot until SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT is lowered; qualify ADR-045 line ~116 "an upgrade changes no behaviour".
