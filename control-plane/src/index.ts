@@ -34,6 +34,8 @@ import { RegistryClient } from './services/oci-registry.js';
 import { ProxyProtocolsService } from './services/proxy-protocols.js';
 import { MoveOrchestrationService } from './services/move-orchestration.js';
 import { MoveInitiationService } from './services/move-initiation.js';
+import { RebalancingLedger } from './services/rebalancing-ledger.js';
+import { Rebalancer } from './services/rebalancer.js';
 import { StubImporter, OrasImporter, type SifImporter } from './services/sif-importer.js';
 import { WorkerClient } from './clients/worker.js';
 import type { ControlPlaneComponents } from '@sardeenz/types';
@@ -242,6 +244,29 @@ async function main(): Promise<void> {
   // Bound by registerModelRoutes inside buildServer; the reconciliation tick starts moves
   // through it (#421).
   const moveInitiation = new MoveInitiationService();
+  // #421 (ADR-045 D5-D7): one leader-written ledger + one rebalancer shared by the routes and the
+  // reconciliation tick. The ledger loads on the first leader use; followers only read it.
+  const rebalancingLedger = new RebalancingLedger(
+    redis,
+    config.redisKeyPrefix,
+    () => leaderElection.isLeader,
+    config,
+    notificationLogger,
+  );
+  const rebalancer = new Rebalancer({
+    config,
+    ledger: rebalancingLedger,
+    lifecycle,
+    memoryBudget,
+    workerPool,
+    modelRepository,
+    moveInitiation,
+    notifications,
+    clusterEvents,
+    placement,
+    logger: notificationLogger,
+  });
+  moveOrchestration.addFinishListener((event) => rebalancer.recordMoveFinish(event));
 
   const tls = config.tlsCertPath ? readTlsMaterial(config) : undefined;
 
@@ -279,6 +304,7 @@ async function main(): Promise<void> {
       startupLogRepository,
       clusterEvents,
       rebalancingSettings,
+      rebalancer,
     },
   });
 
@@ -347,10 +373,12 @@ async function main(): Promise<void> {
     weightsPlacement,
     // Import ledger adoption/abort on leadership change (same pattern).
     modelImport,
-    // #416: move-initiation seam, unused until #421.
+    // #416: move-initiation seam (the rebalancer starts its moves through it).
     moveInitiation,
-    // #417: mode gauge every tick; #421's rebalancer reads the mode here.
+    // #417: mode gauge every tick; the same read feeds the rebalancer step.
     rebalancingSettings,
+    // #421: the leader-only rebalancer step (same instance the routes use).
+    rebalancer,
   );
 
   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects

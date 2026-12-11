@@ -175,7 +175,7 @@ describe.skipIf(!AVAILABLE)(
       }
     });
 
-    it('Postgres unreachable: the tick reads off and the API answers 503 DATABASE_ERROR', async () => {
+    it('Postgres unreachable: the tick read rejects (the tick freezes) and the API answers 503 DATABASE_ERROR', async () => {
       const deadPool = new pg.Pool({
         connectionString: 'postgresql://x:x@127.0.0.1:1/x',
         connectionTimeoutMillis: 500,
@@ -188,7 +188,9 @@ describe.skipIf(!AVAILABLE)(
       );
       const app = await buildApiApp(harness, { rebalancingSettings: service });
       try {
-        expect(await service.getEffectiveMode()).toBe('off');
+        await expect(service.getEffectiveMode()).rejects.toMatchObject({
+          code: 'DATABASE_ERROR',
+        });
         const { status, body } = await get(app);
         expect(status).toBe(503);
         expect(body).toMatchObject({ code: 'DATABASE_ERROR' });

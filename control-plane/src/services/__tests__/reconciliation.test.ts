@@ -7,6 +7,7 @@ import {
   WorkerStatus,
 } from '@sardeenz/types';
 import type { ControlPlaneComponents, RebalancingMode } from '@sardeenz/types';
+import type { RebalancerTickStep } from '../rebalancer.js';
 import type { RebalancingModeSource } from '../rebalancing-settings.js';
 
 import { ReconciliationService } from '../reconciliation.js';
@@ -380,6 +381,8 @@ function createService(
     withModelImport?: boolean;
     /** #417: the effective-mode source for the gauge step. Unwired (undefined) by default. */
     rebalancingSettings?: RebalancingModeSource;
+    /** #421: the leader-only rebalancer step. Unwired (undefined) by default. */
+    rebalancer?: RebalancerTickStep;
   } = {},
 ): ReconciliationService {
   return new ReconciliationService(
@@ -430,6 +433,7 @@ function createService(
     // moveInitiation slot (#416): not exercised in this file.
     undefined,
     options.rebalancingSettings,
+    options.rebalancer,
   );
 }
 
@@ -526,6 +530,102 @@ describe('ReconciliationService', () => {
     });
 
     it('leaves the tick unaffected when unwired', async () => {
+      await expect(service.tick()).resolves.toBeUndefined();
+      expect(mocks.logger.error).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('tick — rebalancer step (#421)', () => {
+    function step() {
+      const evaluate = vi.fn(() => Promise.resolve());
+      const resetForLeadershipChange = vi.fn();
+      return { evaluate, resetForLeadershipChange } satisfies RebalancerTickStep;
+    }
+    const modes = (mode: RebalancingMode | Error): RebalancingModeSource => ({
+      getEffectiveMode: vi.fn(() =>
+        mode instanceof Error ? Promise.reject(mode) : Promise.resolve(mode),
+      ),
+    });
+
+    it('a leader tick calls evaluate once with the mode read this tick', async () => {
+      const rebalancer = step();
+      mocks.leaderElection.isLeader = true;
+      await createService(mocks, {
+        rebalancer,
+        rebalancingSettings: modes('automatic' as RebalancingMode),
+      }).tick();
+      expect(rebalancer.evaluate).toHaveBeenCalledTimes(1);
+      expect(rebalancer.evaluate).toHaveBeenCalledWith('automatic');
+    });
+
+    it('a failed mode read evaluates as frozen (not off: nothing is expired, O27)', async () => {
+      const rebalancer = step();
+      mocks.leaderElection.isLeader = true;
+      await createService(mocks, {
+        rebalancer,
+        rebalancingSettings: modes(new Error('db')),
+      }).tick();
+      expect(rebalancer.evaluate).toHaveBeenCalledWith('frozen');
+    });
+
+    it('unwired settings evaluate as off', async () => {
+      const rebalancer = step();
+      mocks.leaderElection.isLeader = true;
+      await createService(mocks, { rebalancer }).tick();
+      expect(rebalancer.evaluate).toHaveBeenCalledWith('off');
+    });
+
+    it('runs after publishMemoryHolds and before evaluatePoolPressure', async () => {
+      const rebalancer = step();
+      mocks.leaderElection.isLeader = true;
+      const svc = createService(mocks, { rebalancer });
+      const pool = vi
+        .spyOn(svc as unknown as { evaluatePoolPressure(): Promise<void> }, 'evaluatePoolPressure')
+        .mockResolvedValue(undefined);
+      await svc.tick();
+      const holds = mocks.memoryBudget.publishHolds.mock.invocationCallOrder;
+      const lastHolds = holds[holds.length - 1];
+      const evalOrder = rebalancer.evaluate.mock.invocationCallOrder[0];
+      expect(evalOrder).toBeGreaterThan(lastHolds);
+      expect(evalOrder).toBeLessThan(pool.mock.invocationCallOrder[0]);
+    });
+
+    it('a follower tick resets and never evaluates', async () => {
+      const rebalancer = step();
+      mocks.leaderElection.isLeader = false;
+      await createService(mocks, { rebalancer }).tick();
+      expect(rebalancer.resetForLeadershipChange).toHaveBeenCalledTimes(1);
+      expect(rebalancer.evaluate).not.toHaveBeenCalled();
+    });
+
+    it('a promotion tick resets before evaluating', async () => {
+      const rebalancer = step();
+      mocks.leaderElection.isLeader = true;
+      await createService(mocks, { rebalancer }).tick();
+      expect(rebalancer.resetForLeadershipChange).toHaveBeenCalledTimes(1);
+      expect(rebalancer.resetForLeadershipChange.mock.invocationCallOrder[0]).toBeLessThan(
+        rebalancer.evaluate.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('a throwing evaluate is isolated and later steps still run', async () => {
+      const rebalancer = step();
+      rebalancer.evaluate.mockRejectedValue(new Error('ledger down'));
+      mocks.leaderElection.isLeader = true;
+      const svc = createService(mocks, { rebalancer });
+      const pool = vi
+        .spyOn(svc as unknown as { evaluatePoolPressure(): Promise<void> }, 'evaluatePoolPressure')
+        .mockResolvedValue(undefined);
+      await expect(svc.tick()).resolves.toBeUndefined();
+      expect(mocks.logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ step: 'evaluateRebalancing' }),
+        'Reconciliation step failed',
+      );
+      expect(pool).toHaveBeenCalled();
+    });
+
+    it('an unwired rebalancer leaves the tick unaffected', async () => {
+      mocks.leaderElection.isLeader = true;
       await expect(service.tick()).resolves.toBeUndefined();
       expect(mocks.logger.error).not.toHaveBeenCalled();
     });

@@ -77,9 +77,11 @@ export interface DetectorInput {
 export interface DetectorResult {
   opened: PressureEpisode[];
   closed: ClosedEpisode[];
-  /** Extra ledger rows for a device that already has an open episode. Retire only that row (match
-   *  by workerId+deviceIndex AND since+signal); do not touch recommendation records; the surviving
-   *  episode is in `open`. Every `closed` entry has no surviving `open` episode on the same key. */
+  /** Extra ledger rows for a device that already has an open episode: the FIRST row per device in
+   *  input order survives, later rows are duplicates. Drop only the duplicate rows; do not touch
+   *  recommendation records. The surviving episode is normally in `open`, but it may instead be in
+   *  `closed` on the same tick (then no row for that device remains open). Rebuild the stored list
+   *  from `open` rather than deleting rows by match. */
   duplicates: PressureEpisode[];
   /** Still-open input episodes (figures refreshed, `since` kept) followed by `opened`. A still-open
    *  episode may carry a different `signal` than its input row (see `escalated`). */

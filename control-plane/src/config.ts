@@ -42,7 +42,7 @@ export interface Config {
   readonly poolPressureDebounceTicks: number;
   // Automatic GPU rebalancing (ADR-045, M29). Only the default mode is boot-time here; the
   // effective mode is the runtime setting (`rebalancing.mode` in Postgres). #420/#421 add the
-  // policy thresholds below; #421 adds cooldowns and breaker to this block.
+  // policy thresholds, cooldowns and breaker knobs below.
   /** `SARDEENZ_REBALANCE_DEFAULT_MODE`: the mode used while no stored row exists. Default `off`. */
   readonly rebalanceDefaultMode: RebalancingMode;
   /** `SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT`: device-memory move threshold, integer 1-100 (default 80). */
@@ -61,6 +61,14 @@ export interface Config {
   /** `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY`: dev only - lets a non-NVML (simulated/unknown) report
    *  count as observable. Default false; never set in deployment/**. */
   readonly rebalanceAllowSimulatedTelemetry: boolean;
+  /** `SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS`: after a balancer move of a model reaches APPLIED, the model is not a candidate for this long. Integer 0-86400 (default 900; 0 disables). */
+  readonly rebalanceModelCooldownSecs: number;
+  /** `SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS`: after a balancer move FAILED, its (model, target device) pairs are excluded for this long (decision 3). Integer 0-86400 (default 1800; 0 disables). */
+  readonly rebalanceFailureCooldownSecs: number;
+  /** `SARDEENZ_REBALANCE_BREAKER_THRESHOLD`: consecutive FAILED system-initiated moves that open the breaker. Integer 1-100 (default 3). */
+  readonly rebalanceBreakerThreshold: number;
+  /** `SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS`: the breaker stays open this long after the last such failure. Integer 1-86400 (default 1800). */
+  readonly rebalanceBreakerWindowSecs: number;
   readonly sleepTimeoutSecs: number;
   readonly wakeTimeoutSecs: number;
   readonly healthCheckIntervalSecs: number;
@@ -518,6 +526,35 @@ export function loadConfig(): Config {
     86400,
     'an integer number of seconds between 0 and 86400',
   );
+  const secsDomain = 'an integer number of seconds between 0 and 86400';
+  const rebalanceModelCooldownSecs = boundedIntEnv(
+    'SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS',
+    900,
+    0,
+    86400,
+    secsDomain,
+  );
+  const rebalanceFailureCooldownSecs = boundedIntEnv(
+    'SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS',
+    1800,
+    0,
+    86400,
+    secsDomain,
+  );
+  const rebalanceBreakerThreshold = boundedIntEnv(
+    'SARDEENZ_REBALANCE_BREAKER_THRESHOLD',
+    3,
+    1,
+    100,
+    'an integer between 1 and 100',
+  );
+  const rebalanceBreakerWindowSecs = boundedIntEnv(
+    'SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS',
+    1800,
+    1,
+    86400,
+    'an integer number of seconds between 1 and 86400',
+  );
   if (rebalanceMemoryReleaseTargetPercent >= rebalanceMemoryThresholdPercent) {
     throw new Error(
       `SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT (${rebalanceMemoryReleaseTargetPercent}) must be below SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT (${rebalanceMemoryThresholdPercent})`,
@@ -575,6 +612,10 @@ export function loadConfig(): Config {
       'SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY',
       false,
     ), // dev only - never in deployment/**
+    rebalanceModelCooldownSecs,
+    rebalanceFailureCooldownSecs,
+    rebalanceBreakerThreshold,
+    rebalanceBreakerWindowSecs,
     sleepTimeoutSecs: intEnv('SARDEENZ_SLEEP_TIMEOUT_SECS', 300),
     wakeTimeoutSecs: intEnv('SARDEENZ_WAKE_TIMEOUT_SECS', 300),
     healthCheckIntervalSecs: intEnv('SARDEENZ_HEALTH_CHECK_INTERVAL_SECS', 10),

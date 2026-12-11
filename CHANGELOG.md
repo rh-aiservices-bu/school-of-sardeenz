@@ -8,6 +8,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Rebalancer: recommendation ledger, tick step, apply/dismiss and breaker (M29, #421).** Wires the
+  #420 policy into the leader's reconciliation tick (ADR-045 Decisions 5–7).
+  - New services `rebalancing-ledger.ts` and `rebalancer.ts`. The ledger is one shared Redis value
+    (`{prefix}:rebalancing:state`) that only the leader writes. Writes are serialised under an
+    in-process lock and a Lua compare-and-set on a revision. The ledger holds the open episodes and the
+    recommendation records: every non-terminal record, the 50 newest terminal ones, and the records the
+    cooldowns and breaker still need.
+  - `evaluateRebalancing` runs after `publishMemoryHolds` and before `evaluatePoolPressure`:
+    - It settles `APPLYING` moves, using the move's finish event.
+    - It expires stale proposals and proposes in `advisory` mode.
+    - In `automatic` mode it starts at most one move cluster-wide, only while no move operation exists,
+      under `actor: system:rebalancer`.
+    - It warns once per episode when no model can be relocated.
+    - It never stops, sleeps or evicts anything.
+  - Mode `off` expires proposals and dismissals but still settles an in-flight move. If the settings
+    store cannot be read, rebalancing freezes instead: nothing new is proposed or started, and nothing
+    is expired.
+  - Cooldowns and the failure breaker are derived from the records, so a new leader reconstructs them.
+  - `GET /api/v1/rebalancing` is served from the ledger and config.
+  - New `POST /api/v1/rebalancing/recommendations/{id}/apply` (202) and `…/dismiss` routes. The leader
+    gate comes first, and the id is validated as a UUID before any Redis read. Both are audited as
+    `applyRebalanceRecommendation` and `dismissRebalanceRecommendation`, with a `recommendationId`
+    target.
+  - A move that started but whose record could not be updated answers a non-retryable 500 naming the
+    replacement instance.
+  - New metrics: `sardeenz_control_plane_rebalance_pressured_devices`,
+    `…_rebalance_recommendations_total{signal,outcome}` and `…_rebalance_breaker_open`.
+  - New boot-validated variables: `SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS` (900),
+    `_FAILURE_COOLDOWN_SECS` (1800), `_BREAKER_THRESHOLD` (3) and `_BREAKER_WINDOW_SECS` (1800).
+  - Contract: `RebalanceStateChangedData.recommendationId` gains `format: uuid`.
+
 - **Rebalancing policy: pressure detection and move selection (M29, #420).** New pure module
   `control-plane/src/services/rebalance-policy.ts` (ADR-045 Decisions 1–4). Nothing calls it yet
   (#421).
@@ -53,8 +84,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   thresholds, a closed breaker and empty episode and recommendation lists (#421 completes it);
   `PUT /api/v1/rebalancing/mode` is served by any replica, audited as `setRebalancingMode`, and emits
   `REBALANCE_STATE_CHANGED` (`mode-changed`) plus an info notification. Both answer `503
-  DATABASE_ERROR` when Postgres is unreachable, and the reconciliation tick then treats the mode as
-  `off`. The `sardeenz_control_plane_rebalance_mode{mode}` gauge is refreshed every tick on every
+  DATABASE_ERROR` when Postgres is unreachable, and the reconciliation tick then freezes rebalancing
+  (#421). The `sardeenz_control_plane_rebalance_mode{mode}` gauge is refreshed every tick on every
   replica. No balancing behaviour yet (#421).
 
 - **Worker memory reports state their source (M29, #419).** The worker stamps each

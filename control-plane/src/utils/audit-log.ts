@@ -45,6 +45,10 @@ const ACTION_NAMES: Readonly<Record<string, string>> = {
   'POST /api/v1/weights/placements': 'startWeightsPlacement',
   'DELETE /api/v1/weights/placements/:id': 'cancelWeightsPlacement',
   'PUT /api/v1/rebalancing/mode': 'setRebalancingMode',
+  'POST /api/v1/rebalancing/recommendations/:recommendationId/apply':
+    'applyRebalanceRecommendation',
+  'POST /api/v1/rebalancing/recommendations/:recommendationId/dismiss':
+    'dismissRebalanceRecommendation',
   // Proxy-only wake trigger: its callers have no user, so it always logs `actor: "service"`.
   'POST /api/v1/wake': 'triggerWake',
 };
@@ -87,7 +91,7 @@ const MAX_TARGET_DEVICE_INDICES = 64;
 const MAX_ROLES_HEADER_LENGTH = 512;
 const MAX_ROLES = 32;
 /** Fixed target key set, read from the path (plus the deploy/wake body) only. */
-const TARGET_KEYS = ['modelName', 'instanceId', 'id', 'workerId'] as const;
+const TARGET_KEYS = ['modelName', 'instanceId', 'id', 'workerId', 'recommendationId'] as const;
 /** Per-action detail allowlist. Never a body or header spread (domain rule 7). */
 const PARAM_SOURCE: Readonly<
   Record<string, 'force' | 'move' | 'deployment' | 'placement' | 'rebalancingMode'>
@@ -385,6 +389,10 @@ function buildParams(action: string, request: FastifyRequest): Record<string, un
     }
     if (typeof body['requiredMemory'] === 'number') {
       params['requiredMemory'] = body['requiredMemory'];
+    }
+    // #421: the auto-move opt-in is a behaviour switch worth auditing (boolean only: no free text).
+    if (typeof body['allowAutoMove'] === 'boolean') {
+      params['allowAutoMove'] = body['allowAutoMove'];
     }
     return params;
   }

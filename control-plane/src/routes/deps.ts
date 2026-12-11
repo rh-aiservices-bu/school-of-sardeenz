@@ -25,6 +25,7 @@ import type { WorkerClient } from '../clients/worker.js';
 import type { StartupLogRepository } from '../services/startup-log-repository.js';
 import type { ClusterEventSink } from '../services/cluster-events.js';
 import type { RebalancingSettingsService } from '../services/rebalancing-settings.js';
+import type { Rebalancer } from '../services/rebalancer.js';
 
 export interface RouteDeps {
   config: Config;
@@ -57,4 +58,6 @@ export interface RouteDeps {
   clusterEvents?: ClusterEventSink;
   /** #417: runtime rebalancing settings; one instance shared with the reconciliation tick. */
   rebalancingSettings: RebalancingSettingsService;
+  /** #421: rebalancer (shared ledger, apply/dismiss); same instance as the reconciliation tick. */
+  rebalancer: Rebalancer;
 }

@@ -139,13 +139,15 @@ describe('RebalancingSettingsService.getEffectiveMode', () => {
     expect(await service.getEffectiveMode()).toBe('automatic');
   });
 
-  it('reads off (fail safe) and logs an error when the store rejects', async () => {
+  it('rejects with the 503 (never reads as off or the default) and logs an error when the store rejects', async () => {
     const { store, get } = makeStore(null);
     get.mockRejectedValue(new Error('connection refused'));
     const logger = makeLogger();
-    // Default is advisory: the fallback must still be off, not the default.
     const service = new RebalancingSettingsService(store, RebalancingMode.advisory, logger);
-    expect(await service.getEffectiveMode()).toBe('off');
+    await expect(service.getEffectiveMode()).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'DATABASE_ERROR',
+    });
     expect(logger.error).toHaveBeenCalledTimes(1);
   });
 

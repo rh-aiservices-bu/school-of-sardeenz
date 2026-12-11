@@ -2549,7 +2549,10 @@ export type components = {
          */
         RebalanceStateChangedData: {
             reason: components["schemas"]["RebalanceStateChangedReason"];
-            /** @description Present for `recommendation-updated`. */
+            /**
+             * Format: uuid
+             * @description Present for `recommendation-updated`.
+             */
             recommendationId?: string;
             /** @description Present for the episode and `no-target` reasons. */
             workerId?: string;

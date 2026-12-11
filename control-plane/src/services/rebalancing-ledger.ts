@@ -1,0 +1,489 @@
+import {
+  RebalanceRecommendationMode,
+  RebalanceRecommendationStatus,
+  RebalanceSignal,
+  PressuredDeviceRemedy,
+  type ControlPlaneComponents,
+} from '@sardeenz/types';
+
+import { redisKey, type Redis } from '../clients/redis.js';
+import type { Config } from '../config.js';
+import { ControlPlaneError } from '../errors.js';
+import { REBALANCER_ACTOR } from './move-initiation.js';
+import { deviceKey, type PressureEpisode } from './rebalance-policy.js';
+
+// The shared rebalancing ledger (ADR-045 D5/D7, M29 #421): open pressure episodes plus the
+// recommendation records, one Redis value `{prefix}:rebalancing:state`, written only by the leader
+// and read by every replica (the replica-safety shape of `weights-placement.ts`, #406).
+//
+// Cooldowns and the breaker are never stored: `deriveCooldowns` / `deriveBreaker` compute them from
+// the records' timestamps, so a promoted leader reconstructs them from the loaded value.
+//
+// Writes are compare-and-set at two layers. In the leader process every mutation runs under one
+// async lock (the tick step and the apply/dismiss routes cannot both win a record). The stored
+// value also carries an integer `rev`; each write is a Lua compare-and-set against the `rev` this
+// process last loaded or wrote, which fences any other writer (a stale leader).
+
+export type RebalanceRecommendation = ControlPlaneComponents['schemas']['RebalanceRecommendation'];
+export type PressuredDevice = ControlPlaneComponents['schemas']['PressuredDevice'];
+export type RebalancingBreaker = ControlPlaneComponents['schemas']['RebalancingStatus']['breaker'];
+
+export type RebalancingLedgerConfig = Pick<
+  Config,
+  | 'rebalanceModelCooldownSecs'
+  | 'rebalanceFailureCooldownSecs'
+  | 'rebalanceBreakerThreshold'
+  | 'rebalanceBreakerWindowSecs'
+>;
+
+export interface RebalancingLedgerLogger {
+  warn(obj: Record<string, unknown>, msg: string): void;
+  error(obj: Record<string, unknown>, msg: string): void;
+}
+
+/** A stored open episode: the detector's PressureEpisode plus two internal fields. */
+export interface LedgerEpisode extends PressureEpisode {
+  remedy: 'pending' | 'no-target';
+  /** The once-per-episode no-target warning went out. Never served by GET. */
+  noTargetNotified: boolean;
+}
+export interface RebalancingLedgerState {
+  episodes: LedgerEpisode[];
+  recommendations: RebalanceRecommendation[];
+}
+
+/** Terminal records the GET view serves (and retention keeps unconditionally). */
+export const MAX_TERMINAL_RECOMMENDATIONS = 50;
+/** Cap on a stored failure reason: the text can come from worker/runner error messages. */
+export const MAX_FAILURE_REASON_LENGTH = 512;
+export const LEDGER_FORMAT_VERSION = 1;
+
+const { PROPOSED, APPLYING, APPLIED, FAILED, DISMISSED, EXPIRED } = RebalanceRecommendationStatus;
+
+export const TERMINAL_RECOMMENDATION_STATUSES: ReadonlySet<string> = new Set([
+  APPLIED,
+  FAILED,
+  DISMISSED,
+  EXPIRED,
+]);
+
+/**
+ * Compare-and-set on the stored `rev`: SET only when the current value's `rev` equals ARGV[1]
+ * (absent or malformed counts as 0, and an absent key is always writable so a Redis loss does not
+ * wedge the leader). Same cjson style as the move-operation scripts in model-lifecycle.ts.
+ */
+export const LEDGER_CAS_SCRIPT = `
+local cur = redis.call('GET', KEYS[1])
+if cur then
+  local ok, doc = pcall(cjson.decode, cur)
+  local rev = 0
+  if ok and type(doc) == 'table' and type(doc['rev']) == 'number' then rev = doc['rev'] end
+  if rev ~= tonumber(ARGV[1]) then return 0 end
+end
+redis.call('SET', KEYS[1], ARGV[2])
+return 1
+`;
+
+export function recordDeviceKey(r: RebalanceRecommendation): string {
+  return deviceKey(r.trigger.workerId, r.trigger.deviceIndex);
+}
+
+export function isTerminal(r: RebalanceRecommendation): boolean {
+  return TERMINAL_RECOMMENDATION_STATUSES.has(r.status);
+}
+
+function ms(iso: string): number {
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? t : 0;
+}
+
+/** The newest `n` records of `records` by `updatedAt` (ties keep array order). */
+function newestByUpdatedAt(
+  records: readonly RebalanceRecommendation[],
+  n: number,
+): RebalanceRecommendation[] {
+  return records
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => ms(b.r.updatedAt) - ms(a.r.updatedAt) || a.i - b.i)
+    .slice(0, n)
+    .map((x) => x.r);
+}
+
+/**
+ * Breaker from the records alone (ADR-045 D5): the trailing run of FAILED system-initiated moves
+ * (an APPLIED system move ends the run; manual moves are ignored) opens it when it reaches the
+ * threshold and the newest failure is younger than the window.
+ */
+export function deriveBreaker(
+  records: readonly RebalanceRecommendation[],
+  now: Date,
+  config: RebalancingLedgerConfig,
+): RebalancingBreaker {
+  const system = records.filter(
+    (r) => r.initiatedBy === REBALANCER_ACTOR && (r.status === APPLIED || r.status === FAILED),
+  );
+  // Newest first; the array is newest-created first, so ties on updatedAt keep that order.
+  const newestFirst = system
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => ms(b.r.updatedAt) - ms(a.r.updatedAt) || a.i - b.i)
+    .map((x) => x.r);
+  let consecutiveFailures = 0;
+  for (const r of newestFirst) {
+    if (r.status !== FAILED) break;
+    consecutiveFailures += 1;
+  }
+  if (consecutiveFailures === 0) return { open: false, consecutiveFailures: 0 };
+  const lastFailureMs = ms(newestFirst[0].updatedAt);
+  const windowMs = config.rebalanceBreakerWindowSecs * 1000;
+  const open =
+    consecutiveFailures >= config.rebalanceBreakerThreshold &&
+    now.getTime() - lastFailureMs < windowMs;
+  return open
+    ? { open, consecutiveFailures, openUntil: new Date(lastFailureMs + windowMs).toISOString() }
+    : { open, consecutiveFailures };
+}
+
+/**
+ * Cooldowns from the records alone (decision 3): an APPLIED move makes its model ineligible
+ * model-wide; a FAILED move excludes only its (model, target device) pairs. 0 disables a branch.
+ */
+export function deriveCooldowns(
+  records: readonly RebalanceRecommendation[],
+  now: Date,
+  config: RebalancingLedgerConfig,
+): { excludedModels: Set<string>; excludedTargets: Map<string, Set<string>> } {
+  const excludedModels = new Set<string>();
+  const excludedTargets = new Map<string, Set<string>>();
+  for (const r of records) {
+    const age = now.getTime() - ms(r.updatedAt);
+    if (r.status === APPLIED && age < config.rebalanceModelCooldownSecs * 1000) {
+      excludedModels.add(r.modelName);
+    } else if (r.status === FAILED && age < config.rebalanceFailureCooldownSecs * 1000) {
+      let keys = excludedTargets.get(r.modelName);
+      if (!keys) {
+        keys = new Set();
+        excludedTargets.set(r.modelName, keys);
+      }
+      for (const i of r.target.deviceIndices) keys.add(deviceKey(r.target.workerId, i));
+    }
+  }
+  return { excludedModels, excludedTargets };
+}
+
+/**
+ * Retention (D): keeps every non-terminal record, the 50 newest terminal ones, every APPLIED/FAILED
+ * record younger than the longest cooldown/window (so EXPIRED churn can never push out cooldown or
+ * breaker evidence), the `breakerThreshold` newest system-initiated APPLIED/FAILED records, and any
+ * DISMISSED record whose device still has an open episode.
+ * Leaves the list newest-created first.
+ */
+export function applyRetention(
+  state: RebalancingLedgerState,
+  now: Date,
+  config: RebalancingLedgerConfig,
+): void {
+  const horizonMs =
+    Math.max(
+      config.rebalanceModelCooldownSecs,
+      config.rebalanceFailureCooldownSecs,
+      config.rebalanceBreakerWindowSecs,
+    ) * 1000;
+  const terminal = state.recommendations.filter(isTerminal);
+  const keep = new Set<RebalanceRecommendation>(
+    newestByUpdatedAt(terminal, MAX_TERMINAL_RECOMMENDATIONS),
+  );
+  const outcomes = terminal.filter((r) => r.status === APPLIED || r.status === FAILED);
+  for (const r of outcomes) {
+    if (now.getTime() - ms(r.updatedAt) < horizonMs) keep.add(r);
+  }
+  const system = outcomes.filter((r) => r.initiatedBy === REBALANCER_ACTOR);
+  for (const r of newestByUpdatedAt(system, config.rebalanceBreakerThreshold)) keep.add(r);
+  // A DISMISSED record on a device with an open episode is live suppression state: churn of newer
+  // terminal records must never let the proposal come back.
+  const openKeys = new Set(state.episodes.map((e) => deviceKey(e.workerId, e.deviceIndex)));
+  for (const r of terminal) {
+    if (r.status === DISMISSED && openKeys.has(recordDeviceKey(r))) keep.add(r);
+  }
+  state.recommendations = state.recommendations
+    .filter((r) => !isTerminal(r) || keep.has(r))
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => ms(b.r.createdAt) - ms(a.r.createdAt) || a.i - b.i)
+    .map((x) => x.r);
+}
+
+/** The contract view: every non-terminal record plus the 50 newest terminal ones, newest first. */
+export function listView(records: readonly RebalanceRecommendation[]): RebalanceRecommendation[] {
+  const recent = new Set(
+    newestByUpdatedAt(records.filter(isTerminal), MAX_TERMINAL_RECOMMENDATIONS),
+  );
+  return records
+    .filter((r) => !isTerminal(r) || recent.has(r))
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => ms(b.r.createdAt) - ms(a.r.createdAt) || a.i - b.i)
+    .map((x) => x.r);
+}
+
+/** The episode's current record: APPLYING over PROPOSED over DISMISSED. */
+export function currentRecordFor(
+  ep: PressureEpisode,
+  records: readonly RebalanceRecommendation[],
+): RebalanceRecommendation | undefined {
+  const key = deviceKey(ep.workerId, ep.deviceIndex);
+  // DISMISSED is a terminal status for the list view but still suppresses its device's proposals.
+  const onDevice = records.filter(
+    (r) =>
+      (r.status === APPLYING || r.status === PROPOSED || r.status === DISMISSED) &&
+      recordDeviceKey(r) === key,
+  );
+  return (
+    onDevice.find((r) => r.status === APPLYING) ??
+    onDevice.find((r) => r.status === PROPOSED) ??
+    onDevice.find((r) => r.status === DISMISSED)
+  );
+}
+
+/** Contract PressuredDevice: remedy comes from the device's live record first, else the stored value. */
+export function toPressuredDevice(
+  ep: LedgerEpisode,
+  records: readonly RebalanceRecommendation[],
+): PressuredDevice {
+  const rec = currentRecordFor(ep, records);
+  let remedy: PressuredDeviceRemedy;
+  if (rec?.status === APPLYING) remedy = PressuredDeviceRemedy.moving;
+  else if (rec?.status === PROPOSED) remedy = PressuredDeviceRemedy.recommended;
+  else if (rec?.status === DISMISSED) remedy = PressuredDeviceRemedy.dismissed;
+  else
+    remedy =
+      ep.remedy === 'no-target' ? PressuredDeviceRemedy.no_target : PressuredDeviceRemedy.pending;
+  return {
+    workerId: ep.workerId,
+    deviceIndex: ep.deviceIndex,
+    signal: ep.signal,
+    usedBytes: ep.usedBytes,
+    totalBytes: ep.totalBytes,
+    since: ep.since,
+    remedy,
+    ...(rec ? { recommendationId: rec.id } : {}),
+  };
+}
+
+const EMPTY_STATE = (): RebalancingLedgerState => ({ episodes: [], recommendations: [] });
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+function isIndex(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+}
+const SIGNALS: ReadonlySet<unknown> = new Set(Object.values(RebalanceSignal));
+const STATUSES: ReadonlySet<unknown> = new Set(Object.values(RebalanceRecommendationStatus));
+const MODES: ReadonlySet<unknown> = new Set(Object.values(RebalanceRecommendationMode));
+
+function asEpisode(value: unknown): LedgerEpisode | undefined {
+  if (!isObj(value)) return undefined;
+  const { workerId, deviceIndex, signal, usedBytes, totalBytes, since, remedy, noTargetNotified } =
+    value;
+  if (typeof workerId !== 'string' || !isIndex(deviceIndex) || !SIGNALS.has(signal))
+    return undefined;
+  if (!isFiniteNum(usedBytes) || !isFiniteNum(totalBytes)) return undefined;
+  if (typeof since !== 'string' || Number.isNaN(Date.parse(since))) return undefined;
+  return {
+    workerId,
+    deviceIndex,
+    signal: signal as RebalanceSignal,
+    usedBytes,
+    totalBytes,
+    since,
+    remedy: remedy === 'no-target' ? 'no-target' : 'pending',
+    noTargetNotified: noTargetNotified === true,
+  };
+}
+
+function asRecommendation(value: unknown): RebalanceRecommendation | undefined {
+  if (!isObj(value)) return undefined;
+  const { id, status, createdAt, updatedAt, mode, trigger, modelName, sourceInstanceId, target } =
+    value;
+  if (typeof id !== 'string' || !STATUSES.has(status)) return undefined;
+  if (typeof createdAt !== 'string' || typeof updatedAt !== 'string' || !MODES.has(mode))
+    return undefined;
+  if (
+    !isObj(trigger) ||
+    typeof trigger['workerId'] !== 'string' ||
+    !isIndex(trigger['deviceIndex'])
+  ) {
+    return undefined;
+  }
+  if (!SIGNALS.has(trigger['signal'])) return undefined;
+  if (typeof modelName !== 'string' || typeof sourceInstanceId !== 'string') return undefined;
+  if (!isFiniteNum(value['footprintBytes']) || typeof value['sufficient'] !== 'boolean')
+    return undefined;
+  if (!isObj(target) || typeof target['workerId'] !== 'string') return undefined;
+  const indices = target['deviceIndices'];
+  if (!Array.isArray(indices) || indices.length === 0 || !indices.every(isIndex)) return undefined;
+  // Optional initiatedBy / replacementInstanceId / failureReason pass through untouched.
+  return value as unknown as RebalanceRecommendation;
+}
+
+/** One stored value: anything malformed reads as empty (rev 0); invalid rows are dropped. */
+export function parseLedger(raw: string): { rev: number; state: RebalancingLedgerState } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { rev: 0, state: EMPTY_STATE() };
+  }
+  if (!isObj(parsed)) return { rev: 0, state: EMPTY_STATE() };
+  const rev =
+    typeof parsed['rev'] === 'number' && Number.isFinite(parsed['rev']) ? parsed['rev'] : 0;
+  const episodes = Array.isArray(parsed['episodes'])
+    ? parsed['episodes'].map(asEpisode).filter((e): e is LedgerEpisode => e !== undefined)
+    : [];
+  const recommendations = Array.isArray(parsed['recommendations'])
+    ? parsed['recommendations']
+        .map(asRecommendation)
+        .filter((r): r is RebalanceRecommendation => r !== undefined)
+    : [];
+  return { rev, state: { episodes, recommendations } };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export class RebalancingLedger {
+  /** `{prefix}:rebalancing:state`: the shared value every replica reads. */
+  private readonly key: string;
+  private local: RebalancingLedgerState = EMPTY_STATE();
+  private persistedRev = 0;
+  private loaded = false;
+  /** The committed local copy could not be persisted (Redis error); the next mutation re-persists. */
+  private dirty = false;
+  private lock: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly redis: Redis,
+    keyPrefix: string,
+    private readonly isLeader: () => boolean,
+    private readonly config: RebalancingLedgerConfig,
+    private readonly logger: RebalancingLedgerLogger,
+  ) {
+    this.key = redisKey(keyPrefix, 'rebalancing', 'state');
+  }
+
+  /** Any replica. Absent or malformed reads as empty; a Redis error propagates. */
+  async readShared(): Promise<RebalancingLedgerState> {
+    const raw = await this.redis.get(this.key);
+    return raw === null ? EMPTY_STATE() : parseLedger(raw).state;
+  }
+
+  get isLoaded(): boolean {
+    return this.loaded;
+  }
+
+  /**
+   * Drop the local copy on a leadership change; the next mutation reloads. Serialised through the
+   * ledger lock: a mutation already in flight (e.g. an apply inside `start()`) finishes against the
+   * `rev` it loaded, so the reset can never zero `persistedRev` under it and cause a spurious CAS
+   * failure. Synchronous to call; takes effect once the in-flight mutation has settled.
+   */
+  invalidate(): void {
+    this.lock = this.lock.then(() => this.dropLocal());
+  }
+
+  /** Drop the local copy immediately. Only for code already running under the lock. */
+  private dropLocal(): void {
+    this.loaded = false;
+    this.dirty = false;
+    this.local = EMPTY_STATE();
+    this.persistedRev = 0;
+  }
+
+  /** A copy of the committed local copy (empty when not loaded). */
+  snapshot(): RebalancingLedgerState {
+    return structuredClone(this.local);
+  }
+
+  /**
+   * Run `fn` over a draft of the ledger under the leader lock and persist it when it changed.
+   * Leader-only: a follower (or a leader demoted mid-flight) gets NOT_LEADER and nothing is
+   * written. A throwing `fn` discards the draft.
+   */
+  mutate<T>(
+    fn: (draft: RebalancingLedgerState) => T | Promise<T>,
+    now: Date,
+  ): Promise<{ result: T; changed: boolean }> {
+    const run = this.lock.then(() => this.runMutation(fn, now));
+    this.lock = run.catch(() => {});
+    return run;
+  }
+
+  private async load(): Promise<void> {
+    const raw = await this.redis.get(this.key);
+    const parsed = raw === null ? { rev: 0, state: EMPTY_STATE() } : parseLedger(raw);
+    this.local = parsed.state;
+    this.persistedRev = parsed.rev;
+    this.loaded = true;
+    this.dirty = false;
+  }
+
+  private async runMutation<T>(
+    fn: (draft: RebalancingLedgerState) => T | Promise<T>,
+    now: Date,
+  ): Promise<{ result: T; changed: boolean }> {
+    if (!this.isLeader()) throw ControlPlaneError.notLeader();
+    if (!this.loaded) await this.load();
+
+    const draft = structuredClone(this.local);
+    const result = await fn(draft);
+
+    const changed = JSON.stringify(draft) !== JSON.stringify(this.local);
+    if (changed) applyRetention(draft, now, this.config);
+
+    if (changed || this.dirty) {
+      // The live verdict gates the write itself: a lease lost while `fn` ran must not land.
+      if (!this.isLeader()) throw ControlPlaneError.notLeader();
+      const payload = {
+        v: LEDGER_FORMAT_VERSION,
+        rev: this.persistedRev + 1,
+        episodes: draft.episodes,
+        recommendations: draft.recommendations,
+      };
+      let reply: unknown;
+      try {
+        reply = await this.redis.eval(
+          LEDGER_CAS_SCRIPT,
+          1,
+          this.key,
+          String(this.persistedRev),
+          JSON.stringify(payload),
+        );
+      } catch (error) {
+        // The move/proposal this mutation records already happened: keep it authoritative locally
+        // and re-persist on the next mutation (weights-placement `persistOrWarn` posture).
+        this.local = draft;
+        this.dirty = true;
+        this.logger.warn(
+          { err: errorMessage(error) },
+          'Failed to write the shared rebalancing ledger; will retry on the next change or tick',
+        );
+        return { result, changed };
+      }
+      if (reply === 1) {
+        this.local = draft;
+        this.persistedRev += 1;
+        this.dirty = false;
+      } else {
+        this.dropLocal();
+        this.logger.error(
+          { key: this.key },
+          'Shared rebalancing ledger was changed by another writer; discarded the mutation and reloading',
+        );
+        throw ControlPlaneError.rebalancingLedgerConflict();
+      }
+    }
+    return { result, changed };
+  }
+}

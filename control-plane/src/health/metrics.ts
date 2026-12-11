@@ -1,6 +1,6 @@
 import { Registry, Gauge, Counter, Histogram, collectDefaultMetrics } from 'prom-client';
 import type { FastifyInstance } from 'fastify';
-import { RebalancingMode } from '@sardeenz/types';
+import { RebalanceSignal, RebalancingMode } from '@sardeenz/types';
 
 export const registry = new Registry();
 
@@ -220,6 +220,51 @@ export function recordRebalanceMode(mode: RebalancingMode): void {
   for (const value of Object.values(RebalancingMode)) {
     rebalanceMode.set({ mode: value }, value === mode ? 1 : 0);
   }
+}
+
+/** Devices in an open rebalancing pressure episode (ADR-045). Leader-only in practice; 0 on followers and in mode off. */
+export const rebalancePressuredDevices = new Gauge({
+  name: 'sardeenz_control_plane_rebalance_pressured_devices',
+  help: 'Devices in an open rebalancing pressure episode (0 on followers and in mode off)',
+  registers: [registry],
+});
+
+/** Closed outcome label set of `rebalanceRecommendationsTotal`. */
+export const REBALANCE_OUTCOMES = [
+  'proposed',
+  'applied',
+  'failed',
+  'dismissed',
+  'expired',
+  'no_target',
+] as const;
+export type RebalanceOutcome = (typeof REBALANCE_OUTCOMES)[number];
+
+export const rebalanceRecommendationsTotal = new Counter({
+  name: 'sardeenz_control_plane_rebalance_recommendations_total',
+  help: 'Rebalancing recommendation outcomes by signal',
+  labelNames: ['signal', 'outcome'] as const,
+  registers: [registry],
+});
+
+/** 1 while the failure breaker pauses automatic rebalancing moves, 0 otherwise (leader-only in practice). */
+export const rebalanceBreakerOpen = new Gauge({
+  name: 'sardeenz_control_plane_rebalance_breaker_open',
+  help: '1 while the rebalancing breaker pauses automatic moves, 0 otherwise',
+  registers: [registry],
+});
+
+// Zero-initialise so a feature-off cluster exports stable series.
+for (const signal of Object.values(RebalanceSignal)) {
+  for (const outcome of REBALANCE_OUTCOMES) {
+    rebalanceRecommendationsTotal.inc({ signal, outcome }, 0);
+  }
+}
+rebalancePressuredDevices.set(0);
+rebalanceBreakerOpen.set(0);
+
+export function recordRebalanceOutcome(signal: RebalanceSignal, outcome: RebalanceOutcome): void {
+  rebalanceRecommendationsTotal.inc({ signal, outcome });
 }
 
 export const reconciliationErrors = new Counter({

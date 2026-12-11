@@ -7,29 +7,40 @@ import {
 } from '@sardeenz/types';
 
 import type { RouteDeps } from './deps.js';
-import { isRebalancingMode } from '../config.js';
+import { isRebalancingMode, type Config } from '../config.js';
 import { ControlPlaneError } from '../errors.js';
 import { assertedActor } from '../utils/audit-log.js';
+import { assertValidRecommendationId } from '../utils/recommendation-id.js';
+import { deriveBreaker, listView, toPressuredDevice } from '../services/rebalancing-ledger.js';
 import type { RebalancingSettingsService } from '../services/rebalancing-settings.js';
 
 type RebalancingStatus = ControlPlaneComponents['schemas']['RebalancingStatus'];
 
-/**
- * Boot-time policy thresholds served by GET until #421 reads them from config (M29 decision 11).
- * Values are #420's documented defaults for SARDEENZ_REBALANCE_*.
- */
-export const DEFAULT_REBALANCE_THRESHOLDS: RebalancingStatus['thresholds'] = {
-  memoryThresholdPercent: 80,
-  memoryReleaseTargetPercent: 70,
-  poolThresholdPercent: 80,
-  poolReleaseTargetPercent: 70,
-  debounceTicks: 3,
-};
+/** The boot-time policy thresholds GET serves (SARDEENZ_REBALANCE_*). */
+export function rebalanceThresholds(
+  config: Pick<
+    Config,
+    | 'rebalanceMemoryThresholdPercent'
+    | 'rebalanceMemoryReleaseTargetPercent'
+    | 'rebalancePoolThresholdPercent'
+    | 'rebalancePoolReleaseTargetPercent'
+    | 'rebalanceDebounceTicks'
+  >,
+): RebalancingStatus['thresholds'] {
+  return {
+    memoryThresholdPercent: config.rebalanceMemoryThresholdPercent,
+    memoryReleaseTargetPercent: config.rebalanceMemoryReleaseTargetPercent,
+    poolThresholdPercent: config.rebalancePoolThresholdPercent,
+    poolReleaseTargetPercent: config.rebalancePoolReleaseTargetPercent,
+    debounceTicks: config.rebalanceDebounceTicks,
+  };
+}
 
 /**
- * Rebalancing mode API (ADR-045 Decision 7). Neither route is leader-gated: GET is a read and PUT
- * is a Postgres write any replica can serve (ADR-037 reserves the gate for leader-only work).
- * Apply/dismiss routes and the live episode/recommendation lists arrive with #421.
+ * Rebalancing API (ADR-045 Decision 7, #421). GET is served on any replica from the shared ledger,
+ * the settings store and config; PUT is a Postgres write any replica can serve. Apply and dismiss
+ * mutate the leader-written ledger, so they are leader-gated (ADR-037): the gate is the first
+ * statement, then the id is validated before any ledger access.
  */
 export function registerRebalancingRoutes(
   app: FastifyInstance,
@@ -37,16 +48,51 @@ export function registerRebalancingRoutes(
   settings: RebalancingSettingsService,
 ): void {
   app.get('/api/v1/rebalancing', async (_request, reply) => {
+    const [settingsValue, state] = await Promise.all([
+      settings.getSettings(),
+      deps.rebalancer.readShared(),
+    ]);
+    const { open, consecutiveFailures, openUntil } = deriveBreaker(
+      state.recommendations,
+      new Date(),
+      deps.config,
+    );
     const status: RebalancingStatus = {
-      settings: await settings.getSettings(),
+      settings: settingsValue,
       policy: RebalancingStatusPolicy.pressure_relief,
-      thresholds: DEFAULT_REBALANCE_THRESHOLDS,
-      breaker: { open: false, consecutiveFailures: 0 },
-      pressuredDevices: [],
-      recommendations: [],
+      thresholds: rebalanceThresholds(deps.config),
+      breaker: { open, consecutiveFailures, ...(openUntil ? { openUntil } : {}) },
+      pressuredDevices: state.episodes.map((e) => toPressuredDevice(e, state.recommendations)),
+      recommendations: listView(state.recommendations),
     };
     return reply.code(200).send(status);
   });
+
+  app.post<{ Params: { recommendationId: string } }>(
+    '/api/v1/rebalancing/recommendations/:recommendationId/apply',
+    async (request, reply) => {
+      if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
+      const { recommendationId } = request.params;
+      assertValidRecommendationId(recommendationId);
+      const updated = await deps.rebalancer.applyRecommendation(
+        recommendationId,
+        assertedActor(request),
+        request.id,
+      );
+      return reply.code(202).send(updated);
+    },
+  );
+
+  app.post<{ Params: { recommendationId: string } }>(
+    '/api/v1/rebalancing/recommendations/:recommendationId/dismiss',
+    async (request, reply) => {
+      if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
+      const { recommendationId } = request.params;
+      assertValidRecommendationId(recommendationId);
+      const updated = await deps.rebalancer.dismissRecommendation(recommendationId);
+      return reply.code(200).send(updated);
+    },
+  );
 
   app.put('/api/v1/rebalancing/mode', async (request, reply) => {
     const body = request.body as { mode?: unknown } | null | undefined;

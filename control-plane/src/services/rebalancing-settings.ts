@@ -12,7 +12,7 @@ export interface RebalancingSettingsLogger {
   error(obj: Record<string, unknown>, msg: string): void;
 }
 
-/** What the reconciliation tick needs: the effective mode, fail-safe. */
+/** What the reconciliation tick needs: the effective mode; rejects when the store is unreadable. */
 export interface RebalancingModeSource {
   getEffectiveMode(): Promise<RebalancingMode>;
 }
@@ -50,16 +50,16 @@ export class RebalancingSettingsService implements RebalancingModeSource {
     }
   }
 
-  /** Tick read path. Never throws: a store failure logs and reads as `off` (fail safe). */
+  /**
+   * Tick read path. A store failure logs and throws the 503 `DATABASE_ERROR`: the reconciliation
+   * tick treats that as "frozen" (O27) - no new proposals or automatic starts, but a Postgres blip
+   * must not expire dismissals or drop episodes the way an explicit stored `off` does.
+   */
   async getEffectiveMode(): Promise<RebalancingMode> {
     try {
       return (await this.resolve('tick')).mode;
     } catch (err) {
-      this.logger.error(
-        { key: REBALANCING_MODE_KEY, err: errMessage(err) },
-        'Settings store unreachable; rebalancing mode is off for this read',
-      );
-      return RebalancingMode.off;
+      throw this.storeFailure(err);
     }
   }
 

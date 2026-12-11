@@ -164,6 +164,39 @@ function build(over: { barrier?: () => Promise<boolean>; op?: MoveOperation } = 
 }
 
 describe('MoveOrchestrationService', () => {
+  it('finish listeners get one success event and one failure event; a throwing listener is logged and does not break finish (#421)', async () => {
+    const ok = build();
+    const events: Array<{ success: boolean; failureMessage?: string; operationId: string }> = [];
+    ok.service.addFinishListener(() => {
+      throw new Error('listener bug');
+    });
+    ok.service.addFinishListener((e) =>
+      events.push({
+        success: e.success,
+        operationId: e.operation.operationId,
+        ...(e.failureMessage ? { failureMessage: e.failureMessage } : {}),
+      }),
+    );
+    await ok.service.resume('m1');
+    expect(events).toEqual([{ success: true, operationId: 'move-1' }]);
+    expect(ok.lifecycle.removeMoveOperation).toHaveBeenCalledTimes(1);
+
+    const op = { ...operation, phase: 'CUTTING_OVER' as const };
+    const bad = build({ op });
+    bad.instances.delete('inst-replacement');
+    const failures: Array<{ success: boolean; failureMessage?: string }> = [];
+    bad.service.addFinishListener((e) =>
+      failures.push({
+        success: e.success,
+        ...(e.failureMessage ? { failureMessage: e.failureMessage } : {}),
+      }),
+    );
+    await bad.service.resume('m1');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.success).toBe(false);
+    expect(typeof failures[0]?.failureMessage).toBe('string');
+  });
+
   it('waits for the proxy barrier before draining and removing the source', async () => {
     const { service, lifecycle, order } = build();
 

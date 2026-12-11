@@ -4926,6 +4926,7 @@ components:
           $ref: "#/components/schemas/RebalanceStateChangedReason"
         recommendationId:
           type: string
+          format: uuid
           description: Present for `recommendation-updated`.
         workerId:
           type: string

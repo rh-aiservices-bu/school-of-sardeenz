@@ -46,6 +46,10 @@ function makeConfig(apiToken: string): Config {
     rebalanceDebounceTicks: 3,
     rebalanceMinActiveSecs: 300,
     rebalanceAllowSimulatedTelemetry: false,
+    rebalanceModelCooldownSecs: 900,
+    rebalanceFailureCooldownSecs: 1800,
+    rebalanceBreakerThreshold: 3,
+    rebalanceBreakerWindowSecs: 1800,
     sleepTimeoutSecs: 300,
     wakeTimeoutSecs: 300,
     healthCheckIntervalSecs: 10,
@@ -136,6 +140,11 @@ function makeRouteDeps(config: Config): RouteDeps {
           updatedBy: 'alice',
         }),
       ),
+    },
+    rebalancer: {
+      readShared: vi.fn(() => Promise.resolve({ episodes: [], recommendations: [] })),
+      applyRecommendation: vi.fn((id: string) => Promise.resolve({ id, status: 'APPLYING' })),
+      dismissRecommendation: vi.fn((id: string) => Promise.resolve({ id, status: 'DISMISSED' })),
     },
   } as unknown as RouteDeps;
 }
@@ -641,5 +650,65 @@ describe('control plane audit log — rebalancing mode (#417)', () => {
       params: {},
       outcome: { status: 400, reason: 'INVALID_REQUEST' },
     });
+  });
+});
+
+describe('control plane audit log — rebalancing recommendations (#421)', () => {
+  const ID = '11111111-2222-4333-8444-555555555555';
+
+  it.each([
+    ['apply', 'applyRebalanceRecommendation', 202],
+    ['dismiss', 'dismissRebalanceRecommendation', 200],
+  ] as const)(
+    'audits %s with the action, target.recommendationId and the asserted actor',
+    async (verb, action, status) => {
+      const { app } = await buildApp('secret-token');
+      const infoSpy = spyOnAudit(app);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/v1/rebalancing/recommendations/${ID}/${verb}`,
+        headers: { authorization: 'Bearer secret-token', 'x-sardeenz-actor': 'alice' },
+      });
+      await app.close();
+
+      expect(res.statusCode).toBe(status);
+      const lines = auditLines(infoSpy);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({
+        action,
+        actor: 'alice',
+        target: { recommendationId: ID },
+        params: {},
+        outcome: { status },
+      });
+    },
+  );
+
+  it('records allowAutoMove in deployModel params only when it is a boolean', async () => {
+    const run = async (allowAutoMove: unknown): Promise<unknown> => {
+      const { app } = await buildApp('secret-token');
+      const infoSpy = spyOnAudit(app);
+      await app.inject({
+        method: 'POST',
+        url: '/api/v1/models',
+        headers: { authorization: 'Bearer secret-token' },
+        payload: {
+          modelName: 'llama-3',
+          runnerType: 'vllm',
+          modelPath: '/weights/llama-3',
+          requiredMemory: 4096,
+          allowAutoMove,
+        },
+      });
+      await app.close();
+      return auditLines(infoSpy)[0]?.['params'];
+    };
+    expect(await run(false)).toEqual({
+      runnerType: 'vllm',
+      requiredMemory: 4096,
+      allowAutoMove: false,
+    });
+    expect(await run('false')).toEqual({ runnerType: 'vllm', requiredMemory: 4096 });
   });
 });

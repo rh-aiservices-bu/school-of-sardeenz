@@ -31,6 +31,11 @@ import {
   MoveOrchestrationService,
   type MoveOrchestrationLogger,
 } from '../../../services/move-orchestration.js';
+import { MoveInitiationService } from '../../../services/move-initiation.js';
+import { RebalancingLedger } from '../../../services/rebalancing-ledger.js';
+import { Rebalancer } from '../../../services/rebalancer.js';
+import type { ClusterEventSink } from '../../../services/cluster-events.js';
+import type { NotificationService } from '../../../services/notification.js';
 import { RunnerClient } from '../../../clients/runner.js';
 import { WorkerClient } from '../../../clients/worker.js';
 
@@ -506,6 +511,10 @@ const HARNESS_API_CONFIG: Config = {
   rebalanceDebounceTicks: 3,
   rebalanceMinActiveSecs: 300,
   rebalanceAllowSimulatedTelemetry: false,
+  rebalanceModelCooldownSecs: 900,
+  rebalanceFailureCooldownSecs: 1800,
+  rebalanceBreakerThreshold: 3,
+  rebalanceBreakerWindowSecs: 1800,
   sleepTimeoutSecs: 3000,
   wakeTimeoutSecs: 3000,
   healthCheckIntervalSecs: 100,
@@ -530,6 +539,51 @@ const HARNESS_API_CONFIG: Config = {
   tlsKeyPath: '',
   serviceCaPath: '',
 };
+
+/**
+ * A real `Rebalancer` (#421) over this harness's services and a ledger on its Redis keyspace. The
+ * ledger's write authority follows `opts.leader` (default: the harness's own cell), so two replicas
+ * over one store can be modelled with two cells. Pass the same `moveInitiation` the API app binds.
+ */
+export function buildRebalancer(
+  harness: TestHarness,
+  opts: {
+    moveInitiation?: MoveInitiationService;
+    config?: Partial<Config>;
+    notifications?: Pick<NotificationService, 'createNotification'>;
+    clusterEvents?: ClusterEventSink;
+    leader?: LeaderCell;
+  } = {},
+): Rebalancer {
+  const cfg: Config = { ...HARNESS_API_CONFIG, ...opts.config };
+  const logger = {
+    debug: () => undefined,
+    info: () => undefined,
+    warn: () => undefined,
+    error: () => undefined,
+  };
+  const cell = opts.leader ?? harness.leader;
+  const ledger = new RebalancingLedger(
+    harness.redis,
+    harness.keyPrefix,
+    () => cell.value,
+    cfg,
+    logger,
+  );
+  return new Rebalancer({
+    config: cfg,
+    ledger,
+    lifecycle: harness.lifecycle,
+    memoryBudget: harness.memoryBudget,
+    workerPool: harness.workerPool,
+    modelRepository: harness.modelRepository,
+    moveInitiation: opts.moveInitiation ?? new MoveInitiationService(),
+    ...(opts.notifications ? { notifications: opts.notifications } : {}),
+    ...(opts.clusterEvents ? { clusterEvents: opts.clusterEvents } : {}),
+    placement: harness.placement,
+    logger,
+  });
+}
 
 /**
  * Build the **real** control-plane API app over this harness's live services (#342, blueprint hop
@@ -577,6 +631,7 @@ export async function buildApiApp(
       config.rebalanceDefaultMode,
       { warn: () => undefined, error: () => undefined },
     ),
+    rebalancer: buildRebalancer(harness),
     createRunnerClient: (host: string, port: number, requestId?: string) =>
       new RunnerClient({ host, port, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
     createWorkerClient: (baseUrl: string, requestId?: string) =>

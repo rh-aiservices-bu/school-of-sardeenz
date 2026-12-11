@@ -25,6 +25,10 @@ describe('loadConfig', () => {
     'SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT',
     'SARDEENZ_REBALANCE_DEBOUNCE_TICKS',
     'SARDEENZ_REBALANCE_MIN_ACTIVE_SECS',
+    'SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS',
+    'SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS',
+    'SARDEENZ_REBALANCE_BREAKER_THRESHOLD',
+    'SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS',
     'SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY',
     'SARDEENZ_WORKER_VANISHED_AFTER_TICKS',
     'SARDEENZ_MODEL_IMPORT_MAX_MODELS',
@@ -297,6 +301,38 @@ describe('loadConfig', () => {
     expect(config.rebalanceDebounceTicks).toBe(5);
     expect(config.rebalanceMinActiveSecs).toBe(0);
     expect(config.rebalanceAllowSimulatedTelemetry).toBe(true);
+  });
+
+  it('defaults the cooldown/breaker knobs (#421)', () => {
+    const config = loadConfig();
+    expect(config.rebalanceModelCooldownSecs).toBe(900);
+    expect(config.rebalanceFailureCooldownSecs).toBe(1800);
+    expect(config.rebalanceBreakerThreshold).toBe(3);
+    expect(config.rebalanceBreakerWindowSecs).toBe(1800);
+  });
+
+  it('reads the cooldown/breaker knobs from env (#421)', () => {
+    process.env['SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS'] = '0';
+    process.env['SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS'] = '86400';
+    process.env['SARDEENZ_REBALANCE_BREAKER_THRESHOLD'] = '100';
+    process.env['SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS'] = '1';
+    const config = loadConfig();
+    expect(config.rebalanceModelCooldownSecs).toBe(0);
+    expect(config.rebalanceFailureCooldownSecs).toBe(86400);
+    expect(config.rebalanceBreakerThreshold).toBe(100);
+    expect(config.rebalanceBreakerWindowSecs).toBe(1);
+  });
+
+  describe.each([
+    ['SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS', ['-1', '86401', '0.5', 'abc']],
+    ['SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS', ['-1', '86401', '1.5', 'abc']],
+    ['SARDEENZ_REBALANCE_BREAKER_THRESHOLD', ['0', '101', '-1', 'abc']],
+    ['SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS', ['0', '86401', '-1', 'abc']],
+  ] as const)('%s (#421)', (name, bad) => {
+    it.each(bad)('rejects %j', (raw) => {
+      process.env[name] = raw;
+      expect(() => loadConfig()).toThrow(`${name} must be`);
+    });
   });
 
   describe.each([
