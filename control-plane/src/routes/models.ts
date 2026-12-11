@@ -71,6 +71,7 @@ interface DeployBody {
   pinned?: boolean;
   allowCoLocation?: boolean;
   allowUnsafeWeights?: boolean;
+  allowAutoMove?: boolean;
 }
 
 type UpdateModelBody = Omit<DeployBody, 'modelName' | 'tensorParallel' | 'pinned'> & {
@@ -1497,6 +1498,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
             pinned: entry.pinned,
             allowCoLocation: entry.allowCoLocation,
             allowUnsafeWeights: entry.allowUnsafeWeights,
+            allowAutoMove: entry.allowAutoMove,
           });
         } catch (err) {
           if (err instanceof Error && err.message.includes('unique')) {
@@ -1607,6 +1609,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
     if (body.allowUnsafeWeights !== undefined && typeof body.allowUnsafeWeights !== 'boolean') {
       throw ControlPlaneError.invalidRequest('allowUnsafeWeights must be a boolean');
     }
+    if (body.allowAutoMove !== undefined && typeof body.allowAutoMove !== 'boolean') {
+      throw ControlPlaneError.invalidRequest('allowAutoMove must be a boolean');
+    }
 
     if (
       body.runtimeModule !== undefined &&
@@ -1716,6 +1721,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           pinned: body.pinned,
           allowCoLocation: body.allowCoLocation,
           allowUnsafeWeights: body.allowUnsafeWeights,
+          allowAutoMove: body.allowAutoMove,
         });
       } catch (err) {
         if (err instanceof Error && err.message.includes('unique')) {
@@ -2121,6 +2127,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         pinned: record?.pinned ?? false,
         allowCoLocation: record?.allowCoLocation ?? false,
         allowUnsafeWeights: record?.allowUnsafeWeights ?? false,
+        allowAutoMove: record?.allowAutoMove ?? true,
         instances: instances.map((instance) =>
           toInstanceDetail(
             instance,
@@ -2199,6 +2206,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       }
       if (typeof body.allowUnsafeWeights !== 'boolean') {
         throw ControlPlaneError.invalidRequest('allowUnsafeWeights must be a boolean');
+      }
+      if (body.allowAutoMove !== undefined && typeof body.allowAutoMove !== 'boolean') {
+        throw ControlPlaneError.invalidRequest('allowAutoMove must be a boolean');
       }
       if (
         body.runtimeModule !== undefined &&
@@ -2290,6 +2300,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           pinned: body.pinned,
           allowCoLocation: body.allowCoLocation,
           allowUnsafeWeights: body.allowUnsafeWeights,
+          allowAutoMove: body.allowAutoMove,
         });
         if (!updated) throw ControlPlaneError.modelNotFound(modelName);
         app.log.info({ modelName }, 'Stopped model configuration updated');

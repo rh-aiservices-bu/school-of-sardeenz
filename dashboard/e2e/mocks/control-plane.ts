@@ -301,6 +301,7 @@ export class MockControlPlane {
         'pinned',
         'allowCoLocation',
         'allowUnsafeWeights',
+        'allowAutoMove',
         'engineConfig',
       ] as const) {
         if (entry[key] !== undefined) {

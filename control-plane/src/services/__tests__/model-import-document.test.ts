@@ -321,8 +321,10 @@ describe('parseModelImportDocument', () => {
     expect(entry.pinned).toBe(false);
     expect(entry.allowCoLocation).toBe(false);
     expect(entry.allowUnsafeWeights).toBe(false);
+    expect(entry.allowAutoMove).toBe(true);
     expect(entry.displayName).toBe('Trimmed');
     expect(Object.keys(entry).sort()).toEqual([
+      'allowAutoMove',
       'allowCoLocation',
       'allowUnsafeWeights',
       'displayName',
@@ -333,5 +335,31 @@ describe('parseModelImportDocument', () => {
       'runnerType',
       'tensorParallel',
     ]);
+  });
+
+  const MINIMAL = `  - modelName: flags
+    runnerType: vllm
+    modelPath: /weights/flags
+    requiredMemory: 1`;
+
+  it('accepts allowAutoMove: false (#418)', () => {
+    const result = parseModelImportDocument(
+      documentYaml(`${MINIMAL}\n    allowAutoMove: false`),
+      LIMITS,
+    );
+    if (!result.ok) throw new Error(JSON.stringify(result));
+    expect(result.entries[0].allowAutoMove).toBe(false);
+  });
+
+  it('rejects a non-boolean allowAutoMove (#418)', () => {
+    const result = parseModelImportDocument(
+      documentYaml(`${MINIMAL}\n    allowAutoMove: "yes"`),
+      LIMITS,
+    );
+    expectInvalid(result);
+    expect(result.errors[0]).toMatchObject({
+      field: 'allowAutoMove',
+      message: 'allowAutoMove must be a boolean',
+    });
   });
 });

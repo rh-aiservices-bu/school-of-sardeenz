@@ -143,12 +143,18 @@ const STORED_MODEL = {
   pinned: false,
   allowCoLocation: false,
   allowUnsafeWeights: true,
+  allowAutoMove: false,
   instances: [],
   createdAt: '2026-01-01T00:00:00Z',
   updatedAt: '2026-01-01T00:00:00Z',
 };
 
-function stubHooks(options: { deployMutate?: ReturnType<typeof vi.fn> } = {}) {
+function stubHooks(
+  options: {
+    deployMutate?: ReturnType<typeof vi.fn>;
+    updateMutate?: ReturnType<typeof vi.fn>;
+  } = {},
+) {
   vi.mocked(useDeployModel).mockReturnValue({
     mutate: options.deployMutate ?? vi.fn(),
     isError: false,
@@ -156,7 +162,7 @@ function stubHooks(options: { deployMutate?: ReturnType<typeof vi.fn> } = {}) {
     isPending: false,
   } as unknown as ReturnType<typeof useDeployModel>);
   vi.mocked(useUpdateModel).mockReturnValue({
-    mutate: vi.fn(),
+    mutate: options.updateMutate ?? vi.fn(),
     isError: false,
     error: null,
     isPending: false,
@@ -239,5 +245,73 @@ describe('ModelDeploy: allowUnsafeWeights switch (#336)', () => {
     renderDeploy('/models/m1/edit');
 
     expect(screen.getByRole('switch', { name: /allow unsafe/i })).toBeChecked();
+  });
+});
+
+describe('ModelDeploy: allowAutoMove switch (#418)', () => {
+  it('renders the switch on by default with the hint', () => {
+    stubHooks();
+    renderDeploy();
+
+    expect(screen.getByRole('switch', { name: /allow automatic moves/i })).toBeChecked();
+    expect(screen.getByText(/Independent of Pinned/i)).toBeInTheDocument();
+  });
+
+  it('submits allowAutoMove: true when untouched', () => {
+    const deployMutate = vi.fn();
+    stubHooks({ deployMutate });
+    renderDeploy();
+
+    fillRequiredDeployFields();
+    fireEvent.click(screen.getByRole('button', { name: 'Deploy' }));
+
+    expect(deployMutate).toHaveBeenCalledTimes(1);
+    const body = deployMutate.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(body.allowAutoMove).toBe(true);
+  });
+
+  it('submits allowAutoMove: false when toggled off', () => {
+    const deployMutate = vi.fn();
+    stubHooks({ deployMutate });
+    renderDeploy();
+
+    fillRequiredDeployFields();
+    fireEvent.click(screen.getByRole('switch', { name: /allow automatic moves/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Deploy' }));
+
+    expect(deployMutate).toHaveBeenCalledTimes(1);
+    const body = deployMutate.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(body.allowAutoMove).toBe(false);
+  });
+
+  it('hydrates the switch from the stored model in the edit form', () => {
+    stubHooks();
+    renderDeploy('/models/m1/edit');
+
+    expect(screen.getByRole('switch', { name: /allow automatic moves/i })).not.toBeChecked();
+  });
+
+  it('hydrates to on when the stored model has no allowAutoMove', () => {
+    stubHooks();
+    vi.mocked(useModel).mockReturnValue({
+      data: { ...STORED_MODEL, allowAutoMove: undefined },
+      isLoading: false,
+      error: null,
+    } as unknown as ReturnType<typeof useModel>);
+    renderDeploy('/models/m1/edit');
+
+    expect(screen.getByRole('switch', { name: /allow automatic moves/i })).toBeChecked();
+  });
+
+  it('sends allowAutoMove on a configuration update', () => {
+    const updateMutate = vi.fn();
+    stubHooks({ updateMutate });
+    renderDeploy('/models/m1/edit');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    expect(updateMutate).toHaveBeenCalledTimes(1);
+    const arg = updateMutate.mock.calls[0]?.[0] as { body: Record<string, unknown> };
+    expect(arg.body.allowAutoMove).toBe(false);
   });
 });

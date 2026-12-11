@@ -234,6 +234,7 @@ function makeModelRecord(overrides: Partial<ModelRecord> & { name: string }): Mo
     pinned: false,
     allowCoLocation: false,
     allowUnsafeWeights: false,
+    allowAutoMove: true,
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,

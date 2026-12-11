@@ -29,8 +29,8 @@ export function buildModelExportDocument(records: ModelRecord[], now: Date): Mod
 
 /**
  * Absent optional values stay absent (never `null`) so the file reads cleanly and a hand edit is
- * unambiguous. `tensorParallel: 1` and `false` booleans are the deploy defaults and are omitted;
- * the import parser normalizes both back.
+ * unambiguous. `tensorParallel: 1`, `false` for the opt-in flags and `true` for `allowAutoMove` are
+ * the deploy defaults and are omitted; the import parser normalizes them back.
  */
 function toEntry(record: ModelRecord): ModelExportEntry {
   return {
@@ -50,6 +50,7 @@ function toEntry(record: ModelRecord): ModelExportEntry {
     ...(record.pinned ? { pinned: true } : {}),
     ...(record.allowCoLocation ? { allowCoLocation: true } : {}),
     ...(record.allowUnsafeWeights ? { allowUnsafeWeights: true } : {}),
+    ...(record.allowAutoMove ? {} : { allowAutoMove: false }),
   };
 }
 

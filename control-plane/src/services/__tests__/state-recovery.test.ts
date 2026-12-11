@@ -57,6 +57,7 @@ function modelRecord(overrides: Partial<ModelRecord> = {}): ModelRecord {
     pinned: false,
     allowCoLocation: true,
     allowUnsafeWeights: false,
+    allowAutoMove: true,
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,

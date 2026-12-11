@@ -12,7 +12,7 @@ Configuration only. The document carries the deployable fields of `ModelReposito
 - `modelName`, `displayName`, `servedModelName`, `runnerType`, `modelPath`,
   `requiredMemory`, `deviceType`, `tensorParallel`, `engineConfig` (deprecated,
   pass-through), `engineArgs`, `runtimeModule`, `pinned`, `allowCoLocation`,
-  `allowUnsafeWeights`.
+  `allowUnsafeWeights`, `allowAutoMove`.
 
 It never carries lifecycle state, instance count, worker or device ids, `currentMemory`,
 `lastInferenceAt`, `createdAt` or `updatedAt`.
@@ -43,9 +43,13 @@ models:
     pinned: false
     allowCoLocation: false
     allowUnsafeWeights: false
+    allowAutoMove: true
 ```
 
-Absent optional values are omitted, never `null`. Duplicates are decided on `modelName` only
+Absent optional values are omitted, never `null`. Flags at their deploy default are omitted on
+export (`pinned`, `allowCoLocation`, `allowUnsafeWeights` when false; `allowAutoMove` when true),
+and an entry without a flag imports with that default, so a document without `allowAutoMove`
+imports models that allow automatic moves. Duplicates are decided on `modelName` only
 (exact, case-sensitive); `displayName` and `servedModelName` may repeat (ADR-020) and are never
 uniqueness inputs. Unknown root keys and `exportedAt` are ignored on import.
 
@@ -77,6 +81,7 @@ rejected.
 
 Execution order: every `DELETE` in inventory order, then every `CREATE` in document order, then
 every `SKIP`. The run is sequential.
+
 ## Worked examples
 
 Each example assumes the cluster already has `llama` (configuration row plus one instance) and

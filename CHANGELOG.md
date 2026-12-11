@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Per-model `allowAutoMove` flag (M29, #418).** Migration `011-add-allow-auto-move.sql` adds
+  `models.allow_auto_move` (default true; existing rows read true). Deploy accepts it (non-boolean →
+  400), `GET /api/v1/models/{name}` returns it, a configuration update takes it optionally (absent
+  keeps the stored value), export emits it only when false and import defaults it to true. The
+  deploy/edit form has an **Allow Automatic Moves** switch (default on) and the model detail page
+  shows it next to Pinned. Independent of `pinned`; nothing acts on it until the rebalancer (#421).
+
 - **Runtime settings store and the rebalancing mode API (M29, #417).** Migration `010-settings.sql`
   adds `updated_by` to the long-unused `settings` table (it already existed from `001`, so the
   migration alters rather than creates it). A generic `SettingsRepository` (get/upsert) backs

@@ -337,6 +337,7 @@ function buildDeployApp(over: DeployOverrides = {}): {
             pinned: (params.pinned as boolean | undefined) ?? false,
             allowCoLocation: (params.allowCoLocation as boolean | undefined) ?? false,
             allowUnsafeWeights: (params.allowUnsafeWeights as boolean | undefined) ?? false,
+            allowAutoMove: (params.allowAutoMove as boolean | undefined) ?? true,
             createdAt: new Date(),
             updatedAt: new Date(),
           }),
@@ -3936,6 +3937,7 @@ describe('allowUnsafeWeights (#336)', () => {
       pinned: false,
       allowCoLocation: false,
       allowUnsafeWeights: false,
+      allowAutoMove: true,
       createdAt: new Date(),
       updatedAt: new Date(),
       ...overrides,
@@ -4206,6 +4208,151 @@ describe('allowUnsafeWeights (#336)', () => {
 
     expect(res.statusCode).toBe(200);
     expect(updateModel.mock.calls[0]?.[1]).toMatchObject({ allowUnsafeWeights: true });
+  });
+});
+
+describe('allowAutoMove (M29 #418)', () => {
+  const PLACEMENT = {
+    workerId: 'w1',
+    runnerType: 'vllm',
+    devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+  };
+
+  function storeRecord(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 'rec-1',
+      name: 'm1',
+      runnerType: 'vllm',
+      modelPath: '/weights/m1',
+      requiredMemory: 8e9,
+      deviceType: null,
+      tensorParallel: 1,
+      engineConfig: null,
+      engineArgs: null,
+      runtimeModule: null,
+      servedModelName: null,
+      displayName: null,
+      pinned: false,
+      allowCoLocation: false,
+      allowUnsafeWeights: false,
+      allowAutoMove: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      ...overrides,
+    };
+  }
+
+  const UPDATE_BODY = {
+    runnerType: 'vllm',
+    modelPath: '/weights/m1',
+    requiredMemory: 8e9,
+    tensorParallel: 1,
+    pinned: false,
+    allowCoLocation: false,
+    allowUnsafeWeights: false,
+  };
+
+  function buildUpdateApp() {
+    const updateModel = vi.fn<(name: string, params: Record<string, unknown>) => Promise<unknown>>(
+      () => Promise.resolve(storeRecord()),
+    );
+    const { app } = buildApp({
+      updateModel,
+      getInstance: vi.fn(() => Promise.resolve(null)),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+    });
+    return { app, updateModel };
+  }
+
+  it('deploy persists allowAutoMove: false', async () => {
+    const place: Mock = vi.fn(() => PLACEMENT);
+    const createModelRecord = vi.fn((params: Record<string, unknown>) =>
+      Promise.resolve(storeRecord({ ...params, id: 'rec-1' })),
+    );
+    const { app } = buildDeployApp({ place, createModelRecord });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: { ...DEPLOY_BODY, allowAutoMove: false },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(createModelRecord.mock.calls[0]?.[0]).toMatchObject({ allowAutoMove: false });
+  });
+
+  it('deploy without the field leaves the default to the repository', async () => {
+    const place: Mock = vi.fn(() => PLACEMENT);
+    const createModelRecord = vi.fn((params: Record<string, unknown>) =>
+      Promise.resolve(storeRecord({ ...params, id: 'rec-1' })),
+    );
+    const { app } = buildDeployApp({ place, createModelRecord });
+
+    const res = await app.inject({ method: 'POST', url: '/api/v1/models', payload: DEPLOY_BODY });
+
+    expect(res.statusCode).toBe(202);
+    expect(createModelRecord.mock.calls[0]?.[0].allowAutoMove).toBeUndefined();
+  });
+
+  it('rejects a non-boolean allowAutoMove at deploy', async () => {
+    const { app } = buildDeployApp({ place: vi.fn(() => PLACEMENT) });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: { ...DEPLOY_BODY, allowAutoMove: 'no' },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ code: string }>().code).toBe('INVALID_REQUEST');
+    expect(res.json<{ error: string }>().error).toContain('allowAutoMove must be a boolean');
+  });
+
+  it.each([true, false])('serializes allowAutoMove: %s on ModelDetail', async (value) => {
+    const { app } = buildDeployApp({
+      findByName: vi.fn(() => Promise.resolve(storeRecord({ allowAutoMove: value }))),
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/api/v1/models/m1' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json<{ allowAutoMove?: boolean }>().allowAutoMove).toBe(value);
+  });
+
+  it('update accepts an omitted allowAutoMove and passes undefined (keep stored value)', async () => {
+    const { app, updateModel } = buildUpdateApp();
+
+    const res = await app.inject({ method: 'PUT', url: '/api/v1/models/m1', payload: UPDATE_BODY });
+
+    expect(res.statusCode).toBe(200);
+    expect(updateModel.mock.calls[0]?.[1].allowAutoMove).toBeUndefined();
+  });
+
+  it('update forwards allowAutoMove: false', async () => {
+    const { app, updateModel } = buildUpdateApp();
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/m1',
+      payload: { ...UPDATE_BODY, allowAutoMove: false },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(updateModel.mock.calls[0]?.[1]).toMatchObject({ allowAutoMove: false });
+  });
+
+  it('rejects a non-boolean allowAutoMove at update', async () => {
+    const { app, updateModel } = buildUpdateApp();
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/m1',
+      payload: { ...UPDATE_BODY, allowAutoMove: 'no' },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ code: string }>().code).toBe('INVALID_REQUEST');
+    expect(updateModel).not.toHaveBeenCalled();
   });
 });
 
@@ -4741,6 +4888,7 @@ describe('model export / import', () => {
     pinned: false,
     allowCoLocation: false,
     allowUnsafeWeights: false,
+    allowAutoMove: true,
     createdAt: new Date('2026-12-10T12:00:00.000Z'),
     updatedAt: new Date('2026-12-10T12:00:00.000Z'),
   };
@@ -4769,6 +4917,23 @@ describe('model export / import', () => {
     expect(text).not.toContain('lastInferenceAt');
     expect(text).not.toContain('"state"');
     expect(text).not.toContain('createdAt');
+  });
+
+  it('export omits allowAutoMove when true and emits allowAutoMove: false when false', async () => {
+    const exportDoc = async (record: typeof MODEL_RECORD) => {
+      const { app } = buildApp({
+        findAll: vi.fn(() => Promise.resolve([record])),
+        getAllInstances: vi.fn(() => Promise.resolve([])),
+      });
+      const res = await app.inject({ method: 'GET', url: '/api/v1/model-export?format=json' });
+      expect(res.statusCode).toBe(200);
+      return res.json<{ models: Array<Record<string, unknown>> }>();
+    };
+
+    const on = await exportDoc(MODEL_RECORD);
+    expect('allowAutoMove' in on.models[0]).toBe(false);
+    const off = await exportDoc({ ...MODEL_RECORD, allowAutoMove: false });
+    expect(off.models[0].allowAutoMove).toBe(false);
   });
 
   it('serves application/yaml when asked', async () => {
@@ -5143,6 +5308,7 @@ models:
             pinned: false,
             allowCoLocation: false,
             allowUnsafeWeights: false,
+            allowAutoMove: true,
           };
           destroyResult = await executor.destroy('m1', 'req-1');
           createResult = await executor.create(entry, 'req-1');
@@ -5160,6 +5326,49 @@ models:
     expect(destroyResult).toEqual({ ok: true });
     // Without the claim release this is refused by `assertLaunchAllowed` (delete-in-progress).
     expect(createResult).toMatchObject({ ok: true, state: 'STOPPED' });
+  });
+
+  it('import executor create forwards allowAutoMove (#418)', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-automove-');
+    const markerDir = join(weightsDir, 'm1');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    const createModelRecord = vi.fn((params: Record<string, unknown>) =>
+      Promise.resolve({ ...MODEL_RECORD, ...params }),
+    );
+    const { app } = buildDeployApp({
+      weightsDir,
+      createModelRecord,
+      findByName: vi.fn(() => Promise.resolve(null)),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+      place: vi.fn(() => ({ workerId: 'w1', devices: [{ deviceIndex: 0 }] })),
+      modelImport: {
+        start: vi.fn(async (_input: unknown, executor: ModelImportExecutor) => {
+          const entry: NormalizedImportEntry = {
+            modelName: 'm1',
+            runnerType: 'vllm',
+            modelPath: markerDir,
+            requiredMemory: 1024,
+            tensorParallel: 1,
+            pinned: false,
+            allowCoLocation: false,
+            allowUnsafeWeights: false,
+            allowAutoMove: false,
+          };
+          await executor.create(entry, 'req-1');
+          return IMPORT_STATUS as never;
+        }),
+      },
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: importDocFor(markerDir),
+    });
+    expect(res.statusCode).toBe(202);
+    expect(createModelRecord.mock.calls[0]?.[0]).toMatchObject({ allowAutoMove: false });
   });
 
   it('reports a transient instance as transient-state for an import delete, with state and id', async () => {
@@ -5266,6 +5475,7 @@ models:
             pinned: false,
             allowCoLocation: false,
             allowUnsafeWeights: false,
+            allowAutoMove: true,
           };
           createResult = await executor.create(entry, 'req-1');
           return IMPORT_STATUS as never;
