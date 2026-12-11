@@ -447,3 +447,29 @@
   padding-top: 1rem;
   border-top: 3px dashed var(--sz-ink);
 }
+
+/* ---------- Film transcript storyboard ---------- */
+
+.md-typeset .grid.sz-storyboard {
+  grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr));
+}
+.md-typeset .grid.sz-storyboard > .card {
+  padding: 0.7rem 0.8rem 0.2rem;
+}
+.md-typeset .grid.sz-storyboard > .card > p:first-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.md-typeset .grid.sz-storyboard > .card img {
+  margin: 0;
+  border-width: 2px;
+  border-radius: 8px;
+  box-shadow: none;
+}
+.md-typeset .grid.sz-storyboard > .card blockquote {
+  border-left: 4px solid var(--sz-coral);
+  color: inherit;
+  font-size: 1.08em;
+  font-weight: 600;
+  margin: 0.6em 0;
+}

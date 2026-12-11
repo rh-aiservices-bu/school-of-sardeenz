@@ -5,7 +5,7 @@ and models are fish of different sizes. The job is to fill every tin properly an
 to the right fish.
 
 Press play for the whole story in 69 seconds. It is drawn live in your browser and has subtitles
-instead of sound.
+instead of sound; the [transcript](transcript.md) has the full narration, scene by scene.
 
 <div class="sz-film">
 <iframe src="../assets/films/cannery/index.html" title="Every Gigabyte: the Sardeenz cannery film" loading="lazy" allowfullscreen></iframe>
@@ -60,9 +60,6 @@ The same colours and shapes are used on every page.
 
     - **Slicing.** Real GPU slicing profiles (NVIDIA MIG) depend on the GPU model and include
       mixed layouts. The pictures only show that slice sizes are fixed in advance.
-    - **Mixed kinds on one GPU.** Different engines run side by side on the same worker by
-      design. A vLLM model and an MLServer model sharing one physical GPU, as drawn, has not been
-      verified on hardware yet.
     - **Memory as a length.** Sardeenz places models using the memory you declare for each one.
       The memory it measures on the GPU is shown to you as telemetry.
     - **Sleep.** Not every engine can sleep. One that cannot is stopped and started again

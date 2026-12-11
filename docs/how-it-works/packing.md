@@ -49,8 +49,8 @@ the right._
 
 Models of different kinds can be neighbours because each runner brings its own engine with it.
 An engine is packaged as a single file (an Apptainer SIF image) containing everything it needs,
-so two versions of vLLM, or vLLM and MLServer, run next to each other on one worker without
-sharing any software.
+so two versions of vLLM, or vLLM and MLServer, run next to each other on one worker, and on the
+same physical GPU, without sharing any software.
 
 !!! note "Declared memory and measured memory"
 

@@ -12,7 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `docs/how-it-works/` explain the mechanisms for newcomers — the wasted corner, packing by size,
   one front door, sleep/park/swap, and a who-is-who glossary — illustrated with stills from the
   "Every Gigabyte" cannery film. Both explainer films (`docs/assets/films/`) play live in the
-  browser from their drawing code, with a small player; no video files are added.
+  browser from their drawing code, with a small player; no video files are added. A transcript page
+  gives the narration for every scene of both films, with a still and a description of the scene.
 
 - **Helm chart and installer (ADR-046).** `deployment/helm/sardeenz/` is a Helm chart that renders
   the same stack as the Kustomize bases, and `deployment/install.sh` wraps it with cluster

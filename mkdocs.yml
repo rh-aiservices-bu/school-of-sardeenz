@@ -89,6 +89,7 @@ nav:
       - 3 · One front door: how-it-works/routing.md
       - 4 · Sleep, park, swap: how-it-works/sleep-and-wake.md
       - Who is who: how-it-works/glossary.md
+      - Film transcripts: how-it-works/transcript.md
       - Flow Visualizer: architecture-visualizer.html
   - Install & use:
       - usage/README.md
