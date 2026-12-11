@@ -142,10 +142,10 @@ function seriesLabel(metric: Record<string, string>, fallback = 'series'): strin
   return metric['reason'] ?? metric['instance'] ?? metric['device'] ?? fallback;
 }
 
-function parseRangeSeries(data: unknown): ChartPoint[][] {
+function parseRangeSeries(data: unknown, fallback = 'series'): ChartPoint[][] {
   if (!isPrometheusRangeResult(data)) return [];
   return data.data.result.map((series) => {
-    const name = seriesLabel(series.metric);
+    const name = seriesLabel(series.metric, fallback);
     return series.values.map(([ts, val]) => ({
       x: new Date(ts * 1000),
       y: parseFloat(val),
@@ -735,7 +735,12 @@ export function MetricsDashboard() {
     ];
   }, [latencySeriesP50, latencySeriesP95, latencySeriesP99]);
 
-  const throughputSeries = useMemo(() => parseRangeSeries(throughput.data), [throughput.data]);
+  // `sum by (model)` gives the bare `rate()` series with `model=""` a name too: the proxy only
+  // labels a request with its model on a successful outcome, so that bucket is every failure.
+  const throughputSeries = useMemo(
+    () => parseRangeSeries(throughput.data, t('series.failedRequests')),
+    [throughput.data, t],
+  );
 
   // Connections
   const connectionsData = connections.data as { active?: unknown; parked?: unknown } | undefined;

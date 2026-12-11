@@ -786,6 +786,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The throughput chart names its model-less series.** `sum by (model)` turns every failed
+  inference request into one `model=""` series (the proxy only sets the label on a successful
+  outcome), which the chart labelled "series" next to real model names. That legend entry now reads
+  **failed requests**; inspect `sardeenz_proxy_requests_total{model=""}` by `status` to see why they
+  failed.
+
 - **The Metrics charts name their lines.** Every multi-series line and area panel now renders a
   legend below the plot whose swatches use the same PatternFly scale as the series, so a two-model
   throughput chart says which line is which model. Request Throughput is aggregated per served model
