@@ -1,0 +1,165 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sardeenz-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-proxy
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: sardeenz-proxy
+  ports:
+    - name: inference
+      port: 8080
+      targetPort: inference
+---
+# Internal only: health, readiness, metrics and the preStop drain endpoint.
+apiVersion: v1
+kind: Service
+metadata:
+  name: sardeenz-proxy-admin
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-proxy-admin
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: sardeenz-proxy
+  ports:
+    - name: admin
+      port: 9099
+      targetPort: admin
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: sardeenz-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-proxy
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sardeenz-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.proxy.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sardeenz-proxy
+    spec:
+      {{- include "sardeenz.imagePullSecrets" . }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      # The proxy never calls the Kubernetes API.
+      automountServiceAccountToken: false
+      # Invariant: >= preStop delay (5) + parking timeout + shutdown drain seconds.
+      terminationGracePeriodSeconds: {{ .Values.proxy.terminationGracePeriodSeconds }}
+      # Soft spread: prefer one replica per node, still schedule on a single-node cluster.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-proxy
+      {{- include "sardeenz.scheduling" .Values.proxy }}
+      containers:
+        - name: proxy
+          image: {{ include "sardeenz.image" (dict "root" . "image" .Values.proxy.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          lifecycle:
+            preStop:
+              # Distroless image, no shell: the endpoint-propagation delay is served by holding
+              # this HTTP response before the kubelet sends SIGTERM.
+              httpGet:
+                path: /drain
+                port: admin
+          env:
+            - name: SARDEENZ_PROXY_LISTEN_ADDR
+              value: 0.0.0.0:8080
+            - name: SARDEENZ_ADMIN_ADDR
+              value: 0.0.0.0:9099
+            - name: SARDEENZ_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-redis-credentials
+                  key: SARDEENZ_REDIS_URL
+            - name: SARDEENZ_CONTROL_PLANE_URL
+              value: {{ include "sardeenz.controlPlaneUrl" . }}
+            - name: SARDEENZ_SERVICE_CA_PATH
+              value: /etc/sardeenz/service-ca/service-ca.crt
+            - name: SARDEENZ_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_API_TOKEN
+            # Absent from the Secret = inference port keyless.
+            - name: SARDEENZ_PROXY_INFERENCE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_PROXY_INFERENCE_API_KEY
+                  optional: true
+            {{- include "sardeenz.envMap" .Values.proxy.env }}
+          ports:
+            - name: inference
+              containerPort: 8080
+              protocol: TCP
+            - name: admin
+              containerPort: 9099
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.proxy.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ['ALL']
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: service-ca
+              mountPath: /etc/sardeenz/service-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        # CA bundle that validates the control plane's serving certificate.
+        - name: service-ca
+          configMap:
+            name: sardeenz-dashboard-service-ca
+            optional: true

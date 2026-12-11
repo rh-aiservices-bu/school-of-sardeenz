@@ -10,3 +10,5 @@ packages/contracts/specs/
 site/
 # Hand-formatted single-file canvas app; Prettier would explode its dense data tables
 docs/architecture-visualizer.html
+# Helm templates are Go templates, not YAML: Prettier cannot parse them
+deployment/helm/*/templates/

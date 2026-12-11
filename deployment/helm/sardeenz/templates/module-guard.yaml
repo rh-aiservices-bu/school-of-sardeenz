@@ -1,0 +1,117 @@
+{{- if .Values.moduleGuard.enabled }}
+{{- $selector := dict "matchLabels" (dict "kubernetes.io/metadata.name" .Release.Namespace) }}
+{{- if eq .Values.moduleGuard.selector "label" }}
+{{- $selector = dict "matchLabels" (dict "sardeenz.io/module-guard" "enforce") }}
+{{- end }}
+# PVC write protection. ServiceAccount RBAC does not gate a PVC's mount mode, so without these
+# policies any pod in the namespace could mount the runner store or the weights read-write and
+# tamper with them. Cluster-scoped; needs Kubernetes 1.30+ / OpenShift 4.17+.
+#
+# Modules: only the librarian (builds SIFs) and the control plane (imports catalog SIFs) may
+# write. The exemption reads the Pod's serviceAccountName because controller-created Pods are
+# admitted under the controller's identity, not the workload's.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: sardeenz-modules-readonly
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: ['v1']
+        operations: ['CREATE', 'UPDATE']
+        resources: ['pods', 'pods/ephemeralcontainers']
+  matchConditions:
+    - name: exclude-module-writers
+      expression: >-
+        !(object.spec.serviceAccountName in ['sardeenz-librarian', 'sardeenz-control-plane'])
+  variables:
+    - name: moduleVolumeNames
+      expression: >-
+        (has(object.spec.volumes) ? object.spec.volumes : []).filter(v,
+          has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'sardeenz-modules'
+        ).map(v, v.name)
+    - name: allContainers
+      expression: >-
+        object.spec.containers +
+        (has(object.spec.initContainers) ? object.spec.initContainers : []) +
+        (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+  validations:
+    - expression: >-
+        variables.allContainers.all(c,
+          !has(c.volumeMounts) ||
+          c.volumeMounts.all(m,
+            !(m.name in variables.moduleVolumeNames) || (has(m.readOnly) && m.readOnly == true)
+          )
+        )
+      message: 'The sardeenz-modules PVC must be mounted readOnly (only the librarian SA may write it).'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: sardeenz-modules-readonly-binding
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  policyName: sardeenz-modules-readonly
+  validationActions: ['Deny']
+  matchResources:
+    namespaceSelector:
+      {{- toYaml $selector | nindent 6 }}
+---
+# Weights: only the control plane may write (ADR-042).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: sardeenz-weights-readonly
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: ['v1']
+        operations: ['CREATE', 'UPDATE']
+        resources: ['pods', 'pods/ephemeralcontainers']
+  matchConditions:
+    - name: exclude-weights-writer
+      expression: >-
+        !(has(object.spec.serviceAccountName) && object.spec.serviceAccountName == 'sardeenz-control-plane')
+  variables:
+    - name: weightsVolumeNames
+      expression: >-
+        (has(object.spec.volumes) ? object.spec.volumes : []).filter(v,
+          has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == 'sardeenz-weights'
+        ).map(v, v.name)
+    - name: allContainers
+      expression: >-
+        object.spec.containers +
+        (has(object.spec.initContainers) ? object.spec.initContainers : []) +
+        (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+  validations:
+    - expression: >-
+        variables.allContainers.all(c,
+          !has(c.volumeMounts) ||
+          c.volumeMounts.all(m,
+            !(m.name in variables.weightsVolumeNames) || (has(m.readOnly) && m.readOnly == true)
+          )
+        )
+      message: 'The sardeenz-weights PVC must be mounted readOnly; only the sardeenz-control-plane ServiceAccount may write weights (ADR-042).'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: sardeenz-weights-readonly-binding
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  policyName: sardeenz-weights-readonly
+  validationActions: ['Deny']
+  matchResources:
+    namespaceSelector:
+      {{- toYaml $selector | nindent 6 }}
+{{- end }}

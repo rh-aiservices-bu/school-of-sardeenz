@@ -4,54 +4,109 @@
   <img src="img/sardeenz-highlander.png" alt="Sardeenz" width="600">
 </p>
 
-**High-density GPU workload orchestration platform.**
+**Serve more models than fit on your GPUs.**
 
-Sardeenz enables enterprise clusters to host and serve more accelerator-based workloads (LLMs, diffusion models, predictive models) than can fit simultaneously in device memory — without the operational overhead and resource rigidity of traditional frameworks.
+Sardeenz is a GPU workload orchestration platform for OpenShift. You deploy as many LLMs and
+predictive models as you like; Sardeenz keeps the ones in use loaded, puts idle ones to sleep, and
+wakes a sleeping model the moment a request arrives for it — the request simply waits a little
+longer. Clients see one stable OpenAI-compatible (or KServe V2) endpoint and never deal with
+which model is loaded where.
 
-Instead of letting Kubernetes allocate accelerators per-workload at the infrastructure level, Sardeenz permanently assigns accelerator blocks to persistent worker processes and manages workload placement at the application level (L7). Kubernetes sees static, warm containers. Sardeenz sees a fluid canvas of device memory that can be packed, swapped, or put to sleep on the fly.
+It works by taking GPU memory scheduling away from Kubernetes. Instead of one pod per model, each
+holding a whole GPU, long-running worker pods own the GPUs and Sardeenz packs, moves, sleeps and
+evicts models inside them.
 
-## Architecture
+## What you get
 
-The platform comprises four decoupled components:
+- **One inference endpoint** for every model — OpenAI-compatible (`/openai/v1`) for vLLM, Open
+  Inference Protocol (`/oip/v2`) for MLServer.
+- **Sleep and wake on demand** — requests for a sleeping model are held and answered once it is
+  back, instead of failing.
+- **Automatic eviction and packing** — the least recently used model sleeps when another needs
+  the memory; several models can share one GPU.
+- **Automatic GPU rebalancing** (opt-in) — moves a model to another GPU when one runs under memory
+  pressure.
+- **An admin dashboard** — deploy models, watch GPUs and measured memory, read logs, test in a
+  playground.
+- **A runner catalog** — import ready-made, signed inference engines (vLLM, MLServer) with one
+  click.
 
-| Component           | Role                                                                   |
-| ------------------- | ---------------------------------------------------------------------- |
-| **Routing Proxy**   | High-performance request routing with connection parking               |
-| **Control Plane**   | Orchestration, scheduling, device memory management                    |
-| **Admin Dashboard** | Web UI for model management and cluster monitoring                     |
-| **Engine Runners**  | Abstraction layer for different inference engines (vLLM, Triton, etc.) |
+## Quick start
 
-For the full architecture description, diagrams, and request flows, see the [Architecture Overview](docs/architecture/overview.md).
-The documentation is published at <https://rh-aiservices-bu.github.io/school-of-sardeenz/>, including an interactive
-[Architecture Flow Visualizer](https://rh-aiservices-bu.github.io/school-of-sardeenz/architecture-visualizer.html)
-that animates cluster bootstrap, deployment, inference, park-and-wake, eviction, moves, and failover.
+You need an OpenShift or OKD 4.17+ cluster with an NVIDIA GPU node, a ReadWriteMany StorageClass,
+cluster-admin rights, and `helm`.
 
-For individual design decisions, see the [ADRs](docs/architecture/adrs/).
+```bash
+git clone https://github.com/rh-aiservices-bu/school-of-sardeenz.git
+cd school-of-sardeenz
 
-## Getting Started
+deployment/install.sh \
+  --namespace sardeenz \
+  --rwx-storage-class <your-rwx-storage-class> \
+  --unsigned-runners   # evaluation; use --signing-key FILE to verify runner signatures
+```
 
-Clone the repo, then follow [First-Time Setup](docs/development/setup.md#first-time-setup): `npm install`, `make services`, and `make dev` start the proxy, control plane, dashboard, and BFF locally. Before `make dev`, copy `.env.example` to `.env` and set `SARDEENZ_API_TOKEN` / `SARDEENZ_WORKER_TOKEN`, or set `SARDEENZ_ALLOW_UNAUTHENTICATED_API=true` for local dev (the services fail closed at startup otherwise).
+The installer checks the cluster, installs everything, and prints the dashboard address and how
+to read the admin password. Then follow
+**[the installation guide](docs/usage/installation.md)** to import a runner, add model weights
+and deploy your first model — about 20 minutes end to end.
 
-## Development
+Prefer to drive it yourself? Sardeenz ships as a
+[Helm chart](deployment/helm/sardeenz/README.md) and as
+[Kustomize manifests](deployment/README.md); the installer is a thin wrapper around the chart.
 
-See [`docs/development/setup.md`](docs/development/setup.md) for prerequisites, dev services, and common commands, and [`AGENTS.md`](AGENTS.md) for the repository map.
+## Documentation
 
-## Deployment
+The documentation is published at **<https://rh-aiservices-bu.github.io/school-of-sardeenz/>**.
 
-See [`deployment/`](deployment/README.md) for the Kustomize manifests,
-[`docs/usage/deployment-security.md`](docs/usage/deployment-security.md) for the security
-requirements, and [`docs/usage/runner-catalog.md`](docs/usage/runner-catalog.md) for importing
-runner SIFs. To serve predictive or Hugging Face models, follow
-[`docs/usage/mlserver-models.md`](docs/usage/mlserver-models.md).
+| I want to…                                      | Read                                                                                                                                                                             |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Install Sardeenz and deploy a first model       | [Installation](docs/usage/installation.md)                                                                                                                                       |
+| Add inference engines                           | [Runner catalog](docs/usage/runner-catalog.md)                                                                                                                                   |
+| Serve scikit-learn, ONNX or Hugging Face models | [Deploying models with MLServer](docs/usage/mlserver-models.md)                                                                                                                  |
+| Let users log in with OpenShift accounts        | [OpenShift OAuth RBAC](docs/usage/openshift-rbac.md)                                                                                                                             |
+| Harden an installation for production           | [Deployment Security](docs/usage/deployment-security.md)                                                                                                                         |
+| Upgrade, monitor and recover a running system   | [Operations](docs/usage/operations.md)                                                                                                                                           |
+| Call or automate the APIs                       | [API Reference](docs/usage/api-reference.md)                                                                                                                                     |
+| Understand how it works                         | [Architecture Overview](docs/architecture/overview.md) and the [interactive flow visualizer](https://rh-aiservices-bu.github.io/school-of-sardeenz/architecture-visualizer.html) |
+| Contribute code                                 | [Development Setup](docs/development/setup.md)                                                                                                                                   |
 
-## Project Status
+## How it works
 
-Phases 0–5 and milestones M2–M18 and M20 are complete and merged to `dev`. M19 (Deployment, Release
-& Docs Hygiene) is nearly done — its Phase 5 track, the image/supply-chain hardening (#266), the
-ADR-016 wording reconciliation (#267) and the docs/contracts items (#248, #249, #268) are merged,
-with #315 (cluster-only) and one deploy-only image rollout proof outstanding. Releases: `v0.2.0`
-(2026-09-15) and 0.2.1 (2026-10-29, not yet tagged, recorded in [`CHANGELOG.md`](CHANGELOG.md)). See
-[`docs/project/status.md`](docs/project/status.md) for details and the [overall plan](docs/project/overall-plan.md) for the delivery phases.
+Four components, decoupled through OpenAPI contracts:
+
+| Component           | Role                                                                                   |
+| ------------------- | -------------------------------------------------------------------------------------- |
+| **Routing Proxy**   | Receives inference requests, holds ("parks") them while a model wakes, forwards them.  |
+| **Control Plane**   | Decides where models run: placement, sleep/wake, eviction, moves, GPU memory tracking. |
+| **Admin Dashboard** | Web UI for models, workers, runners, weights, metrics and the playground.              |
+| **Workers**         | Long-running GPU pods that launch one inference engine ("runner") per model.           |
+
+The [Architecture Overview](docs/architecture/overview.md) has the diagrams and request flows;
+individual design decisions are recorded as [ADRs](docs/architecture/adrs/).
+
+## Contributing
+
+Run the whole stack locally, without a GPU, using stub workers:
+
+```bash
+npm install
+cp .env.example .env    # then set SARDEENZ_ALLOW_UNAUTHENTICATED_API=true for local development
+make services           # PostgreSQL + Valkey in containers
+make dev-full           # proxy, control plane, dashboard and one stub worker
+```
+
+[Development Setup](docs/development/setup.md) has the prerequisites and everyday commands;
+[`AGENTS.md`](AGENTS.md) maps the repository. Branch from `dev` and open pull requests against
+`dev`. Report security issues as described in [`SECURITY.md`](SECURITY.md).
+
+## Project status
+
+Sardeenz v2 is under active development and is the successor to the
+[v1 prototype](https://github.com/rh-aiservices-bu/sardeenz). The latest tagged release is
+`v0.2.0`; `dev` carries everything since, listed in [`CHANGELOG.md`](CHANGELOG.md). The bundled
+PostgreSQL and Valkey are evaluation-grade — use external services for production. Delivered and
+planned work is tracked in [`docs/project/status.md`](docs/project/status.md).
 
 ## License
 

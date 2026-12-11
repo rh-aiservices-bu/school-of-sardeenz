@@ -1,0 +1,250 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sardeenz-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+---
+# Leader election uses one Lease in the release namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sardeenz-control-plane-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ['coordination.k8s.io']
+    resources: ['leases']
+    verbs: ['create', 'delete', 'get', 'update']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sardeenz-control-plane-leader-election
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sardeenz-control-plane-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: sardeenz-control-plane
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sardeenz-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-control-plane
+    {{- include "sardeenz.labels" . | nindent 4 }}
+  {{- if .Values.openshift.enabled }}
+  annotations:
+    # The service-ca operator issues the API listener's serving certificate into this Secret.
+    service.beta.openshift.io/serving-cert-secret-name: {{ .Values.controlPlane.tls.secretName }}
+  {{- end }}
+spec:
+  selector:
+    app.kubernetes.io/name: sardeenz-control-plane
+  ports:
+    # The API port serves HTTPS; the port name stays `http` because policies target names.
+    - name: http
+      port: 3000
+      targetPort: http
+      appProtocol: https
+    # Scrape/probe surface (/metrics, /healthz, /readyz).
+    - name: admin
+      port: 3001
+      targetPort: admin
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: sardeenz-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-control-plane
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sardeenz-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.controlPlane.replicas }}
+  # A follower is Ready and answers leader-gated routes 503 NOT_LEADER, which clients retry;
+  # the surge pod takes the Lease when the old pod exits.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-control-plane
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sardeenz-control-plane
+    spec:
+      serviceAccountName: sardeenz-control-plane
+      {{- include "sardeenz.imagePullSecrets" . }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        {{- with .Values.controlPlane.podSecurityContext }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- include "sardeenz.scheduling" .Values.controlPlane }}
+      containers:
+        - name: control-plane
+          image: {{ include "sardeenz.image" (dict "root" . "image" .Values.controlPlane.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: SARDEENZ_CONTROL_PLANE_LISTEN_ADDR
+              value: 0.0.0.0:3000
+            - name: SARDEENZ_CONTROL_PLANE_ADMIN_ADDR
+              value: 0.0.0.0:3001
+            # API-listener TLS: without the serving-cert Secret the pod does not start (fail closed).
+            - name: SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH
+              value: /etc/sardeenz/tls/tls.crt
+            - name: SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH
+              value: /etc/sardeenz/tls/tls.key
+            - name: SARDEENZ_SERVICE_CA_PATH
+              value: /etc/sardeenz/service-ca/service-ca.crt
+            - name: SARDEENZ_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-redis-credentials
+                  key: SARDEENZ_REDIS_URL
+            - name: SARDEENZ_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-postgres-credentials
+                  key: SARDEENZ_DATABASE_URL
+            - name: SARDEENZ_LEASE_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_EXTRA_CA_CERTS
+              value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+            - name: SARDEENZ_MODULES_DIR
+              value: /modules
+            - name: SARDEENZ_WEIGHTS_DIR
+              value: /weights
+            - name: HOME
+              value: /tmp/sardeenz
+            - name: APPTAINER_AUTH_FILE
+              value: /etc/sardeenz/registry/auth.json
+            - name: SARDEENZ_VERIFY_SIF
+              value: {{ .Values.sifVerification.enabled | toString | quote }}
+            - name: SARDEENZ_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_API_TOKEN
+            - name: SARDEENZ_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_WORKER_TOKEN
+            - name: SARDEENZ_WEIGHTS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_WEIGHTS_API_TOKEN
+            {{- include "sardeenz.envMap" .Values.controlPlane.env }}
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+            - name: admin
+              containerPort: 3001
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.controlPlane.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ['ALL']
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+          volumeMounts:
+            - name: modules
+              mountPath: /modules
+            # Read-write: the control plane is the ONLY writer of the weights claim (ADR-042).
+            - name: weights
+              mountPath: /weights
+            - name: signing-key
+              mountPath: /etc/sardeenz/keys
+              readOnly: true
+            - name: tls
+              mountPath: /etc/sardeenz/tls
+              readOnly: true
+            - name: service-ca
+              mountPath: /etc/sardeenz/service-ca
+              readOnly: true
+            - name: registry-auth
+              mountPath: /etc/sardeenz/registry
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: modules
+          persistentVolumeClaim:
+            claimName: sardeenz-modules
+        - name: weights
+          persistentVolumeClaim:
+            claimName: sardeenz-weights
+        - name: signing-key
+          configMap:
+            name: sardeenz-sif-signing-pubkey
+            optional: true
+        # Not optional: no Secret, no listener — the pod must not start plaintext by accident.
+        - name: tls
+          secret:
+            secretName: {{ .Values.controlPlane.tls.secretName }}
+        - name: service-ca
+          configMap:
+            name: sardeenz-dashboard-service-ca
+            optional: true
+        # Registry credentials for importing from a private ORAS catalog (optional).
+        - name: registry-auth
+          secret:
+            secretName: sardeenz-librarian-registry
+            optional: true
+            items:
+              - key: .dockerconfigjson
+                path: auth.json
+        - name: tmp
+          emptyDir: {}

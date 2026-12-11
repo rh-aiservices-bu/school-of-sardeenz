@@ -85,13 +85,15 @@ nav:
           - Structured Output Compatibility: architecture/components/structured-output-compatibility.md
   - Usage:
       - usage/README.md
-      - API Reference: usage/api-reference.md
+      - Installation: usage/installation.md
       - Runner Catalog: usage/runner-catalog.md
       - MLServer Models: usage/mlserver-models.md
-      - OpenShift RBAC: usage/openshift-rbac.md
+      - Model Export / Import: usage/model-export-import.md
+      - API Reference: usage/api-reference.md
       - Deployment Security: usage/deployment-security.md
-      - Request IDs: usage/request-ids.md
+      - OpenShift RBAC: usage/openshift-rbac.md
       - Operations: usage/operations.md
+      - Request IDs: usage/request-ids.md
   - Development:
       - development/README.md
       - Setup: development/setup.md

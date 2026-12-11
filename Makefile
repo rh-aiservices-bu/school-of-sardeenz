@@ -6,7 +6,7 @@ COMPOSE := $(shell if command -v podman-compose >/dev/null 2>&1; then echo "podm
 
 .PHONY: help all lint lint-specs format format-check typecheck test test-deployment test-integration \
         test-coverage test-python test-python-deps codegen verify-image-pins \
-        python-constraints verify-dependabot-coverage clean services services-stop \
+        python-constraints verify-dependabot-coverage verify-helm-chart clean services services-stop \
         dev dev-full dev-full-logged dev-cp dev-bff dev-dashboard dev-proxy \
         dev-worker dev-worker-2 dev-worker-stop docs-deps docs-build docs-serve
 
@@ -111,6 +111,7 @@ endif
 test-deployment: ## Test deployment/publishing shell orchestration (no cluster required)
 	./tests/deployment/test-build-sif.sh
 	./tests/deployment/test-build-runner-sif.sh
+	./tests/deployment/test-install.sh
 
 test-integration: ## Integration tests (needs compose services; self-skips when unavailable — CI asserts executed counts)
 	npm run test:integration -w @sardeenz/control-plane
@@ -165,6 +166,9 @@ verify-image-pins: ## Verify every Dockerfile/Containerfile FROM is digest-pinne
 
 verify-dependabot-coverage: ## Verify runner dirs have Dependabot entries and prereq images are pinned
 	node tests/container-images/verify-dependabot-coverage.mjs
+
+verify-helm-chart: ## Lint the Helm chart and prove it renders the same stack as the Kustomize bases (needs helm + kustomize)
+	node tests/deployment/verify-helm-chart.mjs
 
 clean: ## Remove all build artifacts
 	rm -rf node_modules dist build coverage

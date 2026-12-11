@@ -1,0 +1,45 @@
+{{- if .Values.openshift.enabled }}
+{{- if .Values.routes.dashboard.enabled }}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: sardeenz-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  {{- with .Values.routes.dashboard.host }}
+  host: {{ . | quote }}
+  {{- end }}
+  to:
+    kind: Service
+    name: sardeenz-dashboard
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+{{- end }}
+{{- if .Values.routes.inference.enabled }}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: sardeenz-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  {{- with .Values.routes.inference.host }}
+  host: {{ . | quote }}
+  {{- end }}
+  to:
+    kind: Service
+    name: sardeenz-proxy
+  port:
+    targetPort: inference
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+{{- end }}
+{{- end }}

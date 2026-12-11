@@ -1,0 +1,12 @@
+# Values that switch off every convenience the chart adds on top of the Kustomize bases, so the
+# render can be compared resource-for-resource with `kustomize build deployment/`.
+# Used only by tests/deployment/verify-helm-chart.mjs — not an install profile.
+secrets:
+  create: false
+routes:
+  dashboard:
+    enabled: false
+storage:
+  keepOnUninstall: false
+moduleGuard:
+  selector: label

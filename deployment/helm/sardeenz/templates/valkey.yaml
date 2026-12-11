@@ -1,0 +1,109 @@
+{{- if .Values.valkey.enabled }}
+# Evaluation-grade Valkey: one replica, no HA. For production point secrets.externalRedisUrl at
+# a managed Valkey/Redis and set valkey.enabled=false.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sardeenz-redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+  {{- include "sardeenz.pvcAnnotations" . }}
+spec:
+  accessModes: ['ReadWriteOnce']
+  resources:
+    requests:
+      storage: {{ .Values.valkey.storage.size }}
+  {{- include "sardeenz.storageClass" .Values.valkey.storage.storageClassName }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sardeenz-redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: sardeenz-redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sardeenz-redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-redis
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sardeenz-redis
+    spec:
+      {{- include "sardeenz.imagePullSecrets" . }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: valkey
+          image: {{ .Values.valkey.image }}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: BIND_ADDRESS
+              value: 0.0.0.0
+            # The sclorg image enables requirepass when VALKEY_PASSWORD is set.
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-redis-credentials
+                  key: REDIS_PASSWORD
+          ports:
+            - name: redis
+              containerPort: 6379
+              protocol: TCP
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-cli ping
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-cli ping
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: redis
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.valkey.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ['ALL']
+            runAsNonRoot: true
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/valkey/data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: sardeenz-redis
+{{- end }}

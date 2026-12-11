@@ -6,6 +6,25 @@ The runner catalog lets operators browse a curated list of engine runners and **
 After importing MLServer, follow [Deploying models with MLServer](mlserver-models.md) for supported
 formats, model directory layout, and `model-settings.json` examples.
 
+## Import a runner
+
+1. Open **Runner Catalog** in the dashboard. Each card is one runner version; **Refresh** re-reads
+   the catalog.
+2. Select **Import** on the runner you want. The card shows download progress, then `IMPORTED`.
+3. Deploy a model with it: on **Models → Deploy Model**, choose the matching **Runner Type** and
+   pick the imported runner as **Runtime Module**.
+
+An **update available** marker means the catalog now offers a newer build of a runner you
+imported; **Re-import** installs it. **Uninstall** removes a runner no running model uses.
+
+Imports verify the runner's signature against the public key the installation was given. If an
+import fails on verification, see [Unsigned SIFs](#unsigned-sifs-experimentation-only). A catalog
+hosted in a private registry needs a pull credential — the `sardeenz-librarian-registry` Secret
+described in [`deployment/control-plane/`](../../deployment/control-plane/README.md#what-the-import-path-needs).
+
+The rest of this page is reference: how the catalog and imports behave in detail, the
+configuration variables, publishing your own runners and writing your own catalog.
+
 ## How it works
 
 - **Official runners** are built + signed, then pushed to an OCI registry as **ORAS** artifacts

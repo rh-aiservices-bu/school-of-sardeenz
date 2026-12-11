@@ -245,6 +245,34 @@ jobs:
       - name: promtool check rules
         run: '"$RUNNER_TEMP/promtool" check rules "$RUNNER_TEMP/sardeenz-prometheus-rules.yaml"'
 
+  helm:
+    name: helm chart (parity with kustomize)
+    needs: triage
+    if: always() && (needs.triage.result == 'skipped' || needs.triage.outputs.tested != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # helm and kustomize come from the GitHub-hosted runner image: nothing is downloaded here.
+      # The step fails loudly if either is missing, so an image change cannot skip the gate.
+      - name: Show tool versions
+        run: |
+          helm version --short
+          kustomize version
+      # Lints the chart, proves its default-equivalent render equals `kustomize build deployment/`
+      # resource for resource, and renders the install scenarios (ADR-046). No cluster involved.
+      - name: Verify the Helm chart against the Kustomize bases
+        run: make verify-helm-chart
+
   # Container image builds are NOT part of PR CI: the publish workflow
   # (publish-images.yml) builds and pushes only the images impacted by a merge
   # to dev, tagged with the merge commit's short sha.

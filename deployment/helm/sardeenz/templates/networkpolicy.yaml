@@ -1,0 +1,209 @@
+{{- if .Values.networkPolicy.enabled }}
+# One allow policy per flow against a namespace default-deny. The flow table lives in
+# docs/usage/deployment-security.md — add a rule here for every new flow.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sardeenz-default-deny-ingress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-default-deny-ingress
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress: []
+{{- if .Values.valkey.enabled }}
+---
+# Only the four components that hold SARDEENZ_REDIS_URL may reach Valkey.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sardeenz-redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-redis
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-redis
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-control-plane
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-proxy
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-dashboard
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-worker
+      ports:
+        - protocol: TCP
+          port: 6379
+{{- end }}
+{{- if .Values.postgresql.enabled }}
+---
+# Only the control plane talks to PostgreSQL.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sardeenz-postgres
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-postgres
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-control-plane
+      ports:
+        - protocol: TCP
+          port: 5432
+{{- end }}
+---
+# Control plane: API listener (3000) from the proxy and the dashboard BFF only; admin listener
+# (3001, /metrics) from the monitoring namespace only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sardeenz-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-control-plane
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-control-plane
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-proxy
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-dashboard
+      ports:
+        - protocol: TCP
+          port: 3000
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.monitoringNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: 3001
+---
+# Proxy: inference listener (8080) from the ingress router and the dashboard BFF (Playground);
+# admin listener (9099, /metrics) from the monitoring namespace only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sardeenz-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-proxy
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-proxy
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressNamespaceSelector | nindent 12 }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-dashboard
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.monitoringNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: 9099
+---
+# Dashboard: reachable from the ingress router only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sardeenz-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-dashboard
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-dashboard
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressNamespaceSelector | nindent 12 }}
+      ports:
+        - protocol: TCP
+          port: 4000
+---
+# Worker: the control plane reaches the agent port and each runner's management port; the proxy
+# reaches each runner's engine port only. Ports are listed one by one, never as a range: the
+# gRPC (+2) and metrics (+3) ports of every 4-port runner block stay unreachable on purpose.
+# Generated from worker.port / worker.runnerPortStart / worker.maxRunners, the same values the
+# worker Deployment's environment is rendered from.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sardeenz-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-worker
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-worker
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-control-plane
+      ports:
+        - protocol: TCP
+          port: {{ int .Values.worker.port }}
+        {{- range $i := until (int .Values.worker.maxRunners) }}
+        - protocol: TCP
+          port: {{ add (int $.Values.worker.runnerPortStart) (mul $i 4) }}
+        {{- end }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: sardeenz-proxy
+      ports:
+        {{- range $i := until (int .Values.worker.maxRunners) }}
+        - protocol: TCP
+          port: {{ add (int $.Values.worker.runnerPortStart) (mul $i 4) 1 }}
+        {{- end }}
+{{- end }}

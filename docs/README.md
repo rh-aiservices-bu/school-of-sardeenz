@@ -9,6 +9,8 @@ It is the production-grade successor to the
 
 ## Start here
 
+- [**Installation**](usage/installation.md) — install Sardeenz on OpenShift with one command, then
+  import a runner, add weights and deploy your first model.
 - [**Architecture Flow Visualizer**](architecture-visualizer.html) — an interactive, animated
   walkthrough of the platform: cluster bootstrap, model deployment, the inference hot path,
   park-and-wake, LRU eviction, instance moves, control plane failover, and runner catalog imports.
@@ -17,8 +19,9 @@ It is the production-grade successor to the
 
 ## Sections
 
+- [`usage/`](usage/README.md) — Installing, operating and securing Sardeenz; deploying models; the
+  APIs
 - [`architecture/`](architecture/README.md) — System design, component specs, and design decisions
-- [`usage/`](usage/README.md) — User-facing guides, API reference, and deployment instructions
 - [`development/`](development/README.md) — Dev setup, coding standards, and contribution workflows
 
 ## Elsewhere

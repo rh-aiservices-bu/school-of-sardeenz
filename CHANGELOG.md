@@ -8,6 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Helm chart and installer (ADR-046).** `deployment/helm/sardeenz/` is a Helm chart that renders
+  the same stack as the Kustomize bases, and `deployment/install.sh` wraps it with cluster
+  preflight checks, namespace creation, rollout waiting and a login summary — a first install is
+  one command. Chart defaults add what Kustomize leaves to the operator: generated Secrets
+  (stable across upgrades, kept on uninstall), a generated inference API key, the dashboard Route,
+  namespace-derived control-plane URLs, a worker NetworkPolicy generated from the same values as
+  the worker's port environment, and PVC write protection that selects the release namespace by
+  name. The Kustomize bases stay the source of truth: the new `helm` CI job
+  (`make verify-helm-chart`, `tests/deployment/verify-helm-chart.mjs`) fails when the chart and
+  `kustomize build deployment/` differ in any resource. `tests/deployment/test-install.sh` (part of
+  `make test-deployment`) covers the installer against fake `oc`/`helm`. Not cluster-validated in
+  CI: the first installer run on a cluster is owner-run. ADR-046 is proposed.
+- **Installation guide.** `docs/usage/installation.md` takes a new user from prerequisites to a
+  first inference request (install, log in, import a runner, place weights, deploy, call the
+  model, upgrade, uninstall, troubleshooting) and is the entry point from the README and the
+  published site.
+
 - **Automatic GPU rebalancing (ADR-045, M29, #415–#424).** A leader-only rebalancer relieves
   measured memory pressure (NVML device ratio, kvcached pool ratio) on a shared GPU by moving one
   model with the existing make-before-break move transaction; it never stops, sleeps or evicts a
@@ -168,6 +185,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the write authorization.
 
 ### Changed
+
+- **Documentation rewritten for people installing and using Sardeenz.** The README now leads with
+  what Sardeenz does, a quick start and a task-oriented documentation map (its project-status
+  paragraph was several milestones stale); `docs/usage/README.md` and the site navigation are
+  grouped by task and list the previously unlinked Model Export / Import page;
+  `deployment/README.md` presents the three install paths, states OpenShift 4.17+ as the floor
+  (the admission policies need it; it said 4.15+), numbers the Kustomize steps, and its
+  other-namespace overlay example now carries the `SARDEENZ_CONTROL_PLANE_URL` patches without
+  which the proxy and dashboard could not verify the control plane's certificate. The "Kustomize,
+  no Helm" rule in `deployment/AGENTS.md` is replaced by the base-first, chart-mirrors rule.
 
 - **Starting an instance move is now callable from inside the control plane (M29, #416).** The move
   route's start logic sits behind an internal `MoveInitiationService` seam, with a read-only
