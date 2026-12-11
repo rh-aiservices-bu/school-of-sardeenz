@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Documentation site: "How it works" section and in-browser films.** Five new pages under
+  `docs/how-it-works/` explain the mechanisms for newcomers — the wasted corner, packing by size,
+  one front door, sleep/park/swap, and a who-is-who glossary — illustrated with stills from the
+  "Every Gigabyte" cannery film. Both explainer films (`docs/assets/films/`) play live in the
+  browser from their drawing code, with a small player; no video files are added.
+
 - **Helm chart and installer (ADR-046).** `deployment/helm/sardeenz/` is a Helm chart that renders
   the same stack as the Kustomize bases, and `deployment/install.sh` wraps it with cluster
   preflight checks, namespace creation, rollout waiting and a login summary — a first install is
@@ -185,6 +191,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the write authorization.
 
 ### Changed
+
+- **Documentation site look and home page.** The MkDocs site uses a Sardeenz theme drawn from the
+  logo and the cannery film (`docs/stylesheets/sardeenz.css`: navy, logo blue, cream, coral; self-hosted
+  Archivo and Big Shoulders Display fonts, OFL), a new landing page, and a navigation that leads with
+  "How it works" and "Install & use". The Flow Visualizer is unchanged and linked from both
+  "How it works" and "Architecture".
 
 - **Documentation rewritten for people installing and using Sardeenz.** The README now leads with
   what Sardeenz does, a quick start and a task-oriented documentation map (its project-status

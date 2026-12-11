@@ -1,0 +1,14 @@
+Code-drawn explainer films, embedded on the documentation site's "How it works" page.
+
+cannery/  "Every Gigabyte"     (lib.js, world.js, film.js, timeline.json, fonts/)
+iso/      "Twenty-Four Cubes"  (engine.js, film.js, main.js, fonts/)
+
+These files are byte-identical copies of the film sources in docs/films/ on the branch
+ccr-95fd76c6-6fls3e, where the treatments, fact sheets, narration and the rendered videos
+live. Do not edit them here: change the film at its source and copy it again.
+
+Added for the site: player.js, player.css and the two index.html pages, which play a film in
+the browser by calling the film's own render(t) hook. The stills in ../how-it-works/ were
+rendered from the cannery film the same way, with subtitles switched off.
+
+Third-party material and licences: CREDITS.txt in each folder.

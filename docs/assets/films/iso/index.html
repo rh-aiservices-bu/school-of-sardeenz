@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Twenty-Four Cubes — the Sardeenz isometric film</title>
+    <style>
+      @font-face{font-family:'Jost';src:url('fonts/jost400.woff2') format('woff2');font-weight:400}
+      @font-face{font-family:'Jost';src:url('fonts/jost500.woff2') format('woff2');font-weight:500}
+      @font-face{font-family:'Jost';src:url('fonts/jost600.woff2') format('woff2');font-weight:600}
+      @font-face{font-family:'Jost';src:url('fonts/jost700.woff2') format('woff2');font-weight:700}
+    </style>
+    <link rel="stylesheet" href="../player.css" />
+  </head>
+  <body data-poster="38">
+    <div id="fit" style="background:#efeae0"><div id="film"><canvas id="c" width="1920" height="1080"></canvas></div><button id="big" type="button" aria-label="Play the film"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2l10 6-10 6z"/></svg></button></div>
+    <div id="bar"><button id="toggle" type="button" aria-label="Play"></button><input id="seek" type="range" min="0" max="60" step="0.04" value="0" aria-label="Position in the film"><span id="clock">0:00</span><span id="note">silent · subtitled</span></div>
+    <script type="module" src="main.js"></script>
+    <script src="../player.js"></script>
+  </body>
+</html>
