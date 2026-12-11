@@ -86,6 +86,8 @@ describe('Runner Stub Contract Endpoints', () => {
       expect(device.memoryTotalBytes).toBe(24_000_000_000);
       // Should be using memory when READY (not sleeping)
       expect(device.memoryUsedBytes).toBeGreaterThan(0);
+      // Stub figure is the runner's own ledger share (#244): runner-scope, not device-scope.
+      expect(device.attribution).toBe('runner');
     });
   });
 
@@ -163,6 +165,10 @@ describe('Runner Stub Contract Endpoints', () => {
       const data = (await response.json()) as MemoryReportResponse;
       expect(data.devices[0].memoryUsedBytes).toBe(0);
       expect(data.devices[1].memoryUsedBytes).toBe(0);
+      // Attribution sits outside the sleeping ternary, so sleeping rows keep the
+      // runner-scope label alongside the zeros (#244).
+      expect(data.devices[0].attribution).toBe('runner');
+      expect(data.devices[1].attribution).toBe('runner');
     });
 
     it('should transition back to READY on POST /wake', async () => {
@@ -218,22 +224,26 @@ describe('Runner Stub Contract Endpoints', () => {
       expect(data.code).toBe('BAD_REQUEST');
     });
 
-    it('should return 409 for POST /wake when not sleeping', async () => {
+    it('returns 200 and reports the current state for POST /wake when not sleeping', async () => {
       // Ensure we're in READY state
       const healthResponse = await fetch(`${baseUrl}/health`);
       const healthData = (await healthResponse.json()) as HealthResponse;
       expect(healthData.state).toBe('READY');
 
-      // Try to wake when not sleeping
+      // Contract (#323): /wake is idempotent — waking a non-sleeping runner is a no-op.
       const response = await fetch(`${baseUrl}/wake`, {
         method: 'POST',
       });
 
-      expect(response.status).toBe(409);
+      expect(response.status).toBe(200);
 
-      const data = (await response.json()) as ErrorResponse;
-      expect(data.code).toBe('INVALID_STATE');
-      expect(data.details!.currentState).toBe('READY');
+      const data = (await response.json()) as WakeResponse;
+      expect(data.state).toBe('READY');
+
+      // The no-op neither mutates the state machine nor the reported health state.
+      const healthAfter = await fetch(`${baseUrl}/health`);
+      const healthAfterData = (await healthAfter.json()) as HealthResponse;
+      expect(healthAfterData.state).toBe('READY');
     });
   });
 });

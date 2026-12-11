@@ -55,6 +55,7 @@ export interface WorkerMemoryReportInstance {
   modelName: string;
   deviceIndex: number;
   memoryUsedBytes: number;
+  attribution?: 'runner' | 'device';
 }
 
 export interface WorkerMemoryReport {
@@ -62,6 +63,8 @@ export interface WorkerMemoryReport {
   /** Always present post-doctrine: NVML-attributed in NVML mode, ledger-simulated otherwise. */
   instances: WorkerMemoryReportInstance[];
   reportedAt?: string;
+  /** Report-level provenance (#419): `nvml` only when the fleet was NVML-detected and every device was NVML-sampled. */
+  source?: 'nvml' | 'simulated';
 }
 
 // --- Runner stub: health / memory-report / capabilities / progress / sleep ---
@@ -77,6 +80,7 @@ export interface MemoryReportDevice {
   memoryUsedBytes: number;
   memoryTotalBytes: number;
   kvCache?: KVCacheStats;
+  attribution: 'runner' | 'device';
 }
 
 export interface MemoryReportResponse {

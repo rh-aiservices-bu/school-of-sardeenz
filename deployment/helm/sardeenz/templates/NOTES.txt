@@ -1,0 +1,54 @@
+Sardeenz {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
+
+1. Wait for the pods:
+
+     kubectl get pods -n {{ .Release.Namespace }} -w
+
+   The worker stays Pending until a node with a free NVIDIA GPU accepts it.
+
+2. Open the dashboard:
+{{ if and .Values.openshift.enabled .Values.routes.dashboard.enabled }}
+     echo "https://$(oc get route sardeenz-dashboard -n {{ .Release.Namespace }} -o jsonpath='{.spec.host}')"
+{{- else }}
+     kubectl port-forward -n {{ .Release.Namespace }} svc/sardeenz-dashboard 4000:4000   # then http://localhost:4000
+{{- end }}
+{{ if eq .Values.secrets.dashboard.authMode "simple" }}
+   Log in as "{{ .Values.secrets.dashboard.adminUsername }}" with the password from:
+
+     kubectl get secret sardeenz-dashboard-auth -n {{ .Release.Namespace }} -o jsonpath='{.data.ADMIN_PASSWORD}' | base64 -d
+{{- else }}
+   Log in with your OpenShift account. Grant access first (docs/usage/openshift-rbac.md):
+
+     oc adm policy add-role-to-user sardeenz-admin <user> --role-namespace={{ .Release.Namespace }} -n {{ .Release.Namespace }}
+{{- end }}
+
+3. Import a runner (Catalog page), add model weights (Weights page) and deploy a model
+   (Models page): docs/usage/installation.md#deploy-your-first-model
+{{ if .Values.secrets.inferenceApiKey.enabled }}
+4. Call a model through the inference API with the generated key:
+
+     kubectl get secret sardeenz-service-tokens -n {{ .Release.Namespace }} -o jsonpath='{.data.SARDEENZ_PROXY_INFERENCE_API_KEY}' | base64 -d
+{{- end }}
+{{- if not .Values.sifVerification.enabled }}
+
+WARNING: runner signature verification is OFF (sifVerification.enabled=false). Anything written
+to the runner store runs on your GPUs unverified. Use this only on a trusted evaluation cluster.
+{{- else if not .Values.sifVerification.publicKey }}
+
+NOTE: signature verification is on and no public key was given. The worker will not start until
+a ConfigMap named sardeenz-sif-signing-pubkey (key: sardeenz-sif-signing.pub) exists:
+
+     kubectl create configmap sardeenz-sif-signing-pubkey -n {{ .Release.Namespace }} \
+       --from-file=sardeenz-sif-signing.pub=<your-public-key-file>
+{{- end }}
+{{- if and .Values.moduleGuard.enabled (eq .Values.moduleGuard.selector "label") }}
+
+NOTE: moduleGuard.selector=label — the write protection is inactive until you label the namespace:
+
+     kubectl label namespace {{ .Release.Namespace }} sardeenz.io/module-guard=enforce
+{{- end }}
+{{- if not .Values.dashboard.publicUrl }}
+
+NOTE: dashboard.publicUrl is not set. Set it to the dashboard's https:// origin so session
+cookies are issued Secure (deployment/install.sh does this for you).
+{{- end }}

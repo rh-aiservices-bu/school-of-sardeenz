@@ -13,7 +13,7 @@ import type { CatalogSnapshot } from '../services/catalog-service.js';
 export function registerCatalogRoutes(app: FastifyInstance, deps: RouteDeps): void {
   async function view(snapshot: CatalogSnapshot) {
     const importedModules = await deps.moduleStore.listImportedModules();
-    return buildCatalogView(snapshot, importedModules, deps.moduleStore.getAllTransient());
+    return buildCatalogView(snapshot, importedModules, await deps.moduleStore.getAllTransient());
   }
 
   app.get('/api/v1/catalog', async (_request, reply) => {
@@ -21,6 +21,7 @@ export function registerCatalogRoutes(app: FastifyInstance, deps: RouteDeps): vo
     try {
       snapshot = await deps.catalogService.load();
     } catch (err) {
+      if (err instanceof ControlPlaneError) throw err;
       throw ControlPlaneError.catalogFetchFailed(err instanceof Error ? err.message : String(err));
     }
     return reply.code(200).send(await view(snapshot));
@@ -31,6 +32,7 @@ export function registerCatalogRoutes(app: FastifyInstance, deps: RouteDeps): vo
     try {
       snapshot = await deps.catalogService.refresh();
     } catch (err) {
+      if (err instanceof ControlPlaneError) throw err;
       throw ControlPlaneError.catalogFetchFailed(err instanceof Error ? err.message : String(err));
     }
     deps.moduleStore.notifyCatalogRefreshed();

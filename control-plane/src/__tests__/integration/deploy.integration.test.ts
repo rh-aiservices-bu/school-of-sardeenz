@@ -92,6 +92,7 @@ describe.skipIf(!AVAILABLE)('Deploy integration', () => {
     // Runner becomes READY after a short delay
     setTimeout(() => runner.setHealthState(RunnerState.READY), 200);
 
+    const startsBeforeDeploy = worker.startRequests.length;
     await harness.deployOrchestration.deployModel({
       protocol: Protocol.openai,
       modelName: MODEL,
@@ -105,10 +106,14 @@ describe.skipIf(!AVAILABLE)('Deploy integration', () => {
       devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
     });
 
+    // One deploy dispatches exactly one start (#288) — the CP never re-sends a start it cannot
+    // correlate, and the worker-side idempotency key is the instanceId it sent.
+    expect(worker.startRequests.length - startsBeforeDeploy).toBe(1);
+    expect(worker.startRequests.at(-1)?.instanceId).toBe(INSTANCE_ID);
+
     // The runtime module is forwarded to the worker's start-runner request (which the Apptainer
     // launcher resolves to /modules/vllm-0.21.sif).
     expect(worker.startRequests.at(-1)?.runtimeModule).toBe('vllm-0.21');
-    expect(worker.startRequests.at(-1)?.instanceId).toBe(INSTANCE_ID);
 
     const instance = await harness.lifecycle.getInstance(MODEL, INSTANCE_ID);
     expect(instance?.state).toBe(ModelLifecycleState.ACTIVE);
@@ -186,7 +191,7 @@ describe.skipIf(!AVAILABLE)('Deploy integration', () => {
     // Stop: drives runtime state to STOPPED then clears it, but keeps the DB row (registry
     // semantics, #121) — mirrors the stop route's background sequence minus modelRepository.delete.
     await harness.sleepWake.stopModel(MODEL, INSTANCE_ID, null);
-    await harness.lifecycle.removeInstance(MODEL, INSTANCE_ID);
+    await harness.lifecycle.removeInstance(MODEL, INSTANCE_ID, 'runner-stopped');
 
     const recordAfterStop = await harness.modelRepository.findByName(MODEL);
     expect(recordAfterStop).not.toBeNull();
@@ -638,4 +643,44 @@ describe.skipIf(!AVAILABLE)('Deploy integration', () => {
       expect(instance?.state).toBe(ModelLifecycleState.ERROR);
     },
   );
+
+  it('allowAutoMove: migration 011 default, create default, explicit false, update-absent keeps (#418)', async () => {
+    const update = {
+      runnerType: 'vllm',
+      modelPath: '/models/aam',
+      requiredMemory: 8_000_000_000,
+      tensorParallel: 1,
+      pinned: false,
+      allowCoLocation: false,
+      allowUnsafeWeights: false,
+    };
+
+    // A row inserted without the column (what a pre-011 row looks like) reads true.
+    await harness.db.query(
+      "INSERT INTO models (name, runner_type, model_path) VALUES ('aam-legacy', 'vllm', '/models/legacy')",
+    );
+    expect((await harness.modelRepository.findByName('aam-legacy'))?.allowAutoMove).toBe(true);
+
+    const created = await harness.modelRepository.create({
+      name: 'aam-default',
+      runnerType: 'vllm',
+      modelPath: '/models/aam',
+    });
+    expect(created.allowAutoMove).toBe(true);
+
+    const off = await harness.modelRepository.create({
+      name: 'aam-off',
+      runnerType: 'vllm',
+      modelPath: '/models/aam',
+      allowAutoMove: false,
+    });
+    expect(off.allowAutoMove).toBe(false);
+
+    // Absent on update keeps the stored value (M29 decision 1); explicit true overwrites it.
+    const kept = await harness.modelRepository.update('aam-off', update);
+    expect(kept?.allowAutoMove).toBe(false);
+    expect((await harness.modelRepository.findByName('aam-off'))?.allowAutoMove).toBe(false);
+    const on = await harness.modelRepository.update('aam-off', { ...update, allowAutoMove: true });
+    expect(on?.allowAutoMove).toBe(true);
+  });
 });

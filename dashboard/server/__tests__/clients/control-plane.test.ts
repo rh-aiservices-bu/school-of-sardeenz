@@ -1,14 +1,32 @@
+/* eslint-disable @typescript-eslint/no-unnecessary-type-assertion */
 // @vitest-environment node
+import { Headers } from 'undici';
+import { RebalancingMode } from '@sardeenz/types';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ControlPlaneClient } from '../../clients/control-plane.js';
+import {
+  CONTROL_PLANE_RETRY_DELAYS_MS,
+  CONTROL_PLANE_RETRY_PER_ATTEMPT_MS,
+  ControlPlaneClient,
+  perAttemptTimeoutMs,
+  type ProxyResult,
+} from '../../clients/control-plane.js';
+import { ClientDisconnectedError } from '../../clients/upstream-signal.js';
 import { BffError } from '../../errors.js';
+import { runWithRequestContext, setActor, setRequestId } from '../../request-context.js';
 import type { Config } from '../../config.js';
+
+/**
+ * The file's client retries with zero delays so every case stays sub-second; the production
+ * schedule is asserted on its own below (`CONTROL_PLANE_RETRY_DELAYS_MS`).
+ */
+const ZERO_DELAYS = [0, 0, 0, 0] as const;
 
 const mockConfig: Config = {
   listenAddr: '0.0.0.0',
   listenPort: 4000,
   logLevel: 'silent',
   controlPlaneUrl: 'http://cp.test',
+  serviceCaPath: '',
   redisUrl: 'redis://localhost:6379',
   redisKeyPrefix: 'sardeenz',
   prometheusUrl: 'http://prom.test',
@@ -17,6 +35,7 @@ const mockConfig: Config = {
   prometheusTenantNamespace: '',
   inferenceUrl: 'http://inference.test',
   maxConcurrentInferenceRequestsPerUser: 4,
+  upstreamTimeoutMs: 15_000,
   authMode: 'none',
   adminUsername: 'admin',
   adminPassword: '',
@@ -28,6 +47,7 @@ const mockConfig: Config = {
   k8sApiUrl: '',
   namespace: 'sardeenz',
   controlPlaneApiToken: '',
+  weightsApiToken: '',
   publicUrl: '',
   repoStatsUrl: '',
 };
@@ -38,6 +58,39 @@ function makeFetchResponse(status: number, body: unknown): Response {
     status,
     json: () => Promise.resolve(body),
   } as Response;
+}
+
+/** A gateway's HTML error page: the status is real, the body is not the contract's JSON. */
+function makeNonJsonResponse(status: number): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: () =>
+      Promise.reject(new SyntaxError('Unexpected token < at position 0, "<html>" is not JSON')),
+  } as Response;
+}
+
+/**
+ * A fetch that accepts the request and never answers — the shape of a control plane that is
+ * reachable at the TCP level but wedged. It rejects only when this client's own per-attempt
+ * abort fires, which is exactly the failure the retry loop has to classify.
+ */
+function hangingFetch(): typeof fetch {
+  // The BFF's tsconfig lib predates ES2024, so `Promise.withResolvers` is unavailable here.
+  return (_url: unknown, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) return; // never answers
+      const fail = (): void => {
+        // Preserve the abort reason instance: the client checks for its own timeout error.
+        reject(signal.reason instanceof Error ? signal.reason : new Error('attempt aborted'));
+      };
+      if (signal.aborted) {
+        fail();
+        return;
+      }
+      signal.addEventListener('abort', fail, { once: true });
+    });
 }
 
 // Helpers to extract typed call args from fetch spy
@@ -61,7 +114,7 @@ describe('ControlPlaneClient', () => {
   beforeEach(() => {
     fetchSpy.mockReset();
     vi.stubGlobal('fetch', fetchSpy);
-    client = new ControlPlaneClient(mockConfig);
+    client = new ControlPlaneClient(mockConfig, { delaysMs: ZERO_DELAYS });
   });
 
   describe('listModels', () => {
@@ -136,6 +189,58 @@ describe('ControlPlaneClient', () => {
       expect(firstCallInit().body).toBe(
         JSON.stringify({ targetWorkerId: 'worker-2', targetDeviceIndices: [1] }),
       );
+    });
+  });
+
+  describe('rebalancing (ADR-045)', () => {
+    it('getRebalancing GETs /api/v1/rebalancing', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+      await client.getRebalancing();
+      expect(firstCallUrl()).toBe('http://cp.test/api/v1/rebalancing');
+      expect(firstCallInit().method).toBe('GET');
+    });
+
+    it('setRebalancingMode PUTs { mode } with a JSON content type', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+      await client.setRebalancingMode(RebalancingMode.advisory);
+      expect(firstCallUrl()).toBe('http://cp.test/api/v1/rebalancing/mode');
+      expect(firstCallInit().method).toBe('PUT');
+      expect(firstCallInit().body).toBe(JSON.stringify({ mode: 'advisory' }));
+      expect((firstCallInit().headers as Record<string, string>)['Content-Type']).toBe(
+        'application/json',
+      );
+    });
+
+    it('applyRecommendation/dismissRecommendation POST the encoded path with no body', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+      await client.applyRecommendation('a/b');
+      await client.dismissRecommendation('c d');
+      const calls = fetchSpy.mock.calls as Array<[string, RequestInit]>;
+      expect(calls[0]?.[0]).toBe('http://cp.test/api/v1/rebalancing/recommendations/a%2Fb/apply');
+      expect(calls[1]?.[0]).toBe('http://cp.test/api/v1/rebalancing/recommendations/c%20d/dismiss');
+      for (const [, init] of calls) {
+        expect(init.method).toBe('POST');
+        expect(init.body).toBeUndefined();
+        expect(
+          (init.headers as Record<string, string> | undefined)?.['Content-Type'],
+        ).toBeUndefined();
+      }
+    });
+
+    it('setRebalancingMode returns 503 DATABASE_ERROR without retrying', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(503, { error: 'db', code: 'DATABASE_ERROR' }));
+      const result = await client.setRebalancingMode(RebalancingMode.off);
+      expect(result.status).toBe(503);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('applyRecommendation retries 503 NOT_LEADER', async () => {
+      fetchSpy
+        .mockResolvedValueOnce(makeFetchResponse(503, { error: 'x', code: 'NOT_LEADER' }))
+        .mockResolvedValueOnce(makeFetchResponse(202, {}));
+      const result = await client.applyRecommendation('11111111-1111-4111-8111-111111111111');
+      expect(result.status).toBe(202);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -273,5 +378,588 @@ describe('ControlPlaneClient', () => {
 
       expect(result).toBe(false);
     });
+
+    it('passes a timeout signal and reports unhealthy when the probe hangs', async () => {
+      // Emulate real fetch: a hung request rejects with the signal's abort reason.
+      // (Promise.withResolvers is not in the ES2022 lib this project typechecks against.)
+      fetchSpy.mockImplementation(
+        (_url: string, init: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init.signal?.addEventListener(
+              'abort',
+              () =>
+                reject(
+                  init.signal?.reason instanceof Error ? init.signal.reason : new Error('aborted'),
+                ),
+              { once: true },
+            );
+          }),
+      );
+      const slowClient = new ControlPlaneClient({ ...mockConfig, upstreamTimeoutMs: 30 });
+
+      await expect(slowClient.isHealthy()).resolves.toBe(false);
+      expect(firstCallInit().signal).toBeInstanceOf(AbortSignal);
+    });
+  });
+
+  describe('upstream signal', () => {
+    it('request() composes the provided signal with its per-attempt timeout', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, { models: [] }));
+      const controller = new AbortController();
+
+      await client.request('GET', '/api/v1/models', undefined, controller.signal);
+
+      // The caller's signal still governs the call; the per-attempt controller is raced with it
+      // so a single attempt can time out and be retried (#329).
+      const composed = firstCallInit().signal as AbortSignal;
+      expect(composed).toBeInstanceOf(AbortSignal);
+      expect(composed.aborted).toBe(false);
+      controller.abort();
+      expect(composed.aborted).toBe(true);
+    });
+
+    it('request() without a caller signal still bounds each attempt', async () => {
+      // The model-logs route streams through proxyRequest without a signal (that path stays
+      // untimed); request() always applies its own per-attempt bound.
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, { models: [] }));
+
+      await client.listModels();
+
+      expect(firstCallInit().signal).toBeInstanceOf(AbortSignal);
+    });
+
+    it('proxyRequest() with a signal passes it through', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+      const controller = new AbortController();
+
+      await client.proxyRequest('GET', '/api/v1/models', undefined, controller.signal);
+
+      expect(firstCallInit().signal).toBe(controller.signal);
+    });
+
+    it('request() maps a TimeoutError abort to 504 UPSTREAM_TIMEOUT', async () => {
+      fetchSpy.mockRejectedValue(
+        new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+      );
+
+      await expect(client.request('GET', '/api/v1/models')).rejects.toMatchObject({
+        statusCode: 504,
+        code: 'UPSTREAM_TIMEOUT',
+        details: { service: 'control-plane' },
+      });
+    });
+
+    it('request() rethrows ClientDisconnectedError untouched', async () => {
+      const reason = new ClientDisconnectedError();
+      fetchSpy.mockRejectedValue(reason);
+
+      await expect(client.request('GET', '/api/v1/models')).rejects.toBe(reason);
+    });
+  });
+
+  describe('leader-aware retry (#329, ADR-037)', () => {
+    /** The undici dispatcher each fetch call carried, in order. */
+    function dispatchers(): Array<{ closed: boolean } | undefined> {
+      return fetchSpy.mock.calls.map(
+        (call) => (call[1] as { dispatcher?: { closed: boolean } } | undefined)?.dispatcher,
+      );
+    }
+
+    function notLeaderResponse(): Response {
+      return makeFetchResponse(503, {
+        error: 'This replica is not the leader',
+        code: 'NOT_LEADER',
+      });
+    }
+
+    it('retries a 503 NOT_LEADER, on a fresh dispatcher', async () => {
+      fetchSpy
+        .mockResolvedValueOnce(notLeaderResponse())
+        .mockResolvedValueOnce(makeFetchResponse(200, { models: [] }));
+
+      const result: ProxyResult = await client.listModels();
+
+      expect(result.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const [first, second] = dispatchers();
+      expect(first).toBeDefined();
+      expect(second).toBeDefined();
+      // No keep-alive socket to a non-leader replica can be reused by the retry.
+      expect(first).not.toBe(second);
+      expect(first?.closed).toBe(true);
+    });
+
+    it('serves a delayed leader answer after the first two scheduled waits', async () => {
+      // The production schedule, driven by a fake clock: a leaderless survivor answers
+      // NOT_LEADER until it acquires the Lease, so the second and third attempts must land 2 s
+      // and then 5 s later — not back-to-back. A zero-delay retry burns all five attempts and
+      // resolves inside the first advance, so the intermediate assertions below (exactly two
+      // calls, still pending, clock at the first delay) are what make this a regression pin for
+      // the #329 round-1 finding rather than a restatement of it.
+      vi.useFakeTimers();
+      try {
+        fetchSpy
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(makeFetchResponse(200, { models: [] }));
+        const productionClient = new ControlPlaneClient({
+          ...mockConfig,
+          upstreamTimeoutMs: 60_000,
+        });
+
+        const started = Date.now();
+        let settled = false;
+        const pending = productionClient.listModels().then((result) => {
+          settled = true;
+          return result;
+        });
+
+        // First scheduled wait only: the second attempt has gone out on a fresh dispatcher and
+        // the third is still sleeping through the 5 s slot.
+        await vi.advanceTimersByTimeAsync(CONTROL_PLANE_RETRY_DELAYS_MS[0]);
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(settled).toBe(false);
+        expect(Date.now() - started).toBe(CONTROL_PLANE_RETRY_DELAYS_MS[0]);
+
+        // Second scheduled wait: the answer arrives exactly then, not earlier.
+        await vi.advanceTimersByTimeAsync(CONTROL_PLANE_RETRY_DELAYS_MS[1]);
+        const result = await pending;
+
+        expect(result.status).toBe(200);
+        expect(fetchSpy).toHaveBeenCalledTimes(3);
+        expect(Date.now() - started).toBe(
+          CONTROL_PLANE_RETRY_DELAYS_MS[0] + CONTROL_PLANE_RETRY_DELAYS_MS[1],
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('retries a transport failure (connection reset)', async () => {
+      fetchSpy
+        .mockRejectedValueOnce(new Error('read ECONNRESET'))
+        .mockResolvedValueOnce(makeFetchResponse(200, { models: [] }));
+
+      const result = await client.listModels();
+
+      expect(result.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('retries a 502 from a dead endpoint', async () => {
+      fetchSpy
+        .mockResolvedValueOnce(makeFetchResponse(502, { error: 'bad gateway' }))
+        .mockResolvedValueOnce(makeFetchResponse(200, { models: [] }));
+
+      await expect(client.listModels()).resolves.toMatchObject({ status: 200 });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('retries a 504 from an intermediary', async () => {
+      fetchSpy
+        .mockResolvedValueOnce(makeFetchResponse(504, { error: 'gateway timeout' }))
+        .mockResolvedValueOnce(makeFetchResponse(200, { models: [] }));
+
+      await expect(client.listModels()).resolves.toMatchObject({ status: 200 });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns a 400 and a 409 immediately — work may already have happened', async () => {
+      for (const status of [400, 409]) {
+        fetchSpy.mockClear();
+        fetchSpy.mockResolvedValue(makeFetchResponse(status, { error: 'nope' }));
+
+        const result = await client.listModels();
+
+        expect(result.status).toBe(status);
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('does not retry a 503 with any other code', async () => {
+      fetchSpy.mockResolvedValue(
+        makeFetchResponse(503, { error: 'overloaded', code: 'OVERLOADED' }),
+      );
+
+      const result = await client.listModels();
+
+      expect(result).toMatchObject({ status: 503 });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not retry once the caller has aborted, and keeps the disconnect classification', async () => {
+      const reason = new ClientDisconnectedError();
+      const controller = new AbortController();
+      fetchSpy.mockImplementationOnce(() => {
+        controller.abort(reason);
+        return Promise.resolve(notLeaderResponse());
+      });
+
+      await expect(
+        client.request('GET', '/api/v1/models', undefined, controller.signal),
+      ).rejects.toBe(reason);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the caller-timeout classification when the budget dies between attempts', async () => {
+      const controller = new AbortController();
+      fetchSpy.mockImplementationOnce(() => {
+        controller.abort(new DOMException('timeout', 'TimeoutError'));
+        return Promise.resolve(notLeaderResponse());
+      });
+
+      await expect(
+        client.request('GET', '/api/v1/models', undefined, controller.signal),
+      ).rejects.toMatchObject({ statusCode: 504, code: 'UPSTREAM_TIMEOUT' });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('clamps retries to the caller budget and returns the last upstream answer', async () => {
+      // 1.5 s of budget cannot fit a 2 s delay plus the margin, so the 502 is handed back.
+      const tightClient = new ControlPlaneClient(
+        { ...mockConfig, upstreamTimeoutMs: 1500 },
+        { delaysMs: CONTROL_PLANE_RETRY_DELAYS_MS },
+      );
+      fetchSpy.mockResolvedValue(makeFetchResponse(502, { error: 'bad gateway' }));
+
+      const started = Date.now();
+      const result = await tightClient.listModels();
+
+      expect(result).toMatchObject({ status: 502 });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(Date.now() - started).toBeLessThan(1500);
+    });
+
+    it('carries the shared retry schedule the proxy mirrors', () => {
+      expect(CONTROL_PLANE_RETRY_DELAYS_MS).toEqual([2000, 5000, 10000, 20000]);
+      expect(CONTROL_PLANE_RETRY_DELAYS_MS.length + 1).toBe(5);
+      expect(CONTROL_PLANE_RETRY_PER_ATTEMPT_MS).toBe(5000);
+    });
+
+    it('clamps the per-attempt timer below the caller budget, never above the ceiling', () => {
+      expect(perAttemptTimeoutMs(30_000, CONTROL_PLANE_RETRY_PER_ATTEMPT_MS)).toBe(5000);
+      // 1.5 s of budget leaves 0.5 s for the attempt, so the caller's own timeout cannot fire at
+      // the same instant as this client's timer and steal the classification.
+      expect(perAttemptTimeoutMs(1500, CONTROL_PLANE_RETRY_PER_ATTEMPT_MS)).toBe(500);
+      // A spent budget still issues a real attempt instead of a zero-length timer.
+      expect(perAttemptTimeoutMs(200, CONTROL_PLANE_RETRY_PER_ATTEMPT_MS)).toBe(50);
+    });
+
+    it('hands back a residual 503 NOT_LEADER unchanged when the budget is spent', async () => {
+      fetchSpy.mockImplementation(() => Promise.resolve(notLeaderResponse()));
+
+      const result = await client.listModels();
+
+      expect(result).toMatchObject({ status: 503, data: { code: 'NOT_LEADER' } });
+      expect(fetchSpy).toHaveBeenCalledTimes(ZERO_DELAYS.length + 1);
+    });
+
+    it('exhausts to 504 UPSTREAM_TIMEOUT when attempts time out with no upstream answer', async () => {
+      // The pre-#329 shape for an upstream that never replies, and the honest label for it: a
+      // spent budget must not surface as a 502 "non-JSON response" that blames a malformed body
+      // nobody ever wrote.
+      const timingOutClient = new ControlPlaneClient(mockConfig, {
+        delaysMs: ZERO_DELAYS,
+        perAttemptMs: 10,
+      });
+      fetchSpy.mockImplementation(hangingFetch());
+
+      await expect(timingOutClient.listModels()).rejects.toMatchObject({
+        statusCode: 504,
+        code: 'UPSTREAM_TIMEOUT',
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(ZERO_DELAYS.length + 1);
+    });
+
+    it('exhausts to 502 unreachable on a non-JSON gateway reply, not a non-JSON-body claim', async () => {
+      fetchSpy.mockImplementation(() => Promise.resolve(makeNonJsonResponse(504)));
+
+      await expect(client.listModels()).rejects.toMatchObject({
+        statusCode: 502,
+        code: 'UPSTREAM_ERROR',
+        message: 'Control plane unreachable',
+        details: { status: 504 },
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(ZERO_DELAYS.length + 1);
+    });
+
+    it('leaves the streaming primitive single-shot and untimed', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+
+      await client.proxyRequest('GET', '/api/v1/models');
+
+      const init = firstCallInit() as RequestInit & { dispatcher?: unknown };
+      expect(init.signal).toBeUndefined();
+      expect(init.dispatcher).toBeUndefined();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('actor forwarding', () => {
+    it('adds the actor headers to a mutating request inside a request context', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(202, {}));
+
+      await runWithRequestContext(async () => {
+        setActor('alice', ['admin', 'viewer']);
+        setRequestId('req-1');
+        return client.deployModel({ modelName: 'llama-3' });
+      });
+
+      const headers = firstCallInit().headers as Record<string, string>;
+      expect(headers['X-Sardeenz-Actor']).toBe('alice');
+      expect(headers['X-Sardeenz-Actor-Roles']).toBe('admin,viewer');
+      expect(headers['x-request-id']).toBe('req-1');
+      // the existing token/content-type assembly survives the merge
+      expect(headers['Content-Type']).toBe('application/json');
+    });
+
+    it('omits the roles header when the verified user has no roles', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(202, {}));
+
+      await runWithRequestContext(async () => {
+        setActor('bob', []);
+        return client.deployModel({ modelName: 'llama-3' });
+      });
+
+      const headers = firstCallInit().headers as Record<string, string>;
+      expect(headers['X-Sardeenz-Actor']).toBe('bob');
+      expect(headers['X-Sardeenz-Actor-Roles']).toBeUndefined();
+    });
+
+    it('forwards the request id but not the actor headers on a GET', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, { models: [] }));
+
+      await runWithRequestContext(async () => {
+        setActor('alice', ['admin']);
+        setRequestId('req-1');
+        return client.listModels();
+      });
+
+      // #342: reads correlate too now; a read has no acting user, so the actor stays non-GET.
+      const headers = firstCallInit().headers as Record<string, string>;
+      expect(headers['x-request-id']).toBe('req-1');
+      expect(headers['X-Sardeenz-Actor']).toBeUndefined();
+      expect(headers['X-Sardeenz-Actor-Roles']).toBeUndefined();
+    });
+
+    it('adds no headers at all to a GET outside a request context', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, { models: [] }));
+
+      await client.listModels();
+
+      expect(firstCallInit().headers).toBeUndefined();
+    });
+
+    it('sends x-request-id without an actor header when no actor was asserted', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(202, {}));
+
+      // AUTH_MODE=none, and any unauthenticated path: a request id exists, no verified actor.
+      await runWithRequestContext(async () => {
+        setRequestId('req-none');
+        return client.deployModel({ modelName: 'llama-3' });
+      });
+
+      const headers = firstCallInit().headers as Record<string, string>;
+      expect(headers['x-request-id']).toBe('req-none');
+      expect(headers['X-Sardeenz-Actor']).toBeUndefined();
+      expect(headers['X-Sardeenz-Actor-Roles']).toBeUndefined();
+    });
+
+    it('adds no actor header outside a request context', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(202, {}));
+
+      await client.deployModel({ modelName: 'llama-3' });
+
+      const headers = firstCallInit().headers as Record<string, string>;
+      expect(headers['X-Sardeenz-Actor']).toBeUndefined();
+      expect(headers['Content-Type']).toBe('application/json');
+    });
+
+    it('keeps concurrent request contexts isolated', async () => {
+      let releaseFirst: () => void = () => {};
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      fetchSpy
+        .mockImplementationOnce(async () => {
+          await firstGate;
+          return makeFetchResponse(202, {});
+        })
+        .mockImplementationOnce(() => Promise.resolve(makeFetchResponse(202, {})));
+
+      const first = runWithRequestContext(async () => {
+        setActor('alice', ['admin']);
+        return client.deployModel({ modelName: 'a' });
+      });
+      const second = runWithRequestContext(async () => {
+        setActor('bob', ['admin-readonly']);
+        return client.deployModel({ modelName: 'b' });
+      });
+      await second;
+      releaseFirst();
+      await first;
+
+      const firstInit = fetchSpy.mock.calls[0]?.[1] as RequestInit;
+      const secondInit = fetchSpy.mock.calls[1]?.[1] as RequestInit;
+      expect((firstInit.headers as Record<string, string>)['X-Sardeenz-Actor']).toBe('alice');
+      expect((secondInit.headers as Record<string, string>)['X-Sardeenz-Actor']).toBe('bob');
+    });
+  });
+});
+
+describe('ControlPlaneClient weights placement token split', () => {
+  const placementConfig: Config = {
+    ...mockConfig,
+    controlPlaneApiToken: 'shared-secret',
+    weightsApiToken: 'weights-secret',
+  };
+
+  beforeEach(() => {
+    fetchSpy.mockReset();
+    vi.stubGlobal('fetch', fetchSpy);
+    fetchSpy.mockResolvedValue(makeFetchResponse(202, {}));
+  });
+
+  const authorization = (): string | null => {
+    const headers = firstCallInit().headers;
+    return headers ? new Headers(headers as Record<string, string>).get('authorization') : null;
+  };
+
+  it('weights-token-sent-only-on-placement sends the weights token on writes only', async () => {
+    const client = new ControlPlaneClient(placementConfig, { delaysMs: ZERO_DELAYS });
+
+    await client.startWeightsPlacement({ reference: 'oras://r/x@sha256:a', name: 'm' });
+    expect(authorization()).toBe('Bearer weights-secret');
+
+    fetchSpy.mockClear();
+    await client.cancelWeightsPlacement('placement-1');
+    expect(authorization()).toBe('Bearer weights-secret');
+
+    fetchSpy.mockClear();
+    await client.listWeightsPlacements();
+    expect(authorization()).toBe('Bearer shared-secret');
+
+    fetchSpy.mockClear();
+    await client.getWeightsProvenance('org/model');
+    expect(authorization()).toBe('Bearer shared-secret');
+  });
+
+  it('placement-methods-hit-the-contract-paths', async () => {
+    const client = new ControlPlaneClient(placementConfig, { delaysMs: ZERO_DELAYS });
+
+    await client.startWeightsPlacement({ reference: 'oras://r/x@sha256:a', name: 'm' });
+    expect(firstCallUrl()).toBe('http://cp.test/api/v1/weights/placements');
+    expect(firstCallInit().method).toBe('POST');
+    expect(firstCallInit().body).toBe(
+      JSON.stringify({ reference: 'oras://r/x@sha256:a', name: 'm' }),
+    );
+
+    fetchSpy.mockClear();
+    await client.listWeightsPlacements();
+    expect(firstCallUrl()).toBe('http://cp.test/api/v1/weights/placements');
+
+    fetchSpy.mockClear();
+    await client.getWeightsPlacement('placement/1');
+    expect(firstCallUrl()).toBe(
+      `http://cp.test/api/v1/weights/placements/${encodeURIComponent('placement/1')}`,
+    );
+
+    fetchSpy.mockClear();
+    await client.cancelWeightsPlacement('placement/1');
+    expect(firstCallUrl()).toBe(
+      `http://cp.test/api/v1/weights/placements/${encodeURIComponent('placement/1')}`,
+    );
+    expect(firstCallInit().method).toBe('DELETE');
+
+    fetchSpy.mockClear();
+    await client.getWeightsProvenance('org-a/model x');
+    expect(firstCallUrl()).toBe(
+      `http://cp.test/api/v1/weights/provenance?path=${encodeURIComponent('org-a/model x')}`,
+    );
+  });
+
+  it('no-token-no-authorization-header never sends an empty bearer', async () => {
+    const client = new ControlPlaneClient(
+      { ...mockConfig, controlPlaneApiToken: '', weightsApiToken: '' },
+      { delaysMs: ZERO_DELAYS },
+    );
+
+    await client.startWeightsPlacement({ reference: 'oras://r/x@sha256:a', name: 'm' });
+
+    expect(authorization()).toBeNull();
+  });
+});
+
+describe('ControlPlaneClient text mode (model export)', () => {
+  let localClient: InstanceType<typeof ControlPlaneClient>;
+  beforeEach(() => {
+    fetchSpy.mockReset();
+    vi.stubGlobal('fetch', fetchSpy);
+    localClient = new ControlPlaneClient(mockConfig, { delaysMs: ZERO_DELAYS });
+  });
+  it('requestText returns status, contentType and body', async () => {
+    const text = 'kind: SardeenzModelList';
+    const spy = fetchSpy as never;
+    (spy as unknown as { mockResolvedValue(v: unknown): void }).mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: () => Promise.resolve(text),
+      json: () => Promise.resolve(JSON.parse('{}')),
+      headers: new Headers({ 'content-type': 'application/yaml; charset=utf-8' }),
+    } as unknown as Response);
+
+    const res = await localClient.requestText('GET', '/api/v1/model-export?format=yaml');
+    expect(res).toEqual({
+      status: 200,
+      contentType: 'application/yaml; charset=utf-8',
+      body: text,
+    });
+    expect(firstCallUrl()).toContain('/api/v1/model-export');
+  });
+
+  it('requestText retries a 503 NOT_LEADER and returns the later body', async () => {
+    const yaml = 'kind: SardeenzModelList';
+
+    fetchSpy
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        text: () => Promise.resolve(JSON.stringify({ code: 'NOT_LEADER' })),
+        json: () => Promise.resolve({ code: 'NOT_LEADER' }),
+        headers: new Headers({ 'content-type': 'application/json' }),
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: () => Promise.resolve(yaml),
+        json: () => Promise.resolve({}),
+        headers: new Headers({ 'content-type': 'application/yaml' }),
+      } as unknown as Response);
+
+    const res = await localClient.requestText('GET', '/api/v1/model-export?format=yaml');
+    expect(res.body).toBe(yaml);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('requestText hands back a residual NOT_LEADER text once the budget is spent', async () => {
+    const body = JSON.stringify({ code: 'NOT_LEADER' });
+    fetchSpy.mockResolvedValue({
+      ok: false,
+      status: 503,
+      text: () => Promise.resolve(body),
+      json: () => Promise.resolve(JSON.parse(body)),
+      headers: new Headers({ 'content-type': 'application/json' }),
+    } as unknown as Response);
+
+    const res = await localClient.requestText('GET', '/api/v1/model-export?format=yaml');
+    expect(res.status).toBe(503);
+    expect(res.body).toBe(body);
+  });
+
+  it('request is unchanged for JSON', async () => {
+    const payload = { models: [{ modelName: 'm1' }] };
+    fetchSpy.mockResolvedValue(makeFetchResponse(200, payload));
+    const result = await localClient.listModels();
+    expect(result).toEqual({ status: 200, data: payload });
   });
 });

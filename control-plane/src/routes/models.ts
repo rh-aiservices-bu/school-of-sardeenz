@@ -1,18 +1,59 @@
 import type { FastifyInstance } from 'fastify';
 import { randomUUID } from 'node:crypto';
-import { ModelLifecycleState } from '@sardeenz/types';
+import {
+  ClusterEventType,
+  ModelImportExistingPolicy,
+  ModelImportMode,
+  ModelLifecycleState,
+} from '@sardeenz/types';
 
 import type { RouteDeps } from './deps.js';
-import { ControlPlaneError } from '../errors.js';
+import {
+  ControlPlaneError,
+  StateConflictError,
+  type ImportBlocker,
+  type ImportValidationError,
+} from '../errors.js';
+import { wakeClaimFailuresTotal } from '../health/metrics.js';
 import { isContainedIn } from '../utils/path-containment.js';
 import {
   assertModelNameRoutableForProtocol,
   assertValidModelName,
   MODEL_NAME_PATTERN,
 } from '../utils/model-name.js';
+import { assertValidInstanceId } from '../utils/instance-id.js';
+import { assertValidImportId } from '../utils/import-id.js';
+import {
+  assertedActor,
+  buildMoveAuditParams,
+  buildSystemAuditLine,
+  MOVE_ACTION_NAME,
+  SYSTEM_ACTOR_PREFIX,
+} from '../utils/audit-log.js';
 import type { ModelRecord } from '../services/model-repository.js';
-import { deriveAggregateState, type InstanceState } from '../services/model-lifecycle.js';
+import {
+  buildModelExportDocument,
+  serializeModelExportDocument,
+} from '../services/model-export.js';
+import {
+  parseModelImportDocument,
+  type NormalizedImportEntry,
+} from '../services/model-import-document.js';
+import type { ModelImportExecutor } from '../services/model-import.js';
+import type {
+  MoveInitiator,
+  MoveStartInput,
+  MoveStartResult,
+} from '../services/move-initiation.js';
+import {
+  deriveAggregateState,
+  type InstanceState,
+  type RunnerDisposition,
+} from '../services/model-lifecycle.js';
 import { refreshModelRoutingState } from '../services/sleep-wake.js';
+import { validateModelPath } from '../services/weights-validation.js';
+import { coLocationGroup, type CoLocationContext } from '../services/placement.js';
+import type { EvictionCandidate } from '../services/eviction.js';
 import { WorkerHttpError, type WorkerClient } from '../clients/worker.js';
 
 interface DeployBody {
@@ -28,11 +69,16 @@ interface DeployBody {
   servedModelName?: string;
   displayName?: string;
   pinned?: boolean;
+  allowCoLocation?: boolean;
+  allowUnsafeWeights?: boolean;
+  allowAutoMove?: boolean;
 }
 
 type UpdateModelBody = Omit<DeployBody, 'modelName' | 'tensorParallel' | 'pinned'> & {
   tensorParallel: number;
   pinned: boolean;
+  allowCoLocation: boolean;
+  allowUnsafeWeights: boolean;
 };
 
 interface MoveBody {
@@ -57,6 +103,21 @@ const RUNTIME_MODULE_PATTERN = /^[A-Za-z0-9_.-]+$/;
 // bounding the payload the control plane accepts and forwards to a worker.
 const MAX_ENGINE_ARGS_COUNT = 128;
 const MAX_ENGINE_ARG_LENGTH = 512;
+
+/**
+ * Wording stored in an import operation for an *unexpected* failure. The operation ledger is
+ * served to `admin-readonly` readers on every replica (and persists for 24 h), so raw exception
+ * text (connection strings, paths, constraint names) never enters it: the full error is logged
+ * server-side and the operator correlates it by request id.
+ */
+const IMPORT_OPERATION_FAILED = 'operation failed; see control-plane logs';
+
+/**
+ * Wording stored in an import DELETE operation whose runner teardown could not be confirmed
+ * (matrix row 21). Fixed text: the shared ledger is admin-readonly-visible, so the raw worker
+ * error stays in the route's log line.
+ */
+const TEARDOWN_UNCONFIRMED = 'runner teardown could not be confirmed';
 
 // STARTING is deliberately stoppable: teardown resolves the worker's pending runner by instanceId
 // and cancels its retained launch handle. PENDING remains excluded because placement/reclamation
@@ -87,6 +148,10 @@ function mintInstanceId(): string {
   return `inst-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Stop one instance's runner, clear its Redis lifecycle state, and delete its Postgres row.
  * Isolated: every failure is caught, logged with `context`, and never rethrown — a caller
@@ -108,11 +173,12 @@ async function teardownInstance(
   modelName: string,
   instance: Pick<InstanceState, 'instanceId' | 'runnerHost' | 'runnerPort'>,
   context: string,
+  requestId?: string,
 ): Promise<boolean> {
   try {
     const runnerClient =
       instance.runnerHost && instance.runnerPort
-        ? deps.createRunnerClient(instance.runnerHost, instance.runnerPort)
+        ? deps.createRunnerClient(instance.runnerHost, instance.runnerPort, requestId)
         : null;
     // Grab workerId/runnerId up front — they survive stopModel's state transitions (it never
     // clears them), but reading them here rather than after keeps the "what do we need to reap
@@ -121,6 +187,9 @@ async function teardownInstance(
     let workerClient: WorkerClient | null = null;
     let runnerId = state?.runnerId ?? null;
     let runnerConfirmedAbsent = false;
+    // Runner fate, stated by whichever branch below settles the process (#286). Required by
+    // removeInstance so the audited dispositions can never be reached by accident.
+    let disposition: RunnerDisposition;
     // A pending start has no runnerId persisted in Redis yet. Resolve it before the lifecycle
     // transition so Stop/Delete can cancel the worker's retained launch handle.
     if (state?.workerId && !runnerId) {
@@ -132,7 +201,7 @@ async function teardownInstance(
         );
         throw new Error(`worker ${state.workerId} is unknown`);
       }
-      workerClient = deps.createWorkerClient(worker.managementUrl);
+      workerClient = deps.createWorkerClient(worker.managementUrl, requestId);
       const lookup = await workerClient.getRunnerByInstance(instance.instanceId);
       if (lookup.status === 'absent') runnerConfirmedAbsent = true;
       else runnerId = lookup.runnerId;
@@ -152,7 +221,7 @@ async function teardownInstance(
           );
           throw new Error(`worker ${state.workerId} is unknown`);
         }
-        workerClient = deps.createWorkerClient(worker.managementUrl);
+        workerClient = deps.createWorkerClient(worker.managementUrl, requestId);
       }
       try {
         await workerClient.stopRunner(runnerId);
@@ -170,19 +239,25 @@ async function teardownInstance(
           throw stopErr;
         }
       }
+      disposition = 'runner-stopped';
     } else if (runnerConfirmedAbsent) {
       app.log.debug(
         { modelName, instanceId: instance.instanceId },
         `${context}: worker confirms no live or in-progress runner`,
       );
+      disposition = 'runner-absent';
     } else {
       app.log.warn(
         { modelName, instanceId: instance.instanceId },
         `${context}: cannot reap runner process; no runnerId (nothing dispatched yet — see #140)`,
       );
+      // A record that claims a runner but no worker (the pre-#286 hole) is not 'not-dispatched':
+      // something was dispatched, we just cannot reach it — audit it, and let the reverse sweep
+      // find the runner by instanceId on whichever worker still reports it.
+      disposition = state?.runnerId ? 'worker-unreachable' : 'not-dispatched';
     }
 
-    await deps.lifecycle.removeInstance(modelName, instance.instanceId);
+    await deps.lifecycle.removeInstance(modelName, instance.instanceId, disposition);
     await deps.instanceRepository.delete(instance.instanceId).catch(() => {});
     return true;
   } catch (err: unknown) {
@@ -213,6 +288,120 @@ async function teardownInstance(
 }
 
 /**
+ * Assemble the CoLocationContext for one elastic opt-in placement (#276): the non-terminal
+ * instance snapshot, the modelName → runnerType map, and the retained-hold sets per
+ * (worker, device). Built only when record.allowCoLocation is true; absent context keeps
+ * placement byte-identical to pre-#276 behavior.
+ */
+async function buildCoLocationContext(deps: RouteDeps): Promise<CoLocationContext> {
+  const [instances, records] = await Promise.all([
+    deps.lifecycle.getAllInstances(),
+    deps.modelRepository.findAll(),
+  ]);
+  const runnerTypeByModel = new Map(records.map((r) => [r.name, r.runnerType]));
+  const holdsByDevice = new Map<string, Set<string>>();
+  for (const budget of deps.memoryBudget.getAllBudgets()) {
+    for (const device of budget.devices) {
+      const holders = deps.memoryBudget.getReservationHolders(budget.workerId, device.deviceIndex);
+      if (holders.size === 0) continue;
+      holdsByDevice.set(`${budget.workerId}:${device.deviceIndex}`, new Set(holders.keys()));
+    }
+  }
+  return { instances, runnerTypeByModel, holdsByDevice };
+}
+
+/**
+ * Per-device shortfall computation for the wake pre-check (#276). For each of the waking
+ * instance's devices: shortfall = requiredPerDevice − (device.availableBytes + the waker's own
+ * hold on that device). Adding the waker's hold back is the fix: sleep never released the
+ * reservation (sleep keeps holds), so availableBytes already nets it out and the old
+ * worker-wide sum compared the full requiredMemory against a figure that still contained the
+ * waker's share — a phantom shortfall that evicted an innocent co-tenant. Legacy rows without
+ * deviceIndices fall back to today's worker-wide check verbatim (deviceIndex null, full
+ * requiredMemory).
+ */
+function wakeShortfalls(
+  deps: RouteDeps,
+  instance: InstanceState,
+  requiredMemory: number,
+): { deviceIndex: number | null; requiredBytes: number }[] {
+  if (!instance.workerId) return [];
+  const budget = deps.memoryBudget.getWorkerBudget(instance.workerId);
+  const devices = budget?.devices ?? [];
+
+  if (!instance.deviceIndices || instance.deviceIndices.length === 0) {
+    const totalAvailable = devices.reduce((sum, d) => sum + d.availableBytes, 0);
+    return totalAvailable < requiredMemory
+      ? [{ deviceIndex: null, requiredBytes: requiredMemory }]
+      : [];
+  }
+
+  const perDeviceRequired = requiredMemory / instance.deviceIndices.length;
+  const shortfalls: { deviceIndex: number | null; requiredBytes: number }[] = [];
+  for (const deviceIndex of instance.deviceIndices) {
+    const device = devices.find((d) => d.deviceIndex === deviceIndex);
+    const wakerHold =
+      deps.memoryBudget
+        .getReservationHolders(instance.workerId, deviceIndex)
+        .get(instance.instanceId)?.bytes ?? 0;
+    const available = (device?.availableBytes ?? 0) + wakerHold;
+    if (available < perDeviceRequired) {
+      shortfalls.push({ deviceIndex, requiredBytes: perDeviceRequired - available });
+    }
+  }
+  return shortfalls;
+}
+
+/**
+ * Victim selection for the wake pre-check, scoped per shortfall (#276): a real shortfall on
+ * device D selects victims ONLY from the waker's device-D co-location group — worker-wide
+ * victims would tear down a healthy co-tenant on a different device for a shortfall on D (the
+ * same innocent-eviction class the per-device check exposed). ERROR instances with retained
+ * holds on D (runnerStartAmbiguous zombies) join the group via the held ids. Legacy
+ * (deviceIndex null) shortfalls keep the worker-wide scope verbatim. Victim sizing matches the
+ * shortfall's unit: a per-device shortfall is compared against per-device figures
+ * (requiredMemory / tensorParallel — a TP-T victim frees only its device share), the legacy
+ * worker-wide shortfall against whole-model figures. Victims from several short devices are
+ * unioned and deduped by instanceId, and the union is bounded by the operator's per-cycle cap
+ * (`SARDEENZ_EVICTION_MAX_PER_CYCLE`) — the bound the pre-#276 single-call path had (each
+ * per-device selectVictims call is capped internally, so without this slice a two-short-device
+ * wake could tear down 2× the cap).
+ */
+function selectWakeVictims(
+  deps: RouteDeps,
+  instance: InstanceState,
+  shortfalls: { deviceIndex: number | null; requiredBytes: number }[],
+  allInstances: InstanceState[],
+  pinnedModels: ReadonlySet<string>,
+  memoryByModel: ReadonlyMap<string, number>,
+  perDeviceMemoryByModel: ReadonlyMap<string, number>,
+): EvictionCandidate[] {
+  const workerId = instance.workerId ?? '';
+  const victims = new Map<string, EvictionCandidate>();
+  for (const shortfall of shortfalls) {
+    let candidates = allInstances;
+    if (shortfall.deviceIndex !== null) {
+      const heldIds = new Set(
+        deps.memoryBudget.getReservationHolders(workerId, shortfall.deviceIndex).keys(),
+      );
+      candidates = coLocationGroup(workerId, shortfall.deviceIndex, allInstances, heldIds);
+    }
+    const sizing = shortfall.deviceIndex === null ? memoryByModel : perDeviceMemoryByModel;
+    const selected = deps.eviction.selectVictims(
+      candidates,
+      new Set(pinnedModels),
+      shortfall.requiredBytes,
+      new Set([workerId]),
+      new Map(sizing),
+    );
+    for (const victim of selected) {
+      victims.set(victim.instanceId, victim);
+    }
+  }
+  return [...victims.values()].slice(0, deps.config.evictionMaxPerCycle);
+}
+
+/**
  * Process-local in-flight claim sets, created once per `registerModelRoutes` and shared between
  * the route handlers and `deployFromRecord`. Hoisted into one object (rather than left as closures)
  * so the launch pipeline can consult `deletingInFlight` — the model-DELETE claim — and refuse to
@@ -231,6 +420,8 @@ interface RouteClaims {
 }
 
 interface DeployFromRecordOptions {
+  /** Correlation id of the route's client request, threaded to the worker/runner calls (#342). */
+  requestId?: string;
   fixedPlacement?: { workerId: string; deviceIndices: number[] };
   /** A move needs this promise; ordinary deployments remain fire-and-forget. */
   awaitDeployment?: boolean;
@@ -238,6 +429,56 @@ interface DeployFromRecordOptions {
   allowMoveClaim?: boolean;
   /** Durable move ownership to verify immediately before dispatching a replacement runner. */
   moveOperationId?: string;
+  /** Same-request POST only: its path was just validated with the full marker check. */
+  skipWeightsValidation?: boolean;
+}
+
+/** Outcome of one awaited model removal (the DELETE route ignores it; the import executor reads it). */
+interface RemoveModelResult {
+  ok: boolean;
+  /** The model was actually removed. */
+  removed: boolean;
+  previousState?: ModelLifecycleState;
+  instanceCount?: number;
+  reason?: 'transient-state' | 'operation-in-progress' | 'move-in-progress' | 'teardown-failed';
+  /** The offending instance's state, when the refusal was a transient instance (#174). */
+  state?: string;
+  instanceId?: string;
+  message?: string;
+}
+
+/** What a started removal reports immediately, plus the promise that settles it. */
+interface ModelRemovalStart {
+  previousState: ModelLifecycleState;
+  /** STOPPED for the row-only path, STOPPING for a backgrounded teardown. */
+  state: ModelLifecycleState;
+  message: string;
+  completion: Promise<RemoveModelResult>;
+}
+
+/**
+ * Per-caller policies of the shared removal pipeline. The DELETE route keeps its historical
+ * best-effort cleanup; the import executor opts into the stricter contract of matrix row 21.
+ */
+interface ModelRemovalOptions {
+  /**
+   * An unconfirmed runner teardown must retain the model row and fail the removal instead of
+   * deleting the configuration: the import job may immediately recreate the same name, and a
+   * process that might still be alive must not be replaced behind the operator's back. The
+   * DELETE route does not set this (its 202 already answered and cleanup is best-effort).
+   */
+  retainRowOnTeardownFailure?: boolean;
+}
+
+/**
+ * A refused removal, carrying both the wire blocker (preflight `details.blockers`) and the exact
+ * `ControlPlaneError` the DELETE route has always thrown for that refusal. One reason string is
+ * not enough to reproduce the route's distinct `details.reason` values, so the error travels
+ * alongside.
+ */
+interface RemovalBlocker {
+  blocker: ImportBlocker;
+  error: ControlPlaneError;
 }
 
 /**
@@ -311,13 +552,30 @@ async function deployFromRecord(
 
   // Re-checked here (not just at deploy time) so a stored modelPath that predates a narrowed
   // weightsDir, or that reached the table by any path other than the validated deploy route,
-  // is still rejected before a runner is launched from it. Deploy's own pre-create check
-  // (below, in the POST /api/v1/models handler) becomes a redundant first check for that path;
-  // this is the single source of truth for both callers.
+  // is still rejected before a runner is launched from it. This syntactic check runs for every
+  // caller; the real-path re-check below adds existence and symlink resolution, and only the
+  // same-request POST skips it, having just validated with the full marker check.
   if (!isContainedIn(record.modelPath, deps.config.weightsDir)) {
     throw ControlPlaneError.invalidRequest(
       `Model ${record.name} has a stored modelPath outside the weights directory`,
     );
+  }
+  // Real-path re-check at launch (ADR-032 amendment 2): a symlink inside the root that points
+  // outside it fails here even though the syntactic check above passed. Existence is enforced
+  // too (one retry absorbs CephFS attribute-cache lag); markers are deliberately authoring-time
+  // only, so a directory whose marker files are not visible yet cannot block a wake — the
+  // engine's own error is the honest one then.
+  if (!options.skipWeightsValidation) {
+    const weightsVerdict = await validateModelPath({
+      modelPath: record.modelPath,
+      weightsDir: deps.config.weightsDir,
+      checkContents: false,
+      allowUnmarked: true,
+      logger: app.log,
+    });
+    if (weightsVerdict.outcome === 'refused') {
+      throw ControlPlaneError.invalidRequest(weightsVerdict.message);
+    }
   }
 
   if (record.requiredMemory === null || record.requiredMemory <= 0) {
@@ -350,7 +608,12 @@ async function deployFromRecord(
       requiredMemory,
       deviceType: record.deviceType ?? undefined,
       tensorParallel,
+      ...(record.allowCoLocation ? { allowCoLocation: true } : {}),
     };
+    // Built only on opt-in: without a context the pipeline is byte-identical to pre-#276.
+    const coLocationContext = record.allowCoLocation
+      ? await buildCoLocationContext(deps)
+      : undefined;
 
     const result = options.fixedPlacement
       ? deps.placement.placeFixed(
@@ -359,8 +622,9 @@ async function deployFromRecord(
           options.fixedPlacement.deviceIndices,
           workers,
           budgets,
+          coLocationContext,
         )
-      : deps.placement.place(placementRequest, workers, budgets);
+      : deps.placement.place(placementRequest, workers, budgets, coLocationContext);
 
     if (result) {
       for (const device of result.devices) {
@@ -369,6 +633,7 @@ async function deployFromRecord(
           device.deviceIndex,
           instanceId,
           requiredMemory / tensorParallel,
+          { coLocated: result.coLocated === true },
         );
       }
 
@@ -417,6 +682,7 @@ async function deployFromRecord(
         engineArgs: record.engineArgs ?? undefined,
         runtimeModule: record.runtimeModule ?? undefined,
         servedModelName: record.servedModelName ?? undefined,
+        allowUnsafeWeights: record.allowUnsafeWeights,
         protocol: runnerMeta.protocol,
         entrypoint: runnerMeta.entrypoint,
         devices: result.devices,
@@ -424,6 +690,7 @@ async function deployFromRecord(
           claims.stoppingInFlight.has(record.name) ||
           claims.deletingInFlight.has(record.name) ||
           claims.instanceOpInFlight.has(`${record.name}:${instanceId}`),
+        ...(options.requestId ? { requestId: options.requestId } : {}),
         ...(options.moveOperationId ? { isStillOwner: () => deps.leaderElection.isLeader } : {}),
       });
       if (!options.awaitDeployment) {
@@ -505,6 +772,7 @@ async function deployFromRecord(
                 runnerPort: victimState?.runnerPort ?? null,
               },
               'Eviction (capacity reclamation)',
+              options.requestId,
             );
             if (ok) deps.eviction.recordEviction('capacity');
             return ok;
@@ -526,7 +794,14 @@ async function deployFromRecord(
         const refreshedBudgets = new Map(
           deps.memoryBudget.getAllBudgets().map((b) => [b.workerId, b]),
         );
-        const reclaimed = deps.placement.place(placementRequest, workers, refreshedBudgets);
+        const reclaimed = deps.placement.place(
+          placementRequest,
+          workers,
+          refreshedBudgets,
+          // Fresh post-teardown snapshot: the victims' holds are gone, so the guard must see
+          // the current group — a stale context could keep headroom wrongly blocked (or open).
+          record.allowCoLocation ? await buildCoLocationContext(deps) : undefined,
+        );
 
         if (!reclaimed) {
           throw ControlPlaneError.placementFailed(
@@ -541,6 +816,7 @@ async function deployFromRecord(
             device.deviceIndex,
             instanceId,
             requiredMemory / tensorParallel,
+            { coLocated: reclaimed.coLocated === true },
           );
         }
 
@@ -591,6 +867,7 @@ async function deployFromRecord(
           engineArgs: record.engineArgs ?? undefined,
           runtimeModule: record.runtimeModule ?? undefined,
           servedModelName: record.servedModelName ?? undefined,
+          allowUnsafeWeights: record.allowUnsafeWeights,
           protocol: runnerMeta.protocol,
           entrypoint: runnerMeta.entrypoint,
           devices: reclaimed.devices,
@@ -598,6 +875,7 @@ async function deployFromRecord(
             claims.stoppingInFlight.has(record.name) ||
             claims.deletingInFlight.has(record.name) ||
             claims.instanceOpInFlight.has(`${record.name}:${instanceId}`),
+          ...(options.requestId ? { requestId: options.requestId } : {}),
         });
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
@@ -639,7 +917,9 @@ async function deployFromRecord(
     };
   } catch (err) {
     if (redisCreated) {
-      await deps.lifecycle.removeInstance(record.name, instanceId).catch(() => {});
+      await deps.lifecycle
+        .removeInstance(record.name, instanceId, 'not-dispatched')
+        .catch(() => {});
     }
     // The direct-place branch above reserves capacity before the transition/instanceRepository
     // writes that can still throw synchronously here; release is idempotent and a no-op if this
@@ -700,6 +980,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
   // teardown completes. Deliberately a separate set from stoppingInFlight: Stop and Delete
   // are orthogonal operations that need only each exclude themselves.
   const deletingInFlight = new Set<string>();
+
+  // Deploy-side per-model claim, symmetric to deletingInFlight (#171): closes the window in which
+  // a new model's Postgres row exists but `deployFromRecord` has not yet created its Redis
+  // instance. DELETE's record-only fast path (zero visible instances + a row) would otherwise
+  // remove the row and return 202 in exactly that window, and the launch that follows would run a
+  // runner with no model row. Held from before the row commit until `deployFromRecord` settles;
+  // by then the Redis instance exists and DELETE's ordinary instance guards apply.
+  const deployingInFlight = new Set<string>();
 
   // A move owns the model from replacement reservation until the old runner has been reaped.
   // The local set closes same-leader races; the durable MoveOperation fences a leader handoff.
@@ -770,6 +1058,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
   };
   const hasInstanceOperation = (modelName: string): boolean =>
     [...instanceOpInFlight].some((key) => key.startsWith(`${modelName}:`));
+  /** Any non-move lifecycle claim on the model that refuses a move (`operation-in-progress`). */
+  const hasLifecycleClaim = (modelName: string): boolean =>
+    deletingInFlight.has(modelName) ||
+    stoppingInFlight.has(modelName) ||
+    launchingInFlight.has(modelName) ||
+    modelLifecycleInFlight.has(modelName) ||
+    configurationUpdateInFlight.has(modelName) ||
+    hasInstanceOperation(modelName);
   const assertMoveAdmission = async (modelName: string): Promise<void> => {
     const durableMove = await deps.lifecycle.getMoveOperation(modelName);
     if (movingInFlight.has(modelName) || durableMove) {
@@ -780,14 +1076,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         'a move is already in progress',
       );
     }
-    if (
-      deletingInFlight.has(modelName) ||
-      stoppingInFlight.has(modelName) ||
-      launchingInFlight.has(modelName) ||
-      modelLifecycleInFlight.has(modelName) ||
-      configurationUpdateInFlight.has(modelName) ||
-      hasInstanceOperation(modelName)
-    ) {
+    if (hasLifecycleClaim(modelName)) {
       throw ControlPlaneError.operationInProgress(
         modelName,
         'move',
@@ -796,6 +1085,486 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       );
     }
   };
+
+  /** ADR-045 decision 4: read-only, process-local. The durable MoveOperation is not consulted. */
+  const isModelBusy = (modelName: string): boolean =>
+    movingInFlight.has(modelName) || hasLifecycleClaim(modelName);
+
+  // ---------------------------------------------------------------------------
+  // Model removal (DELETE route + import executor)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * The DELETE route's non-force refusal checks that need no I/O, in its historical order.
+   * Read-only: returns the blocker (wire shape) plus the exact error the route throws. The
+   * durable-move check is deliberately separate: `beginModelRemoval` must add its claim
+   * synchronously after these checks (nothing awaited in between), and `clearMoveForDelete`
+   * performs the move refusal with the same 409 afterwards.
+   */
+  const syncRemovalBlocker = (
+    modelName: string,
+    instances: InstanceState[],
+  ): RemovalBlocker | undefined => {
+    if (configurationUpdateInFlight.has(modelName)) {
+      return {
+        blocker: { modelName, reason: 'operation-in-progress' },
+        error: ControlPlaneError.operationInProgress(
+          modelName,
+          'delete',
+          'configuration-update-in-progress',
+          'a configuration update is in progress',
+        ),
+      };
+    }
+    if (instances.length === 0) {
+      if (deletingInFlight.has(modelName)) {
+        return {
+          blocker: { modelName, reason: 'operation-in-progress' },
+          error: ControlPlaneError.operationInProgress(
+            modelName,
+            'delete',
+            'delete-in-progress',
+            'a delete is already in progress',
+          ),
+        };
+      }
+      if (deployingInFlight.has(modelName) || launchingInFlight.has(modelName)) {
+        return {
+          blocker: { modelName, reason: 'operation-in-progress' },
+          error: ControlPlaneError.operationInProgress(
+            modelName,
+            'delete',
+            'operation-in-progress',
+            'a deployment is already in progress',
+          ),
+        };
+      }
+    }
+    // #174: report the specific transient instance (state + id), not the aggregate.
+    const transientInstance = instances.find((i) => TRANSIENT_FOR_DELETE.has(i.state));
+    if (transientInstance) {
+      return {
+        blocker: {
+          modelName,
+          reason: 'transient-state',
+          state: transientInstance.state,
+          instanceId: transientInstance.instanceId,
+        },
+        error: ControlPlaneError.invalidInstanceState(
+          modelName,
+          transientInstance.instanceId,
+          transientInstance.state,
+          'delete',
+        ),
+      };
+    }
+    if (deletingInFlight.has(modelName)) {
+      return {
+        blocker: { modelName, reason: 'operation-in-progress' },
+        error: ControlPlaneError.operationInProgress(
+          modelName,
+          'delete',
+          'delete-in-progress',
+          'a delete is already in progress',
+        ),
+      };
+    }
+    if (stoppingInFlight.has(modelName)) {
+      return {
+        blocker: { modelName, reason: 'operation-in-progress' },
+        error: ControlPlaneError.operationInProgress(
+          modelName,
+          'delete',
+          'stop-in-progress',
+          'a stop is already in progress',
+        ),
+      };
+    }
+    const busyInstance = instances.find((i) =>
+      instanceOpInFlight.has(`${modelName}:${i.instanceId}`),
+    );
+    if (busyInstance) {
+      return {
+        blocker: {
+          modelName,
+          reason: 'operation-in-progress',
+          instanceId: busyInstance.instanceId,
+        },
+        error: ControlPlaneError.operationInProgress(
+          modelName,
+          'delete',
+          'instance-operation-in-progress',
+          `an operation is already in progress on instance ${busyInstance.instanceId}`,
+        ),
+      };
+    }
+    return undefined;
+  };
+
+  /**
+   * The full non-force refusal set, for the import preflight (which runs outside any claim): the
+   * synchronous checks plus the durable-move lookup, both in the DELETE route's historical order.
+   */
+  const removalBlocker = async (
+    modelName: string,
+    instances: InstanceState[],
+  ): Promise<RemovalBlocker | undefined> => {
+    const sync = syncRemovalBlocker(modelName, instances);
+    if (sync) return sync;
+    const move = await deps.lifecycle.getMoveOperation(modelName);
+    if (move && (movingInFlight.has(modelName) || move.phase !== 'REPLACEMENT_CLEANUP')) {
+      return {
+        blocker: { modelName, reason: 'move-in-progress' },
+        error: ControlPlaneError.operationInProgress(
+          modelName,
+          'delete',
+          'move-in-progress',
+          'a move is already in progress',
+        ),
+      };
+    }
+    return undefined;
+  };
+
+  /**
+   * The DELETE route's backgrounded teardown, extracted verbatim so the import executor can await
+   * it. Releases the model claim (`deletingInFlight`) in its own `finally`, after the awaited
+   * teardown completes — exactly the lifetime the inline route used to own.
+   */
+  const finishModelTeardown = async (
+    modelName: string,
+    instances: InstanceState[],
+    requestId?: string,
+    options: ModelRemovalOptions = {},
+  ): Promise<RemoveModelResult> => {
+    try {
+      // Isolated per instance (Promise.allSettled over teardownInstance, which never throws) —
+      // one instance's teardown failure must not strand the others, and the model row / routing
+      // map cleanup below must still run so the record doesn't survive a partial delete.
+      const results = await Promise.allSettled(
+        instances.map((instance) =>
+          teardownInstance(app, deps, modelName, instance, 'Delete', requestId),
+        ),
+      );
+      const failures = results.filter((r) => r.status === 'rejected' || r.value === false).length;
+      if (failures > 0) {
+        app.log.error(
+          { modelName, failures, total: instances.length },
+          'Some instances failed teardown during model delete',
+        );
+        // Matrix row 21 (import only): a runner whose stop is unconfirmed may still hold VRAM and
+        // serve traffic. Retain the row so the paired CREATE fails instead of racing a live process.
+        if (options.retainRowOnTeardownFailure) {
+          return {
+            ok: false,
+            removed: false,
+            reason: 'teardown-failed',
+            message: TEARDOWN_UNCONFIRMED,
+          };
+        }
+      }
+
+      // A lost startRunner reply is qualitatively different from an ordinary teardown failure:
+      // there may be an unaddressable live process. Do not CASCADE its SQL row or remove the
+      // observable lifecycle record/capacity hold; reconciliation/manual cleanup needs those
+      // facts to find it again.
+      const hasAmbiguousStart = (
+        await Promise.all(
+          instances.map(async (instance) =>
+            deps.lifecycle.getInstance(modelName, instance.instanceId),
+          ),
+        )
+      ).some((instance) => instance?.runnerStartAmbiguous);
+      if (hasAmbiguousStart) {
+        app.log.warn(
+          { modelName },
+          'Model delete deferred because a runner start reply is ambiguous',
+        );
+        return {
+          ok: false,
+          removed: false,
+          reason: 'teardown-failed',
+          message: 'a runner start reply is ambiguous',
+        };
+      }
+
+      try {
+        // CASCADE on the FK cleans up any instance rows this loop didn't reach (e.g. one created
+        // concurrently after the snapshot above, or one whose teardown failed above).
+        await deps.modelRepository.delete(modelName);
+        await deps.routingMap.removeModel(modelName);
+        app.log.info({ modelName }, 'Model removed');
+        return { ok: true, removed: true };
+      } catch (err: unknown) {
+        app.log.error({ err, modelName }, 'Background model deletion failed');
+        return {
+          ok: false,
+          removed: false,
+          reason: 'teardown-failed',
+          message: IMPORT_OPERATION_FAILED,
+        };
+      }
+    } finally {
+      deletingInFlight.delete(modelName);
+    }
+  };
+
+  /**
+   * Snapshot → refusal → claim → move-clear → (row-only delete | backgrounded teardown). The
+   * DELETE route returns the same 202 body from the result and backgrounds `completion`; the
+   * import executor awaits it.
+   */
+  const beginModelRemoval = async (
+    modelName: string,
+    requestId?: string,
+    options: ModelRemovalOptions = {},
+  ): Promise<ModelRemovalStart> => {
+    const [instances, record] = await Promise.all([
+      deps.lifecycle.getInstancesForModel(modelName),
+      deps.modelRepository.findByName(modelName),
+    ]);
+    if (instances.length === 0 && !record) {
+      throw ControlPlaneError.modelNotFound(modelName);
+    }
+    const blocker = syncRemovalBlocker(modelName, instances);
+    if (blocker) throw blocker.error;
+
+    // Claim synchronously right after the checks (nothing awaited in between): a second DELETE
+    // landing here must see the claim. The durable-move refusal comes from
+    // `clearMoveForDelete` — the same `move-in-progress` 409, and a throw releases the claim.
+    deletingInFlight.add(modelName);
+    try {
+      await clearMoveForDelete(modelName, false);
+    } catch (err) {
+      deletingInFlight.delete(modelName);
+      throw err;
+    }
+
+    if (instances.length === 0) {
+      try {
+        await deps.modelRepository.delete(modelName);
+        return {
+          previousState: ModelLifecycleState.STOPPED,
+          state: ModelLifecycleState.STOPPED,
+          message: 'Model record removed',
+          completion: Promise.resolve({ ok: true, removed: true }),
+        };
+      } finally {
+        // The row-only delete is synchronous (no detached teardown to own the claim), so the
+        // claim must be released here on success as well as on failure: a leaked claim would
+        // refuse every later launch of the name (`assertLaunchAllowed`) until a restart.
+        deletingInFlight.delete(modelName);
+      }
+    }
+
+    deps.notifications
+      .createNotification({
+        title: 'Model deleted',
+        description: `${modelName} removal initiated (${instances.length} instance(s))`,
+        variant: 'info',
+        source: { type: 'model', name: modelName },
+      })
+      .catch((err: unknown) => {
+        app.log.debug({ err, modelName }, 'Failed to create delete notification');
+      });
+
+    const completion = finishModelTeardown(modelName, instances, requestId, options);
+    return {
+      previousState: deriveAggregateState(instances),
+      state: ModelLifecycleState.STOPPING,
+      message: 'Model removal initiated',
+      completion,
+    };
+  };
+
+  /** Await one removal; never throws. Used by the import executor's DELETE operation. */
+  const removeModelAwaiting = async (
+    modelName: string,
+    requestId?: string,
+  ): Promise<RemoveModelResult> => {
+    try {
+      // Matrix row 21: a teardown that cannot be confirmed retains the row and fails the op, so
+      // the service fails the paired CREATE (`existing model could not be removed`).
+      const start = await beginModelRemoval(modelName, requestId, {
+        retainRowOnTeardownFailure: true,
+      });
+      return await start.completion;
+    } catch (error) {
+      if (error instanceof ControlPlaneError) {
+        // #174 carries `{modelName, instanceId, currentState, action}` rather than a `reason`;
+        // classify on the shape so a model that turned transient between the preflight and this
+        // operation is reported as transient-state, not as an operation conflict.
+        const state = error.details?.['currentState'];
+        if (error.code === 'INVALID_STATE' && typeof state === 'string') {
+          const instanceId = error.details?.['instanceId'];
+          const detail = {
+            ok: false,
+            removed: false,
+            reason: 'transient-state' as const,
+            state,
+            ...(typeof instanceId === 'string' ? { instanceId } : {}),
+            message: error.message,
+          };
+          app.log.warn({ modelName, ...detail }, 'Model import delete refused');
+          return detail;
+        }
+        return {
+          ok: false,
+          removed: false,
+          reason: 'operation-in-progress',
+          message: error.message,
+        };
+      }
+      // An unexpected throw (repository/Redis failure) is logged in full here and reduced to a
+      // fixed message for the shared operation ledger.
+      app.log.error({ err: error, modelName }, 'Model import delete failed');
+      return {
+        ok: false,
+        removed: false,
+        reason: 'teardown-failed',
+        message: IMPORT_OPERATION_FAILED,
+      };
+    }
+  };
+
+  /**
+   * The import job's executor: the same inventory union the list route serves, the same refusal
+   * checks the DELETE route runs, the awaited teardown above, and the deploy route's row-create →
+   * one-instance launch pipeline.
+   */
+  const createModelImportExecutor = (): ModelImportExecutor => ({
+    // The job's audit lines go through the request-independent Fastify logger: `notificationLogger`
+    // (the service's logger) is console-based, so its objects would never reach the documented
+    // `| json | audit = true` collection.
+    audit: (event, message) => {
+      app.log.info(event, message);
+    },
+
+    inventory: async () => {
+      const [records, instances] = await Promise.all([
+        deps.modelRepository.findAll(),
+        deps.lifecycle.getAllInstances(),
+      ]);
+      const names = records.map((r) => r.name);
+      const seen = new Set(names);
+      const instanceOnly = [...new Set(instances.map((i) => i.modelName))]
+        .filter((n) => !seen.has(n))
+        .sort();
+      return [...names, ...instanceOnly];
+    },
+
+    preflightBlockers: async (modelNames) => {
+      const all = await deps.lifecycle.getAllInstances();
+      const byModel = new Map<string, InstanceState[]>();
+      for (const instance of all) {
+        const list = byModel.get(instance.modelName) ?? [];
+        list.push(instance);
+        byModel.set(instance.modelName, list);
+      }
+      const blockers: ImportBlocker[] = [];
+      for (const name of modelNames) {
+        const found = await removalBlocker(name, byModel.get(name) ?? []);
+        if (found) blockers.push(found.blocker);
+      }
+      return blockers;
+    },
+
+    destroy: async (name, requestId) => {
+      const result = await removeModelAwaiting(name, requestId);
+      return result.ok
+        ? { ok: true }
+        : { ok: false, message: result.message ?? 'model could not be removed' };
+    },
+
+    create: async (entry) => {
+      if (deployingInFlight.has(entry.modelName)) {
+        return { ok: false, message: 'a deployment is already in progress' };
+      }
+      deployingInFlight.add(entry.modelName);
+      try {
+        try {
+          await deps.modelRepository.create({
+            name: entry.modelName,
+            runnerType: entry.runnerType,
+            modelPath: entry.modelPath,
+            requiredMemory: entry.requiredMemory,
+            deviceType: entry.deviceType,
+            tensorParallel: entry.tensorParallel,
+            engineConfig: entry.engineConfig,
+            engineArgs: entry.engineArgs,
+            runtimeModule: entry.runtimeModule,
+            servedModelName: entry.servedModelName,
+            displayName: entry.displayName,
+            pinned: entry.pinned,
+            allowCoLocation: entry.allowCoLocation,
+            allowUnsafeWeights: entry.allowUnsafeWeights,
+            allowAutoMove: entry.allowAutoMove,
+          });
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('unique')) {
+            return { ok: false, message: 'a model with this name already exists' };
+          }
+          app.log.error({ err, modelName: entry.modelName }, 'Model import row create failed');
+          return { ok: false, message: IMPORT_OPERATION_FAILED };
+        }
+
+        // Imported models are restored as stopped configuration (no instance is started).
+        // The operator must start them explicitly, so an import never triggers placement or a
+        // potential star-storm of concurrent starts.
+        return { ok: true, instanceId: '', state: ModelLifecycleState.STOPPED };
+      } finally {
+        deployingInFlight.delete(entry.modelName);
+      }
+    },
+  });
+
+  /**
+   * The deploy route's filesystem-only entry checks, restated for one import entry. Sequential
+   * calls are deliberate (≤50 stat/readdir pairs against a shared FS). One error per entry is
+   * enough to reject it; the pure structural pass already reported every bad field.
+   */
+  const validateImportEntry = async (
+    index: number,
+    entry: NormalizedImportEntry,
+  ): Promise<ImportValidationError[]> => {
+    const out: ImportValidationError[] = [];
+    const err = (field: string, message: string): void => {
+      out.push({ index, modelName: entry.modelName, field, message });
+    };
+    if (!isContainedIn(entry.modelPath, deps.config.weightsDir)) {
+      err('modelPath', 'modelPath must be an absolute path inside the weights directory');
+    }
+    const meta = await deps.catalogService.resolveRunnerMetadata(entry.runnerType);
+    try {
+      assertModelNameRoutableForProtocol(entry.modelName, meta.protocol);
+    } catch (e) {
+      err('modelName', errorMessage(e));
+    }
+    if (!entry.allowUnsafeWeights && out.length === 0) {
+      const refused = await deps.weightsPolicy.findRefusedWeightFiles(entry.modelPath);
+      if (refused.length > 0) {
+        err(
+          'modelPath',
+          `modelPath contains pickle-based weight files (${refused.join(', ')}) that can ` +
+            'execute arbitrary code on workers. Convert to safetensors, or deploy with ' +
+            'allowUnsafeWeights (SARDEENZ_ALLOW_UNSAFE_WEIGHTS=1) if you trust their source',
+        );
+      }
+    }
+    if (out.length === 0) {
+      const verdict = await validateModelPath({
+        modelPath: entry.modelPath,
+        weightsDir: deps.config.weightsDir,
+        checkContents: true,
+        allowUnmarked: entry.allowUnsafeWeights,
+        logger: app.log,
+      });
+      if (verdict.outcome === 'refused') err('modelPath', verdict.message);
+    }
+    return out;
+  };
+
+  const importExecutor = createModelImportExecutor();
 
   app.post<{ Body: DeployBody }>('/api/v1/models', async (request, reply) => {
     if (!deps.leaderElection.isLeader) {
@@ -831,6 +1600,17 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       (typeof body.tensorParallel !== 'number' || body.tensorParallel < 1)
     ) {
       throw ControlPlaneError.invalidRequest('tensorParallel must be a positive integer');
+    }
+
+    if (body.allowCoLocation !== undefined && typeof body.allowCoLocation !== 'boolean') {
+      throw ControlPlaneError.invalidRequest('allowCoLocation must be a boolean');
+    }
+
+    if (body.allowUnsafeWeights !== undefined && typeof body.allowUnsafeWeights !== 'boolean') {
+      throw ControlPlaneError.invalidRequest('allowUnsafeWeights must be a boolean');
+    }
+    if (body.allowAutoMove !== undefined && typeof body.allowAutoMove !== 'boolean') {
+      throw ControlPlaneError.invalidRequest('allowAutoMove must be a boolean');
     }
 
     if (
@@ -881,37 +1661,89 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       }
     }
 
-    let record: ModelRecord;
-    try {
-      record = await deps.modelRepository.create({
-        name: body.modelName,
-        runnerType: body.runnerType,
-        modelPath: body.modelPath,
-        requiredMemory: body.requiredMemory,
-        deviceType: body.deviceType,
-        tensorParallel: body.tensorParallel,
-        engineConfig: body.engineConfig,
-        engineArgs: body.engineArgs,
-        runtimeModule: body.runtimeModule,
-        servedModelName: body.servedModelName,
-        displayName: trimmedDisplayName,
-        pinned: body.pinned,
-      });
-    } catch (err) {
-      if (err instanceof Error && err.message.includes('unique')) {
-        throw ControlPlaneError.modelAlreadyExists(body.modelName);
+    // Advisory early refusal (#336): the runner shim inside the SIF is the enforcement point;
+    // this 400 only gives the operator feedback at the deploy form instead of a failed start.
+    // Covers the rc4→rc5 window in which the shipped shim ignores the env var. Fail-open on an
+    // unreadable directory (the service logs and returns []).
+    if (body.allowUnsafeWeights !== true) {
+      const refused = await deps.weightsPolicy.findRefusedWeightFiles(body.modelPath);
+      if (refused.length > 0) {
+        throw ControlPlaneError.invalidRequest(
+          `modelPath contains pickle-based weight files (${refused.join(', ')}) that can ` +
+            'execute arbitrary code on workers. Convert to safetensors, or deploy with ' +
+            'allowUnsafeWeights (SARDEENZ_ALLOW_UNSAFE_WEIGHTS=1) if you trust their source',
+        );
       }
-      throw err;
     }
 
-    const instanceId = mintInstanceId();
+    // Validate against the real filesystem (ADR-032 amendment 1/2): real-path containment plus
+    // absence and marker checks, strict only while the control plane can read the weights root
+    // (fail-open with one warn otherwise — the shim inside the SIF stays the authority).
+    const weightsVerdict = await validateModelPath({
+      modelPath: body.modelPath,
+      weightsDir: deps.config.weightsDir,
+      checkContents: true,
+      allowUnmarked: body.allowUnsafeWeights === true,
+      logger: app.log,
+    });
+    if (weightsVerdict.outcome === 'refused') {
+      throw ControlPlaneError.invalidRequest(weightsVerdict.message);
+    }
+
+    // #171: claim the model before the row commit, because the row exists — and DELETE's
+    // record-only fast path is reachable (zero Redis instances) — until `deployFromRecord` writes
+    // the first instance. A same-named deploy in flight is refused outright rather than sharing
+    // the claim: a second request's release in `finally` must never clear the first one's.
+    if (deployingInFlight.has(body.modelName)) {
+      throw ControlPlaneError.operationInProgress(
+        body.modelName,
+        'deploy',
+        'operation-in-progress',
+        'a deployment is already in progress',
+      );
+    }
+    deployingInFlight.add(body.modelName);
     try {
-      const { state, message } = await deployFromRecord(app, deps, claims, record, instanceId);
-      return reply.code(202).send({ modelName: record.name, instanceId, state, message });
-    } catch (err) {
-      // Placement failed synchronously — roll back the DB row so the name is free to retry.
-      await deps.modelRepository.delete(record.name).catch(() => {});
-      throw err;
+      let record: ModelRecord;
+      try {
+        record = await deps.modelRepository.create({
+          name: body.modelName,
+          runnerType: body.runnerType,
+          modelPath: body.modelPath,
+          requiredMemory: body.requiredMemory,
+          deviceType: body.deviceType,
+          tensorParallel: body.tensorParallel,
+          engineConfig: body.engineConfig,
+          engineArgs: body.engineArgs,
+          runtimeModule: body.runtimeModule,
+          servedModelName: body.servedModelName,
+          displayName: trimmedDisplayName,
+          pinned: body.pinned,
+          allowCoLocation: body.allowCoLocation,
+          allowUnsafeWeights: body.allowUnsafeWeights,
+          allowAutoMove: body.allowAutoMove,
+        });
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('unique')) {
+          throw ControlPlaneError.modelAlreadyExists(body.modelName);
+        }
+        throw err;
+      }
+
+      const instanceId = mintInstanceId();
+      try {
+        const { state, message } = await deployFromRecord(app, deps, claims, record, instanceId, {
+          requestId: request.id,
+          skipWeightsValidation: true,
+        });
+        return reply.code(202).send({ modelName: record.name, instanceId, state, message });
+      } catch (err) {
+        // Placement failed synchronously — roll back the DB row so the name is free to retry.
+        await deps.modelRepository.delete(record.name).catch(() => {});
+        throw err;
+      }
+    } finally {
+      deployingInFlight.delete(body.modelName);
     }
   });
 
@@ -935,7 +1767,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       let state: ModelLifecycleState;
       let message: string;
       try {
-        const launch = await deployFromRecord(app, deps, claims, record, instanceId);
+        const launch = await deployFromRecord(app, deps, claims, record, instanceId, {
+          requestId: request.id,
+        });
         state = launch.state;
         message = launch.message;
         // Keep the admission fence through the asynchronous runner start, not merely until its
@@ -959,23 +1793,20 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
     },
   );
 
-  app.post<{
-    Params: { modelName: string; instanceId: string };
-    Body: MoveBody;
-  }>('/api/v1/models/:modelName/instances/:instanceId/move', async (request, reply) => {
+  const startMoveUnaudited = async (input: MoveStartInput): Promise<MoveStartResult> => {
     if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
 
-    const { modelName, instanceId } = request.params;
-    const body = request.body;
+    const { modelName, instanceId } = input;
     assertValidModelName(modelName);
+    assertValidInstanceId(instanceId);
+    // Input is untrusted at runtime (HTTP body); keep the defensive checks.
     if (
-      !body ||
-      typeof body.targetWorkerId !== 'string' ||
-      body.targetWorkerId.length === 0 ||
-      !Array.isArray(body.targetDeviceIndices) ||
-      body.targetDeviceIndices.length === 0 ||
-      body.targetDeviceIndices.some((index) => !Number.isInteger(index) || index < 0) ||
-      new Set(body.targetDeviceIndices).size !== body.targetDeviceIndices.length
+      typeof input.targetWorkerId !== 'string' ||
+      input.targetWorkerId.length === 0 ||
+      !Array.isArray(input.targetDeviceIndices) ||
+      input.targetDeviceIndices.length === 0 ||
+      input.targetDeviceIndices.some((index) => !Number.isInteger(index) || index < 0) ||
+      new Set(input.targetDeviceIndices).size !== input.targetDeviceIndices.length
     ) {
       throw new ControlPlaneError(
         400,
@@ -1017,7 +1848,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         `Active instance ${instanceId} of ${modelName} has no runner endpoint`,
       );
     }
-    if (body.targetDeviceIndices.length !== record.tensorParallel) {
+    if (input.targetDeviceIndices.length !== record.tensorParallel) {
       throw new ControlPlaneError(
         400,
         'INVALID_REQUEST',
@@ -1025,10 +1856,10 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         { reason: 'tensor-parallel-mismatch' },
       );
     }
-    const targetWorker = deps.workerPool.getWorker(body.targetWorkerId);
-    if (!targetWorker) throw ControlPlaneError.workerNotFound(body.targetWorkerId);
+    const targetWorker = deps.workerPool.getWorker(input.targetWorkerId);
+    if (!targetWorker) throw ControlPlaneError.workerNotFound(input.targetWorkerId);
     if (
-      body.targetDeviceIndices.some(
+      input.targetDeviceIndices.some(
         (index) => !targetWorker.devices.some((device) => device.deviceIndex === index),
       )
     ) {
@@ -1038,14 +1869,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         'Target device does not exist on target worker',
         {
           reason: 'target-device-not-found',
-          targetWorkerId: body.targetWorkerId,
+          targetWorkerId: input.targetWorkerId,
         },
       );
     }
     if (
-      source.workerId === body.targetWorkerId &&
-      source.deviceIndices?.length === body.targetDeviceIndices.length &&
-      source.deviceIndices.every((index) => body.targetDeviceIndices.includes(index))
+      source.workerId === input.targetWorkerId &&
+      source.deviceIndices?.length === input.targetDeviceIndices.length &&
+      source.deviceIndices.every((index) => input.targetDeviceIndices.includes(index))
     ) {
       throw new ControlPlaneError(
         400,
@@ -1066,8 +1897,8 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       modelName,
       sourceInstanceId: instanceId,
       replacementInstanceId,
-      targetWorkerId: body.targetWorkerId,
-      targetDeviceIndices: body.targetDeviceIndices,
+      targetWorkerId: input.targetWorkerId,
+      targetDeviceIndices: input.targetDeviceIndices,
       phase: 'REPLACEMENT_STARTING',
       createdAt: now,
       updatedAt: now,
@@ -1083,10 +1914,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
     movingInFlight.add(modelName);
     try {
       const launch = await deployFromRecord(app, deps, claims, record, replacementInstanceId, {
-        fixedPlacement: { workerId: body.targetWorkerId, deviceIndices: body.targetDeviceIndices },
+        fixedPlacement: {
+          workerId: input.targetWorkerId,
+          deviceIndices: input.targetDeviceIndices,
+        },
         awaitDeployment: true,
         allowMoveClaim: true,
         moveOperationId: operationId,
+        requestId: input.requestId,
       });
       const runMove = async (): Promise<void> => {
         try {
@@ -1102,8 +1937,11 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
             errorMessage: err instanceof Error ? err.message : String(err),
           });
         } finally {
-          await deps.moveOrchestration.resume(modelName);
-          movingInFlight.delete(modelName);
+          try {
+            await deps.moveOrchestration.resume(modelName);
+          } finally {
+            movingInFlight.delete(modelName);
+          }
         }
       };
       void runMove().catch((err: unknown) => {
@@ -1113,14 +1951,74 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           'Move task terminated',
         );
       });
-      return reply
-        .code(202)
-        .send({ modelName, sourceInstanceId: instanceId, replacementInstanceId });
+      return { operationId, sourceInstanceId: instanceId, replacementInstanceId };
     } catch (err) {
       movingInFlight.delete(modelName);
       await deps.lifecycle.removeMoveOperation(modelName, operationId).catch(() => {});
       throw err;
     }
+  };
+
+  const startMove = async (input: MoveStartInput): Promise<MoveStartResult> => {
+    if (input.actor === undefined) return startMoveUnaudited(input);
+    const actor = input.actor;
+    // The reservation holds both ways: only `system:` identities may start an audited move
+    // without a request (programming error otherwise).
+    if (!actor.startsWith(SYSTEM_ACTOR_PREFIX)) {
+      throw new Error(`System-initiated move actor must start with "${SYSTEM_ACTOR_PREFIX}"`);
+    }
+    // System-initiated starts have no request, so no hook line: emit exactly one through the
+    // request-independent Fastify logger (as the import executor's `audit` sink does).
+    const emit = (result: { status: number } | { error: unknown }): void => {
+      app.log.info(
+        buildSystemAuditLine({
+          actor,
+          action: MOVE_ACTION_NAME,
+          target: { modelName: input.modelName, instanceId: input.instanceId },
+          params: buildMoveAuditParams(input),
+          ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
+          result,
+        }),
+        'audit',
+      );
+    };
+    let started: MoveStartResult;
+    try {
+      started = await startMoveUnaudited(input);
+    } catch (err) {
+      emit({ error: err });
+      throw err;
+    }
+    emit({ status: 202 });
+    return started;
+  };
+
+  const moveInitiator: MoveInitiator = { start: startMove, isBusy: isModelBusy };
+  deps.moveInitiation?.bind(moveInitiator);
+
+  app.post<{
+    Params: { modelName: string; instanceId: string };
+    Body: MoveBody;
+  }>('/api/v1/models/:modelName/instances/:instanceId/move', async (request, reply) => {
+    if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
+
+    const { modelName, instanceId } = request.params;
+    assertValidModelName(modelName);
+    assertValidInstanceId(instanceId);
+    // The body is untrusted at runtime; startMove re-checks its shape and answers the same 400.
+    const body = request.body as Partial<MoveBody> | null | undefined;
+    const started = await startMove({
+      modelName,
+      instanceId,
+      targetWorkerId: body?.targetWorkerId as string,
+      targetDeviceIndices: body?.targetDeviceIndices as number[],
+      requestId: request.id,
+    });
+    return reply.code(202).send({
+      modelName,
+      sourceInstanceId: started.sourceInstanceId,
+      replacementInstanceId: started.replacementInstanceId,
+    });
   });
 
   app.get<{ Querystring: { state?: string } }>('/api/v1/models', async (request, reply) => {
@@ -1227,6 +2125,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         runtimeModule: record?.runtimeModule ?? undefined,
         servedModelName: record?.servedModelName ?? undefined,
         pinned: record?.pinned ?? false,
+        allowCoLocation: record?.allowCoLocation ?? false,
+        allowUnsafeWeights: record?.allowUnsafeWeights ?? false,
+        allowAutoMove: record?.allowAutoMove ?? true,
         instances: instances.map((instance) =>
           toInstanceDetail(
             instance,
@@ -1300,6 +2201,15 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       if (typeof body.pinned !== 'boolean') {
         throw ControlPlaneError.invalidRequest('pinned must be a boolean');
       }
+      if (typeof body.allowCoLocation !== 'boolean') {
+        throw ControlPlaneError.invalidRequest('allowCoLocation must be a boolean');
+      }
+      if (typeof body.allowUnsafeWeights !== 'boolean') {
+        throw ControlPlaneError.invalidRequest('allowUnsafeWeights must be a boolean');
+      }
+      if (body.allowAutoMove !== undefined && typeof body.allowAutoMove !== 'boolean') {
+        throw ControlPlaneError.invalidRequest('allowAutoMove must be a boolean');
+      }
       if (
         body.runtimeModule !== undefined &&
         (typeof body.runtimeModule !== 'string' || !RUNTIME_MODULE_PATTERN.test(body.runtimeModule))
@@ -1348,6 +2258,32 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         }
       }
 
+      // Advisory early refusal (#336) — see the deploy route's note: the shim enforces, this
+      // only 400s at the edit form. Fail-open on an unreadable directory.
+      if (body.allowUnsafeWeights !== true) {
+        const refused = await deps.weightsPolicy.findRefusedWeightFiles(body.modelPath);
+        if (refused.length > 0) {
+          throw ControlPlaneError.invalidRequest(
+            `modelPath contains pickle-based weight files (${refused.join(', ')}) that can ` +
+              'execute arbitrary code on workers. Convert to safetensors, or deploy with ' +
+              'allowUnsafeWeights (SARDEENZ_ALLOW_UNSAFE_WEIGHTS=1) if you trust their source',
+          );
+        }
+      }
+
+      // Validate against the real filesystem (ADR-032 amendment 1/2) — see the deploy route's
+      // note: strict only while the weights root is readable, fail-open with one warn otherwise.
+      const weightsVerdict = await validateModelPath({
+        modelPath: body.modelPath,
+        weightsDir: deps.config.weightsDir,
+        checkContents: true,
+        allowUnmarked: body.allowUnsafeWeights === true,
+        logger: app.log,
+      });
+      if (weightsVerdict.outcome === 'refused') {
+        throw ControlPlaneError.invalidRequest(weightsVerdict.message);
+      }
+
       configurationUpdateInFlight.add(modelName);
       try {
         const updated = await deps.modelRepository.update(modelName, {
@@ -1362,6 +2298,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           servedModelName: body.servedModelName,
           displayName: trimmedDisplayName,
           pinned: body.pinned,
+          allowCoLocation: body.allowCoLocation,
+          allowUnsafeWeights: body.allowUnsafeWeights,
+          allowAutoMove: body.allowAutoMove,
         });
         if (!updated) throw ControlPlaneError.modelNotFound(modelName);
         app.log.info({ modelName }, 'Stopped model configuration updated');
@@ -1389,6 +2328,21 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       const force = request.query.force === true || request.query.force === 'true';
       assertValidModelName(modelName);
 
+      if (!force) {
+        // One implementation, shared with the import executor: snapshot → refusal ladder → claim
+        // → move-clear → notification → teardown, with the same 202/409 surface. The teardown is
+        // detached exactly as the inline route detached it, and `finishModelTeardown` owns the
+        // claim release after the drain.
+        const start = await beginModelRemoval(modelName, request.id);
+        void start.completion;
+        return reply.code(202).send({
+          modelName,
+          state: start.state,
+          previousState: start.previousState,
+          message: start.message,
+        });
+      }
+
       const [instances, record] = await Promise.all([
         deps.lifecycle.getInstancesForModel(modelName),
         deps.modelRepository.findByName(modelName),
@@ -1406,105 +2360,6 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         );
       }
 
-      if (force) {
-        if (deletingInFlight.has(modelName)) {
-          throw ControlPlaneError.operationInProgress(
-            modelName,
-            'delete',
-            'delete-in-progress',
-            'a delete is already in progress',
-          );
-        }
-        if (stoppingInFlight.has(modelName)) {
-          throw ControlPlaneError.operationInProgress(
-            modelName,
-            'delete',
-            'stop-in-progress',
-            'a stop is already in progress',
-          );
-        }
-        const busyInstance = instances.find((instance) =>
-          instanceOpInFlight.has(`${modelName}:${instance.instanceId}`),
-        );
-        if (busyInstance) {
-          throw ControlPlaneError.operationInProgress(
-            modelName,
-            'delete',
-            'instance-operation-in-progress',
-            `an operation is already in progress on instance ${busyInstance.instanceId}`,
-          );
-        }
-
-        deletingInFlight.add(modelName);
-        try {
-          await clearMoveForDelete(modelName, true);
-          await Promise.all(
-            instances.map((instance) =>
-              deps.lifecycle.removeInstance(modelName, instance.instanceId),
-            ),
-          );
-          for (const instance of instances) {
-            deps.memoryBudget.releaseInstanceReservations(instance.instanceId);
-          }
-          await deps.routingMap.removeModel(modelName);
-          await deps.modelRepository.delete(modelName);
-          app.log.warn(
-            { modelName, instanceIds: instances.map((instance) => instance.instanceId) },
-            'Model force-deleted without runner teardown',
-          );
-        } finally {
-          deletingInFlight.delete(modelName);
-        }
-
-        return reply.code(202).send({
-          modelName,
-          state: ModelLifecycleState.STOPPED,
-          previousState: deriveAggregateState(instances),
-          message: 'Model force-deleted without runner teardown',
-        });
-      }
-
-      if (instances.length === 0 && record) {
-        if (deletingInFlight.has(modelName)) {
-          throw ControlPlaneError.operationInProgress(
-            modelName,
-            'delete',
-            'delete-in-progress',
-            'a delete is already in progress',
-          );
-        }
-        deletingInFlight.add(modelName);
-        try {
-          await clearMoveForDelete(modelName, false);
-          await deps.modelRepository.delete(modelName);
-        } finally {
-          deletingInFlight.delete(modelName);
-        }
-        return reply.code(202).send({
-          modelName,
-          state: ModelLifecycleState.STOPPED,
-          previousState: ModelLifecycleState.STOPPED,
-          message: 'Model record removed',
-        });
-      }
-
-      const aggregateState = deriveAggregateState(instances);
-
-      // #174: report the specific transient instance (state + id), not the aggregate. For a
-      // mixed-state model (e.g. ACTIVE + STARTING) the aggregate can be a settled value, which
-      // would misleadingly claim the model is deletable and give the operator nothing to act on.
-      const transientInstance = instances.find((i) => TRANSIENT_FOR_DELETE.has(i.state));
-      if (transientInstance) {
-        throw ControlPlaneError.invalidInstanceState(
-          modelName,
-          transientInstance.instanceId,
-          transientInstance.state,
-          'delete',
-        );
-      }
-
-      // #174: distinct message + `details.reason` from the transient-state case above, so a client
-      // can tell "a delete is already running, do nothing" from "wait for a launch to settle".
       if (deletingInFlight.has(modelName)) {
         throw ControlPlaneError.operationInProgress(
           modelName,
@@ -1513,11 +2368,6 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           'a delete is already in progress',
         );
       }
-      // #173: a Stop or an instance-scoped op (delete/sleep/wake) can be claimed but not yet past
-      // its first state transition, so its instances still read as settled and slip past the
-      // transient guard above. Both that op and this delete would then run teardown on the same
-      // instance while the model row and routing map are removed underneath the in-flight op.
-      // Refuse until it settles.
       if (stoppingInFlight.has(modelName)) {
         throw ControlPlaneError.operationInProgress(
           modelName,
@@ -1526,8 +2376,8 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           'a stop is already in progress',
         );
       }
-      const busyInstance = instances.find((i) =>
-        instanceOpInFlight.has(`${modelName}:${i.instanceId}`),
+      const busyInstance = instances.find((instance) =>
+        instanceOpInFlight.has(`${modelName}:${instance.instanceId}`),
       );
       if (busyInstance) {
         throw ControlPlaneError.operationInProgress(
@@ -1540,81 +2390,30 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
 
       deletingInFlight.add(modelName);
       try {
-        await clearMoveForDelete(modelName, false);
-      } catch (err) {
-        deletingInFlight.delete(modelName);
-        throw err;
-      }
-
-      deps.notifications
-        .createNotification({
-          title: 'Model deleted',
-          description: `${modelName} removal initiated (${instances.length} instance(s))`,
-          variant: 'info',
-          source: { type: 'model', name: modelName },
-        })
-        .catch((err: unknown) => {
-          app.log.debug({ err, modelName }, 'Failed to create delete notification');
-        });
-
-      void (async () => {
-        try {
-          // Isolated per instance (Promise.allSettled over teardownInstance, which never
-          // throws) — one instance's teardown failure must not strand the others, and the
-          // model row / routing map cleanup below must still run so the record doesn't
-          // survive a partial delete.
-          const results = await Promise.allSettled(
-            instances.map((instance) => teardownInstance(app, deps, modelName, instance, 'Delete')),
-          );
-          const failures = results.filter(
-            (r) => r.status === 'rejected' || r.value === false,
-          ).length;
-          if (failures > 0) {
-            app.log.error(
-              { modelName, failures, total: instances.length },
-              'Some instances failed teardown during model delete',
-            );
-          }
-
-          // A lost startRunner reply is qualitatively different from an ordinary teardown
-          // failure: there may be an unaddressable live process. Do not CASCADE its SQL row or
-          // remove the observable lifecycle record/capacity hold; reconciliation/manual cleanup
-          // needs those facts to find it again.
-          const hasAmbiguousStart = (
-            await Promise.all(
-              instances.map(async (instance) =>
-                deps.lifecycle.getInstance(modelName, instance.instanceId),
-              ),
-            )
-          ).some((instance) => instance?.runnerStartAmbiguous);
-          if (hasAmbiguousStart) {
-            app.log.warn(
-              { modelName },
-              'Model delete deferred because a runner start reply is ambiguous',
-            );
-            return;
-          }
-
-          try {
-            // CASCADE on the FK cleans up any instance rows this loop didn't reach (e.g. one
-            // created concurrently after the snapshot above, or one whose teardown failed
-            // above).
-            await deps.modelRepository.delete(modelName);
-            await deps.routingMap.removeModel(modelName);
-            app.log.info({ modelName }, 'Model removed');
-          } catch (err: unknown) {
-            app.log.error({ err, modelName }, 'Background model deletion failed');
-          }
-        } finally {
-          deletingInFlight.delete(modelName);
+        await clearMoveForDelete(modelName, true);
+        await Promise.all(
+          instances.map((instance) =>
+            deps.lifecycle.removeInstance(modelName, instance.instanceId, 'operator-forced'),
+          ),
+        );
+        for (const instance of instances) {
+          deps.memoryBudget.releaseInstanceReservations(instance.instanceId);
         }
-      })();
+        await deps.routingMap.removeModel(modelName);
+        await deps.modelRepository.delete(modelName);
+        app.log.warn(
+          { modelName, instanceIds: instances.map((instance) => instance.instanceId) },
+          'Model force-deleted without runner teardown',
+        );
+      } finally {
+        deletingInFlight.delete(modelName);
+      }
 
       return reply.code(202).send({
         modelName,
-        state: ModelLifecycleState.STOPPING,
-        previousState: aggregateState,
-        message: 'Model removal initiated',
+        state: ModelLifecycleState.STOPPED,
+        previousState: deriveAggregateState(instances),
+        message: 'Model force-deleted without runner teardown',
       });
     },
   );
@@ -1693,7 +2492,10 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           deps.sleepWake.sleepModel(
             modelName,
             instance.instanceId,
-            deps.createRunnerClient(instance.runnerHost!, instance.runnerPort!),
+            deps.createRunnerClient(instance.runnerHost!, instance.runnerPort!, request.id),
+            // Correlate the background drain (#342): `request.log` already binds this request's id
+            // (`requestIdLogLabel` in server.ts), so no child is needed here.
+            request.log,
           ),
         ),
       )
@@ -1782,8 +2584,25 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
               ModelLifecycleState.STARTING,
             );
             claimed.push(instance);
-          } catch {
-            // Lost the race on this instance — another concurrent wake claimed it first.
+          } catch (err) {
+            if (err instanceof StateConflictError) {
+              // Lost the race on this instance — another concurrent wake claimed it first.
+              continue;
+            }
+            // A real failure (Redis down, store error, corrupt record): the instance is neither
+            // claimed nor woken, so surface it instead of dropping it silently (#303). The 202
+            // body still reports `claimed.length`, honest about the partial wake (D5).
+            app.log.error({ err, modelName, instanceId: instance.instanceId }, 'Wake claim failed');
+            wakeClaimFailuresTotal.inc();
+            void deps.clusterEvents?.publish({
+              type: ClusterEventType.MODEL_STATE_CHANGED,
+              modelName,
+              timestamp: new Date().toISOString(),
+              message: `Wake claim failed for ${instance.instanceId} of ${modelName}: ${
+                err instanceof Error ? err.message : String(err)
+              }`,
+              data: { instanceId: instance.instanceId, reason: 'wake-claim-failed' },
+            });
           }
         }
         await refreshModelRoutingState(deps.lifecycle, deps.routingMap, modelName);
@@ -1803,96 +2622,131 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           app.log.debug({ err, modelName }, 'Failed to create wake notification');
         });
 
-      const record = await deps.modelRepository.findByName(modelName);
-      const requiredMemory = record?.requiredMemory ?? 0;
-      const wakeTasks: Promise<void>[] = [];
+      void (async () => {
+        try {
+          const record = await deps.modelRepository.findByName(modelName);
+          const requiredMemory = record?.requiredMemory ?? 0;
+          const wakeTasks: Promise<void>[] = [];
 
-      for (const instance of claimed) {
-        if (requiredMemory > 0 && instance.workerId) {
-          const workerBudget = deps.memoryBudget.getWorkerBudget(instance.workerId);
-          const totalAvailable = workerBudget
-            ? workerBudget.devices.reduce((sum, d) => sum + d.availableBytes, 0)
-            : 0;
+          for (const instance of claimed) {
+            if (requiredMemory > 0 && instance.workerId) {
+              // #276: per-device shortfall check that excludes the waking instance's own hold (sleep
+              // never released it, so availableBytes already nets it out — the old worker-wide sum
+              // produced a phantom shortfall and evicted an innocent co-tenant). Legacy rows without
+              // deviceIndices fall back to the worker-wide check verbatim.
+              const shortfalls = wakeShortfalls(deps, instance, requiredMemory);
 
-          if (totalAvailable < requiredMemory) {
-            const allInstances = await deps.lifecycle.getAllInstances();
-            const inferenceTs = await deps.lifecycle.getLastInferenceTimestamps(
-              allInstances.map((s) => s.modelName),
-            );
-            for (const s of allInstances) {
-              s.lastInferenceAt = inferenceTs.get(s.modelName) ?? s.lastInferenceAt;
-            }
-            const allRecords = await deps.modelRepository.findAll();
-            const pinnedModels = new Set(allRecords.filter((r) => r.pinned).map((r) => r.name));
-            pinnedModels.add(modelName);
-            const memoryByModel = new Map(
-              allRecords
-                .filter((r) => r.requiredMemory !== null)
-                .map((r) => [r.name, r.requiredMemory!]),
-            );
-
-            const victims = deps.eviction.selectVictims(
-              allInstances,
-              pinnedModels,
-              requiredMemory,
-              new Set([instance.workerId]),
-              memoryByModel,
-            );
-
-            // Isolated per victim, same rationale as deployFromRecord's eviction loop: one
-            // victim's teardown failure must not throw out of this synchronous handler and
-            // strand the remaining `claimed` instances (whose wakeModel dispatch below would
-            // then never run, leaving them stuck in STARTING until reconciliation times out).
-            const victimResults = await Promise.allSettled(
-              victims.map(async (victim) => {
-                const vs = await deps.lifecycle.getInstance(victim.modelName, victim.instanceId);
-                const ok = await teardownInstance(
-                  app,
-                  deps,
-                  victim.modelName,
-                  {
-                    instanceId: victim.instanceId,
-                    runnerHost: vs?.runnerHost ?? null,
-                    runnerPort: vs?.runnerPort ?? null,
-                  },
-                  'Eviction (wake capacity reclamation)',
+              if (shortfalls.length > 0) {
+                const allInstances = await deps.lifecycle.getAllInstances();
+                const inferenceTs = await deps.lifecycle.getLastInferenceTimestamps(
+                  allInstances.map((s) => s.modelName),
                 );
-                if (ok) deps.eviction.recordEviction('wake');
-                return ok;
-              }),
-            );
-            const victimFailures = victimResults.filter(
-              (r) => r.status === 'rejected' || r.value === false,
-            ).length;
-            if (victimFailures > 0) {
-              app.log.error(
-                {
-                  modelName,
-                  instanceId: instance.instanceId,
-                  victimFailures,
-                  totalVictims: victims.length,
-                },
-                'Some eviction victims failed teardown during wake capacity reclamation',
-              );
-            }
-          }
-        }
+                for (const s of allInstances) {
+                  s.lastInferenceAt = inferenceTs.get(s.modelName) ?? s.lastInferenceAt;
+                }
+                const allRecords = await deps.modelRepository.findAll();
+                const pinnedModels = new Set(allRecords.filter((r) => r.pinned).map((r) => r.name));
+                pinnedModels.add(modelName);
+                const memoryByModel = new Map(
+                  allRecords
+                    .filter((r) => r.requiredMemory !== null)
+                    .map((r) => [r.name, r.requiredMemory!]),
+                );
+                // Per-device victim sizing for the per-device shortfalls (#276): the LRU strategy
+                // must compare a device shortfall against what eviction actually frees on THAT
+                // device, so each candidate's figure is requiredMemory / tensorParallel. Built
+                // from the same allRecords snapshot; the `|| 1` keeps the figure finite for a
+                // degenerate 0 record (route validation already enforces >= 1 on deploy/update).
+                const perDeviceMemoryByModel = new Map(
+                  allRecords
+                    .filter((r) => r.requiredMemory !== null)
+                    .map((r) => [r.name, r.requiredMemory! / (r.tensorParallel || 1)]),
+                );
 
-        const runnerClient = deps.createRunnerClient(instance.runnerHost!, instance.runnerPort!);
-        wakeTasks.push(
-          deps.sleepWake
-            .wakeModel(modelName, instance.instanceId, runnerClient)
-            .catch((err: unknown) => {
-              app.log.error(
-                { err, modelName, instanceId: instance.instanceId },
-                'Background wake failed',
-              );
-            }),
-        );
-      }
-      // Wake dispatches above are fire-and-forget; retain the model claim until they all settle.
-      // Each call already has a catch, so the aggregate cannot reject.
-      void Promise.all(wakeTasks).finally(() => modelLifecycleInFlight.delete(modelName));
+                // Victim scope: per shortfall, only the waker's device co-location group (worker-wide
+                // victims tore down healthy co-tenants on other devices for a shortfall on one
+                // device — the same innocent-eviction class the per-device check exposed).
+                const victims = selectWakeVictims(
+                  deps,
+                  instance,
+                  shortfalls,
+                  allInstances,
+                  pinnedModels,
+                  memoryByModel,
+                  perDeviceMemoryByModel,
+                );
+
+                // Isolated per victim, same rationale as deployFromRecord's eviction loop: one
+                // victim's teardown failure must not throw out of the wake task and strand the
+                // remaining `claimed` instances (whose wakeModel dispatch below would then never
+                // run, leaving them stuck in STARTING until reconciliation times out).
+                const victimResults = await Promise.allSettled(
+                  victims.map(async (victim) => {
+                    const vs = await deps.lifecycle.getInstance(
+                      victim.modelName,
+                      victim.instanceId,
+                    );
+                    const ok = await teardownInstance(
+                      app,
+                      deps,
+                      victim.modelName,
+                      {
+                        instanceId: victim.instanceId,
+                        runnerHost: vs?.runnerHost ?? null,
+                        runnerPort: vs?.runnerPort ?? null,
+                      },
+                      'Eviction (wake capacity reclamation)',
+                      request.id,
+                    );
+                    if (ok) deps.eviction.recordEviction('wake');
+                    return ok;
+                  }),
+                );
+                const victimFailures = victimResults.filter(
+                  (r) => r.status === 'rejected' || r.value === false,
+                ).length;
+                if (victimFailures > 0) {
+                  app.log.error(
+                    {
+                      modelName,
+                      instanceId: instance.instanceId,
+                      victimFailures,
+                      totalVictims: victims.length,
+                    },
+                    'Some eviction victims failed teardown during wake capacity reclamation',
+                  );
+                }
+              }
+            }
+
+            const runnerClient = deps.createRunnerClient(
+              instance.runnerHost!,
+              instance.runnerPort!,
+              request.id,
+            );
+            wakeTasks.push(
+              deps.sleepWake
+                .wakeModel(modelName, instance.instanceId, runnerClient, { claimed: true })
+                .catch((err: unknown) => {
+                  app.log.error(
+                    { err, modelName, instanceId: instance.instanceId },
+                    'Background wake failed',
+                  );
+                }),
+            );
+          }
+
+          // Each dispatch already has a catch, so this aggregate cannot reject.
+          await Promise.all(wakeTasks);
+        } catch (err) {
+          app.log.error(
+            { err, modelName, claimed: claimed.length },
+            'Background wake orchestration failed',
+          );
+        } finally {
+          modelLifecycleInFlight.delete(modelName);
+        }
+      })();
 
       return reply.code(202).send({
         modelName,
@@ -1936,7 +2790,11 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         try {
           await Promise.all(
             instances.map(async (instance) => {
-              await deps.lifecycle.removeInstance(modelName, instance.instanceId);
+              await deps.lifecycle.removeInstance(
+                modelName,
+                instance.instanceId,
+                'operator-forced',
+              );
               await deps.instanceRepository.delete(instance.instanceId).catch(() => {});
               deps.memoryBudget.releaseInstanceReservations(instance.instanceId);
             }),
@@ -1990,7 +2848,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           // holding VRAM the budget no longer accounts for. Record deliberately retained — this
           // is Stop, not Delete (see #121).
           const results = await Promise.allSettled(
-            stoppable.map((instance) => teardownInstance(app, deps, modelName, instance, 'Stop')),
+            stoppable.map((instance) =>
+              teardownInstance(app, deps, modelName, instance, 'Stop', request.id),
+            ),
           );
           const failures = results.filter(
             (r) => r.status === 'rejected' || r.value === false,
@@ -2048,7 +2908,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       let newState: ModelLifecycleState;
       let message: string;
       try {
-        const launch = await deployFromRecord(app, deps, claims, record, instanceId);
+        const launch = await deployFromRecord(app, deps, claims, record, instanceId, {
+          requestId: request.id,
+        });
         newState = launch.state;
         message = launch.message;
         if (launch.deployment) {
@@ -2085,6 +2947,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
 
       const { modelName, instanceId } = request.params;
       assertValidModelName(modelName);
+      assertValidInstanceId(instanceId);
       await assertNoMove(modelName, 'delete an instance for');
 
       const instance = await deps.lifecycle.getInstance(modelName, instanceId);
@@ -2126,7 +2989,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
 
       void (async () => {
         try {
-          const ok = await teardownInstance(app, deps, modelName, instance, 'Instance delete');
+          const ok = await teardownInstance(
+            app,
+            deps,
+            modelName,
+            instance,
+            'Instance delete',
+            request.id,
+          );
           if (ok) {
             app.log.info({ modelName, instanceId }, 'Model instance removed');
           }
@@ -2154,6 +3024,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
 
       const { modelName, instanceId } = request.params;
       assertValidModelName(modelName);
+      assertValidInstanceId(instanceId);
       await assertNoMove(modelName, 'sleep an instance for');
 
       const instance = await deps.lifecycle.getInstance(modelName, instanceId);
@@ -2199,10 +3070,16 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           app.log.debug({ err, modelName, instanceId }, 'Failed to create sleep notification');
         });
 
-      const runnerClient = deps.createRunnerClient(instance.runnerHost, instance.runnerPort);
+      const runnerClient = deps.createRunnerClient(
+        instance.runnerHost,
+        instance.runnerPort,
+        request.id,
+      );
 
       deps.sleepWake
-        .sleepModel(modelName, instanceId, runnerClient)
+        // `request.log` already binds this request's id (`requestIdLogLabel` in server.ts), so the
+        // background drain's routing-map lines correlate without a child logger (#342).
+        .sleepModel(modelName, instanceId, runnerClient, request.log)
         .catch((err: unknown) => {
           app.log.error({ err, modelName, instanceId }, 'Background sleep failed');
         })
@@ -2229,6 +3106,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
 
       const { modelName, instanceId } = request.params;
       assertValidModelName(modelName);
+      assertValidInstanceId(instanceId);
       await assertNoMove(modelName, 'wake an instance for');
 
       const instance = await deps.lifecycle.getInstance(modelName, instanceId);
@@ -2284,10 +3162,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           app.log.debug({ err, modelName, instanceId }, 'Failed to create wake notification');
         });
 
-      const runnerClient = deps.createRunnerClient(instance.runnerHost, instance.runnerPort);
+      const runnerClient = deps.createRunnerClient(
+        instance.runnerHost,
+        instance.runnerPort,
+        request.id,
+      );
 
       deps.sleepWake
-        .wakeModel(modelName, instanceId, runnerClient)
+        .wakeModel(modelName, instanceId, runnerClient, { claimed: true })
         .catch((err: unknown) => {
           app.log.error({ err, modelName, instanceId }, 'Background wake failed');
         })
@@ -2302,6 +3184,131 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         previousState: ModelLifecycleState.SLEEPING,
         message: 'Wake initiated',
       });
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Model list export / import
+  // ---------------------------------------------------------------------------
+
+  // GET /api/v1/model-export — configuration only, YAML or JSON. A read: any replica answers.
+  app.get<{ Querystring: { format?: string | string[] } }>(
+    '/api/v1/model-export',
+    async (request, reply) => {
+      const { format } = request.query;
+      if (
+        format !== undefined &&
+        (typeof format !== 'string' || !['json', 'yaml'].includes(format))
+      ) {
+        throw ControlPlaneError.invalidRequest('format must be json or yaml');
+      }
+      const chosen: 'json' | 'yaml' = format === 'yaml' ? 'yaml' : 'json';
+      const [records, instances] = await Promise.all([
+        deps.modelRepository.findAll(),
+        deps.lifecycle.getAllInstances(),
+      ]);
+      const names = new Set(records.map((r) => r.name));
+      for (const name of new Set(instances.map((i) => i.modelName))) {
+        if (!names.has(name)) {
+          app.log.warn(
+            { modelName: name },
+            'Model has no configuration row; it cannot be exported',
+          );
+        }
+      }
+      for (const record of records) {
+        if (record.requiredMemory === null) {
+          app.log.warn(
+            { modelName: record.name },
+            'Exported model has no requiredMemory; an import will reject this entry',
+          );
+        }
+      }
+      const body = serializeModelExportDocument(
+        buildModelExportDocument(records, new Date()),
+        chosen,
+      );
+      return reply
+        .code(200)
+        .type(
+          chosen === 'yaml' ? 'application/yaml; charset=utf-8' : 'application/json; charset=utf-8',
+        )
+        .send(body);
+    },
+  );
+
+  // POST /api/v1/model-imports — validate the whole document, then start one detached job.
+  app.post<{ Body: unknown }>(
+    '/api/v1/model-imports',
+    { bodyLimit: 4 * 1024 * 1024 },
+    async (request, reply) => {
+      if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
+
+      const body = request.body as
+        { mode?: unknown; onExisting?: unknown; document?: unknown } | null | undefined;
+      const mode = body?.mode;
+      if (mode !== ModelImportMode.MERGE && mode !== ModelImportMode.REPLACE_ALL) {
+        throw ControlPlaneError.invalidRequest('mode must be MERGE or REPLACE_ALL');
+      }
+      if (typeof body?.document !== 'string' || body.document.length === 0) {
+        throw ControlPlaneError.invalidRequest('document must be a non-empty string');
+      }
+      const onExisting = body.onExisting ?? ModelImportExistingPolicy.KEEP;
+      if (
+        onExisting !== ModelImportExistingPolicy.KEEP &&
+        onExisting !== ModelImportExistingPolicy.REPLACE
+      ) {
+        throw ControlPlaneError.invalidRequest('onExisting must be KEEP or REPLACE');
+      }
+
+      const parsed = parseModelImportDocument(body.document, {
+        maxModels: deps.config.modelImportMaxModels,
+        maxBytes: deps.config.modelImportMaxDocumentBytes,
+        mode,
+      });
+      if (!parsed.ok) throw ControlPlaneError.importDocumentInvalid(parsed.reason, parsed.errors);
+
+      // Filesystem-only checks, sequentially and only once the structural pass is clean: nothing
+      // is stopped, deleted or created until every entry's weights path has passed.
+      const errors: ImportValidationError[] = [];
+      for (const [index, entry] of parsed.entries.entries()) {
+        if (errors.length >= 50) break;
+        const entryErrors = await validateImportEntry(index, entry);
+        errors.push(...entryErrors);
+      }
+      if (errors.length > 0) {
+        throw ControlPlaneError.importDocumentInvalid('invalid', errors.slice(0, 50));
+      }
+
+      const status = await deps.modelImport.start(
+        {
+          mode,
+          onExisting,
+          entries: parsed.entries,
+          requestId: request.id,
+          // The job outlives this request and its audit line, so the asserted identity travels
+          // with it (capped by `assertedActor`, same policy as the audit line).
+          actor: assertedActor(request),
+        },
+        importExecutor,
+      );
+      return reply.code(202).send(status);
+    },
+  );
+
+  // GET /api/v1/model-imports — in-flight plus the last 20 terminal jobs, newest first.
+  app.get('/api/v1/model-imports', async (_request, reply) => {
+    return reply.code(200).send({ imports: await deps.modelImport.list() });
+  });
+
+  // GET /api/v1/model-imports/:importId — one job from the shared ledger (any replica).
+  app.get<{ Params: { importId: string } }>(
+    '/api/v1/model-imports/:importId',
+    async (request, reply) => {
+      assertValidImportId(request.params.importId);
+      const status = await deps.modelImport.get(request.params.importId);
+      if (!status) throw ControlPlaneError.modelImportNotFound(request.params.importId);
+      return reply.code(200).send(status);
     },
   );
 }

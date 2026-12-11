@@ -14,6 +14,9 @@
       "runtimeModule": "Runtime Module",
       "runtimeModulePlaceholder": "Select a runtime module",
       "pinned": "Pinned",
+      "allowCoLocation": "Allow Co-location",
+      "allowAutoMove": "Allow Automatic Moves",
+      "allowUnsafeWeights": "Allow Unsafe (Pickle-Based) Weights",
       "engineConfig": "Engine Config (JSON)",
       "engineArgs": "Engine Arguments",
       "engineArgsPlaceholder": "--max-model-len=8192\n--gpu-memory-utilization=0.85\n--enable-prefix-caching",
@@ -30,6 +33,9 @@
       "runtimeModule": "Installed SIF the worker execs (→ /modules/<name>.sif), filtered to the selected runner.",
       "runtimeModuleNone": "No runtime modules for this runner are installed. Import one from the Runner Catalog to deploy.",
       "pinned": "Pinned models cannot be evicted by the LRU eviction engine.",
+      "allowAutoMove": "Allow automatic rebalancing to relocate this model to another GPU when its GPU is under memory pressure. Independent of Pinned.",
+      "allowCoLocation": "Opt in to kvcached elastic co-location: the model may share a GPU with elastic-sharing (kvcached) models past plain capacity, with headroom capped by the cluster's co-location policy. Default off — required bytes must fit.",
+      "allowUnsafeWeights": "Pickle-based weights (.bin, .pt, .pth, .ckpt, .pkl, .pickle, .joblib) can execute arbitrary code on the worker when loaded. Only enable this for weights from a source you trust — prefer safetensors.",
       "engineConfig": "Optional engine-specific configuration. Must be valid JSON if provided.",
       "engineArgs": "One engine CLI flag per line (--flag=value, --flag value, or --flag). Passed verbatim to the engine. Blank lines and # comments are ignored.",
       "runnerTypeFallback": "No worker capabilities are available yet — showing default runner types. The list will update once workers come online."
@@ -87,6 +93,11 @@
       "ariaLabelTop": "Models pagination (top)",
       "ariaLabelBottom": "Models pagination (bottom)"
     },
+    "search": {
+      "ariaLabel": "Filter models by name",
+      "placeholder": "Filter models by name...",
+      "clear": "Clear search"
+    },
     "bulkActions": {
       "selected": "{{count}} selected",
       "sleep": "Sleep selected",
@@ -105,7 +116,7 @@
     },
     "emptyFiltered": {
       "title": "No models match the filter",
-      "body": "Try adjusting or clearing the state filter."
+      "body": "Try adjusting or clearing the search or filters."
     },
     "errors": {
       "failedToLoad": "Failed to load models",
@@ -123,7 +134,9 @@
     },
     "instances": {
       "columnHeader": "Instances",
-      "count": "{{count}} instance(s)"
+      "count": "{{count}} instance",
+      "count_one": "{{count}} instance",
+      "count_other": "{{count}} instances"
     },
     "addInstance": {
       "menuItem": "Add instance"
@@ -175,12 +188,17 @@
       "tensorParallel": "Tensor Parallelism",
       "runtimeModule": "Runtime Module",
       "pinned": "Pinned",
+      "allowAutoMove": "Automatic Moves",
       "lastInference": "Last Inference",
       "created": "Created"
     },
     "pinned": {
       "yes": "Yes",
       "no": "No"
+    },
+    "allowAutoMove": {
+      "yes": "Allowed",
+      "no": "Not allowed"
     },
     "neverInferred": "Never",
     "engineConfig": {
@@ -255,7 +273,8 @@
       "worker": "Target worker",
       "selectWorker": "Select a worker",
       "devices": "Select {{count}} GPU",
-      "devices_plural": "Select {{count}} GPUs",
+      "devices_one": "Select {{count}} GPU",
+      "devices_other": "Select {{count}} GPUs",
       "gpu": "GPU",
       "noCompatibleDevices": "This worker has no compatible devices for this model.",
       "submit": "Move instance",
@@ -315,5 +334,69 @@
     "successBody": "The model is now active.",
     "failureTitle": "Model failed to start",
     "failureBodyFallback": "The model entered an error state. Check the logs above for details."
+  },
+  "export": {
+    "menuLabel": "Export models",
+    "yaml": "Export as YAML",
+    "json": "Export as JSON",
+    "failed": "Export failed"
+  },
+  "import": {
+    "openButton": "Import models",
+    "title": "Import models",
+    "intro": "Upload a Sardeenz model-list document (YAML or JSON). Nothing changes until the whole document validates.",
+    "fileLabel": "Model list document",
+    "browse": "Browse",
+    "fileTooLarge": "The document is larger than 1 MiB.",
+    "loading": "Loading the import status",
+    "mode": "Mode",
+    "modeMerge": "Merge with existing models",
+    "modeMergeHint": "Deploy the document's models; duplicates are decided by model name.",
+    "modeReplaceAll": "Replace all existing models",
+    "modeReplaceAllHint": "Stop and delete every existing model first, then deploy the document.",
+    "replaceExisting": "Replace existing models with the same name",
+    "replaceExistingHint": "Matching models are stopped and deleted before the document's version is deployed.",
+    "confirmDestructive": "I understand that existing models will be stopped and deleted, and that a failure after execution starts is not rolled back.",
+    "warningMergeReplace": "Models whose name matches the document will be stopped and deleted before they are re-created.",
+    "warningReplaceAll": "Every existing model will be stopped and deleted. Models created by another operator during the import are left alone.",
+    "start": "Start import",
+    "running": "Import running — it continues if you close this dialog.",
+    "progress": "Progress",
+    "operations": {
+      "modelName": "Model",
+      "action": "Action",
+      "state": "State"
+    },
+    "actions": {
+      "delete": "Delete",
+      "create": "Create",
+      "skip": "Skip"
+    },
+    "states": {
+      "pending": "Pending",
+      "running": "Running",
+      "succeeded": "Succeeded",
+      "failed": "Failed",
+      "skipped": "Skipped",
+      "importRunning": "Running",
+      "importSucceeded": "Succeeded",
+      "importPartial": "Completed with failures",
+      "importFailed": "Failed",
+      "importInterrupted": "Interrupted by a leader change"
+    },
+    "summary": {
+      "deleted_one": "{{count}} model deleted",
+      "deleted_other": "{{count}} models deleted",
+      "created_one": "{{count}} model created",
+      "created_other": "{{count}} models created",
+      "skipped_one": "{{count}} model skipped",
+      "skipped_other": "{{count}} models skipped",
+      "failed_one": "{{count}} operation failed",
+      "failed_other": "{{count}} operations failed"
+    },
+    "resultTitle": "Import result",
+    "blockedTitle": "The import was refused: these models cannot be removed right now",
+    "errorsTitle": "The document was rejected",
+    "failed": "Import could not be started"
   }
 }

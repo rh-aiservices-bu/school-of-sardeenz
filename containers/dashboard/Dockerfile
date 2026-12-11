@@ -1,4 +1,4 @@
-FROM node:22-slim AS base
+FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS base
 
 WORKDIR /app
 
@@ -12,6 +12,26 @@ COPY dashboard/package.json dashboard/
 
 RUN npm ci --ignore-scripts
 
+RUN mkdir -p packages/types/node_modules dashboard/node_modules
+
+# Runtime dependency tree only: the build stage needs the full install (tsc, Vite), the shipped
+# image needs none of Vite/Playwright/testing-library/tsx/pino-pretty/@typescript-eslint. The
+# workspace filter keeps the install to the dashboard's own prod tree — a bare
+# `npm ci --omit=dev` would also install the other workspaces' prod dependencies — while still
+# creating the `@sardeenz/types` workspace link (#353).
+FROM base AS production-dependencies
+
+COPY package.json package-lock.json ./
+COPY packages/contracts/package.json packages/contracts/
+COPY packages/types/package.json packages/types/
+COPY packages/utils/package.json packages/utils/
+COPY dashboard/package.json dashboard/
+
+RUN npm ci --omit=dev --ignore-scripts --include-workspace-root=false \
+    --workspace=@sardeenz/dashboard
+
+# npm may hoist every dependency to /app/node_modules and leave these absent; COPY requires the
+# source to exist (same idiom as the deps stage).
 RUN mkdir -p packages/types/node_modules dashboard/node_modules
 
 FROM base AS build
@@ -36,12 +56,20 @@ FROM base AS runtime
 
 ENV NODE_ENV=production
 
+# The runtime service starts `node dashboard/dist/server/index.js` and never invokes a package
+# manager, so the CLI bundle is dead weight and its transitive tree is the sole source of the npm
+# code-scanning alerts (#350). Must run as root, before USER: the runtime identity cannot delete
+# root-owned paths. `rm -rf` tolerates corepack's absence in a future node:22-slim.
+RUN rm -rf /usr/local/lib/node_modules/npm \
+           /usr/local/lib/node_modules/corepack \
+           /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
+
 RUN addgroup --system --gid 1001 sardeenz && \
     adduser --system --uid 1001 --ingroup sardeenz sardeenz
 
-COPY --from=deps /app/node_modules ./node_modules
-COPY --from=deps /app/packages/types/node_modules ./packages/types/node_modules
-COPY --from=deps /app/dashboard/node_modules ./dashboard/node_modules
+COPY --from=production-dependencies /app/node_modules ./node_modules
+COPY --from=production-dependencies /app/packages/types/node_modules ./packages/types/node_modules
+COPY --from=production-dependencies /app/dashboard/node_modules ./dashboard/node_modules
 
 # Shared types
 COPY --from=build /app/packages/types/dist ./packages/types/dist

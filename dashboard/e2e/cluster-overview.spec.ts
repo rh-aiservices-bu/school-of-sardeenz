@@ -56,14 +56,22 @@ test.describe('Cluster Overview', () => {
     await expect(page.getByTestId('summary-card-models').getByText('Models')).toBeVisible();
   });
 
-  test('shows GPU Memory summary card', async ({ page, bffPort, mockControlPlane }) => {
+  test('placement panel opens the Fleet placement tab', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
     mockControlPlane.setClusterStatus(CLUSTER_STATUS_WITH_DATA);
+    mockControlPlane.setWorkers([]);
 
     await page.goto(bffUrl(bffPort, '/'));
+    await page.getByRole('link', { name: 'Open full view' }).click();
 
-    // Unscoped getByText('GPU Memory') also matches the global nav sidebar link of the same
-    // name — scope to the summary card itself.
-    await expect(page.getByTestId('summary-card-gpu-memory').getByText('GPU Memory')).toBeVisible();
+    await expect(page).toHaveURL(/\/workers\?tab=placement$/);
+    await expect(page.getByRole('tab', { name: 'Placement' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
   });
 
   test('shows Alerts summary card', async ({ page, bffPort, mockControlPlane }) => {
@@ -276,5 +284,171 @@ test.describe('Cluster Overview', () => {
       targetDeviceIndices: [1],
     });
     await expect(page.getByText('Deploying replacement instance…')).toBeVisible();
+  });
+
+  test('lists each placed model only on the GPU that holds it', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    const gib = 1024 ** 3;
+    const devices = [
+      {
+        deviceIndex: 0,
+        deviceType: 'CUDA',
+        memoryTotalBytes: 80 * gib,
+        memoryUsedBytes: 40 * gib,
+        memoryAvailableBytes: 40 * gib,
+      },
+      {
+        deviceIndex: 1,
+        deviceType: 'CUDA',
+        memoryTotalBytes: 80 * gib,
+        memoryUsedBytes: 0,
+        memoryAvailableBytes: 80 * gib,
+      },
+    ];
+    mockControlPlane.setWorkers([{ workerId: 'worker-two-gpus', status: 'ONLINE', devices }]);
+    mockControlPlane.setClusterMemory({
+      workers: [
+        {
+          workerId: 'worker-two-gpus',
+          devices,
+          models: [
+            {
+              modelName: 'Demo-Llama',
+              instanceId: 'inst-llama',
+              state: 'ACTIVE',
+              memoryUsedBytes: 16 * gib,
+              deviceIndices: [0],
+            },
+            {
+              modelName: 'Demo-Mistral',
+              instanceId: 'inst-mistral',
+              state: 'ACTIVE',
+              memoryUsedBytes: 16 * gib,
+              deviceIndices: [0],
+            },
+            {
+              modelName: 'Demo-Qwen',
+              instanceId: 'inst-qwen',
+              state: 'ACTIVE',
+              memoryUsedBytes: 8 * gib,
+              deviceIndices: [0],
+            },
+          ],
+        },
+      ],
+    });
+
+    await page.goto(bffUrl(bffPort, '/'));
+    // All three models live on GPU 0; none may be repeated on GPU 1 as a 0-byte action row.
+    for (const name of ['Demo-Llama', 'Demo-Mistral', 'Demo-Qwen']) {
+      await expect(page.getByText(name)).toHaveCount(1);
+    }
+    // GPU 0 free = 80 - 40; GPU 1 free = the whole device.
+    await expect(page.getByText('Free (40.0 GiB)')).toHaveCount(1);
+    await expect(page.getByText('Free (80.0 GiB)')).toHaveCount(1);
+
+    // Compact view: one line per GPU under the worker header, never one aggregate line.
+    await page.getByRole('button', { name: /Compact view/ }).click();
+    await expect(page.getByTestId('placement-device-worker-two-gpus-0')).toBeVisible();
+    await expect(page.getByTestId('placement-device-worker-two-gpus-1')).toBeVisible();
+    await expect(page.getByText('GPU 0 · CUDA')).toHaveCount(1);
+    await expect(page.getByText('GPU 1 · CUDA')).toHaveCount(1);
+    // Each line carries its own device figures: GPU 0 has the models' 40 GiB, GPU 1 is empty.
+    await expect(page.getByText('40.0 GiB / 80.0 GiB — 50%')).toBeVisible();
+    await expect(page.getByText('0 B / 80.0 GiB — 0%')).toBeVisible();
+  });
+
+  test('placement model name links to the model detail route', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    const gib = 1024 ** 3;
+    const devices = [
+      {
+        deviceIndex: 0,
+        deviceType: 'CUDA',
+        memoryTotalBytes: 24 * gib,
+        memoryUsedBytes: 8 * gib,
+        memoryAvailableBytes: 16 * gib,
+      },
+    ];
+    mockControlPlane.setModels([
+      {
+        modelName: 'Demo-Llama',
+        state: 'ACTIVE',
+        runnerType: 'vllm',
+        requiredMemory: 8 * gib,
+        workerId: 'worker-link',
+      },
+    ]);
+    mockControlPlane.setWorkers([{ workerId: 'worker-link', status: 'ONLINE', devices }]);
+    mockControlPlane.setClusterMemory({
+      workers: [
+        {
+          workerId: 'worker-link',
+          devices,
+          models: [
+            {
+              modelName: 'Demo-Llama',
+              instanceId: 'inst-llama',
+              state: 'ACTIVE',
+              memoryUsedBytes: 8 * gib,
+              deviceIndices: [0],
+            },
+          ],
+        },
+      ],
+    });
+
+    await page.goto(bffUrl(bffPort, '/'));
+    await page.getByRole('link', { name: 'Demo-Llama' }).click();
+
+    await expect(page).toHaveURL(/\/models\/Demo-Llama$/);
+  });
+
+  test('recent events link model and worker references and skip memory telemetry', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+    testRedis,
+  }) => {
+    mockControlPlane.setClusterStatus(CLUSTER_STATUS_WITH_DATA);
+
+    await page.goto(bffUrl(bffPort, '/'));
+    // Connected implies the BFF already subscribed to the cluster-events channel.
+    await expect(page.locator('[aria-live="polite"]').first()).toHaveText('Live', {
+      timeout: 10_000,
+    });
+
+    await testRedis.publishClusterEvent({
+      type: 'WORKER_MEMORY_UPDATED',
+      timestamp: new Date().toISOString(),
+      workerId: 'worker-1',
+      message: 'Memory report updated',
+    });
+    await testRedis.publishClusterEvent({
+      type: 'MODEL_STATE_CHANGED',
+      timestamp: new Date().toISOString(),
+      modelName: 'event-model',
+      workerId: 'worker-1',
+      message: 'Model state transitioned',
+    });
+
+    // The lifecycle event proves the stream is flowing; its refs are navigation targets.
+    await expect(page.getByText('Model state transitioned')).toBeVisible();
+    await expect(page.getByRole('link', { name: 'event-model' })).toHaveAttribute(
+      'href',
+      '/models/event-model',
+    );
+    await expect(page.getByRole('link', { name: 'worker-1' })).toHaveAttribute(
+      'href',
+      '/workers/worker-1',
+    );
+    // Heartbeat telemetry is filtered out of the feed.
+    await expect(page.getByText('Worker Memory Updated')).toHaveCount(0);
   });
 });

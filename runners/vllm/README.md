@@ -21,14 +21,14 @@ engine-agnostic (ADR-010, [phase4.md](../../docs/project/phase4.md) Task 5).
   through a direct Service, Ingress, or Route.
 - Serves the runner-contract management API on `--port`:
 
-  | Endpoint                             | Behaviour                                                                                                             |
-  | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
-  | `GET /health`                        | `STARTING` (with loading `progress`) → `READY` once vLLM serves; `ERROR` if it dies                                   |
-  | `GET /capabilities`                  | Static declaration; sets `features.kvCacheElasticSharing` when kvcached is on                                         |
-  | `GET /memory-report`                 | Best-effort per-device memory (409 while `STARTING`); per-device `kvCache` pool block when a kvcached pool is visible |
-  | `POST /sleep`                        | Maps `L1_HOST_RAM` → vLLM `/sleep?level=1` (weights → host RAM)                                                       |
-  | `POST /wake`                         | vLLM `/wake_up`                                                                                                       |
-  | `GET /sleep-status`, `GET /progress` | State introspection                                                                                                   |
+  | Endpoint                             | Behaviour                                                                                                                                       |
+  | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `GET /health`                        | `STARTING` (with loading `progress`) → `READY` once vLLM serves; `ERROR` if it dies                                                             |
+  | `GET /capabilities`                  | Static declaration; sets `features.kvCacheElasticSharing` when kvcached is on                                                                   |
+  | `GET /memory-report`                 | Whole-device memory per device, `attribution: "device"` (409 while `STARTING`); per-device `kvCache` pool block when a kvcached pool is visible |
+  | `POST /sleep`                        | Maps `L1_HOST_RAM` → vLLM `/sleep?level=1` (weights → host RAM)                                                                                 |
+  | `POST /wake`                         | vLLM `/wake_up`                                                                                                                                 |
+  | `GET /sleep-status`, `GET /progress` | State introspection                                                                                                                             |
 
   The management endpoint is unauthenticated. `SARDEENZ_WORKER_TOKEN` protects the worker agent
   only, not this shim or its engine. vLLM does not bind the gRPC or metrics ports reserved in the
@@ -46,22 +46,43 @@ sardeenz_vllm_runner/
 ├── cli.py        # arg parsing + `vllm serve` command construction (pure)
 ├── engine.py     # vLLM subprocess lifecycle + dev-endpoint (/sleep, /wake_up) client
 ├── memory.py     # best-effort device memory report
+├── metrics.py    # pure Prometheus text-exposition parser (drain signal)
 ├── kvcached_pools.py  # kvcached pool stats from the pool's shm segment (#165)
-└── state.py      # RunnerState machine + contract-shape response builders (pure)
+├── state.py      # RunnerState machine + contract-shape response builders (pure)
+├── weights.py    # pickle-weights refusal at startup (#336; see the security guide's trust boundary)
+└── testing.py    # test-only adapter: fakes the engine/memory seams for the conformance suite
 ```
 
 ## Notes
 
 - **kvcached sleep levels:** the contract defines only `L1_HOST_RAM` (v0.1) → vLLM sleep level 1.
-- **Memory attribution** is best-effort: under kvcached co-tenancy two runners share a device pool
-  elastically, so exact per-runner bytes aren't recoverable. The shim reports this process's
-  reserved CUDA memory.
+- **Weights-format refusal (#336):** `weights.py` scans the model directory at startup (app
+  lifespan) and refuses pickle-based weight files (`.bin`, `.pt`, `.pth`, `.ckpt`, `.pkl`,
+  `.pickle`, `.joblib`) unless `SARDEENZ_ALLOW_UNSAFE_WEIGHTS` is `1`/`true` — the worker emits
+  that only for models deployed with `allowUnsafeWeights`. The suffix tuple must stay set-equal to
+  the MLServer shim's and the control plane's copy (drift tests pin both directions). Policy and
+  rationale: [Model weights trust boundary](../../docs/usage/deployment-security.md#model-weights-trust-boundary).
+- **Memory attribution** is best-effort: the shim process owns no CUDA pool — `vllm serve` is a
+  child process — so per-runner bytes aren't recoverable. `/memory-report` reports the whole-device
+  used figure with `attribution: "device"`; consumers must not sum device-scope rows across
+  co-located runners (the display rule belongs to the consumer layers, not the shim).
+- **Handler concurrency:** the blocking `memory_report()` reads (torch `mem_get_info`, kvcached
+  shared-memory) run on the default executor — `run_in_executor` in both the `/memory-report` and
+  `/sleep` handlers — so a contended device read cannot stall the event loop that serves
+  `/health` and the liveness poller. `memory_report` itself stays synchronous.
 - **Dependencies** (`fastapi`, `uvicorn`, `httpx`, `vllm`, `torch`, `kvcached`) come from the
   `runner-vllm` image; `pyproject.toml` lists them for dev installs but does not pin them.
 
 ## Tests
 
-`cli.py`/`state.py` are pure and unit-tested without vLLM/torch:
+`cli.py`/`state.py`/`metrics.py` are pure and unit-tested without vLLM/torch; `tests/test_app.py`
+drives the real `create_app` over the conformance doubles through `httpx.ASGITransport` to pin
+where handlers execute — the blocking `memory_report` reads run on the default executor, off the
+event loop that serves `/health` — and the `/sleep` active-request guard's behaviour. It also
+drives the real `_health_poller` through its startup-death, post-`READY`-death and
+death-while-`SLEEPING` paths (its ticks elided, so no 2 s waits), and `tests/test_core.py` asserts
+the engine control calls (`POST /sleep?level=1`, `POST /wake_up`) over an `httpx.MockTransport`
+instead of a fake engine:
 
 ```bash
 cd runners/vllm && python3 -m pytest
@@ -70,4 +91,4 @@ cd runners/vllm && python3 -m pytest
 This suite plus the MLServer shim's and the shared `runners/conformance` suite run together in CI
 (the `python` job) and via `make test-python` (after `make test-python-deps`).
 
-The engine + HTTP layers are exercised by the Phase 4 cluster integration gates (Task 9).
+The engine subprocess itself is exercised by the Phase 4 cluster integration gates (Task 9).

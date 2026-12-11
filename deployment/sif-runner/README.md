@@ -8,10 +8,10 @@ spike's §5/§8 manifests as a reusable Kustomize base.
 
 | File                               | What it is                                                                                                                                                                                                                               |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scc.yaml`                         | `sardeenz-sif-runner` SCC — restricted-v2 + seccomp `Unconfined` (the userns unlock). No privilege, no added caps.                                                                                                                       |
+| `scc.yaml`                         | `sardeenz-sif-runner` SCC — restricted-v2 + two deliberate deltas: seccomp `Unconfined` (userns unlock), `fsGroup: RunAsAny` (gid-0 `/scratch`); `supplementalGroups: MustRunAs` is tighter than stock (the namespace's allocated group is assigned, no other may be requested). No privilege, no added caps.      |
 | `rbac.yaml`                        | `sardeenz-worker` ServiceAccount + Role/RoleBinding granting `use` on the SCC.                                                                                                                                                           |
 | `pvcs.yaml`                        | RWX `sardeenz-modules` (module store) + `sardeenz-weights` claims. Set `storageClassName` per cluster.                                                                                                                                   |
-| `worker-deployment.yaml`           | The worker Pod: `/dev/fuse` annotation, seccomp `Unconfined`, no `hostUsers:false`, GPU limit, mem req/limit, `fsGroup:0`, `HOME=/scratch/home`, module (readOnly)/weights/scratch/`/dev/shm` mounts. Runs the agent `--mode=apptainer`. |
+| `worker-deployment.yaml`           | The worker Pod: `/dev/fuse` annotation, seccomp `Unconfined`, no `hostUsers:false`, GPU limit, mem req/limit, `fsGroup:0`, `HOME=/scratch/home`, module (readOnly)/weights (readOnly)/scratch/`/dev/shm` mounts. Runs the agent `--mode=apptainer`. |
 | `networkpolicy.yaml`               | Same-namespace ingress allow-list: control plane to worker API and runner management ports, proxy to runner HTTP engine ports.                                                                                                           |
 | `module-pvc-write-protection.yaml` | ValidatingAdmissionPolicy denying non-librarian pods that mount the module PVC read-write (chosen mechanism; fallbacks documented inline).                                                                                               |
 
@@ -19,8 +19,11 @@ spike's §5/§8 manifests as a reusable Kustomize base.
 
 ```bash
 oc apply -k deployment/sif-runner/
-# Activate module write-protection in the namespace:
-oc label namespace sardeenz sardeenz.io/module-guard=enforce
+# Module write-protection ships active once the prereq base (../prereq/) has been applied — it
+# owns the Namespace resource the binding selects on; on a cluster where prereq was not applied
+# this binding matches nothing. Verify:
+oc get namespace sardeenz -o jsonpath='{.metadata.labels.sardeenz\.io/module-guard}{"\n"}'
+# -> enforce
 ```
 
 The `sardeenz-worker` image is `worker-base` (Apptainer + Node) with the built TypeScript worker
@@ -33,6 +36,33 @@ worker because it intentionally contains no agent code.
 worker may launch. The base advertises `vllm,mlserver`; overlays can extend this list when they add
 another compatible SIF family. The older singular `SARDEENZ_RUNNER_TYPE` remains supported as a
 fallback for existing deployments.
+
+The worker reads the runner catalog once at startup from `SARDEENZ_RUNNER_CATALOG_URL` — an
+http(s) URL, a local path, or a `file://` URL. Its default is the official `school-of-sardeenz`
+raw `runners.yaml`, the same variable, default and `https`-only gate the control plane uses, so a
+stock apply needs no catalog env. The catalog is where the worker's `kvCacheElasticSharing`
+capability comes from; without a reachable catalog the worker still starts but advertises
+`kvCacheElasticSharing: false`, which makes Phase 5 co-location unreachable for its runners (the
+worker logs a `[dev-worker] … catalog …` warning naming each unresolved runner type). Air-gapped
+clusters: mount `runners.yaml` from a ConfigMap at `/etc/sardeenz/catalog` (`readOnly`) and point
+the variable at `file:///etc/sardeenz/catalog/runners.yaml` (a plain path works too; a plaintext
+`http://` URL additionally requires `SARDEENZ_ALLOW_INSECURE_CATALOG=true`). Never the weights
+volume: it is platform-written only (ADR-042). The catalog is read once — restart the worker after
+changing it.
+
+The worker mounts `/weights` **read-only**: since #372 the control plane is the only read-write
+writer of the `sardeenz-weights` claim, and `weights-pvc-write-protection.yaml` (a
+`ValidatingAdmissionPolicy` active through the `sardeenz.io/module-guard: enforce` namespace label,
+the same one the module guard uses) denies any other Pod a read-write mount
+([ADR-042](../../docs/architecture/adrs/adr-042-weights-placement.md)).
+
+The Deployment also mounts `sardeenz-dashboard-service-ca` at `/etc/sardeenz/service-ca` (read-only)
+and sets `SARDEENZ_SERVICE_CA_PATH=/etc/sardeenz/service-ca/service-ca.crt`. The worker has **no
+consumer** for it yet: [#371](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/371)
+(I3) wires its Redis client to that bundle, which is why the mount ships now
+([ADR-041](../../docs/architecture/adrs/adr-041-native-tls-service-hops.md) decision 4). The volume
+is `optional: true`, so a per-component apply never blocks on a ConfigMap the dashboard component
+renders.
 
 ## Runner port policy
 

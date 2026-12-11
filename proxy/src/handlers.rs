@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::error::ProxyError;
-use crate::generated::proxy_control_plane::{ModelState, RoutingEntry, RunnerEndpoint};
+use crate::generated::proxy_control_plane::{ModelState, Protocol, RoutingEntry, RunnerEndpoint};
 use crate::routing::resolver::Resolution;
 use crate::routing::RoutingLease;
 use crate::state::AppState;
@@ -81,6 +81,108 @@ struct InferenceOutcome {
     forward_start: std::time::Instant,
 }
 
+/// Parse a declared Content-Length; absent, non-UTF8 or unparseable → None.
+fn declared_content_length(parts: &axum::http::request::Parts) -> Option<u64> {
+    parts
+        .headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+/// Structured warn at rejection. OpenAI model names live inside the rejected
+/// body and must not be fabricated; only log a model when the path supplied one.
+fn log_body_too_large(
+    surface: &'static str,
+    model: Option<&str>,
+    content_length: Option<u64>,
+    limit: usize,
+) {
+    match model {
+        Some(model) => {
+            tracing::warn!(
+                surface,
+                model,
+                content_length,
+                limit,
+                "request body exceeds SARDEENZ_PROXY_MAX_BODY_BYTES"
+            )
+        }
+        None => tracing::warn!(
+            surface,
+            content_length,
+            limit,
+            "request body exceeds SARDEENZ_PROXY_MAX_BODY_BYTES"
+        ),
+    }
+}
+
+/// Structured warn at a buffered-body budget rejection (#300). Same
+/// no-model-fabrication rule as `log_body_too_large`: on the OpenAI surface the
+/// model name lives inside the unread body, so only log what the path supplied.
+fn log_budget_exceeded(
+    surface: &'static str,
+    model: Option<&str>,
+    content_length: Option<u64>,
+    budget: usize,
+) {
+    match model {
+        Some(model) => tracing::warn!(
+            surface,
+            model,
+            content_length,
+            budget,
+            "buffered request bodies exceed SARDEENZ_PROXY_MAX_BUFFERED_BYTES"
+        ),
+        None => tracing::warn!(
+            surface,
+            content_length,
+            budget,
+            "buffered request bodies exceed SARDEENZ_PROXY_MAX_BUFFERED_BYTES"
+        ),
+    }
+}
+
+/// The single 503 rejection for an exhausted buffered-body budget. Used by both
+/// the advisory pre-read check and the mid-read classification so the two paths
+/// return byte-identical envelopes.
+fn buffered_body_exceeded() -> ProxyError {
+    ProxyError::BufferedBodyBudgetExceeded(
+        "buffered body budget exceeded (SARDEENZ_PROXY_MAX_BUFFERED_BYTES); retry later"
+            .to_string(),
+    )
+}
+
+/// Map a `to_bytes` failure: budget exhaustion → 503 overloaded, overflow → 413
+/// with a warn log, anything else → 400.
+fn body_read_error(
+    error: axum::Error,
+    surface: &'static str,
+    model: Option<&str>,
+    content_length: Option<u64>,
+    limit: usize,
+    buffered_budget: usize,
+) -> ProxyError {
+    use std::error::Error as _;
+    // The budget marker sits deeper in the chain than `LengthLimitError` (our
+    // wrapper's error is re-boxed by `Body::new` and again by `to_bytes`), so it
+    // takes a depth-agnostic walk rather than the single `source()` hop below.
+    if crate::body_budget::is_budget_exceeded(&error) {
+        log_budget_exceeded(surface, model, content_length, buffered_budget);
+        return buffered_body_exceeded();
+    }
+    let overflow = error
+        .source()
+        .and_then(|source| source.downcast_ref::<http_body_util::LengthLimitError>())
+        .is_some();
+    if overflow {
+        log_body_too_large(surface, model, content_length, limit);
+        ProxyError::RequestTooLarge { limit }
+    } else {
+        ProxyError::BadRequest(format!("invalid request body: {error}"))
+    }
+}
+
 /// Shared outer metrics wrapper for both infer handlers (openai and oip):
 /// records `sardeenz_proxy_requests_total` / `sardeenz_proxy_request_duration_seconds`
 /// regardless of success/failure, then produces the HTTP response.
@@ -95,7 +197,15 @@ fn finalize(result: Result<InferenceOutcome, ProxyError>) -> Response {
                 elapsed,
             )
         }
-        Err(err) => (err.into_response(), String::new(), String::new(), 0.0),
+        Err(err) => {
+            // Read the reason before `into_response()` consumes the error (#341). Only
+            // admission rejections carry one; client errors and upstream failures do not.
+            if let Some(reason) = err.rejection_reason() {
+                counter!("sardeenz_proxy_request_rejections_total", "reason" => reason)
+                    .increment(1);
+            }
+            (err.into_response(), String::new(), String::new(), 0.0)
+        }
     };
 
     let status = response.status().as_u16().to_string();
@@ -121,9 +231,26 @@ async fn handle_inference_inner(
     request: Request<Body>,
 ) -> Result<InferenceOutcome, ProxyError> {
     let (parts, body) = request.into_parts();
-    let body_bytes = axum::body::to_bytes(body, state.config.max_body_bytes)
-        .await
-        .map_err(|e| ProxyError::BadRequest(format!("invalid request body: {e}")))?;
+    let limit = state.config.max_body_bytes;
+    let content_length = declared_content_length(&parts);
+    // Per-request cap first (#211): a 413 keeps precedence over the aggregate 503.
+    if content_length.is_some_and(|len| len > limit as u64) {
+        log_body_too_large("openai", None, content_length, limit);
+        return Err(ProxyError::RequestTooLarge { limit });
+    }
+    // Advisory pre-read check against the aggregate budget: fail before buffering
+    // up to the budget just to fail. Frame counting below is authoritative, so a
+    // lying or absent Content-Length gains nothing.
+    if !state.buffered_body_budget.admits(content_length.unwrap_or(0)) {
+        log_budget_exceeded("openai", None, content_length, state.config.max_buffered_bytes);
+        return Err(buffered_body_exceeded());
+    }
+    // The guard is held for the whole handler scope — through parking and
+    // forwarding — so the buffered bytes stay counted until the body drops.
+    let (budgeted, _budget_guard) = state.buffered_body_budget.wrap(body);
+    let body_bytes = axum::body::to_bytes(Body::new(budgeted), limit).await.map_err(|e| {
+        body_read_error(e, "openai", None, content_length, limit, state.config.max_buffered_bytes)
+    })?;
 
     let body_json: serde_json::Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| ProxyError::BadRequest(format!("invalid JSON: {e}")))?;
@@ -132,7 +259,14 @@ async fn handle_inference_inner(
         .ok_or_else(|| ProxyError::BadRequest("missing or invalid 'model' field".to_string()))?;
     drop(body_json);
 
-    run_inference(state, model_name, parts, body_bytes).await
+    // Inserted by the correlation layer, which runs outermost on every route (#342).
+    let request_id = parts
+        .extensions
+        .get::<crate::request_id::RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
+
+    run_inference(state, model_name, parts, body_bytes, Protocol::Openai, request_id).await
 }
 
 /// V2 (OIP) inference: `POST /oip/v2/models/{model}/infer`. The model name
@@ -156,37 +290,80 @@ async fn handle_oip_infer_inner(
     })?;
 
     let (parts, body) = request.into_parts();
-    let body_bytes = axum::body::to_bytes(body, state.config.max_body_bytes)
-        .await
-        .map_err(|e| ProxyError::BadRequest(format!("invalid request body: {e}")))?;
+    let limit = state.config.max_body_bytes;
+    let content_length = declared_content_length(&parts);
+    if content_length.is_some_and(|len| len > limit as u64) {
+        log_body_too_large("oip", Some(model_name.as_str()), content_length, limit);
+        return Err(ProxyError::RequestTooLarge { limit });
+    }
+    if !state.buffered_body_budget.admits(content_length.unwrap_or(0)) {
+        log_budget_exceeded(
+            "oip",
+            Some(model_name.as_str()),
+            content_length,
+            state.config.max_buffered_bytes,
+        );
+        return Err(buffered_body_exceeded());
+    }
+    let (budgeted, _budget_guard) = state.buffered_body_budget.wrap(body);
+    let body_bytes = axum::body::to_bytes(Body::new(budgeted), limit).await.map_err(|e| {
+        body_read_error(
+            e,
+            "oip",
+            Some(model_name.as_str()),
+            content_length,
+            limit,
+            state.config.max_buffered_bytes,
+        )
+    })?;
 
-    run_inference(state, model_name, parts, body_bytes).await
+    let request_id = parts
+        .extensions
+        .get::<crate::request_id::RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
+
+    run_inference(state, model_name, parts, body_bytes, Protocol::Oip, request_id).await
+}
+
+/// 503 for a request declined by an admission check. Status and error `type`
+/// stay `model_unavailable` in both cases; only the message names the real
+/// cause, so a drain-time 503 is not read as a Redis outage (#330).
+fn not_ready_error(state: &AppState) -> ProxyError {
+    if state.is_shutting_down() {
+        ProxyError::ModelUnavailable(
+            "proxy is shutting down; retry later or use another replica".to_string(),
+        )
+    } else {
+        ProxyError::ModelUnavailable("routing state is not connected".to_string())
+    }
 }
 
 /// Resolve→park→forward core shared by the openai and oip infer handlers.
-/// No behavioral change from the pre-split `handle_inference_inner` body —
-/// only the model-name acquisition (body vs. path) moved out.
+/// `protocol` is the family of the surface the request arrived on; both admission checks use it.
 async fn run_inference(
     state: AppState,
     model_name: String,
     parts: axum::http::request::Parts,
     body_bytes: bytes::Bytes,
+    protocol: Protocol,
+    request_id: String,
 ) -> Result<InferenceOutcome, ProxyError> {
     // A disconnected proxy intentionally stops admitting inference. Serving from a stale cache
     // would let a move's cutover barrier miss this process while it continues selecting the old
     // runner.
     if !state.is_ready().await {
-        return Err(ProxyError::ModelUnavailable("routing state is not connected".to_string()));
+        return Err(not_ready_error(&state));
     }
 
-    let resolution = state.resolver.resolve(&model_name).await?;
+    let resolution = state.resolver.resolve(&model_name, protocol).await?;
 
     match &resolution {
         Resolution::Sleeping(_) => {
-            state.parking.park(&model_name, true, body_bytes.len()).await?;
+            state.parking.park(&model_name, true, body_bytes.len(), &request_id).await?;
         }
         Resolution::Starting(_) => {
-            state.parking.park(&model_name, false, body_bytes.len()).await?;
+            state.parking.park(&model_name, false, body_bytes.len(), &request_id).await?;
         }
         Resolution::Active(_) => {}
     }
@@ -213,10 +390,20 @@ async fn run_inference(
     // Close the race where Redis disconnects after the admission check but before this request
     // acquires its routing generation. Disconnect cleanup waits on existing leases; a request
     // that acquired only after that wait began must observe not-ready and decline the old route.
-    if !state.is_ready().await {
+    // Drain-blind by design (#330): a request parked before SIGTERM was already admitted, and D6
+    // promises it resolves normally — served, or its ordinary parking 503.
+    if !state.routing_state_ready() {
         return Err(ProxyError::ModelUnavailable("routing state is not connected".to_string()));
     }
     let entry = &routing_lease.entry;
+
+    // A protocol-only change of an ACTIVE entry swaps the value with no quiescence barrier:
+    // RoutingMapCache::requires_quiescence inspects state and endpoint identity only (routing/map.rs),
+    // so a lease acquired after such a swap can carry the other family's tag. Re-check under the
+    // lease before selecting an endpoint; a cross-family entry is "not here", not a 503.
+    if entry.protocol != protocol {
+        return Err(ProxyError::ModelNotFoundUnderProtocol(model_name.clone()));
+    }
 
     if entry.state != ModelState::Active {
         return Err(ProxyError::ModelUnavailable(format!(
@@ -230,10 +417,7 @@ async fn run_inference(
     let mut candidates: Vec<_> = entry
         .endpoints
         .iter()
-        .filter(|ep| {
-            let key = format!("{}:{}", ep.host, ep.port);
-            state.circuit_breaker.is_available(&key)
-        })
+        .filter(|ep| state.circuit_breaker.is_available(&endpoint_key(ep)))
         .cloned()
         .collect();
 
@@ -241,24 +425,27 @@ async fn run_inference(
     // another task claimed it between is_available and here, drop that
     // candidate and re-pick — a lost probe race is NOT a 503. Bounded because
     // each miss removes one candidate; when none remain, pick() → None →
-    // AllEndpointsUnhealthy.
-    let (endpoint, probe_guard) = loop {
+    // AllEndpointsUnhealthy. The loop yields the picked endpoint together with
+    // the key that claimed its probe — that key is then reused for the breaker,
+    // the metrics label and the log.
+    let (endpoint, ep_key, probe_guard) = loop {
         let picked = state
             .balancer
             .pick(&candidates)
             .ok_or_else(|| ProxyError::AllEndpointsUnhealthy(model_name.clone()))?
             .clone();
-        let key = format!("{}:{}", picked.host, picked.port);
+        // Format the selected endpoint's key once: this is the string that claims
+        // the probe and is then reused as the breaker key, the metrics label and
+        // the logged endpoint.
+        let key = endpoint_key(&picked);
         match state.circuit_breaker.try_acquire_probe(&key) {
-            Some(guard) => break (picked, guard),
-            None => candidates.retain(|ep| format!("{}:{}", ep.host, ep.port) != key),
+            Some(guard) => break (picked, key, guard),
+            None => candidates.retain(|ep| endpoint_key(ep) != key),
         }
     };
 
     // Preserve query string via path_and_query
     let path = parts.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(parts.uri.path());
-
-    let ep_key = format!("{}:{}", endpoint.host, endpoint.port);
 
     // Record inference recency regardless of upstream outcome — a model
     // receiving traffic (even 5xx) is still actively in use for LRU purposes.
@@ -266,7 +453,7 @@ async fn run_inference(
 
     match state
         .forwarding_client
-        .forward(&endpoint, path, parts.method, &parts.headers, body_bytes)
+        .forward(&endpoint, path, parts.method, &parts.headers, body_bytes, &request_id)
         .await
     {
         Ok(response) => {
@@ -314,7 +501,8 @@ pub async fn handle_oip_models(State(state): State<AppState>) -> impl IntoRespon
 /// cold-starts a sleeping model would make health-checking clients an
 /// accidental wake trigger. A SLEEPING/STARTING/DRAINING/ERROR model answers
 /// 503 straight from the routing map; only an ACTIVE model's probe is
-/// forwarded to the runner.
+/// forwarded to the runner. An entry tagged with the other protocol family
+/// answers 404 without probing (#246).
 pub async fn handle_oip_ready(
     State(state): State<AppState>,
     Path(model): Path<String>,
@@ -332,7 +520,7 @@ async fn handle_oip_ready_inner(
     request: Request<Body>,
 ) -> Result<Response, ProxyError> {
     if !state.is_ready().await {
-        return Err(ProxyError::ModelUnavailable("routing state is not connected".to_string()));
+        return Err(not_ready_error(&state));
     }
     let model_name = crate::protocol::extract_model_name_from_path(&model).ok_or_else(|| {
         ProxyError::BadRequest("missing or invalid model path segment".to_string())
@@ -343,10 +531,21 @@ async fn handle_oip_ready_inner(
         .get_with_lease(&model_name)
         .await
         .ok_or_else(|| ProxyError::ModelNotFound(model_name.clone()))?;
-    if !state.is_ready().await {
+    // Same drain-blind recheck as `run_inference` (#330): this exists to close the Redis
+    // disconnect race between admission and lease acquisition, so a probe admitted before
+    // SIGTERM is not turned into a 503 by the drain flag alone. A genuine disconnect still
+    // clears `redis_connected`, which `routing_state_ready` always sees.
+    if !state.routing_state_ready() {
         return Err(ProxyError::ModelUnavailable("routing state is not connected".to_string()));
     }
     let entry = &routing_lease.entry;
+
+    // Readiness is admitted only for an entry in the family this prefix names (#246, ADR-021
+    // Decision 3). The other family's model is "not here" (404), not "not ready" (503), and the
+    // probe is never forwarded to a wrong-protocol engine (Decision 6: no park, no wake).
+    if entry.protocol != Protocol::Oip {
+        return Err(ProxyError::ModelNotFoundUnderProtocol(model_name.clone()));
+    }
 
     if entry.state != ModelState::Active {
         let body = serde_json::json!({
@@ -362,10 +561,22 @@ async fn handle_oip_ready_inner(
 
     let (parts, _body) = request.into_parts();
     let path = parts.uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(parts.uri.path());
+    let request_id = parts
+        .extensions
+        .get::<crate::request_id::RequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
 
     let response = state
         .forwarding_client
-        .forward(&endpoint, path, parts.method, &parts.headers, bytes::Bytes::new())
+        .forward(
+            &endpoint,
+            path,
+            parts.method,
+            &parts.headers,
+            bytes::Bytes::new(),
+            &request_id,
+        )
         .await
         .map_err(|e| {
             // A readiness probe must not perturb circuit-breaker state — no
@@ -376,6 +587,16 @@ async fn handle_oip_ready_inner(
     Ok(hold_routing_lease(response, routing_lease))
 }
 
+/// Circuit-breaker identity of a runner endpoint and the value of the `endpoint`
+/// metrics label. The `host:port` rendering is load-bearing and must stay
+/// byte-identical: `CircuitBreaker` keys every circuit by this string
+/// (`forwarding/circuit_breaker.rs:111,134`) and the request histogram is labelled
+/// with it (`handlers.rs:151,162`), so any change collapses/creates breakers and
+/// moves label cardinality.
+fn endpoint_key(endpoint: &RunnerEndpoint) -> String {
+    format!("{}:{}", endpoint.host, endpoint.port)
+}
+
 /// Non-mutating endpoint selection for a readiness probe: filters by circuit
 /// breaker availability, then load-balances, WITHOUT claiming a half-open
 /// probe slot (unlike `run_inference`, which does — see its comments).
@@ -383,10 +604,7 @@ fn select_endpoint(state: &AppState, entry: &RoutingEntry) -> Option<RunnerEndpo
     let candidates: Vec<_> = entry
         .endpoints
         .iter()
-        .filter(|ep| {
-            let key = format!("{}:{}", ep.host, ep.port);
-            state.circuit_breaker.is_available(&key)
-        })
+        .filter(|ep| state.circuit_breaker.is_available(&endpoint_key(ep)))
         .cloned()
         .collect();
 
@@ -427,6 +645,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn endpoint_key_is_host_colon_port_verbatim() {
+        let ep = |host: &str, port: u16| RunnerEndpoint {
+            host: host.to_string(),
+            port,
+            weight: 1,
+            healthy: true,
+            runner_id: None,
+        };
+        assert_eq!(endpoint_key(&ep("127.0.0.1", 8000)), "127.0.0.1:8000");
+        // Deliberately NOT "[::1]:8000": the breaker key and metrics label have always
+        // been the raw `host:port` join, and changing it silently would orphan every
+        // existing circuit and split the label series.
+        assert_eq!(endpoint_key(&ep("::1", 8000)), "::1:8000");
+    }
+
     #[tokio::test]
     async fn response_body_holds_routing_generation_until_dropped() {
         let cache = RoutingMapCache::new();
@@ -447,5 +681,41 @@ mod tests {
 
         drop(response);
         replacing.await.unwrap();
+    }
+
+    /// The rejection counter is a dedicated series (#341): every admission
+    /// rejection increments it under its fixed reason label, and a non-rejection
+    /// error (4xx family, upstream failure) never does.
+    #[test]
+    fn finalize_counts_admission_rejections_by_reason() {
+        let recorder = crate::health::metrics::prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+
+        metrics::with_local_recorder(&recorder, || {
+            let response = finalize(Err(ProxyError::ParkingLimitReached("m".to_string())));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let response = finalize(Err(ProxyError::BufferedBodyBudgetExceeded("budget".into())));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            // Not a rejection: must not create a series.
+            let _ = finalize(Err(ProxyError::ModelNotFound("m".to_string())));
+            let _ = finalize(Err(ProxyError::BadRequest("bad".to_string())));
+        });
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(
+                r#"sardeenz_proxy_request_rejections_total{reason="parking_limit_reached"} 1"#
+            ),
+            "expected the parking rejection under its reason label: {rendered}"
+        );
+        assert!(
+            rendered.contains(r#"sardeenz_proxy_request_rejections_total{reason="body_budget"} 1"#),
+            "expected the budget rejection under its own reason label: {rendered}"
+        );
+        assert!(
+            !rendered.contains(r#"reason="model_unavailable""#)
+                && !rendered.contains(r#"reason="model_not_found""#),
+            "4xx responses must not be counted as rejections: {rendered}"
+        );
     }
 }

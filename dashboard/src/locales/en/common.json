@@ -2,11 +2,18 @@
   "nav": {
     "clusterOverview": "Cluster Overview",
     "models": "Models",
-    "workers": "Workers",
-    "gpuMemory": "GPU Memory",
+    "workers": "Workers & GPUs",
     "catalog": "Runner Catalog",
+    "weights": "Weights",
+    "rebalancing": "Rebalancing",
     "metrics": "Metrics",
-    "playground": "Playground"
+    "playground": "Playground",
+    "groups": {
+      "runtime": "Runtime",
+      "fleet": "Fleet",
+      "insight": "Insight",
+      "admin": "Admin"
+    }
   },
   "brand": "Sardeenz",
   "actions": {
@@ -61,12 +68,15 @@
     "noNotifications": "No notifications",
     "noNotificationsBody": "You have no notifications at this time.",
     "actions": "Notification actions",
+    "remove": "Remove notification:",
     "loadError": "Failed to load notification history. Some past notifications may be missing."
   },
   "userMenu": {
     "logout": "Logout"
   },
   "sidebar": {
-    "sourceOnGitHub": "Source on GitHub"
-  }
+    "sourceOnGitHub": "Source on GitHub",
+    "about": "About Sardeenz"
+  },
+  "skipToContent": "Skip to content"
 }

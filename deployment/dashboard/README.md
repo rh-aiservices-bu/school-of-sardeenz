@@ -4,6 +4,11 @@ The dashboard image contains both the compiled React frontend and its Fastify BF
 only browser-facing application API and connects internally to the control plane, Valkey, and the
 routing proxy.
 
+The BFF also consumes `SARDEENZ_INFERENCE_API_KEY` from the same `sardeenz-service-tokens` Secret
+(the key the proxy reads as `SARDEENZ_PROXY_INFERENCE_API_KEY`) and attaches it server-side on its
+inference calls, so the playground keeps working when the proxy's optional inference key is
+enabled; the browser never receives the key.
+
 Production images refuse to start with unauthenticated access. Create `sardeenz-dashboard-auth`
 as described in [`../README.md`](../README.md); the supplied example uses simple username/password
 authentication. OAuth configuration is documented in
@@ -57,7 +62,12 @@ With that enabled, this component's manifests configure everything else:
   admin Service and the control plane Service every 15s.
 - **`sardeenz-dashboard-service-ca` ConfigMap** is annotated for the service-ca operator to inject
   the cluster's internal CA bundle, mounted into the dashboard container so it can validate Thanos
-  Querier's TLS certificate.
+  Querier's TLS certificate — and, since [ADR-041](../../docs/architecture/adrs/adr-041-native-tls-service-hops.md),
+  also backs `SARDEENZ_SERVICE_CA_PATH` for the BFF's control-plane hop (the ConfigMap is rendered
+  by this component and mounted `optional: true` by the control-plane, proxy and worker pods). The
+  BFF dials `https://sardeenz-control-plane.sardeenz.svc:3000`; the URL host is the TLS
+  verification name, so an overlay that installs into another namespace patches
+  `SARDEENZ_CONTROL_PLANE_URL` in the same overlay.
 - **`sardeenz-dashboard-metrics-reader` Role/RoleBinding** (`rbac.yaml`) grants the dashboard's
   ServiceAccount `get` on `pods.metrics.k8s.io` in this namespace — the Thanos Querier tenancy
   port authorises the caller's token against that pod-metrics permission (not core Pods and not

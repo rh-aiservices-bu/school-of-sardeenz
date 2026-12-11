@@ -56,6 +56,8 @@ paths:
         the `state` field. Only `READY` and `BUSY` states accept inference traffic.
       tags:
         - Health
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: Runner state retrieved successfully
@@ -96,6 +98,8 @@ paths:
         and the report may be incomplete or unavailable.
       tags:
         - Memory
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: Memory report retrieved successfully
@@ -133,6 +137,8 @@ paths:
         returns `409`.
       tags:
         - Sleep
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       requestBody:
         required: true
         content:
@@ -178,21 +184,22 @@ paths:
 
         The control plane should set an appropriate timeout (reload duration
         depends on model size and the level from which the runner is waking).
+
+        `POST /wake` is idempotent: a runner that is not sleeping also answers
+        `200` — the wake is a harmless no-op and the runner reports its
+        post-wake state. There is no not-sleeping refusal.
       tags:
         - Sleep
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
-          description: Runner is now awake and ready
+          description: |
+            Runner is awake (idempotent: also returned when the runner was not sleeping)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/WakeResponse"
-        "409":
-          description: Runner is not sleeping
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Internal runner error
           content:
@@ -210,6 +217,8 @@ paths:
         eviction strategies.
       tags:
         - Sleep
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: Sleep status retrieved successfully
@@ -248,6 +257,8 @@ paths:
         boundaries rather than incrementing smoothly).
       tags:
         - Progress
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: Progress retrieved successfully
@@ -282,6 +293,8 @@ paths:
         They do not change based on the loaded model or runtime conditions.
       tags:
         - Capabilities
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       responses:
         "200":
           description: Capabilities retrieved successfully
@@ -303,6 +316,18 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
 
 components:
+  parameters:
+    RequestIdHeader:
+      name: x-request-id
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 128
+        pattern: '^[A-Za-z0-9._:-]+$'
+      description: >-
+        Correlation id of the originating client request. Optional; a caller that
+        omits it still gets a response. See docs/usage/request-ids.md.
   schemas:
     # ---------------------------------------------------------------------------
     # Enums
@@ -451,8 +476,12 @@ components:
           format: int64
           minimum: 0
           description: |
-            Bytes of device memory currently used by this runner on this device.
-            Includes model weights, KV cache, CUDA graphs, and runtime overhead.
+            Bytes of device memory currently in use on this device, as scoped
+            by `attribution`: `runner` means this runner's own usage (model
+            weights, KV cache, CUDA graphs, and runtime overhead); `device`
+            means the whole device's used memory, including memory held by
+            co-located processes — a device observation, not a per-runner
+            delta, which double-counts if summed across runners.
         memoryTotalBytes:
           type: integer
           format: int64
@@ -460,6 +489,20 @@ components:
           description: |
             Total device memory capacity in bytes for this device. The control
             plane uses this alongside `memoryUsedBytes` to compute utilization.
+        attribution:
+          type: string
+          enum:
+            - runner
+            - device
+          description: |
+            What the `memoryUsedBytes` figure on this device entry covers.
+            `runner` — the reporting runner's own usage on this device
+            (process-attributed; safe to sum across runners sharing a device).
+            `device` — the whole device's used memory as observed by the
+            reporting runner, co-located processes included; such figures
+            MUST NOT be summed across runners or treated as a per-runner
+            delta. Optional for compatibility with runner images that do not
+            declare a scope; consumers treat an absent value as unknown.
         kvCache:
           $ref: "#/components/schemas/KVCachePoolStats"
 

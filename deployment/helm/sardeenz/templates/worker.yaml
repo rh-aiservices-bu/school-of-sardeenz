@@ -1,0 +1,270 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sardeenz-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+{{- if .Values.openshift.enabled }}
+---
+# Lets the worker ServiceAccount use the custom SCC (equivalent to
+# `oc adm policy add-scc-to-user sardeenz-sif-runner -z sardeenz-worker`).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sardeenz-use-sif-runner-scc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ['security.openshift.io']
+    resources: ['securitycontextconstraints']
+    resourceNames: ['sardeenz-sif-runner']
+    verbs: ['use']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sardeenz-worker-sif-runner-scc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sardeenz-use-sif-runner-scc
+subjects:
+  - kind: ServiceAccount
+    name: sardeenz-worker
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+---
+# Shared ReadWriteMany claims. Workers mount both read-only; the control plane writes them.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sardeenz-modules
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+  {{- include "sardeenz.pvcAnnotations" . }}
+spec:
+  accessModes: ['ReadWriteMany']
+  resources:
+    requests:
+      storage: {{ .Values.storage.modules.size }}
+  {{- include "sardeenz.storageClass" .Values.storage.modules.storageClassName }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sardeenz-weights
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+  {{- include "sardeenz.pvcAnnotations" . }}
+spec:
+  accessModes: ['ReadWriteMany']
+  resources:
+    requests:
+      storage: {{ .Values.storage.weights.size }}
+  {{- include "sardeenz.storageClass" .Values.storage.weights.storageClassName }}
+{{- if .Values.sifVerification.publicKey }}
+---
+# Public half of the SIF signing key: the control plane verifies imports with it, workers
+# verify before every exec.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sardeenz-sif-signing-pubkey
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+data:
+  sardeenz-sif-signing.pub: |
+    {{- .Values.sifVerification.publicKey | nindent 4 }}
+{{- end }}
+---
+# The worker agent: registers itself in Valkey, serves the worker management API, and
+# `apptainer exec`s engine SIFs from the read-only module store.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sardeenz-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-worker
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.worker.replicas }}
+  # Recreate: the worker holds an exclusive GPU, so a surge pod could never schedule.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sardeenz-worker
+        app.kubernetes.io/part-of: sardeenz
+      annotations:
+        # CRI-O (OpenShift 4.15+): exposes /dev/fuse to an unprivileged pod, no device plugin.
+        io.kubernetes.cri-o.Devices: '/dev/fuse'
+    spec:
+      serviceAccountName: sardeenz-worker
+      {{- include "sardeenz.imagePullSecrets" . }}
+      # Lets in-flight runners drain on pod deletion; must exceed the agent's 30 s stop grace.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        # gid 0 so the arbitrary OpenShift UID can write the /scratch emptyDir.
+        fsGroup: 0
+        # Unconfined is what lets Apptainer create its user namespace (ADR-016).
+        seccompProfile:
+          type: Unconfined
+      {{- include "sardeenz.scheduling" .Values.worker }}
+      containers:
+        - name: worker
+          image: {{ include "sardeenz.image" (dict "root" . "image" .Values.worker.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          workingDir: /opt/sardeenz/worker-agent
+          command: ['/bin/sh', '-c']
+          args:
+            - |
+              set -eu
+              if [ -f /etc/sardeenz/keys/sardeenz-sif-signing.pub ]; then
+                apptainer key import /etc/sardeenz/keys/sardeenz-sif-signing.pub
+              fi
+              if [ "${SARDEENZ_VERIFY_SIF:-true}" = "true" ]; then
+                if ! apptainer key list 2>/dev/null | grep -q '^[0-9]'; then
+                  echo "FATAL: SARDEENZ_VERIFY_SIF=true but no signing keys in keyring." >&2
+                  echo "Mount the sardeenz-sif-signing-pubkey ConfigMap or set SARDEENZ_VERIFY_SIF=false." >&2
+                  exit 1
+                fi
+              fi
+              exec node dist/index.js --mode=apptainer
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ['ALL']
+            runAsNonRoot: true
+          ports:
+            - name: management
+              containerPort: {{ int .Values.worker.port }}
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: management
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 30
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: management
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: management
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          env:
+            - name: SARDEENZ_WORKER_MODE
+              value: apptainer
+            # The NetworkPolicy in networkpolicy.yaml is generated from the same three values.
+            - name: SARDEENZ_WORKER_PORT
+              value: {{ .Values.worker.port | toString | quote }}
+            - name: SARDEENZ_RUNNER_PORT_START
+              value: {{ .Values.worker.runnerPortStart | toString | quote }}
+            - name: SARDEENZ_MAX_RUNNERS
+              value: {{ .Values.worker.maxRunners | toString | quote }}
+            - name: SARDEENZ_RUNNER_TYPES
+              value: {{ .Values.worker.runnerTypes | quote }}
+            # `utility` mounts libnvidia-ml (NVML memory measurement); `compute` keeps CUDA.
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,utility
+            # HOME must be writable and node-local (the module claim is read-only).
+            - name: HOME
+              value: /scratch/home
+            - name: SARDEENZ_APPTAINER_HOME
+              value: /scratch/home
+            - name: SARDEENZ_MODULES_DIR
+              value: /modules
+            - name: SARDEENZ_WEIGHTS_DIR
+              value: /weights
+            - name: SARDEENZ_SCRATCH_DIR
+              value: /scratch
+            - name: SARDEENZ_VERIFY_SIF
+              value: {{ .Values.sifVerification.enabled | toString | quote }}
+            - name: SARDEENZ_SERVICE_CA_PATH
+              value: /etc/sardeenz/service-ca/service-ca.crt
+            - name: SARDEENZ_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-redis-credentials
+                  key: SARDEENZ_REDIS_URL
+            - name: SARDEENZ_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_WORKER_TOKEN
+            - name: SARDEENZ_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            # Advertised to the control plane so it can reach this pod's management API.
+            - name: SARDEENZ_WORKER_ADVERTISE_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- include "sardeenz.envMap" .Values.worker.env }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          volumeMounts:
+            - name: modules
+              mountPath: /modules
+              readOnly: true
+            - name: weights
+              mountPath: /weights
+              readOnly: true
+            - name: scratch
+              mountPath: /scratch
+            - name: dshm
+              mountPath: /dev/shm
+            - name: signing-key
+              mountPath: /etc/sardeenz/keys
+              readOnly: true
+            - name: service-ca
+              mountPath: /etc/sardeenz/service-ca
+              readOnly: true
+      volumes:
+        - name: modules
+          persistentVolumeClaim:
+            claimName: sardeenz-modules
+            readOnly: true
+        - name: weights
+          persistentVolumeClaim:
+            claimName: sardeenz-weights
+        # Node-local scratch for HOME, caches and Apptainer tmp.
+        - name: scratch
+          emptyDir:
+            sizeLimit: {{ .Values.worker.scratchSizeLimit }}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+        - name: signing-key
+          configMap:
+            name: sardeenz-sif-signing-pubkey
+            optional: true
+        - name: service-ca
+          configMap:
+            name: sardeenz-dashboard-service-ca
+            optional: true

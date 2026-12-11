@@ -12,24 +12,97 @@ contract per shim.
 Each shim provides a test-only adapter module, `sardeenz_<engine>_runner.testing`, exposing:
 
 ```python
-def build_conformance_app() -> fastapi.FastAPI: ...
+# A set of behaviours the suite may parametrise on (never a shim name).
+CONFORMANCE_FEATURES: frozenset[str]
+
+# The shim's app module and the globals build_conformance_app() replaces. The suite records each
+# as an undo target before building, so no double outlives a case (see below).
+APP_MODULE: types.ModuleType
+PATCHED_SEAMS: tuple[str, ...]
+
+def build_conformance_app(*, ready: bool = True, alive: bool = True) -> fastapi.FastAPI: ...
+#   ready=False → the poller never reports readiness: the runner stays STARTING
+#   alive=False → the poller's first check sees a dead process: the runner flips ERROR
+
+# The shim's weights-policy module (#336) — exposes ALLOW_UNSAFE_ENV, REFUSED_SUFFIXES,
+# allow_unsafe_from_env, refused_weight_files, check_weights, WeightsRefusedError.
+# Mandatory on every adapter: direct attribute access, so a missing one fails loud.
+WEIGHTS_POLICY: types.ModuleType
 ```
 
 The adapter patches the shim's module-global engine/memory seams (e.g. `VllmEngine`/`MLServerEngine`,
 `memory_report`) with a fake engine and a canned, contract-valid memory report, then calls the
-shim's real `create_app(args)` — no vLLM/MLServer/torch/GPU required. This is a one-way dependency:
+shim's real `create_app(args)` — no vLLM/MLServer/torch/GPU required. Because those seams live in
+the app module, each client fixture registers every `PATCHED_SEAMS` entry as undo targets *before*
+building and restores them once the app's lifespan has shut down: in the combined `pytest`
+invocation (`make test-python`, CI) the shims' own unit suites, which read the real seams off the
+app module, must never see this suite's doubles. This is a one-way dependency:
 the shared suite here depends only on the adapter contract, never on shim-internal class or
 function names.
+
+The zero-argument call is the happy path: every pre-#252 fixture and both shims' `tests/test_app.py`
+harnesses use it, and its behaviour is unchanged. An adapter declaring
+`"sleep-active-request-guard"` must additionally accept `active_requests=<int | None>` — the
+in-flight count its scrape seam reports.
 
 Adding a new runner to this suite: implement `sardeenz_<engine>_runner/testing.py` following the
 existing two adapters, then add it to `_BUILDERS` in `conftest.py`.
 
 ## What it checks
 
-The 8 named cases in `test_engine_runner_contract.py` cover `/health`, `/capabilities`,
-`/memory-report`, `/progress`, `/sleep-status`, `/sleep` (bad level, bad/missing body), and the
-`/sleep` → `/sleep-status` → `/wake` → `/sleep-status` state-machine transition — the same
-transition both shims' `state.py` response builders must produce identically.
+The 14 named cases in `test_engine_runner_contract.py` cover `/health`, `/capabilities`,
+`/memory-report`, `/progress`, `/sleep-status`, `/sleep` (bad level, bad/missing body, `409` while
+`STARTING`, the in-flight-request guard), `/wake` from a non-sleeping runner (`READY` and
+`STARTING`), `ERROR` surfaced in `/health` after the engine dies, and the `/sleep` →
+`/sleep-status` → `/wake` → `/sleep-status` state-machine transition — the same transition both
+shims' `state.py` response builders must produce identically. 13 of them run against every shim
+(27 tests today: the 8 original cases + 5 conflict/idempotency cases × 2 shims, plus 1
+capability-gated). The `/memory-report` shape case also asserts that every **current emitter
+declares** a memory `attribution` scope (`runner` or `device`, #244) — the field stays optional in
+the contract for legacy images, but the shims under this suite must declare one.
+
+## Capability-gated cases
+
+A few runner behaviours differ by *what a shim can do*, not by who wrote it. Those cases are
+parametrised over adapters that declare the behaviour in `CONFORMANCE_FEATURES`, never over a
+shim name: `test_sleep_409_with_active_requests` runs only for adapters declaring
+`sleep-active-request-guard` (today: the vLLM shim — MLServer observes the in-flight gauge but
+cannot block a sleep on it). A new shim joins the case by declaring the flag and accepting
+`active_requests=` on its builder, with no edit here.
+
+The `409 NOT_READY` it asserts fits the spec's `409` for `/sleep` — "Runner cannot sleep from its
+current state (only valid from `READY`), or sleep is not supported by this runner type", with
+`code` free-form in `ErrorResponse`: the declared guard reads "current state" as covering in-flight
+work, i.e. a `READY` runner mid-inference cannot sleep. In-spec, not a second divergence, even
+though the reported state is `READY` rather than `STARTING`.
+
+Rejected alternatives: a `skip` marker needs the case to know which shim to skip — the suite
+would encode runner identity and turn a real behavioural difference into a green skip; and
+adding a runtime flag to `/capabilities.features` would change shim behaviour (this issue is
+tests + test adapters only) and export a field the control plane has no use for.
+
+## Recorded assumptions
+
+Some contract statements are backed by the shims' handlers only, not by a real engine. They are
+recorded here so the suite's evidence is never overstated.
+
+**`POST /wake` is harmless from any engine state (#323, decision D12).** The contract documents
+`200`-from-any-state (`packages/contracts/specs/engine-runner.yaml`); what this suite proves, with
+fake engines, is only that the shims' `/wake` handlers answer `200` without a state check
+(`test_wake_from_non_sleeping_returns_200`, `test_wake_from_starting_returns_200`). That calling
+the *engine's* wake (`POST /wake_up` for vLLM, repository `load` for MLServer) while the engine is
+loading or already serving is harmless is an **assumed, unverified engine property** — proving it
+requires a GPU/cluster run, deferred beyond M21 by decision D12. No real-engine proof is claimed
+here.
+
+## Known divergences from the contract
+
+The suite is the executable forcing function for `engine-runner.yaml`, so a case that pins
+behaviour the spec does not describe is called out here instead of being asserted silently.
+
+Observed but not asserted here (out of scope for #252): `/health` answers `200` in `STARTING`
+(with a `progress` block) where the spec's summary lists `503` for "alive but not yet
+initialized".
 
 ## Run
 

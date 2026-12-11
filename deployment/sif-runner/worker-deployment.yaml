@@ -11,6 +11,12 @@ metadata:
     app.kubernetes.io/part-of: sardeenz
 spec:
   replicas: 1
+  # Recreate, not RollingUpdate: the worker requests an exclusive GPU; a surge pod can never
+  # schedule while the old pod holds the device, so RollingUpdate deadlocks (and a crash-looping
+  # old pod keeps its reservation). Recreate frees the GPU first. The 60s termination grace in the
+  # pod template still drains in-flight runners before the pod exits.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: sardeenz-worker
@@ -38,6 +44,9 @@ spec:
         - name: worker
           # worker-base + the built TypeScript agent layered on top (see this dir's README).
           image: quay.io/rh-aiservices-bu/sardeenz-worker:latest
+          # Always (explicit): :latest is mutable — re-resolve at every pod start; being explicit
+          # also stops an overlay-pinned non-latest tag from defaulting back to IfNotPresent.
+          imagePullPolicy: Always
           workingDir: /opt/sardeenz/worker-agent
           command: ['/bin/sh', '-c']
           args:
@@ -58,6 +67,7 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ['ALL']
+            runAsNonRoot: true
           ports:
             - name: management
               containerPort: 9100
@@ -106,9 +116,22 @@ spec:
             - { name: SARDEENZ_MODULES_DIR, value: /modules }
             - { name: SARDEENZ_WEIGHTS_DIR, value: /weights }
             - { name: SARDEENZ_SCRATCH_DIR, value: /scratch }
+            # Runner catalog read once at worker startup (#289). The worker defaults
+            # SARDEENZ_RUNNER_CATALOG_URL to the official school-of-sardeenz runners.yaml, so a
+            # stock apply needs nothing here. Air-gapped clusters: mount runners.yaml from a
+            # ConfigMap at /etc/sardeenz/catalog (readOnly) and set
+            # SARDEENZ_RUNNER_CATALOG_URL=file:///etc/sardeenz/catalog/runners.yaml in an overlay —
+            # NOT on the weights volume, which is platform-written only and guarded (ADR-042, D12).
+            # A plain http:// source additionally needs SARDEENZ_ALLOW_INSECURE_CATALOG=true.
             - { name: SARDEENZ_VERIFY_SIF, value: 'true' }
+            # Generic platform-Service trust bundle. No consumer in I1; #371 (I3) wires the
+            # Redis client to it, which is why the mount lands now (ADR-041 decision 4).
+            - { name: SARDEENZ_SERVICE_CA_PATH, value: /etc/sardeenz/service-ca/service-ca.crt }
             - name: SARDEENZ_REDIS_URL
-              value: redis://sardeenz-redis:6379
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-redis-credentials
+                  key: SARDEENZ_REDIS_URL
             - name: SARDEENZ_WORKER_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -135,10 +158,13 @@ spec:
               nvidia.com/gpu: '1'
           volumeMounts:
             - { name: modules, mountPath: /modules, readOnly: true }
-            - { name: weights, mountPath: /weights }
+            # Read-only: the control plane is the sole read-write writer of the weights claim
+            # (write protection: see weights-pvc-write-protection.yaml, ADR-042).
+            - { name: weights, mountPath: /weights, readOnly: true }
             - { name: scratch, mountPath: /scratch }
             - { name: dshm, mountPath: /dev/shm }
             - { name: signing-key, mountPath: /etc/sardeenz/keys, readOnly: true }
+            - { name: service-ca, mountPath: /etc/sardeenz/service-ca, readOnly: true }
       volumes:
         - name: modules
           persistentVolumeClaim:
@@ -160,4 +186,10 @@ spec:
         - name: signing-key
           configMap:
             name: sardeenz-sif-signing-pubkey
+            optional: true
+        # Service-CA bundle for the data-store TLS of #371 (I3); optional for the same reason as
+        # the control-plane and proxy volumes (see ADR-041).
+        - name: service-ca
+          configMap:
+            name: sardeenz-dashboard-service-ca
             optional: true

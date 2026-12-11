@@ -3,6 +3,7 @@ import { describe, it, expect } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 
 import { createServer } from '../server.js';
+import { buildEntrypointAllowlist } from '../entrypoint-allowlist.js';
 import { RunnerManager } from '../runner-manager.js';
 import type { WorkerRegistration } from '../registration.js';
 import type { DevWorkerConfig } from '../config.js';
@@ -42,6 +43,8 @@ function makeConfig(): DevWorkerConfig {
     },
     workerToken: '',
     catalogUrl: '',
+    serviceCaPath: '',
+    allowInsecureCatalog: false,
   };
 }
 
@@ -49,6 +52,7 @@ function makeRegistration(): WorkerRegistration {
   return {
     allocateMemory: () => {},
     freeMemory: () => {},
+    pushMemoryReportOnce: () => {},
     getDeviceMemoryUsed: () => 0,
     register: async () => {},
     deregister: async () => {},
@@ -59,7 +63,11 @@ function makeRegistration(): WorkerRegistration {
 
 function buildTestApp(token: string): FastifyInstance {
   const runnerManager = new RunnerManager(makeConfig(), makeRegistration());
-  return createServer(runnerManager, token);
+  return createServer(
+    runnerManager,
+    token,
+    buildEntrypointAllowlist(makeConfig().apptainer.runnerEntrypoint),
+  );
 }
 
 describe('dev-worker API auth hook', () => {
@@ -98,6 +106,21 @@ describe('dev-worker API auth hook', () => {
     const app = buildTestApp('secret-token');
     const res = await app.inject({ method: 'GET', url: '/healthz' });
     expect(res.statusCode).toBe(200);
+    await app.close();
+  });
+
+  it('guards GET /runners like every other runner route', async () => {
+    const app = buildTestApp('secret-token');
+    const anonymous = await app.inject({ method: 'GET', url: '/runners' });
+    expect(anonymous.statusCode).toBe(401);
+
+    const authorized = await app.inject({
+      method: 'GET',
+      url: '/runners',
+      headers: { authorization: 'Bearer secret-token' },
+    });
+    expect(authorized.statusCode).toBe(200);
+    expect(authorized.json()).toEqual({ runners: [] });
     await app.close();
   });
 

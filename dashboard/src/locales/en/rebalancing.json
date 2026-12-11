@@ -1,0 +1,163 @@
+{
+  "page": {
+    "title": "Rebalancing",
+    "loading": "Loading rebalancing status",
+    "description": "When a GPU stays under measured memory pressure, the control plane can move one model to a GPU with more free memory. Choose whether it only recommends moves or makes them by itself."
+  },
+  "mode": {
+    "title": "Mode",
+    "ariaLabel": "Rebalancing mode",
+    "options": {
+      "off": "Off",
+      "advisory": "Advisory",
+      "automatic": "Automatic"
+    },
+    "description": {
+      "off": "Off: GPU memory pressure is not tracked, and nothing is recommended or moved.",
+      "advisory": "Advisory: when a GPU stays under memory pressure, a move is recommended here for an administrator to apply or dismiss.",
+      "automatic": "Automatic: when a GPU stays under memory pressure, the control plane moves a model to another GPU by itself and records the move here."
+    },
+    "lastChanged": "Last changed by {{actor}} at {{time}}",
+    "sourceDefault": "No mode has been set yet; the deployment default is in effect.",
+    "errors": {
+      "title": "Mode not changed",
+      "notStored": "The settings database is unavailable, so the mode was not stored. Nothing changed.",
+      "failed": "The mode could not be changed: {{message}}",
+      "unknown": "unknown error"
+    },
+    "confirm": {
+      "title": "Turn on automatic rebalancing?",
+      "body": "In automatic mode the control plane starts moving models between GPUs by itself, without asking, whenever a GPU stays under memory pressure. Each move starts a replacement instance on the target GPU first; the source keeps serving until traffic has moved.",
+      "submit": "Turn on automatic"
+    }
+  },
+  "thresholds": {
+    "policy": "Policy",
+    "policyValue": {
+      "pressure-relief": "Pressure relief"
+    },
+    "memory": "GPU memory",
+    "pool": "KV cache pool",
+    "value": "Move above {{threshold}}%, until below {{target}}%",
+    "debounce": "Debounce",
+    "debounceValue_one": "{{count}} consecutive check",
+    "debounceValue_other": "{{count}} consecutive checks",
+    "help": "Thresholds are set at deployment time and cannot be changed here."
+  },
+  "breaker": {
+    "title": "Automatic moves are paused",
+    "body_one": "{{count}} automatic move failed, so automatic moves are paused until {{until}}. Recommendations can still be applied manually.",
+    "body_other": "{{count}} automatic moves failed in a row, so automatic moves are paused until {{until}}. Recommendations can still be applied manually.",
+    "bodyNoUntil_one": "{{count}} automatic move failed, so automatic moves are paused. Recommendations can still be applied manually.",
+    "bodyNoUntil_other": "{{count}} automatic moves failed in a row, so automatic moves are paused. Recommendations can still be applied manually."
+  },
+  "notice": {
+    "unmeasured": {
+      "title": "Some GPUs are not monitored",
+      "body": "Rebalancing only watches GPUs with measured (NVML) memory telemetry. These workers report simulated or unknown figures and are never considered: {{workers}}."
+    }
+  },
+  "off": {
+    "title": "Rebalancing is off",
+    "body": "GPU memory pressure is not tracked. Choose Advisory to review recommended moves before they happen, or Automatic to let the control plane move models by itself."
+  },
+  "signal": {
+    "device-memory": "GPU memory",
+    "kv-pool": "KV cache pool"
+  },
+  "devices": {
+    "title": "Devices under pressure",
+    "tableLabel": "Devices under pressure",
+    "columns": {
+      "worker": "Worker",
+      "device": "GPU",
+      "signal": "Signal",
+      "usage": "Used / total",
+      "since": "Since",
+      "remedy": "Remedy"
+    },
+    "gpu": "GPU {{index}}",
+    "usage": "{{used}} / {{total}} ({{percent}})",
+    "usageAria": "Memory use of GPU {{index}} on {{workerId}}",
+    "remedy": {
+      "pending": "Pending",
+      "recommended": "Recommended",
+      "moving": "Moving",
+      "dismissed": "Dismissed",
+      "no-target": "No target"
+    },
+    "noTargetHelp": "No other GPU can take a model from this device right now. Nothing will be moved until capacity frees up.",
+    "empty": {
+      "title": "No GPU is under memory pressure",
+      "body": "A GPU appears here when its measured memory use stays above the threshold."
+    }
+  },
+  "recommendations": {
+    "title": "Recommendations",
+    "tableLabel": "Rebalancing recommendations",
+    "columns": {
+      "status": "Status",
+      "model": "Model",
+      "move": "Move",
+      "reason": "Reason",
+      "footprint": "Footprint",
+      "created": "Created",
+      "initiatedBy": "Initiated by",
+      "actions": "Actions"
+    },
+    "status": {
+      "PROPOSED": "Proposed",
+      "APPLYING": "Applying",
+      "APPLIED": "Applied",
+      "FAILED": "Failed",
+      "DISMISSED": "Dismissed",
+      "EXPIRED": "Expired"
+    },
+    "gpu": "GPU {{index}}",
+    "gpus_one": "GPU {{indices}}",
+    "gpus_other": "GPUs {{indices}}",
+    "to": "to",
+    "reason": "{{signal}} at {{percent}} ({{used}} of {{total}}); threshold {{threshold}}%, target {{target}}%",
+    "sufficient": "Expected to relieve the device",
+    "partial": "Partial relief",
+    "initiatedBySystem": "Automatic (control plane)",
+    "failureReason": "Reason: {{reason}}",
+    "apply": "Apply",
+    "dismiss": "Dismiss",
+    "applyAria": "Apply recommendation for {{modelName}}",
+    "dismissAria": "Dismiss recommendation for {{modelName}}",
+    "applyFailed": "The recommendation for {{modelName}} was not applied",
+    "dismissFailed": "The recommendation for {{modelName}} was not dismissed",
+    "empty": {
+      "title": "No recommendations yet",
+      "body": "Recommended and executed moves appear here, with their history."
+    }
+  },
+  "applyModal": {
+    "title": "Apply recommendation",
+    "description": "Move instance {{instanceId}} of {{modelName}} from {{from}} to {{to}}.",
+    "explain": "A replacement instance starts on the target first; traffic moves once it is active, then the source instance is removed. If the move fails, the source keeps serving.",
+    "submit": "Move instance"
+  },
+  "errors": {
+    "loadFailed": "Rebalancing status could not be loaded",
+    "databaseUnavailable": "The settings database is unreachable. The rebalancing mode cannot be read or changed until it is back.",
+    "conflict": {
+      "recommendation-not-proposed": "This recommendation is no longer proposed: it was applied, dismissed or expired in the meantime.",
+      "move-in-progress": "Another move of this model is already running.",
+      "delete-in-progress": "This model is being deleted.",
+      "configuration-update-in-progress": "This model's configuration is being updated.",
+      "stop-in-progress": "This model is being stopped.",
+      "instance-operation-in-progress": "An operation on one of this model's instances is running.",
+      "operation-in-progress": "Another operation on this model is running.",
+      "move-ownership-lost": "The move was taken over by another control-plane replica.",
+      "deployment-cancelled": "The replacement deployment was cancelled.",
+      "unknown": "The recommendation cannot be applied right now."
+    },
+    "notFound": "This recommendation, its model or its target worker no longer exists.",
+    "notLeader": "No control-plane leader is available right now. Try again in a moment.",
+    "placementFailed": "The target GPU can no longer fit this model without evicting another; the recommendation stays proposed.",
+    "invalidTarget": "The move target is no longer valid: {{message}}",
+    "generic": "{{message}}"
+  }
+}

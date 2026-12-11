@@ -106,6 +106,52 @@ test.describe('Metrics Dashboard', () => {
       ).toBeVisible();
     });
 
+    test('throughput names the model-less bucket "failed requests", not "series"', async ({
+      page,
+      bffPort,
+      mockPrometheus,
+    }) => {
+      // `sum by (model)` returns the failures as `model=""`; that series is not a model and must
+      // not surface under the generic label.
+      const now = Math.floor(Date.now() / 1000);
+      mockPrometheus.setRangeFactory((query) =>
+        query.includes('requests_total')
+          ? {
+              status: 'success',
+              data: {
+                resultType: 'matrix',
+                result: [
+                  {
+                    metric: { model: '' },
+                    values: [
+                      [now - 60, '12'],
+                      [now, '14'],
+                    ],
+                  },
+                  {
+                    metric: { model: 'llama-3-8b' },
+                    values: [
+                      [now - 60, '3'],
+                      [now, '4'],
+                    ],
+                  },
+                ],
+              },
+            }
+          : MockPrometheus.emptyRangeResponse(),
+      );
+
+      await page.goto(bffUrl(bffPort, '/metrics'));
+
+      const card = page.locator('.pf-v6-c-card').filter({
+        has: page.locator('.pf-v6-c-card__title', { hasText: 'Request Throughput' }),
+      });
+      const legend = card.locator('.pf-v6-l-flex');
+      await expect(legend).toContainText('failed requests');
+      await expect(legend).toContainText('llama-3-8b');
+      await expect(legend).not.toContainText('series');
+    });
+
     test('operations card renders bars when instant data has counts', async ({
       page,
       bffPort,

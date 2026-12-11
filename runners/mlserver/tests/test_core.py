@@ -1,8 +1,10 @@
-"""Pure-logic tests for the MLServer runner shim — no MLServer/torch/httpx/FastAPI required.
+"""Unit tests for the MLServer runner shim — no MLServer, torch or GPU required.
 
 Run via `pytest` from runners/mlserver/. These cover contract-shape correctness, CLI/served-name
-extraction, and model-repository generation; the engine + HTTP layers are exercised by the cluster
-integration gates (Unit D).
+extraction, model-repository generation, and the labelled-metrics scrape client (httpx with a
+stubbed client; a few cases use anyio's pytest plugin). The handlers themselves are driven
+app-level by `tests/test_app.py` and by the shared conformance suite; the engine + GPU layers are
+exercised by the cluster integration gates (Unit D).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import pytest
 from sardeenz_mlserver_runner import memory as mem
 from sardeenz_mlserver_runner import settings as cfg
 from sardeenz_mlserver_runner import state as st
+from sardeenz_mlserver_runner import weights as wp
 from sardeenz_mlserver_runner.cli import _extract_served_names, aux_ports, parse_args
 from sardeenz_mlserver_runner.engine import MLServerEngine, scrape_active_requests
 
@@ -28,7 +31,6 @@ def _install_fake_torch(monkeypatch: pytest.MonkeyPatch, device_count: int = 2) 
         is_available=lambda: True,
         device_count=lambda: device_count,
         mem_get_info=lambda index: (1_000, 10_000),
-        memory_reserved=lambda index: 2_000,
     )
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
@@ -141,9 +143,10 @@ def test_build_model_settings_rewrites_existing_name(tmp_path):
 
 
 def test_build_model_settings_generates_sklearn_when_absent(tmp_path):
+    # A .joblib is the sklearn family's pickle format, so it is opt-in-only since #336.
     (tmp_path / "m.joblib").write_text("fake")
 
-    settings = cfg.build_model_settings(str(tmp_path), "served")
+    settings = cfg.build_model_settings(str(tmp_path), "served", allow_unsafe=True)
 
     assert settings == {
         "name": "served",
@@ -214,6 +217,115 @@ def test_write_model_repository_writes_one_settings_file(tmp_path):
     assert entries == ["model-settings.json"]
     with open(os.path.join(repo_dir, "model-settings.json"), encoding="utf-8") as fh:
         assert json.load(fh) == settings
+
+
+# --- weights.py: pickle-format refusal (#336) ----------------------------------------------------
+
+
+def test_build_model_settings_refuses_pickle_weights(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(wp.ALLOW_UNSAFE_ENV, raising=False)
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "pytorch_model.bin").write_bytes(b"pickle")
+
+    with pytest.raises(wp.WeightsRefusedError) as excinfo:
+        cfg.build_model_settings(str(tmp_path), "served")
+    message = str(excinfo.value)
+    assert "pytorch_model.bin" in message
+    assert "allowUnsafeWeights" in message
+    assert "SARDEENZ_ALLOW_UNSAFE_WEIGHTS" in message
+
+
+def test_build_model_settings_accepts_pickle_weights_with_opt_in(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv(wp.ALLOW_UNSAFE_ENV, raising=False)
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "pytorch_model.bin").write_bytes(b"pickle")
+
+    assert cfg.build_model_settings(str(tmp_path), "served", allow_unsafe=True)["name"] == "served"
+
+    # The env var is the only channel the worker has (--cleanenv passes it as an --env flag).
+    monkeypatch.setenv(wp.ALLOW_UNSAFE_ENV, "1")
+    assert cfg.build_model_settings(str(tmp_path), "served")["name"] == "served"
+
+
+def test_build_model_settings_allows_xgboost_bst_without_opt_in(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv(wp.ALLOW_UNSAFE_ENV, raising=False)
+    (tmp_path / "model.bst").write_bytes(b"xgboost")
+
+    assert cfg.build_model_settings(str(tmp_path), "served")["implementation"] == cfg.SKLEARN_IMPL
+
+
+def test_build_model_settings_allows_safetensors_without_opt_in(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv(wp.ALLOW_UNSAFE_ENV, raising=False)
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_bytes(b"tensors")
+
+    settings = cfg.build_model_settings(str(tmp_path), "served")
+
+    assert settings["implementation"] == cfg.HUGGINGFACE_IMPL
+
+
+@pytest.mark.parametrize("name", ["m.pkl", "m.joblib", "m.pickle"])
+def test_build_model_settings_refuses_sklearn_pickle_family(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, name
+):
+    # Decision 2026-11-27: the sklearn family is opt-in-only; .bst stays allowed (above).
+    monkeypatch.delenv(wp.ALLOW_UNSAFE_ENV, raising=False)
+    (tmp_path / name).write_bytes(b"pickle")
+
+    with pytest.raises(wp.WeightsRefusedError):
+        cfg.build_model_settings(str(tmp_path), "served")
+
+
+def test_build_model_settings_refuses_nested_pickle(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(wp.ALLOW_UNSAFE_ENV, raising=False)
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "model.pt").write_bytes(b"torch")
+
+    with pytest.raises(wp.WeightsRefusedError, match="sub/model.pt"):
+        cfg.build_model_settings(str(tmp_path), "served")
+
+
+def test_build_model_settings_allows_sharded_index_json(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv(wp.ALLOW_UNSAFE_ENV, raising=False)
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "model.safetensors").write_bytes(b"tensors")
+    (tmp_path / "pytorch_model.bin.index.json").write_text("{}")
+
+    assert cfg.build_model_settings(str(tmp_path), "served")["name"] == "served"
+
+
+def test_build_model_settings_refuses_mixed_safetensors_and_pickle(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv(wp.ALLOW_UNSAFE_ENV, raising=False)
+    (tmp_path / "model.safetensors").write_bytes(b"tensors")
+    (tmp_path / "pytorch_model.bin").write_bytes(b"pickle")
+
+    with pytest.raises(wp.WeightsRefusedError):
+        cfg.build_model_settings(str(tmp_path), "served")
+
+
+def test_allow_unsafe_from_env_spellings():
+    for value in ("1", "true", "TRUE"):
+        assert wp.allow_unsafe_from_env({wp.ALLOW_UNSAFE_ENV: value}) is True
+    for value in ("0", "yes", "on", ""):
+        assert wp.allow_unsafe_from_env({wp.ALLOW_UNSAFE_ENV: value}) is False
+    assert wp.allow_unsafe_from_env({}) is False
+
+
+def test_check_weights_missing_directory_is_not_an_error(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(wp.ALLOW_UNSAFE_ENV, raising=False)
+
+    wp.check_weights(str(tmp_path / "does-not-exist"))
 
 
 def test_engine_redirects_metrics_to_writable_repository_by_default(
@@ -352,6 +464,30 @@ def test_memory_report_empty_without_cuda(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delitem(sys.modules, "torch", raising=False)
     report = mem.memory_report()
     assert report["devices"] == []
+
+
+def test_memory_report_reports_whole_device_usage_with_device_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _install_fake_torch(monkeypatch, device_count=2)
+    monkeypatch.delenv("SARDEENZ_DEVICE_INDICES", raising=False)
+    report = mem.memory_report()
+    assert report["devices"] == [
+        {
+            "deviceIndex": 0,
+            "deviceType": "CUDA",
+            "memoryUsedBytes": 9_000,  # whole device: 10_000 total - 1_000 free
+            "memoryTotalBytes": 10_000,
+            "attribution": "device",
+        },
+        {
+            "deviceIndex": 1,
+            "deviceType": "CUDA",
+            "memoryUsedBytes": 9_000,
+            "memoryTotalBytes": 10_000,
+            "attribution": "device",
+        },
+    ]
 
 
 # --- settings.py + onnx_support.py (ONNX runtime selection + pure helpers) ---------------------
@@ -553,6 +689,61 @@ async def test_scrape_active_requests_honors_custom_prefix():
     body = 'custom_requests_in_progress{method="GET",app_name="mlserver"} 4.0\n'
     active = await scrape_active_requests(_FakeClient(_FakeResp(200, body)), "http://x", "custom")
     assert active == 4
+
+
+# --- engine control calls (#252): the real MLServerEngine methods over a recording transport ------
+
+
+async def _call_engine(
+    engine: MLServerEngine, name: str, *args: object, status: int = 200
+) -> list[httpx.Request]:
+    """Run one engine control call through ``httpx.MockTransport`` and return what it sent."""
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        await getattr(engine, name)(client, *args)
+    return requests
+
+
+_ENGINE_ARGS = [
+    "--model", "/tmp/test-shim", "--port", "9101", "--", "--served-model-name", "conformance-model",
+]
+
+
+@pytest.mark.anyio
+async def test_engine_sleep_unloads_model_from_repository():
+    engine = MLServerEngine(parse_args(_ENGINE_ARGS), "/tmp/test-repo")
+    requests = await _call_engine(engine, "sleep")
+    assert len(requests) == 1
+    request = requests[0]
+    assert (request.method, request.url.path) == (
+        "POST",
+        "/v2/repository/models/conformance-model/unload",
+    )
+    assert request.url.port == 9102
+
+
+@pytest.mark.anyio
+async def test_engine_wake_loads_model_from_repository():
+    engine = MLServerEngine(parse_args(_ENGINE_ARGS), "/tmp/test-repo")
+    requests = await _call_engine(engine, "wake")
+    assert len(requests) == 1
+    request = requests[0]
+    assert (request.method, request.url.path) == (
+        "POST",
+        "/v2/repository/models/conformance-model/load",
+    )
+
+
+@pytest.mark.anyio
+async def test_engine_sleep_raises_on_engine_error():
+    engine = MLServerEngine(parse_args(_ENGINE_ARGS), "/tmp/test-repo")
+    with pytest.raises(httpx.HTTPStatusError):
+        await _call_engine(engine, "sleep", status=500)
 
 
 # --- onnx_support.missing_providers ---------------------------------------------------------

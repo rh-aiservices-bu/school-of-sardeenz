@@ -21,12 +21,22 @@ export interface WorkerRecord {
   managementUrl: string;
 }
 
+/**
+ * Result of one discovery scan (#403). `ok: true` means the scan completed and `workerIds` is the
+ * complete set of worker ids whose `info` keys were present — empty when the cluster genuinely
+ * holds no registered workers. `ok: false` means the scan could not complete (the batch read
+ * failed), so its answer carries no evidence: a caller must never read it as "no workers
+ * registered" (#286).
+ */
+export type DiscoveryOutcome = { ok: true; workerIds: string[] } | { ok: false };
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
 const INFO_SUFFIX = 'info';
 const HEARTBEAT_SUFFIX = 'heartbeat';
+const MEMORY_SUFFIX = 'memory';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -67,6 +77,22 @@ function isEnumArray<T extends string>(v: unknown, enumObj: Record<string, T>): 
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/**
+ * A worker's `managementUrl` is where the control plane presents the shared worker token — on
+ * every reconciliation tick now, not only on a deploy — so only an absolute http(s) URL is
+ * accepted. A bare host:port, a relative path or an exotic scheme would either fail every call or
+ * invite the token onto a transport it was never meant for (#286 review).
+ */
+function isHttpUrl(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return url.protocol === 'http:' || url.protocol === 'https:';
 }
 
 function validateCapability(
@@ -180,6 +206,9 @@ function parseWorkerInfo(raw: string, workerId: string): WorkerInfoPayload | nul
   if (typeof parsed.managementUrl !== 'string' || parsed.managementUrl.length === 0) {
     return rejectWorkerInfo(workerId, 'managementUrl', 'must be a non-empty string');
   }
+  if (!isHttpUrl(parsed.managementUrl)) {
+    return rejectWorkerInfo(workerId, 'managementUrl', 'must be an absolute http(s) URL');
+  }
 
   if (!Array.isArray(parsed.capabilities) || parsed.capabilities.length === 0) {
     return rejectWorkerInfo(workerId, 'capabilities', 'must be a non-empty array');
@@ -260,6 +289,10 @@ export class WorkerPoolService {
     return redisKey(this.keyPrefix, 'workers', workerId, HEARTBEAT_SUFFIX);
   }
 
+  private memoryKey(workerId: string): string {
+    return redisKey(this.keyPrefix, 'workers', workerId, MEMORY_SUFFIX);
+  }
+
   private infoScanPattern(): string {
     return redisKey(this.keyPrefix, 'workers', '*', INFO_SUFFIX);
   }
@@ -271,12 +304,24 @@ export class WorkerPoolService {
   /**
    * Scan Redis for all `sardeenz:workers:*:info` keys and populate the
    * in-memory registry. Existing records are replaced on re-discovery.
+   *
+   * Returns this scan's outcome (#403): the complete set of registered worker ids read from the
+   * KEYS, or `ok: false` when the batch read could not complete. Other callers may ignore it.
    */
-  async discoverWorkers(): Promise<void> {
+  async discoverWorkers(): Promise<DiscoveryOutcome> {
     const pattern = this.infoScanPattern();
     const infoKeys = await this.scanKeys(pattern);
 
-    if (infoKeys.length === 0) return;
+    // An empty scan is a completed scan: the cluster legitimately holds no registered workers.
+    if (infoKeys.length === 0) return { ok: true, workerIds: [] };
+
+    // The proof set comes from the KEYS, never the parsed payloads: a worker whose info blob is
+    // malformed or unreadable is still registered. Only pool population skips on parse failure.
+    const registeredWorkerIds = new Set<string>();
+    for (const key of infoKeys) {
+      const workerId = extractWorkerIdFromInfoKey(key);
+      if (workerId) registeredWorkerIds.add(workerId);
+    }
 
     // Batch-fetch all info blobs.
     const infoPipeline = this.redis.pipeline();
@@ -284,7 +329,8 @@ export class WorkerPoolService {
       infoPipeline.get(key);
     }
     const infoResults = await infoPipeline.exec();
-    if (!infoResults) return;
+    // A failed batch read is "could not ask", never evidence that the workers are gone (#286).
+    if (!infoResults) return { ok: false };
 
     const now = new Date().toISOString();
     const discoveredWorkerIds: string[] = [];
@@ -336,6 +382,8 @@ export class WorkerPoolService {
         }
       }
     }
+
+    return { ok: true, workerIds: [...registeredWorkerIds] };
   }
 
   /**
@@ -417,6 +465,21 @@ export class WorkerPoolService {
    */
   removeWorker(workerId: string): void {
     this.workers.delete(workerId);
+  }
+
+  /**
+   * Delete a departed worker's Redis registration state: `info` (what discoverWorkers rescans),
+   * `heartbeat` and `memory` (what MemoryBudgetService.refreshAll rescans). Does not touch the
+   * in-memory registry (removeWorker's job) nor `{prefix}:worker:{id}:detail`, which has its own
+   * 120 s TTL. Redis errors propagate — the caller logs them and the deletion is retried when the
+   * next reconciliation tick rediscovers the worker from its `info` key. See issue #240.
+   */
+  async deleteWorkerState(workerId: string): Promise<void> {
+    await this.redis.del(
+      this.infoKey(workerId),
+      this.heartbeatKey(workerId),
+      this.memoryKey(workerId),
+    );
   }
 
   // -------------------------------------------------------------------------

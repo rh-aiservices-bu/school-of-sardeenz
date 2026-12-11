@@ -11,6 +11,7 @@
 # ProxyProtocolSet — reachable over Redis (`{prefix}:proxy:protocols`), not
 # HTTP. Written by the proxy at startup and read by the control plane's
 # catalog-import forward-compat guard, so no path can $ref it (see issue #125).
+
 specs/proxy-control-plane.yaml:
   no-unused-components:
     - '#/components/schemas/RoutingMapUpdate'
@@ -26,6 +27,13 @@ specs/worker-agent.yaml:
   no-unused-components:
     - '#/components/schemas/WorkerInfo'
     - '#/components/schemas/WorkerMemoryReport'
+  # GET /runners enumerates the worker's own registry (#286). It takes no
+  # parameter and its handler has no 4XX code path; the only failures are a
+  # 500 and the server-wide 401 from the bearer onRequest hook, which no other
+  # operation in this contract documents either (auth is off in redocly.yaml
+  # because this is an internal interface).
+  operation-4xx-response:
+    - '#/paths/~1runners/get/responses'
 
 # Neither catalog operation accepts a path parameter, query parameter, or
 # request body, and neither handler has a 4XX code path (catalog.ts:19-38).
@@ -36,9 +44,14 @@ specs/worker-agent.yaml:
 # JSON HTTP response, so no path can $ref it. It is used at runtime by the
 # control plane (reconciliation, module store), the dashboard BFF, and the
 # frontend via the generated types.
+#
+# RebalanceStateChangedData — documents the `data` payload of the
+# REBALANCE_STATE_CHANGED event; ClusterEvent.data stays a generic object, so
+# no schema property can $ref it.
 specs/control-plane.yaml:
   operation-4xx-response:
     - '#/paths/~1api~1v1~1catalog/get/responses'
     - '#/paths/~1api~1v1~1catalog~1refresh/post/responses'
   no-unused-components:
     - '#/components/schemas/ClusterEvent'
+    - '#/components/schemas/RebalanceStateChangedData'

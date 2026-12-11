@@ -1,7 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { createServer } from 'node:http';
 import {
   ApptainerLauncher,
+  defaultHealthCheck,
   DEFAULT_APPTAINER_CONFIG,
   type ApptainerLauncherConfig,
   type ApptainerLauncherDeps,
@@ -60,18 +62,44 @@ function makeLauncher(
 }
 
 describe('ApptainerLauncher.buildExecPlan', () => {
-  it('forces Model Runner V1 for the vLLM 0.24 kvcached module', async () => {
-    const { launcher } = makeLauncher();
-    const plan = await launcher.buildExecPlan(makeSpec({ runtimeModule: 'vllm-0.24' }));
+  it.each(['vllm-0.24', 'vllm-0.26'])(
+    'forces Model Runner V1 for the %s kvcached module',
+    async (runtimeModule) => {
+      const { launcher } = makeLauncher();
+      const plan = await launcher.buildExecPlan(makeSpec({ runtimeModule }));
 
-    expect(plan.args).toContain('VLLM_USE_V2_MODEL_RUNNER=0');
+      expect(plan.args).toContain('VLLM_USE_V2_MODEL_RUNNER=0');
+    },
+  );
+
+  it.each(['vllm-0.21', 'vllm-0.28'])(
+    'does not impose the model-runner pin on the %s module',
+    async (runtimeModule) => {
+      const { launcher } = makeLauncher();
+      const plan = await launcher.buildExecPlan(makeSpec({ runtimeModule }));
+
+      expect(plan.args).not.toContain('VLLM_USE_V2_MODEL_RUNNER=0');
+    },
+  );
+
+  it('emits --env SARDEENZ_ALLOW_UNSAFE_WEIGHTS=1 when the model opted in (#336)', async () => {
+    const { launcher } = makeLauncher();
+    const plan = await launcher.buildExecPlan(makeSpec({ allowUnsafeWeights: true }));
+
+    // --cleanenv means the runner inherits nothing: the flag must travel as an --env pair.
+    const idx = plan.args.indexOf('SARDEENZ_ALLOW_UNSAFE_WEIGHTS=1');
+    expect(idx).toBeGreaterThan(0);
+    expect(plan.args[idx - 1]).toBe('--env');
   });
 
-  it('does not impose the vLLM 0.24 model-runner pin on other modules', async () => {
-    const { launcher } = makeLauncher();
-    const plan = await launcher.buildExecPlan(makeSpec({ runtimeModule: 'vllm-0.21' }));
+  it('emits no weights opt-in by default (#336)', async () => {
+    // Absent and false are the same launch identity: argv stays byte-identical to pre-#336.
+    for (const spec of [makeSpec(), makeSpec({ allowUnsafeWeights: false })]) {
+      const { launcher } = makeLauncher();
+      const plan = await launcher.buildExecPlan(spec);
 
-    expect(plan.args).not.toContain('VLLM_USE_V2_MODEL_RUNNER=0');
+      expect(plan.args.some((arg) => arg.startsWith('SARDEENZ_ALLOW_UNSAFE_WEIGHTS'))).toBe(false);
+    }
   });
 
   it('constructs the apptainer exec command with --nv, binds, cache redirects and entrypoint', async () => {
@@ -480,7 +508,8 @@ describe('ApptainerLauncher.start', () => {
 
     await launcher.start(makeSpec());
 
-    expect(healthCheck).toHaveBeenCalledWith('http://127.0.0.1:9101/health');
+    // The runner now passes an AbortSignal as the second argument (probe budget wiring).
+    expect(healthCheck).toHaveBeenCalledWith('http://127.0.0.1:9101/health', expect.anything());
   });
 
   it('calls onStartupComplete once the runner is healthy', async () => {
@@ -621,6 +650,67 @@ describe('ApptainerLauncher.start', () => {
     // Only polled once — it did not spin until the timeout.
     expect(healthCheck).toHaveBeenCalledTimes(1);
   });
+
+  it('rejects on the health timeout when a probe never settles (probe budget bounds it)', async () => {
+    // A wedged shim: the check accepts the connection and never settles. Without the per-probe
+    // budget the first probe hangs forever and the 15-minute deadline is never re-evaluated.
+    const { launcher, child } = makeLauncher(
+      { healthProbeTimeoutMs: 100, healthTimeoutMs: 300, healthIntervalMs: 50 },
+      {
+        healthCheck: () => new Promise(() => {}),
+        // Real time — the bug is a wall-clock hang, and the harness's now:() => 0 / no-op
+        // sleep would keep the deadline frozen forever. Deterministic fake timers cannot
+        // exercise the real abort/timer interplay under test.
+        now: () => Date.now(),
+        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      },
+    );
+    // start()'s failure path SIGTERMs the still-running exec; make the fake child exit in
+    // response (same as the ERROR teardown test) so stopChild() resolves instead of waiting
+    // out the 30s grace behind the test timeout.
+    child.kill = vi.fn(() => {
+      child.exitCode = 0;
+      child.emit('exit');
+      return true;
+    });
+
+    const startedAt = Date.now();
+    await expect(launcher.start(makeSpec())).rejects.toThrow(
+      /did not become healthy within 300ms/,
+    );
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  it('keeps polling while a probe returns null until it reports READY', async () => {
+    let calls = 0;
+    const healthCheck = vi.fn(() => {
+      calls += 1;
+      return calls < 3 ? Promise.resolve(null) : Promise.resolve({ state: 'READY' });
+    });
+    const { launcher } = makeLauncher({}, { healthCheck });
+
+    await expect(launcher.start(makeSpec())).resolves.toBeDefined();
+    expect(healthCheck).toHaveBeenCalledTimes(3);
+  });
+
+  it('defaultHealthCheck resolves null at the signal budget against a server that never writes', async () => {
+    const server = createServer(() => {}); // accepts the connection, never writes a response
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (address === null || typeof address === 'string') throw new Error('no port');
+    const url = `http://127.0.0.1:${address.port}/health`;
+
+    const startedAt = Date.now();
+    try {
+      await expect(defaultHealthCheck(url, AbortSignal.timeout(100))).resolves.toBeNull();
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(90);
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
 });
 
 describe('ApptainerLauncher stop / SIGTERM propagation', () => {
@@ -683,6 +773,56 @@ describe('ApptainerLauncher stop / SIGTERM propagation', () => {
       // The child never emits 'exit' — only the backstop timer (stopGraceMs + 5000) resolves stop().
       vi.advanceTimersByTime(5_000);
       await expect(stopped).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('resolves when the child exits synchronously inside kill (TDZ regression, #387)', async () => {
+    vi.useFakeTimers();
+    try {
+      const { launcher, child } = makeLauncher({ stopGraceMs: 5_000 });
+      const handle = await launcher.start(makeSpec());
+
+      // A ChildHandle that answers SIGTERM by emitting 'exit' before kill() returns: the 'exit'
+      // listener runs while stopChild's timers must already be armed, so finish() clears them
+      // instead of tripping over their temporal dead zone.
+      child.kill = vi.fn(() => {
+        child.exitCode = 0;
+        child.emit('exit');
+        return true;
+      });
+
+      await expect(handle.stop()).resolves.toBeUndefined();
+      expect(child.kill).toHaveBeenCalledTimes(1);
+      expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+      expect(child.kill).not.toHaveBeenCalledWith('SIGKILL');
+      // The resolved stop leaves no timer behind — not even the un-unref'd backstop.
+      expect(vi.getTimerCount()).toBe(0);
+
+      vi.advanceTimersByTime(10_000);
+      expect(child.kill).not.toHaveBeenCalledWith('SIGKILL');
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects and clears both timers when kill throws', async () => {
+    vi.useFakeTimers();
+    try {
+      const { launcher, child } = makeLauncher({ stopGraceMs: 5_000 });
+      const handle = await launcher.start(makeSpec());
+
+      child.kill = vi.fn(() => {
+        throw new Error('ESRCH');
+      });
+
+      // The signal was never delivered: stop() reports the failure rather than a clean stop.
+      await expect(handle.stop()).rejects.toThrow('ESRCH');
+      expect(vi.getTimerCount()).toBe(0);
+      expect(() => vi.advanceTimersByTime(10_000)).not.toThrow();
+      expect(child.kill).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

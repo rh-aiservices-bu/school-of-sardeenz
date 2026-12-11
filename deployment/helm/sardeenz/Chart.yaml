@@ -1,0 +1,19 @@
+apiVersion: v2
+name: sardeenz
+description: >-
+  Sardeenz — high-density GPU workload orchestration. Installs the routing proxy, control plane,
+  admin dashboard, GPU worker, and (optionally) evaluation-grade PostgreSQL and Valkey.
+type: application
+# Chart version: bump on every chart change. appVersion: the Sardeenz release the defaults target.
+version: 0.1.0
+appVersion: '0.2.1'
+kubeVersion: '>=1.30.0-0'
+home: https://rh-aiservices-bu.github.io/school-of-sardeenz/
+sources:
+  - https://github.com/rh-aiservices-bu/school-of-sardeenz
+keywords:
+  - gpu
+  - inference
+  - llm
+  - vllm
+  - openshift

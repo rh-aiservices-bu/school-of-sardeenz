@@ -18,21 +18,17 @@
         "active": "{{count}} active",
         "sleeping": "{{count}} sleeping"
       },
-      "gpuMemory": {
-        "title": "GPU Memory",
-        "used": " used",
-        "usedFragment": "{{value}} used",
-        "totalFragment": "{{value}} total"
-      },
       "alerts": {
         "title": "Alerts",
         "issue": " issue",
         "issues": " issues",
         "allClear": "All clear",
         "modelErrors": "{{count}} model error",
-        "modelErrors_plural": "{{count}} model errors",
+        "modelErrors_one": "{{count}} model error",
+        "modelErrors_other": "{{count}} model errors",
         "workersOffline": "{{count}} worker offline",
-        "workersOffline_plural": "{{count}} workers offline"
+        "workersOffline_one": "{{count}} worker offline",
+        "workersOffline_other": "{{count}} workers offline"
       }
     },
     "vramUsage": {
@@ -51,6 +47,8 @@
       "title": "Recent Events",
       "noEvents": "No events yet. Waiting for cluster activity…",
       "ariaLabel": "Recent cluster events",
+      "modelRef": "Model:",
+      "workerRef": "Worker:",
       "connectionStatus": {
         "live": "Live",
         "reconnecting": "Reconnecting…",
@@ -59,6 +57,7 @@
     },
     "modelsPlacement": {
       "title": "Models placement",
+      "fullView": "Open full view",
       "actions": {
         "ariaLabel": "Actions for {{model}}",
         "sleep": "Put to Sleep",
@@ -78,32 +77,45 @@
       },
       "refresh": {
         "toggleLabel": "Refresh: {{label}}",
-        "ariaLabel": "Refresh interval",
         "none": "None",
         "5s": "5s",
         "15s": "15s",
         "30s": "30s",
         "1m": "1m"
       },
+      "view": {
+        "ariaLabel": "Placement view",
+        "cards": "Card view — one card per worker, side by side",
+        "compact": "Compact view — one header row per worker, one line per GPU"
+      },
+      "row": {
+        "ariaLabel": "Actions for worker {{worker}}",
+        "sleepAll": "Sleep all active models",
+        "wakeAll": "Wake all sleeping models",
+        "stopAll": "Stop all models"
+      },
+      "legend": {
+        "other": "Other",
+        "free": "Free ({{value}})"
+      },
       "worker": {
         "gpuCount": "{{count}} GPU",
-        "gpuCount_plural": "{{count}} GPUs",
+        "gpuCount_one": "{{count}} GPU",
+        "gpuCount_other": "{{count}} GPUs",
         "modelCount": "{{count}} model",
-        "modelCount_plural": "{{count}} models",
-        "vramPercent": "VRAM {{percent}}%"
+        "modelCount_one": "{{count}} model",
+        "modelCount_other": "{{count}} models",
+        "vramPercent": "VRAM {{percent}}%",
+        "unknownPlacement": "Placement unknown (no GPU attributed)"
       },
       "gpu": {
         "utilTemp": "{{util}}% util · {{temp}}°C",
         "vramLine": "{{used}} / {{total}} — {{percent}}%",
         "kvCacheLine": "KVCache: {{used}} / {{total}}"
       },
-      "legend": {
-        "other": "Other",
-        "free": "Free ({{value}})",
-        "viewModel": "Go to {{model}}"
-      },
       "totalFree": "Total system free GPU memory: {{value}} across {{count}} GPU",
-      "totalFree_plural": "Total system free GPU memory: {{value}} across {{count}} GPUs"
+      "totalFree_one": "Total system free GPU memory: {{value}} across {{count}} GPU",
+      "totalFree_other": "Total system free GPU memory: {{value}} across {{count}} GPUs"
     },
     "inferenceUrl": {
       "copy": "Copy",

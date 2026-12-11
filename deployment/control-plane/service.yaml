@@ -4,10 +4,23 @@ metadata:
   name: sardeenz-control-plane
   labels:
     app.kubernetes.io/name: sardeenz-control-plane
+  annotations:
+    # OpenShift's service-ca operator issues a serving certificate for these Service DNS names and
+    # writes it to a kubernetes.io/tls Secret of this name in the namespace (ADR-041).
+    service.beta.openshift.io/serving-cert-secret-name: sardeenz-control-plane-serving-cert
 spec:
   selector:
     app.kubernetes.io/name: sardeenz-control-plane
   ports:
+    # The API port serves HTTPS (ADR-041): the port name stays `http` because the networkpolicy
+    # and the ServiceMonitor target names, not schemes; appProtocol states the real protocol.
     - name: http
       port: 3000
       targetPort: http
+      appProtocol: https
+    # Scrape/probe surface (/metrics, /healthz, /readyz). Kept on the same Service so the
+    # ServiceMonitor's `port: admin` resolves; the NetworkPolicy admits it from the monitoring
+    # namespace only.
+    - name: admin
+      port: 3001
+      targetPort: admin

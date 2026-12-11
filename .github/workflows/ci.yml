@@ -1,9 +1,17 @@
 name: CI
 
-# No CI existed before this workflow (#82). It enforces every quality gate that
-# previously ran only manually: typecheck, ESLint, clippy, OpenAPI spec
-# validation (redocly), unit tests (vitest + cargo test), contract-codegen
-# drift, and build-and-run smoke tests for the three service images.
+# Quality gates only — no image builds. It enforces every gate that previously
+# ran only manually: typecheck, ESLint, clippy, OpenAPI spec validation
+# (redocly), unit tests (vitest + cargo test), contract-codegen drift, the
+# control-plane integration suite (real Postgres + Valkey), and a gitleaks
+# secret scan of the pushed commit range (redacted findings block the PR).
+#
+# PR runs (event=pull_request) always execute. Push runs (merges to dev/main)
+# execute only when the pushed tree has not already been tested green by the
+# PR run: `triage` compares the pushed sha against the merged PR's head sha
+# (same git tree ⇒ identical content ⇒ the tests just passed on it) and skips
+# the gate jobs when a green pull_request run exists. A direct push to
+# dev, or a merge whose head never turned green, always runs CI.
 on:
   pull_request:
     branches: [dev, main]
@@ -17,10 +25,69 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  triage:
+    # Decide whether the pushed tree still needs the gates. Only the push event
+    # reaches here with an already-tested tree (PR merged); on pull_request the
+    # triage job is skipped and the gates always run.
+    name: Triage — already tested?
+    runs-on: ubuntu-latest
+    outputs:
+      tested: ${{ steps.check.outputs.tested }}
+    if: github.event_name == 'push'
+    steps:
+      - name: Check for a green CI run on the same tree
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # A push of a merged PR is associated with exactly one closed PR via
+          # commits/{sha}/pulls. A direct push matches no PR → run CI.
+          if [[ "$(gh api "repos/$REPO/commits/$PUSH_SHA/pulls" --jq 'length')" -eq 0 ]]; then
+            echo "Pushed sha is not associated with a merged PR → run CI."
+            echo "tested=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # The merged PR's head sha — the commit whose tree the merge commit
+          # carries (GitHub merge commits keep the PR head's tree).
+          pr_number="$(gh api "repos/$REPO/commits/$PUSH_SHA/pulls" --jq '.[0].number')"
+          head_sha="$(gh api "repos/$REPO/pulls/$pr_number" --jq '.head.sha')"
+          echo "Merged PR #$pr_number head: $head_sha"
+
+          # Tree equality: identical content even if the shas differ (merge
+          # strategy). If the trees differ, the pushed content was not what the
+          # PR tested — run CI.
+          push_tree="$(gh api "repos/$REPO/commits/$PUSH_SHA" --jq '.commit.tree.sha')"
+          head_tree="$(gh api "repos/$REPO/commits/$head_sha" --jq '.commit.tree.sha')"
+          if [[ "$push_tree" != "$head_tree" ]]; then
+            echo "Pushed tree $push_tree differs from PR head tree $head_tree → run CI."
+            echo "tested=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Green pull_request CI run on that head?
+          green="$(gh api \
+            "repos/$REPO/actions/runs?head_sha=$head_sha&event=pull_request&status=success&per_page=100" \
+            --jq '[.workflow_runs[] | select(.name == "CI")] | length')"
+          if [[ "$green" -gt 0 ]]; then
+            echo "PR head $head_sha has a green CI run on the same tree → skip gates."
+            echo "tested=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No green CI run on $head_sha → run CI."
+            echo "tested=false" >> "$GITHUB_OUTPUT"
+          fi
+
   quality:
     name: typecheck / lint / test
+    needs: triage
+    if: always() && (needs.triage.result == 'skipped' || needs.triage.outputs.tested != 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -58,6 +125,12 @@ jobs:
       - name: Verify service runtime package resolution
         run: node tests/container-images/verify-runtime-packaging.mjs
 
+      - name: Verify container base images are digest-pinned
+        run: node tests/container-images/verify-image-pins.mjs
+
+      - name: Verify Dependabot coverage and prereq image pins
+        run: node tests/container-images/verify-dependabot-coverage.mjs
+
       - name: Codegen drift
         run: |
           npm run codegen -w @sardeenz/types
@@ -70,127 +143,143 @@ jobs:
         if: always()
         run: cargo --version && cd proxy && cargo clippy --version
 
-  containers:
-    name: ${{ matrix.service }} container smoke test
+  secrets:
+    name: secret scan (gitleaks)
+    needs: triage
+    if: always() && (needs.triage.result == 'skipped' || needs.triage.outputs.tested != 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - service: proxy
-            context: ./proxy
-            file: ./proxy/Dockerfile
-            image: sardeenz-proxy:ci
-            port: 9099
-          - service: control-plane
-            context: .
-            file: ./containers/control-plane/Dockerfile
-            image: sardeenz-control-plane:ci
-            port: 3000
-          - service: dashboard
-            context: .
-            file: ./containers/dashboard/Dockerfile
-            image: sardeenz-dashboard:ci
-            port: 4000
-    services:
-      redis:
-        image: valkey/valkey:8
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "valkey-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-      postgres:
-        image: postgres:16
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The scan walks a commit range, so both endpoints must exist locally. The default
+          # depth-1 checkout holds the PR merge commit only; `base..head` would then fail at
+          # `git log` and gitleaks exits 0 on a git error (silent pass). Full history costs
+          # seconds here (~336 commits / 8.6 MB of scannable content).
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks (pinned release, checksum verified)
         env:
-          POSTGRES_USER: sardeenz
-          POSTGRES_PASSWORD: sardeenz
-          POSTGRES_DB: sardeenz
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U sardeenz"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-    env:
-      SARDEENZ_REDIS_URL: redis://host.docker.internal:6379
-      SARDEENZ_DATABASE_URL: postgresql://sardeenz:sardeenz@host.docker.internal:5432/sardeenz
-      SARDEENZ_SINGLE_INSTANCE: 'true'
-      AUTH_MODE: simple
-      ADMIN_USERNAME: admin
-      ADMIN_PASSWORD: ci-admin-password
-      JWT_SECRET: ci-jwt-secret-for-container-smoke-tests
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -sSfL -o "$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan the pushed commit range
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then base="$PR_BASE"; head="$PR_HEAD"
+          else base="$PUSH_BEFORE"; head="$PUSH_HEAD"; fi
+          zero="$(printf '0%.0s' $(seq 1 40))"
+          # An all-zero `before` (new branch) or a rewritten-away commit makes `base` unusable;
+          # gitleaks exits 0 on a bad --log-opts range (verified), so validate it here.
+          if [ -z "$base" ] || [ "$base" = "$zero" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            log_opts="-1 ${head}"
+          else
+            log_opts="${base}..${head}"
+          fi
+          echo "gitleaks range: $log_opts"
+          "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml \
+            --log-opts="$log_opts" --redact --no-banner --verbose --exit-code 1
+
+  monitoring:
+    name: prometheus rules (promtool)
+    needs: triage
+    if: always() && (needs.triage.result == 'skipped' || needs.triage.outputs.tested != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    # The extractor writes its `{ groups: [...] }` document under $RUNNER_TEMP and `promtool check
+    # rules` reads the same path back in a later step. os.tmpdir() is /tmp on a runner, NOT
+    # $RUNNER_TEMP, so the path is passed explicitly or the two steps disagree (run 46215056923).
+    # RULES_OUT lives on the extractor STEP, not here: the `runner` context is not available in a
+    # job-level `env:` and its presence there fails the whole workflow at validation time (0 jobs).
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Build ${{ matrix.service }} image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.file }}
-          tags: ${{ matrix.image }}
-          platforms: linux/amd64
-          push: false
-          load: true
-          cache-from: type=gha,scope=containers-${{ matrix.service }}
-          cache-to: type=gha,mode=max,scope=containers-${{ matrix.service }},ignore-error=true
-
-      - name: Start ${{ matrix.service }} container
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # Same supply-chain shape as the gitleaks install above: the version AND the checksum are
+      # hard-coded here, copied from the official v3.6.0 sha256sums.txt at implementation time.
+      # Nothing is fetched to resolve "latest", and a corrupted download cannot run.
+      - name: Install promtool (pinned release, checksum verified)
+        env:
+          # prometheus-3.6.0.linux-amd64.tar.gz — entry copied from the release's sha256sums.txt
+          PROMETHEUS_VERSION: '3.6.0'
+          PROMETHEUS_SHA256: '2002ef4a55a64161affccd2786c7081d4e3b3a8d08786a98b3bb110971414916'
         run: |
-          docker run --detach \
-            --name sardeenz-${{ matrix.service }}-ci \
-            --add-host host.docker.internal:host-gateway \
-            --publish 127.0.0.1:${{ matrix.port }}:${{ matrix.port }} \
-            --env SARDEENZ_REDIS_URL \
-            --env SARDEENZ_DATABASE_URL \
-            --env SARDEENZ_SINGLE_INSTANCE \
-            --env AUTH_MODE \
-            --env ADMIN_USERNAME \
-            --env ADMIN_PASSWORD \
-            --env JWT_SECRET \
-            ${{ matrix.image }}
+          set -euo pipefail
+          archive="$RUNNER_TEMP/prometheus.tar.gz"
+          curl -sSfL -o "$archive" \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          echo "${PROMETHEUS_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" --strip-components=1 \
+            "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
+      - name: Verify metric names, anchors and leader gates; extract rules
+        env:
+          RULES_OUT: ${{ runner.temp }}/sardeenz-prometheus-rules.yaml
+        run: node tests/deployment/verify-prometheus-rules.mjs
+      # Proves the gate still rejects a metric literal that exists only in test code: without it a
+      # test-only metric could green-light an alert that can never fire.
+      - name: Verify the gate rejects test-only metric literals
+        run: node tests/deployment/verify-prometheus-rules.cases.mjs
+      # promtool proves what the script cannot: PromQL syntax and duplicate alert names. The write
+      # (RULES_OUT on the extractor step) and this read share $RUNNER_TEMP, so they cannot drift.
+      - name: promtool check rules
+        run: '"$RUNNER_TEMP/promtool" check rules "$RUNNER_TEMP/sardeenz-prometheus-rules.yaml"'
 
-      - name: Wait for ${{ matrix.service }} health endpoint
+  helm:
+    name: helm chart (parity with kustomize)
+    needs: triage
+    if: always() && (needs.triage.result == 'skipped' || needs.triage.outputs.tested != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      # helm and kustomize come from the GitHub-hosted runner image: nothing is downloaded here.
+      # The step fails loudly if either is missing, so an image change cannot skip the gate.
+      - name: Show tool versions
         run: |
-          container=sardeenz-${{ matrix.service }}-ci
-          # Thirty checks, each with a one-second request timeout and a one-second
-          # pause, give the service roughly one minute to start without claiming a
-          # strict wall-clock bound for command overhead.
-          for attempt in $(seq 1 30); do
-            if curl --connect-timeout 1 --max-time 1 --fail --silent --show-error http://127.0.0.1:${{ matrix.port }}/healthz; then
-              exit 0
-            fi
-            if [ "$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || true)" != "true" ]; then
-              echo "$container exited before its health endpoint became available"
-              docker logs "$container" || true
-              exit 1
-            fi
-            sleep 1
-          done
-          echo "$container did not become healthy after 30 checks (roughly one minute)"
-          docker logs "$container" || true
-          exit 1
+          helm version --short
+          kustomize version
+      # Lints the chart, proves its default-equivalent render equals `kustomize build deployment/`
+      # resource for resource, and renders the install scenarios (ADR-046). No cluster involved.
+      - name: Verify the Helm chart against the Kustomize bases
+        run: make verify-helm-chart
 
-      - name: Diagnose container smoke-test failure
-        if: failure()
-        run: |
-          docker ps --all
-          docker logs sardeenz-${{ matrix.service }}-ci || true
-
-      - name: Remove ${{ matrix.service }} container
-        if: always()
-        run: docker rm --force sardeenz-${{ matrix.service }}-ci || true
-
+  # Container image builds are NOT part of PR CI: the publish workflow
+  # (publish-images.yml) builds and pushes only the images impacted by a merge
+  # to dev, tagged with the merge commit's short sha.
   e2e:
     name: dashboard e2e (Playwright)
+    needs: triage
+    if: always() && (needs.triage.result == 'skipped' || needs.triage.outputs.tested != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -221,6 +310,8 @@ jobs:
 
   python:
     name: runner shims + conformance (pytest)
+    needs: triage
+    if: always() && (needs.triage.result == 'skipped' || needs.triage.outputs.tested != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -232,16 +323,81 @@ jobs:
           python-version-file: .python-version
       # The shims + shared conformance suite exercise real FastAPI apps against FAKE engines, so the
       # only deps are fastapi/httpx/pytest (via each shim's [test] extra) — never vllm/torch/mlserver.
+      # `make test-python-deps` installs under runners/ci-constraints.txt (generated, CI-only).
       - name: Install shim test deps
         run: make test-python-deps
       - name: Run Python test suites
         run: make test-python
 
+  # The control-plane integration suite against real Postgres + Valkey, so the boundary
+  # paths its correctness fixes live in (reservations, reconciliation, delete/stop claim
+  # fencing) fail a PR. The suite skips itself whenever its services are unreachable
+  # (`describe.skipIf(!(await canConnect()))`) and its config sets `passWithNoTests: true`,
+  # so the last step parses vitest's JSON report and fails when nothing actually ran.
+  #
+  # M18 / #251: BLOCKING since its first green run (2026-11-25, PR #324 job 139517230135:
+  # 6/6 files, 32/32 tests, 0 pending). It landed staged with `continue-on-error: true` until that
+  # run cleared the #322 blocker (cutover barrier never observed an expired proxy presence lease);
+  # a red integration job now fails the workflow. Note `triage` skips this job on merge pushes to
+  # dev/main, so it only gates pull_request runs.
+  integration:
+    name: control-plane integration (Postgres + Valkey)
+    needs: triage
+    if: always() && (needs.triage.result == 'skipped' || needs.triage.outputs.tested != 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sardeenz
+          POSTGRES_PASSWORD: sardeenz
+          POSTGRES_DB: sardeenz
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sardeenz"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: valkey/valkey:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      # The harness reaches this server and derives `sardeenz_test` (+ Redis logical DB 1).
+      # POSTGRES_USER is the postgres image's superuser, so its CREATE DATABASE succeeds.
+      SARDEENZ_DATABASE_URL: postgresql://sardeenz:sardeenz@127.0.0.1:5432/sardeenz
+      SARDEENZ_REDIS_URL: redis://127.0.0.1:6379
+      INTEGRATION_REPORT: ${{ github.workspace }}/control-plane/integration-results.json
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Run control-plane integration suite
+        run: npm run test:integration -w @sardeenz/control-plane -- --reporter=default --reporter=json --outputFile.json="$INTEGRATION_REPORT"
+      - name: Assert the suite actually ran
+        # `always()` so the JSON report is still parsed and logged when the suite step
+        # above fails; the job stays red on the suite failure itself.
+        if: always()
+        run: node control-plane/scripts/verify-integration-report.mjs "$INTEGRATION_REPORT"
+
 # Deliberately NOT gated here (tracked separately, not part of #82):
 #   - `make format-check`: `npx prettier --check .` fails on 34 files today; it
 #     is not in `make all`, so excluding it does not weaken this pipeline.
-#   - `make test-integration`: remains a separate application integration suite.
 #   - index-completeness check (#81).
-# Container image builds and `/healthz` smoke tests run above. Platform publishing is manual in
-# publish-platform-images.yml; runner/SIF images, scanning, multi-architecture builds, automatic
-# release publishing, and branch protection remain out of scope.
+# Container image builds run only in publish-images.yml, on merges to dev: it
+# detects the impacted images from the changed paths, builds just those, and
+# pushes them tagged with the merge commit's short sha. runner/SIF images,
+# image scanning, multi-architecture builds, and branch protection remain out
+# of scope.

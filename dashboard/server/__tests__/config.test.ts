@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { loadConfig, validateAuthConfig } from '../config.js';
+import { loadConfig, validateAuthConfig, controlPlaneUsesTls } from '../config.js';
 import type { Config, AuthConfigLogger } from '../config.js';
 
 /* ------------------------------------------------------------------ */
@@ -13,6 +13,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     listenPort: 4000,
     logLevel: 'info',
     controlPlaneUrl: 'http://localhost:3000',
+    serviceCaPath: '',
     redisUrl: 'redis://localhost:6379',
     redisKeyPrefix: 'sardeenz',
     prometheusUrl: 'http://localhost:9090',
@@ -21,6 +22,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     prometheusTenantNamespace: '',
     inferenceUrl: 'http://localhost:8080',
     maxConcurrentInferenceRequestsPerUser: 4,
+    upstreamTimeoutMs: 15_000,
     authMode: 'none',
     adminUsername: 'admin',
     adminPassword: '',
@@ -32,6 +34,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     k8sApiUrl: '',
     namespace: 'sardeenz',
     controlPlaneApiToken: '',
+    weightsApiToken: 'test-weights-token',
     publicUrl: '',
     repoStatsUrl: '',
     ...overrides,
@@ -226,6 +229,37 @@ describe('validateAuthConfig', () => {
   });
 });
 
+describe('validateAuthConfig — weights placement token (ADR-042)', () => {
+  // The weights placement writer credential is fail-closed outside AUTH_MODE=none.
+  it('missing-weights-token-refuses-start names the variable', () => {
+    const config = makeConfig({
+      authMode: 'simple',
+      adminPassword: 'secret',
+      weightsApiToken: '   ',
+    });
+
+    expect(() => validateAuthConfig(config, makeLogger())).toThrow(
+      /SARDEENZ_WEIGHTS_API_TOKEN must be explicitly set and non-empty/,
+    );
+  });
+
+  it('weights-token-present-starts', () => {
+    const config = makeConfig({
+      authMode: 'simple',
+      adminPassword: 'secret',
+      weightsApiToken: 'weights-secret',
+    });
+
+    expect(() => validateAuthConfig(config, makeLogger())).not.toThrow();
+  });
+
+  it('AUTH_MODE=none-starts-with-blank-token', () => {
+    const config = makeConfig({ authMode: 'none', weightsApiToken: '' });
+
+    expect(() => validateAuthConfig(config, makeLogger())).not.toThrow();
+  });
+});
+
 /* ------------------------------------------------------------------ */
 /* loadConfig — auth defaults                                          */
 /* ------------------------------------------------------------------ */
@@ -238,7 +272,9 @@ describe('loadConfig auth defaults', () => {
     'JWT_SECRET',
     'SARDEENZ_PUBLIC_URL',
     'SARDEENZ_INFERENCE_URL',
+    'SARDEENZ_INFERENCE_API_KEY',
     'SARDEENZ_BFF_MAX_CONCURRENT_INFERENCE_REQUESTS_PER_USER',
+    'SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS',
     'SARDEENZ_PROMETHEUS_BEARER_TOKEN_PATH',
     'SARDEENZ_PROMETHEUS_CA_PATH',
     'SARDEENZ_PROMETHEUS_TENANT_NAMESPACE',
@@ -330,6 +366,15 @@ describe('loadConfig auth defaults', () => {
     expect(config.inferenceUrl).toBe('http://proxy.example.com:8080');
   });
 
+  it('defaults SARDEENZ_INFERENCE_API_KEY to empty (proxy key disabled)', () => {
+    expect(loadConfig().inferenceApiKey).toBe('');
+  });
+
+  it('reads SARDEENZ_INFERENCE_API_KEY from environment', () => {
+    process.env['SARDEENZ_INFERENCE_API_KEY'] = 'shared-inference-key';
+    expect(loadConfig().inferenceApiKey).toBe('shared-inference-key');
+  });
+
   it('defaults the per-user inference concurrency cap to four', () => {
     expect(loadConfig().maxConcurrentInferenceRequestsPerUser).toBe(4);
   });
@@ -348,4 +393,83 @@ describe('loadConfig auth defaults', () => {
       );
     },
   );
+
+  it('defaults the upstream timeout to 20000', () => {
+    expect(loadConfig().upstreamTimeoutMs).toBe(20_000);
+  });
+
+  it('reads a valid upstream timeout from the environment', () => {
+    process.env['SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS'] = '20000';
+    expect(loadConfig().upstreamTimeoutMs).toBe(20_000);
+  });
+
+  it.each(['0', '-1', '1.5', 'not-a-number', '', '9007199254740992'])(
+    'rejects an invalid upstream timeout of %j',
+    (value) => {
+      process.env['SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS'] = value;
+      expect(() => loadConfig()).toThrow(
+        'SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS must be a positive safe integer.',
+      );
+    },
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* loadConfig — control-plane TLS (ADR-041)                            */
+/* ------------------------------------------------------------------ */
+
+describe('loadConfig control-plane TLS', () => {
+  const savedEnv: Record<string, string | undefined> = {};
+  const envVars = ['SARDEENZ_CONTROL_PLANE_URL', 'SARDEENZ_SERVICE_CA_PATH'];
+
+  beforeEach(() => {
+    for (const key of envVars) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
+
+  afterEach(() => {
+    for (const key of envVars) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+  });
+
+  it('defaults to a plaintext URL and an empty CA bundle', () => {
+    const config = loadConfig();
+    expect(config.controlPlaneUrl).toBe('http://localhost:3000');
+    expect(config.serviceCaPath).toBe('');
+  });
+
+  it('reads both knobs when set', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_URL'] = 'https://sardeenz-control-plane.sardeenz.svc:3000';
+    process.env['SARDEENZ_SERVICE_CA_PATH'] = '/etc/sardeenz/service-ca/service-ca.crt';
+    const config = loadConfig();
+    expect(config.controlPlaneUrl).toBe('https://sardeenz-control-plane.sardeenz.svc:3000');
+    expect(config.serviceCaPath).toBe('/etc/sardeenz/service-ca/service-ca.crt');
+  });
+
+  it('rejects an https URL with no CA bundle (no system-root fallback)', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_URL'] = 'https://sardeenz-control-plane.sardeenz.svc:3000';
+    expect(() => loadConfig()).toThrow(/SARDEENZ_SERVICE_CA_PATH/);
+  });
+
+  it('rejects an https URL whose CA path is whitespace only', () => {
+    process.env['SARDEENZ_CONTROL_PLANE_URL'] = 'https://sardeenz-control-plane.sardeenz.svc:3000';
+    process.env['SARDEENZ_SERVICE_CA_PATH'] = '   ';
+    expect(() => loadConfig()).toThrow(/SARDEENZ_SERVICE_CA_PATH/);
+  });
+
+  it('ignores a CA bundle when the URL is plaintext (dev default)', () => {
+    process.env['SARDEENZ_SERVICE_CA_PATH'] = '/etc/sardeenz/service-ca/service-ca.crt';
+    const config = loadConfig();
+    expect(config.controlPlaneUrl).toBe('http://localhost:3000');
+    expect(controlPlaneUsesTls(config)).toBe(false);
+  });
+
+  it('controlPlaneUsesTls is true only for an https:// URL', () => {
+    expect(controlPlaneUsesTls({ controlPlaneUrl: 'https://cp.test:3000' })).toBe(true);
+    expect(controlPlaneUsesTls({ controlPlaneUrl: 'http://cp.test:3000' })).toBe(false);
+  });
 });

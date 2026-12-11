@@ -1,0 +1,115 @@
+{
+  "page": {
+    "title": "Weights",
+    "description": "Browse the shared model-weights directory that deploys select from. Sizes are a bounded estimate of each directory's contents."
+  },
+  "breadcrumb": {
+    "root": "Weights"
+  },
+  "table": {
+    "label": "Weights",
+    "columns": {
+      "name": "Name",
+      "type": "Type",
+      "size": "Size",
+      "files": "Files",
+      "hints": "Hints"
+    }
+  },
+  "type": {
+    "modelDir": "Model directory",
+    "directory": "Directory"
+  },
+  "hints": {
+    "format": {
+      "safetensors": "safetensors",
+      "gguf": "GGUF",
+      "onnx": "ONNX",
+      "other": "Other",
+      "none": "—"
+    },
+    "sharded": "Sharded",
+    "tokenizer": "Tokenizer",
+    "hasConfig": "Config"
+  },
+  "size": {
+    "atLeast": "≥ {{size}}",
+    "atLeastCount": "≥ {{count}}"
+  },
+  "empty": {
+    "title": "No directories here",
+    "body": "This directory is empty, or the weights directory is not readable from the control plane."
+  },
+  "errors": {
+    "failedToLoad": "Failed to load the weights directory"
+  },
+  "placement": {
+    "action": "Place weights",
+    "title": "Place weights",
+    "fields": {
+      "reference": "Artifact reference",
+      "name": "Target directory"
+    },
+    "hints": {
+      "reference": "Digest-pinned ORAS reference: oras://<registry>/<repo>:<tag>@sha256:<digest>.",
+      "name": "A new directory directly under the weights root. Letters, digits, dot, dash, underscore."
+    },
+    "validation": {
+      "referenceFormat": "Reference must be oras://…@sha256:<64 hex characters>.",
+      "nameRequired": "Target directory is required.",
+      "nameFormat": "Use a single path segment of letters, digits, dot, dash or underscore."
+    },
+    "states": {
+      "PULLING": "Pulling",
+      "EXTRACTING": "Extracting",
+      "PLACED": "Placed",
+      "FAILED": "Failed",
+      "CANCELLED": "Cancelled"
+    },
+    "progressTitle": "Weights placements",
+    "progress": "{{percent}}%",
+    "cancel": "Cancel placement",
+    "empty": {
+      "title": "No placements yet",
+      "body": "Place a digest-pinned artifact to add a model directory to the weights root."
+    },
+    "table": {
+      "name": "Directory",
+      "state": "State",
+      "progress": "Progress",
+      "started": "Started",
+      "actions": "Actions"
+    },
+    "errors": {
+      "conflict": "A placement for this name is already running, or the directory exists.",
+      "notWritable": "The weights volume is not writable by the platform.",
+      "invalid": "The artifact reference or target directory was rejected.",
+      "submitFailed": "Could not start the placement",
+      "loadFailed": "Failed to load weights placements"
+    }
+  },
+  "detail": {
+    "title": "Weights details",
+    "actions": "Actions for {{name}}",
+    "actionsColumn": "Actions",
+    "menuItem": "Details",
+    "fields": {
+      "name": "Name",
+      "relativePath": "Relative path",
+      "path": "Absolute path",
+      "isModelDir": "Looks like a model",
+      "size": "Size",
+      "fileCount": "Files",
+      "hints": "Hints"
+    },
+    "provenance": {
+      "title": "Provenance",
+      "reference": "Artifact",
+      "digest": "Digest",
+      "actor": "Placed by",
+      "placedAt": "Placed at",
+      "unrecorded": "No provenance recorded",
+      "unrecordedBody": "This directory has no .sardeenz-weights.json sidecar — it was placed outside the platform or before platform placement existed."
+    }
+  }
+}

@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { RunnerManager, ConflictError, NotFoundError } from '../runner-manager.js';
+import type { StartRunnerParams } from '../runner-manager.js';
 import { RunnerLogBuffer, RETAIN_TTL_MS } from '../runner-log-buffer.js';
-import type { WorkerRegistration } from '../registration.js';
+import { WorkerRegistration } from '../registration.js';
 import type { DevWorkerConfig } from '../config.js';
 import type { LaunchHandle, LaunchSpec, RunnerLauncher } from '../launcher.js';
+import type { WorkerMemoryReport } from './response-types.js';
 
 function makeConfig(overrides: Partial<DevWorkerConfig> = {}): DevWorkerConfig {
   return {
@@ -40,6 +42,8 @@ function makeConfig(overrides: Partial<DevWorkerConfig> = {}): DevWorkerConfig {
     },
     workerToken: '',
     catalogUrl: '',
+    serviceCaPath: '',
+    allowInsecureCatalog: false,
     ...overrides,
   };
 }
@@ -48,12 +52,49 @@ function makeRegistration(): WorkerRegistration {
   return {
     allocateMemory: () => {},
     freeMemory: () => {},
+    pushMemoryReportOnce: () => {},
     getDeviceMemoryUsed: () => 0,
     register: async () => {},
     deregister: async () => {},
     startHeartbeat: () => {},
     stopHeartbeat: () => {},
   } as unknown as WorkerRegistration;
+}
+
+// A launcher whose start() resolves immediately with a handle matching the spec's ports — no
+// real sockets, safe to run alongside every other block in this file.
+function makeFakeLauncher(): RunnerLauncher {
+  return {
+    serializeColdStarts: false,
+    start: (spec: LaunchSpec): Promise<LaunchHandle> =>
+      Promise.resolve({
+        host: 'localhost',
+        port: spec.port,
+        enginePort: spec.enginePort,
+        stop: () => Promise.resolve(),
+      }),
+  };
+}
+
+// Minimal tracking redis double for wiring a real WorkerRegistration into a RunnerManager —
+// only what pushMemoryReport()/register() touch (set + pipeline factory), plus the set history
+// the `:memory` assertions read.
+function makeTrackingRedis() {
+  const setHistory: Array<{ key: string; value: string }> = [];
+  const pipeline = {
+    set: () => pipeline,
+    del: () => pipeline,
+    exec: () => [],
+  };
+  return {
+    pipeline: () => pipeline,
+    set: vi.fn((...args: unknown[]) => {
+      const [key, value] = args as [string, string];
+      setHistory.push({ key, value });
+      return 'OK';
+    }),
+    _setHistory: setHistory,
+  };
 }
 
 // A launcher whose start() captures the onExit callback the manager wired in, so a test can fire
@@ -78,6 +119,57 @@ function makeSupervisedLauncher(): {
   return {
     launcher,
     fireExit: (runnerId) => onExitByRunnerId.get(runnerId)?.(),
+  };
+}
+
+// Counts start() calls; `handle` shapes the returned LaunchHandle. `failAfterHandle` rejects the
+// launch *after* the handle sink fired, i.e. a launch whose process may have survived.
+function makeCountingLauncher(options: {
+  pid?: number;
+  isAlive?: () => boolean;
+  stop?: () => Promise<void>;
+  failAfterHandle?: string;
+}) {
+  const start = vi.fn(
+    (
+      spec: LaunchSpec,
+      _onLog?: unknown,
+      _onStartupComplete?: () => void,
+      _onExit?: () => void,
+      onLaunchHandle?: (handle: LaunchHandle) => void,
+    ): Promise<LaunchHandle> => {
+      const handle: LaunchHandle = {
+        host: 'localhost',
+        port: spec.port,
+        enginePort: spec.enginePort,
+        ...(options.pid !== undefined ? { pid: options.pid } : {}),
+        ...(options.isAlive ? { isAlive: options.isAlive } : {}),
+        stop: options.stop ?? (() => Promise.resolve()),
+      };
+      onLaunchHandle?.(handle);
+      return options.failAfterHandle
+        ? Promise.reject(new Error(options.failAfterHandle))
+        : Promise.resolve(handle);
+    },
+  );
+  const launcher: RunnerLauncher = { serializeColdStarts: false, start };
+  return { launcher, start };
+}
+
+// One start request for the idempotency cases (#288); overrides replace individual fields.
+function startParams(
+  instanceId: string,
+  overrides: Partial<StartRunnerParams> = {},
+): StartRunnerParams {
+  return {
+    modelName: 'idem-model',
+    instanceId,
+    runnerType: 'vllm',
+    modelPath: '/models/idem',
+    requiredMemory: 1024 * 1024 * 1024,
+    tensorParallel: 1,
+    devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    ...overrides,
   };
 }
 
@@ -168,8 +260,8 @@ describe('RunnerManager', () => {
     expect(capturedSpec?.metricsPort).toBe(19304);
   });
 
-  it('rejects duplicate instanceId with ConflictError (#120: conflict key is instanceId, not model name)', async () => {
-    await manager.startRunner({
+  it('duplicate instanceId reuses the running runner instead of launching again (#288)', async () => {
+    const first = await manager.startRunner({
       modelName: 'dupe-model',
       instanceId: 'inst-dupe-model',
       runnerType: 'vllm',
@@ -179,17 +271,19 @@ describe('RunnerManager', () => {
       devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
     });
 
-    await expect(
-      manager.startRunner({
-        modelName: 'dupe-model',
-        instanceId: 'inst-dupe-model',
-        runnerType: 'vllm',
-        modelPath: '/models/dupe',
-        requiredMemory: 1024 * 1024 * 1024,
-        tensorParallel: 1,
-        devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
-      }),
-    ).rejects.toThrow(ConflictError);
+    const second = await manager.startRunner({
+      modelName: 'dupe-model',
+      instanceId: 'inst-dupe-model',
+      runnerType: 'vllm',
+      modelPath: '/models/dupe',
+      requiredMemory: 1024 * 1024 * 1024,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+
+    expect(second.runnerId).toBe(first.runnerId);
+    expect(second.reused).toBe(true);
+    expect(manager.getAllRunners()).toHaveLength(1);
   });
 
   it('cancels a runner while launcher health checks are still in progress', async () => {
@@ -362,6 +456,420 @@ describe('RunnerManager', () => {
         devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
       }),
     ).rejects.toThrow('cold-start boom');
+  });
+
+  // #288: the instance slot is still reserved synchronously, before the first await, but a second
+  // start that arrives during that window now *joins* the in-flight launch instead of failing:
+  // one spawn, one port block, both callers get the same endpoint (the joiner marked `reused`).
+  it('concurrent same-instanceId starts coalesce to one spawn and both resolve to the same runnerId', async () => {
+    // A shared deferred probePort: every allocatePorts probe suspends on it until released, so
+    // whichever starts are in flight are held in the port-probe window the guard covers.
+    let releaseProbe!: (value: boolean) => void;
+    const gate = new Promise<boolean>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const slowProbe = (): Promise<boolean> => gate;
+    const { launcher, start } = makeCountingLauncher({});
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), launcher, undefined, slowProbe);
+
+    const params = startParams('inst-raced', {
+      modelName: 'raced-model',
+      modelPath: '/models/raced',
+    });
+    // Fire both, release the gate, then settle. Pre-fix (before the synchronous reservation) both
+    // passed the guard while allocatePorts was suspended and both launched.
+    const first = mgr.startRunner(params);
+    const second = mgr.startRunner(params);
+    releaseProbe(true);
+    const [a, b] = await Promise.all([first, second]);
+
+    expect(start).toHaveBeenCalledOnce();
+    expect(a.runnerId).toBe(b.runnerId);
+    expect(a.reused).toBeUndefined();
+    expect(b.reused).toBe(true);
+
+    // Exactly one 4-port block was consumed: a third, unrelated start lands on 19305
+    // (runnerPortStart + PORTS_PER_RUNNER), not 19309.
+    const third = await mgr.startRunner({
+      ...params,
+      modelName: 'other-model',
+      instanceId: 'inst-other',
+    });
+    expect(third.port).toBe(19305);
+  });
+
+  it('duplicate start for a READY instanceId returns the existing endpoint with reused: true and spawns once', async () => {
+    const { launcher, start } = makeCountingLauncher({});
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), launcher);
+
+    const first = await mgr.startRunner(startParams('inst-idem-ready'));
+    const second = await mgr.startRunner(startParams('inst-idem-ready'));
+
+    expect(start).toHaveBeenCalledOnce();
+    expect(second).toEqual({
+      runnerId: first.runnerId,
+      host: first.host,
+      port: first.port,
+      enginePort: first.enginePort,
+      reused: true,
+    });
+    expect(mgr.getAllRunners()).toHaveLength(1);
+
+    // The reuse allocated nothing: an unrelated instance lands on the second port block.
+    const third = await mgr.startRunner(startParams('inst-idem-other'));
+    expect(third.port).toBe(19305);
+  });
+
+  it('duplicate start with a different launch spec throws ConflictError naming the existing runner and spawns nothing', async () => {
+    const { launcher, start } = makeCountingLauncher({});
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), launcher);
+    const twoDevices = [
+      { deviceIndex: 0, deviceType: 'CUDA' },
+      { deviceIndex: 1, deviceType: 'CUDA' },
+    ];
+    const baseline = startParams('inst-idem-spec', {
+      modelPath: '/models/a',
+      tensorParallel: 2,
+      devices: twoDevices,
+      engineConfig: { a: 1, b: 2 },
+    });
+    const first = await mgr.startRunner(baseline);
+
+    // A different modelPath is a different launch.
+    const conflict = await mgr
+      .startRunner({ ...baseline, modelPath: '/models/b' })
+      .catch((err: unknown) => err);
+    expect(conflict).toBeInstanceOf(ConflictError);
+    expect((conflict as Error).message).toContain(first.runnerId);
+
+    // engineConfig key order is not part of the launch identity.
+    const reorderedConfig = await mgr.startRunner({ ...baseline, engineConfig: { b: 2, a: 1 } });
+    expect(reorderedConfig.reused).toBe(true);
+
+    // Device placement order is not part of the launch identity either.
+    const reorderedDevices = await mgr.startRunner({
+      ...baseline,
+      devices: [...twoDevices].reverse(),
+    });
+    expect(reorderedDevices.reused).toBe(true);
+
+    expect(start).toHaveBeenCalledOnce();
+  });
+
+  it('treats absent and false allowUnsafeWeights as the same launch (#336)', async () => {
+    const { launcher, start } = makeCountingLauncher({});
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), launcher);
+
+    const first = await mgr.startRunner(startParams('inst-weights-same'));
+    const second = await mgr.startRunner(
+      startParams('inst-weights-same', { allowUnsafeWeights: false }),
+    );
+
+    expect(second.reused).toBe(true);
+    expect(second.runnerId).toBe(first.runnerId);
+    expect(start).toHaveBeenCalledOnce();
+  });
+
+  it('a changed allowUnsafeWeights is a different launch (#336)', async () => {
+    const { launcher, start } = makeCountingLauncher({});
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), launcher);
+    const first = await mgr.startRunner(startParams('inst-weights-optin'));
+
+    // Refusing to reuse the old runner is the point: a silent reuse would keep running without
+    // the opt-in while the operator believes the redeploy applied it.
+    const conflict = await mgr
+      .startRunner(startParams('inst-weights-optin', { allowUnsafeWeights: true }))
+      .catch((err: unknown) => err);
+
+    expect(conflict).toBeInstanceOf(ConflictError);
+    expect((conflict as Error).message).toContain(first.runnerId);
+    expect(start).toHaveBeenCalledOnce();
+  });
+
+  it('forwards allowUnsafeWeights into the launcher launch spec (#336)', async () => {
+    const { launcher, start } = makeCountingLauncher({});
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), launcher);
+
+    await mgr.startRunner(startParams('inst-weights-forward', { allowUnsafeWeights: true }));
+
+    const spec = start.mock.calls[0]?.[0] as LaunchSpec | undefined;
+    expect(spec?.allowUnsafeWeights).toBe(true);
+  });
+
+  it('a failed launch whose process is still alive is retained and a retry refuses with 409', async () => {
+    let zombieRunnerId: string | undefined;
+    const stop = vi.fn(() => Promise.resolve());
+    const { launcher, start } = makeCountingLauncher({
+      pid: 4242,
+      isAlive: () => true,
+      stop,
+      failAfterHandle: 'cold-start boom',
+    });
+    const capturing: RunnerLauncher = {
+      serializeColdStarts: false,
+      start: (spec, onLog, onStartupComplete, onExit, onLaunchHandle) => {
+        zombieRunnerId = spec.runnerId;
+        return launcher.start(spec, onLog, onStartupComplete, onExit, onLaunchHandle);
+      },
+    };
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), capturing);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(mgr.startRunner(startParams('inst-zombie'))).rejects.toThrow('cold-start boom');
+
+      const retry = await mgr.startRunner(startParams('inst-zombie')).catch((err: unknown) => err);
+      expect(retry).toBeInstanceOf(ConflictError);
+      expect((retry as Error).message).toContain(zombieRunnerId);
+
+      expect(start).toHaveBeenCalledOnce();
+      expect(errorSpy.mock.calls.flat().join('\n')).toMatch(/retained as a zombie/);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('a retained failed launch is stopped and cleared before a retry proceeds', async () => {
+    let alive = true;
+    const stop = vi.fn(() => {
+      if (stop.mock.calls.length > 1) alive = false;
+      return Promise.resolve();
+    });
+    let attempts = 0;
+    let zombieRunnerId: string | undefined;
+    const launcher: RunnerLauncher = {
+      serializeColdStarts: false,
+      start: (spec, _onLog, _onStartupComplete, _onExit, onLaunchHandle) => {
+        attempts += 1;
+        const handle: LaunchHandle = {
+          host: 'localhost',
+          port: spec.port,
+          enginePort: spec.enginePort,
+          pid: 4242,
+          isAlive: () => alive,
+          stop,
+        };
+        onLaunchHandle?.(handle);
+        if (attempts === 1) {
+          zombieRunnerId = spec.runnerId;
+          return Promise.reject(new Error('cold-start boom'));
+        }
+        return Promise.resolve(handle);
+      },
+    };
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), launcher);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(mgr.startRunner(startParams('inst-zombie-retry'))).rejects.toThrow(
+        'cold-start boom',
+      );
+
+      // The retry stops the retained launch first; it now reports dead, so the entry is dropped
+      // and the fresh spawn proceeds under a new runnerId.
+      const retry = await mgr.startRunner(startParams('inst-zombie-retry'));
+      expect(attempts).toBe(2);
+      expect(retry.runnerId).not.toBe(zombieRunnerId);
+      expect(retry.reused).toBeUndefined();
+
+      // The retained entry is gone: the old runnerId is no longer addressable.
+      await expect(mgr.stopRunner(zombieRunnerId!)).rejects.toThrow(NotFoundError);
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('stopRunner(runnerId) of a retained failed launch stops it and answers instead of NotFound', async () => {
+    let zombieRunnerId: string | undefined;
+    const stop = vi.fn(() => Promise.resolve());
+    const { launcher } = makeCountingLauncher({
+      pid: 4242,
+      isAlive: () => true,
+      stop,
+      failAfterHandle: 'cold-start boom',
+    });
+    const capturing: RunnerLauncher = {
+      serializeColdStarts: false,
+      start: (spec, onLog, onStartupComplete, onExit, onLaunchHandle) => {
+        zombieRunnerId = spec.runnerId;
+        return launcher.start(spec, onLog, onStartupComplete, onExit, onLaunchHandle);
+      },
+    };
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), capturing);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(mgr.startRunner(startParams('inst-zombie-delete'))).rejects.toThrow(
+        'cold-start boom',
+      );
+      // The failed launch's catch already issued one stop attempt; DELETE issues the second.
+      const stopsBeforeDelete = stop.mock.calls.length;
+
+      await expect(mgr.stopRunner(zombieRunnerId!)).resolves.toBeUndefined();
+      expect(stop.mock.calls.length).toBe(stopsBeforeDelete + 1);
+
+      // The entry was cleared, so a second DELETE is a plain 404 again.
+      await expect(mgr.stopRunner(zombieRunnerId!)).rejects.toThrow(NotFoundError);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('getRetainedLaunchForInstance exposes the retained runnerId until the launch is stopped', async () => {
+    let zombieRunnerId: string | undefined;
+    const stop = vi.fn(() => Promise.resolve());
+    const { launcher } = makeCountingLauncher({
+      pid: 4242,
+      isAlive: () => true,
+      stop,
+      failAfterHandle: 'cold-start boom',
+    });
+    const capturing: RunnerLauncher = {
+      serializeColdStarts: false,
+      start: (spec, onLog, onStartupComplete, onExit, onLaunchHandle) => {
+        zombieRunnerId = spec.runnerId;
+        return launcher.start(spec, onLog, onStartupComplete, onExit, onLaunchHandle);
+      },
+    };
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), capturing);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(mgr.getRetainedLaunchForInstance('inst-zombie-lookup')).toBeUndefined();
+
+      await expect(mgr.startRunner(startParams('inst-zombie-lookup'))).rejects.toThrow(
+        'cold-start boom',
+      );
+      // Only the id is exposed — the launcher handle stays private to the manager.
+      expect(mgr.getRetainedLaunchForInstance('inst-zombie-lookup')).toEqual({
+        runnerId: zombieRunnerId,
+      });
+      expect(mgr.getRetainedLaunchForInstance('inst-other')).toBeUndefined();
+
+      await mgr.stopRunner(zombieRunnerId!);
+      expect(mgr.getRetainedLaunchForInstance('inst-zombie-lookup')).toBeUndefined();
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('the Started runner line carries the launcher pid', async () => {
+    const { launcher } = makeCountingLauncher({ pid: 4242 });
+    const mgr = new RunnerManager(makeConfig(), makeRegistration(), launcher);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await mgr.startRunner(startParams('inst-pid'));
+      expect(logSpy.mock.calls.flat().join('\n')).toMatch(/Started runner \S+ for .* pid=4242/);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  // #257 defect 1, rollback half: with the reservation moved above allocatePorts, an allocation
+  // failure lands inside the try, whose catch rolls the reserved slot back — a retry of the same
+  // instanceId must fail with the allocation error again, never ConflictError.
+  it('a failed port allocation rolls back the reserved slot so the same instanceId can retry', async () => {
+    // One-slot range whose only block always fails its probe: allocatePorts throws exhausted.
+    const mgr = new RunnerManager(
+      makeConfig({ maxRunners: 1 }),
+      makeRegistration(),
+      makeFakeLauncher(),
+      undefined,
+      () => Promise.resolve(false),
+    );
+    const startParams = {
+      modelName: 'alloc-fail-model',
+      instanceId: 'inst-alloc-fail',
+      runnerType: 'vllm' as const,
+      modelPath: '/models/alloc-fail',
+      requiredMemory: 1,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    };
+
+    await expect(mgr.startRunner(startParams)).rejects.toThrow(/port range exhausted/i);
+    // The same instanceId is not stranded behind a stale reservation — the allocation error
+    // again, NOT ConflictError.
+    await expect(mgr.startRunner(startParams)).rejects.toThrow(/port range exhausted/i);
+  });
+
+  // #257 defect 3: a tensor-parallel start across N devices updates all ledgers but pushes one
+  // coalesced memory report per tick, with the per-device floor arithmetic preserved.
+  it('a 2-device start calls redis.set once with a report containing both devices', async () => {
+    const trackingRedis = makeTrackingRedis();
+    const registration = new WorkerRegistration(trackingRedis as never, makeConfig(), [
+      { deviceIndex: 0, deviceType: 'CUDA', memoryTotalBytes: 24 * 1024 * 1024 * 1024 },
+      { deviceIndex: 1, deviceType: 'CUDA', memoryTotalBytes: 24 * 1024 * 1024 * 1024 },
+    ]);
+    const mgr = new RunnerManager(makeConfig(), registration, makeFakeLauncher());
+
+    await mgr.startRunner({
+      modelName: 'tp-model',
+      instanceId: 'inst-tp',
+      runnerType: 'vllm',
+      modelPath: '/models/tp',
+      requiredMemory: 1000,
+      tensorParallel: 2,
+      devices: [
+        { deviceIndex: 0, deviceType: 'CUDA' },
+        { deviceIndex: 1, deviceType: 'CUDA' },
+      ],
+    });
+    // Drain the coalesced (microtask-scheduled) push: two deterministic macrotask turns cover
+    // the microtask and the redis.set promise. No wall-clock waits.
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const memCalls = trackingRedis._setHistory.filter((c) => c.key.endsWith(':memory'));
+    expect(memCalls.length).toBe(1);
+    const report = JSON.parse(memCalls[0].value) as WorkerMemoryReport;
+    expect(report.devices[0].memoryUsedBytes).toBe(500);
+    expect(report.devices[1].memoryUsedBytes).toBe(500);
+    expect(report.reportedAt).toBeDefined();
+  });
+  // #257 review r1: startRunner's coalesced push is pinned by the 2-device test above; the two
+  // rollback paths (deliberate stop, unexpected exit) must each still schedule one coalesced
+  // push after freeing memory, or the control plane sees the freed VRAM only on the next
+  // heartbeat tick.
+  it('stopRunner schedules one coalesced memory-report push', async () => {
+    const registration = makeRegistration();
+    const pushSpy = vi.spyOn(registration, 'pushMemoryReportOnce');
+    const mgr = new RunnerManager(makeConfig(), registration, makeFakeLauncher());
+
+    const { runnerId } = await mgr.startRunner({
+      modelName: 'stop-push',
+      instanceId: 'inst-stop-push',
+      runnerType: 'vllm',
+      modelPath: '/models/stop-push',
+      requiredMemory: 1024 * 1024 * 1024,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+    expect(pushSpy).toHaveBeenCalledTimes(1);
+
+    await mgr.stopRunner(runnerId);
+    expect(pushSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('unexpected exit schedules one coalesced memory-report push', async () => {
+    const { launcher, fireExit } = makeSupervisedLauncher();
+    const registration = makeRegistration();
+    const pushSpy = vi.spyOn(registration, 'pushMemoryReportOnce');
+    const mgr = new RunnerManager(makeConfig(), registration, launcher);
+
+    const { runnerId } = await mgr.startRunner({
+      modelName: 'exit-push',
+      instanceId: 'inst-exit-push',
+      runnerType: 'vllm',
+      modelPath: '/models/exit-push',
+      requiredMemory: 1024 * 1024 * 1024,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+    expect(pushSpy).toHaveBeenCalledTimes(1);
+
+    fireExit(runnerId);
+    expect(pushSpy).toHaveBeenCalledTimes(2);
   });
 
   it('serializes cold-starts when the launcher requires it', async () => {
@@ -1059,6 +1567,351 @@ describe('getLedgerInstanceShares', () => {
   it('returns empty when there are no running runners', async () => {
     const mgr = new RunnerManager(makeConfig(), makeRegistration());
     expect(await mgr.getLedgerInstanceShares()).toEqual([]);
+  });
+
+  // --- Scope rule (ADR-027, issue #278) ---
+
+  it('promotes a runner-scope row unchanged', async () => {
+    const fetchFn = makeFetchFn(() =>
+      Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            devices: [{ deviceIndex: 0, memoryUsedBytes: 500, attribution: 'runner' }],
+          }),
+      }),
+    );
+    const mgr = new RunnerManager(
+      makeConfig(),
+      makeRegistration(),
+      makeLauncher(),
+      undefined,
+      undefined,
+      fetchFn,
+    );
+    await mgr.startRunner({
+      modelName: 'model-a',
+      instanceId: 'inst-a',
+      runnerType: 'vllm',
+      modelPath: '/models/a',
+      requiredMemory: 1000,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+
+    expect(await mgr.getLedgerInstanceShares()).toEqual([
+      {
+        instanceId: 'inst-a',
+        modelName: 'model-a',
+        deviceIndex: 0,
+        bytes: 500,
+        attribution: 'runner',
+      },
+    ]);
+  });
+
+  it("promotes a device-scope row only while the runner is the device's sole record", async () => {
+    const fetchFn = makeFetchFn(() =>
+      Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            devices: [{ deviceIndex: 0, memoryUsedBytes: 900, attribution: 'device' }],
+          }),
+      }),
+    );
+    const mgr = new RunnerManager(
+      makeConfig(),
+      makeRegistration(),
+      makeLauncher(),
+      undefined,
+      undefined,
+      fetchFn,
+    );
+    await mgr.startRunner({
+      modelName: 'model-a',
+      instanceId: 'inst-a',
+      runnerType: 'vllm',
+      modelPath: '/models/a',
+      requiredMemory: 1000,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+
+    // Sole record on device 0: the whole-device observation is attributed to the lone
+    // resident, carrying its SOURCE scope verbatim — never relabeled to 'runner'.
+    expect(await mgr.getLedgerInstanceShares()).toEqual([
+      {
+        instanceId: 'inst-a',
+        modelName: 'model-a',
+        deviceIndex: 0,
+        bytes: 900,
+        attribution: 'device',
+      },
+    ]);
+  });
+
+  it('drops device-scope rows when two records claim the same device', async () => {
+    // Two co-located runners on device 0, both real-shim style (device-scope rows).
+    const fetchFn = makeFetchFn(() =>
+      Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            devices: [{ deviceIndex: 0, memoryUsedBytes: 900, attribution: 'device' }],
+          }),
+      }),
+    );
+    const mgr = new RunnerManager(
+      makeConfig(),
+      makeRegistration(),
+      makeLauncher(),
+      undefined,
+      undefined,
+      fetchFn,
+    );
+    await mgr.startRunner({
+      modelName: 'model-a',
+      instanceId: 'inst-a',
+      runnerType: 'vllm',
+      modelPath: '/models/a',
+      requiredMemory: 1000,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+    await mgr.startRunner({
+      modelName: 'model-b',
+      instanceId: 'inst-b',
+      runnerType: 'vllm',
+      modelPath: '/models/b',
+      requiredMemory: 1000,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+
+    // Both rows are whole-device observations on a shared device: summing them would
+    // double-count, so neither becomes an instance row. The double-count can no longer
+    // be built; the bytes surface in the dashboard's Other bucket downstream.
+    expect(await mgr.getLedgerInstanceShares()).toEqual([]);
+  });
+
+  it('treats an absent attribution as device-scope (sole record promoted, co-tenant dropped)', async () => {
+    const legacyBody = { devices: [{ deviceIndex: 0, memoryUsedBytes: 700 }] }; // no attribution field
+    const fetchFn = makeFetchFn(() =>
+      Promise.resolve({ ok: true, json: () => Promise.resolve(legacyBody) }),
+    );
+
+    // Sole record: unknown-scope row is promoted conservatively.
+    const sole = new RunnerManager(
+      makeConfig(),
+      makeRegistration(),
+      makeLauncher(),
+      undefined,
+      undefined,
+      fetchFn,
+    );
+    await sole.startRunner({
+      modelName: 'model-a',
+      instanceId: 'inst-a',
+      runnerType: 'vllm',
+      modelPath: '/models/a',
+      requiredMemory: 1000,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+    expect(await sole.getLedgerInstanceShares()).toEqual([
+      { instanceId: 'inst-a', modelName: 'model-a', deviceIndex: 0, bytes: 700 },
+    ]);
+
+    // Co-tenant record on the same device: unknown-scope row is dropped.
+    const shared = new RunnerManager(
+      makeConfig(),
+      makeRegistration(),
+      makeLauncher(),
+      undefined,
+      undefined,
+      fetchFn,
+    );
+    await shared.startRunner({
+      modelName: 'model-a',
+      instanceId: 'inst-a',
+      runnerType: 'vllm',
+      modelPath: '/models/a',
+      requiredMemory: 1000,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+    await shared.startRunner({
+      modelName: 'model-b',
+      instanceId: 'inst-b',
+      runnerType: 'vllm',
+      modelPath: '/models/b',
+      requiredMemory: 1000,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+    expect(await shared.getLedgerInstanceShares()).toEqual([]);
+  });
+
+  it("a sleeping co-tenant's record still blocks promotion (residency is record-based, not byte-based)", async () => {
+    // Record A on device 0 reports device-scope bytes; record B (sleeping, same device)
+    // reports 0 — filtered by the >0 guard — but its RECORD still claims the device.
+    const fetchFn = makeFetchFn((url) =>
+      url.includes('19305')
+        ? Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ devices: [{ deviceIndex: 0, memoryUsedBytes: 0 }] }),
+          })
+        : Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                devices: [{ deviceIndex: 0, memoryUsedBytes: 900, attribution: 'device' }],
+              }),
+          }),
+    );
+    const mgr = new RunnerManager(
+      makeConfig(),
+      makeRegistration(),
+      makeLauncher(),
+      undefined,
+      undefined,
+      fetchFn,
+    );
+    await mgr.startRunner({
+      modelName: 'model-a',
+      instanceId: 'inst-a',
+      runnerType: 'vllm',
+      modelPath: '/models/a',
+      requiredMemory: 1000,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+    await mgr.startRunner({
+      modelName: 'model-b',
+      instanceId: 'inst-b',
+      runnerType: 'vllm',
+      modelPath: '/models/b',
+      requiredMemory: 1000,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+
+    // A's device-scope row is dropped: a sleeping co-tenant's residual CUDA context can
+    // still hold bytes, so the whole-device figure must not become A's instance row.
+    expect(await mgr.getLedgerInstanceShares()).toEqual([]);
+  });
+
+  it("TP instance with a co-tenant on one device keeps only its unshared device's row", async () => {
+    // Record A (inst-a, port 19301) spans devices 0+1 (device-scope rows); record B
+    // (inst-b, port 19305) sits on device 1 only, runner-scope (stub-style ledger share).
+    const fetchFn = makeFetchFn((url) =>
+      url.includes('19305')
+        ? Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                devices: [{ deviceIndex: 1, memoryUsedBytes: 300, attribution: 'runner' }],
+              }),
+          })
+        : Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                devices: [
+                  { deviceIndex: 0, memoryUsedBytes: 900, attribution: 'device' },
+                  { deviceIndex: 1, memoryUsedBytes: 900, attribution: 'device' },
+                ],
+              }),
+          }),
+    );
+    const mgr = new RunnerManager(
+      makeConfig(),
+      makeRegistration(),
+      makeLauncher(),
+      undefined,
+      undefined,
+      fetchFn,
+    );
+    await mgr.startRunner({
+      modelName: 'model-a',
+      instanceId: 'inst-a',
+      runnerType: 'vllm',
+      modelPath: '/models/a',
+      requiredMemory: 1800,
+      tensorParallel: 2,
+      devices: [
+        { deviceIndex: 0, deviceType: 'CUDA' },
+        { deviceIndex: 1, deviceType: 'CUDA' },
+      ],
+    });
+    await mgr.startRunner({
+      modelName: 'model-b',
+      instanceId: 'inst-b',
+      runnerType: 'vllm',
+      modelPath: '/models/b',
+      requiredMemory: 300,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 1, deviceType: 'CUDA' }],
+    });
+
+    // Device 0: A is the sole record → its device-scope row is promoted.
+    // Device 1: A and B both claim it → A's device-scope row is dropped (B's runner-scope
+    // row is kept — honest per-runner delta, summed freely). Row order follows the flatMap
+    // over fetchMemoryReports' records (A first — it started first), devices in body order.
+    expect(await mgr.getLedgerInstanceShares()).toEqual([
+      {
+        instanceId: 'inst-a',
+        modelName: 'model-a',
+        deviceIndex: 0,
+        bytes: 900,
+        attribution: 'device',
+      },
+      {
+        instanceId: 'inst-b',
+        modelName: 'model-b',
+        deviceIndex: 1,
+        bytes: 300,
+        attribution: 'runner',
+      },
+    ]);
+  });
+
+  it('clamps a malformed runner-supplied attribution to absent (outbound report stays schema-valid)', async () => {
+    const fetchFn = makeFetchFn(() =>
+      Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            devices: [{ deviceIndex: 0, memoryUsedBytes: 800, attribution: 'RUNNER' }],
+          }),
+      }),
+    );
+    const mgr = new RunnerManager(
+      makeConfig(),
+      makeRegistration(),
+      makeLauncher(),
+      undefined,
+      undefined,
+      fetchFn,
+    );
+    await mgr.startRunner({
+      modelName: 'model-a',
+      instanceId: 'inst-a',
+      runnerType: 'vllm',
+      modelPath: '/models/a',
+      requiredMemory: 1000,
+      tensorParallel: 1,
+      devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+    });
+
+    // 'RUNNER' is not a contract enum value, but the fetch boundary casts the body untyped.
+    // It is clamped to absent — unknown scope, device-conservative — so the sole record is
+    // still promoted while the emitted row carries NO attribution field: the worker's
+    // outbound report stays schema-valid whatever a runner emits.
+    expect(await mgr.getLedgerInstanceShares()).toEqual([
+      { instanceId: 'inst-a', modelName: 'model-a', deviceIndex: 0, bytes: 800 },
+    ]);
   });
 });
 

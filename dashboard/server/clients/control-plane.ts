@@ -1,22 +1,190 @@
+import { X509Certificate } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+import { Agent } from 'undici';
+
 import type { Config } from '../config.js';
+import { controlPlaneUsesTls } from '../config.js';
 import type { ControlPlaneComponents } from '@sardeenz/types';
-import { BffError } from '../errors.js';
+import { BffError, rethrowUpstreamAbort } from '../errors.js';
+import { getActor, getActorRoles, getRequestId } from '../request-context.js';
 
 export interface ProxyResult {
   status: number;
   data: unknown;
 }
 
+/** A buffered upstream answer whose body must stay text (the model export document). */
+export interface TextResponse {
+  status: number;
+  contentType: string;
+  body: string;
+}
+
+/**
+ * Delays applied after every retryable failure — the same schedule for a `503 NOT_LEADER`, a
+ * `502`/`504` and a transport error. A follower answers before doing any work, but a leaderless
+ * pair keeps refusing until the survivor acquires the Lease, so a zero-delay retry would only
+ * burn the attempt budget inside a leaderless window.
+ *
+ * This schedule is written once per language and mirrored in the proxy's wake trigger (ADR-037):
+ * five attempts, the first immediate, then these delays (attempts at 0, 2, 7, 17 and 37 s). It is
+ * a code constant on purpose — no environment variable, and no shared module across the two
+ * components. The caller's budget (`upstreamTimeoutMs`, 20 s by default) clamps it: a delay that
+ * does not fit stops the loop.
+ */
+export const CONTROL_PLANE_RETRY_DELAYS_MS: readonly number[] = [2000, 5000, 10000, 20000];
+
+/** Ceiling for one attempt; shortened to the caller's remaining budget. */
+export const CONTROL_PLANE_RETRY_PER_ATTEMPT_MS = 5000;
+
+/** A retry only starts when at least this much of the caller's budget remains after its delay. */
+const RETRY_BUDGET_MARGIN_MS = 1000;
+
+/** Floor for one attempt, so an already-spent budget still issues a real request. */
+const MIN_ATTEMPT_MS = 50;
+
+/**
+ * Per-attempt timeout: the ceiling, clamped to the caller's remaining budget **minus** the retry
+ * margin. The margin keeps this client's per-attempt timer from firing at the same instant as the
+ * caller's own `upstreamTimeoutMs` signal, which would make a hung upstream race between the two
+ * classifications; the attempt always times out first, so the retry loop owns the decision (and a
+ * spent budget still ends in `504 UPSTREAM_TIMEOUT`). Mirrors the proxy's `per_attempt_timeout`.
+ */
+export function perAttemptTimeoutMs(remainingMs: number, ceilingMs: number): number {
+  return Math.max(MIN_ATTEMPT_MS, Math.min(ceilingMs, remainingMs - RETRY_BUDGET_MARGIN_MS));
+}
+
+/** Test seam: the production schedule is 2–37 s long, so tests inject faster delays. */
+export interface ControlPlaneRetryPolicy {
+  delaysMs?: readonly number[] | undefined;
+  perAttemptMs?: number | undefined;
+}
+
+/** Abort reason for a timeout this client applied to one attempt (not the caller's budget). */
+class UpstreamAttemptTimeoutError extends Error {
+  constructor() {
+    super('control plane attempt timed out');
+    this.name = 'UpstreamAttemptTimeoutError';
+  }
+}
+
+/** True for the control plane's retryable refusal: `503 { code: "NOT_LEADER" }`. */
+function isNotLeaderBody(data: unknown): boolean {
+  if (typeof data !== 'object' || data === null) return false;
+  return 'code' in data && data.code === 'NOT_LEADER';
+}
+
+/** What one attempt produced: an answer to return, or a retryable failure. */
+type AttemptOutcome<R> = { kind: 'response'; result: R } | { kind: 'retry'; retry: Retryable<R> };
+
+/** Decode one response body; `notLeader` feeds the 503 retry classification. */
+type Decoder<R> = (res: Response) => Promise<{ result: R; notLeader: boolean }>;
+
+/**
+ * A retryable failure, and what the caller gets if the budget runs out: either the last upstream
+ * answer (handed back unchanged, so a residual `NOT_LEADER` still reaches the browser
+ * machine-readable) or, when no answer was ever produced, a terminal `BffError` — the union makes
+ * "retry with neither" impossible.
+ */
+type Retryable<R> =
+  | { readonly lastResponse: R; readonly error: null }
+  | { readonly lastResponse: null; readonly error: BffError };
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * Parses every certificate in the bundle so a corrupt CA fails at construction (ADR-041 decision
+ * 4: read once at startup, fail loudly) instead of as a per-request `502 UPSTREAM_ERROR`.
+ *
+ * `tls.createSecureContext({ ca })` is not a validator on Node 22 — it silently skips PEM it
+ * cannot parse, so a garbage bundle would pass. `X509Certificate` runs the same OpenSSL parse as
+ * `tls.connect` and throws `ERR_OSSL_*` for a malformed block or a bundle with none.
+ */
+function assertCaBundleParses(ca: string): void {
+  const blocks = ca.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) ?? [];
+  if (blocks.length === 0) {
+    throw new Error('bundle contains no certificate block');
+  }
+  for (const block of blocks) {
+    void new X509Certificate(block);
+  }
+}
+
 export class ControlPlaneClient {
   private readonly baseUrl: string;
   private readonly token: string;
+  /** ADR-042: sent only on the weights placement write calls (submit/cancel). */
+  private readonly weightsApiToken: string;
+  private readonly upstreamTimeoutMs: number;
+  private readonly retryDelaysMs: readonly number[];
+  private readonly retryPerAttemptMs: number;
+  /** undici connect options for the TLS hop; undefined in plaintext mode. */
+  private readonly connect?: { ca: string };
+  /** Long-lived TLS dispatcher for the paths that must not open a per-attempt pool
+   *  (`/healthz`, the model-log SSE stream). Absent in plaintext mode. */
+  private readonly tlsDispatcher?: Agent;
 
-  constructor(config: Config) {
+  constructor(config: Config, retry: ControlPlaneRetryPolicy = {}) {
     this.baseUrl = config.controlPlaneUrl;
     this.token = config.controlPlaneApiToken;
+    this.weightsApiToken = config.weightsApiToken;
+    this.upstreamTimeoutMs = config.upstreamTimeoutMs;
+    this.retryDelaysMs = retry.delaysMs ?? CONTROL_PLANE_RETRY_DELAYS_MS;
+    this.retryPerAttemptMs = retry.perAttemptMs ?? CONTROL_PLANE_RETRY_PER_ATTEMPT_MS;
+
+    // TLS material is read once, at construction (ADR-041: rotation is a rollout restart). The
+    // bundle is a trust input, so a missing one fails here rather than degrading to system roots.
+    if (controlPlaneUsesTls(config)) {
+      if (!config.serviceCaPath) {
+        throw new Error(
+          'SARDEENZ_CONTROL_PLANE_URL is https:// but SARDEENZ_SERVICE_CA_PATH is empty ' +
+            '(no system-root fallback)',
+        );
+      }
+      let ca: string;
+      try {
+        ca = readFileSync(config.serviceCaPath, 'utf8');
+      } catch (cause) {
+        throw new Error(
+          `Failed to read SARDEENZ_SERVICE_CA_PATH (${config.serviceCaPath}): ${
+            cause instanceof Error ? cause.message : String(cause)
+          }`,
+        );
+      }
+      // Parse at load, not first use: a corrupt bundle is a startup error (ADR-041 decision 4),
+      // never a per-request 502 from a dispatcher that cannot build a trust store.
+      try {
+        assertCaBundleParses(ca);
+      } catch (cause) {
+        throw new Error(
+          `Failed to parse SARDEENZ_SERVICE_CA_PATH (${config.serviceCaPath}): ${
+            cause instanceof Error ? cause.message : String(cause)
+          }`,
+        );
+      }
+      // The URL host is the verification name: the shipped manifests dial the namespaced FQDN,
+      // which the service-serving certificate carries as a SAN (ADR-041, decision 3).
+      this.connect = { ca };
+      this.tlsDispatcher = new Agent({ connect: this.connect });
+    }
   }
 
-  async proxyRequest(method: string, path: string, body?: unknown): Promise<Response> {
+  async proxyRequest(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    dispatcher?: Agent,
+    tokenOverride?: string,
+  ): Promise<Response> {
+    // Default to the long-lived TLS dispatcher: the model-log SSE stream calls this method
+    // directly, and a plaintext-only default would 502 every log stream under TLS (ADR-041).
+    const effectiveDispatcher = dispatcher ?? this.tlsDispatcher;
     const url = `${this.baseUrl}${path}`;
     const init: RequestInit = { method };
     // Only send a JSON content-type when there is actually a body. Setting it on
@@ -26,102 +194,391 @@ export class ControlPlaneClient {
       init.headers = { 'Content-Type': 'application/json' };
       init.body = JSON.stringify(body);
     }
-    if (this.token) {
+    const bearer = tokenOverride ?? this.token;
+    if (bearer) {
       const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
-      headers['Authorization'] = `Bearer ${this.token}`;
+      headers['Authorization'] = `Bearer ${bearer}`;
       init.headers = headers;
     }
-    return fetch(url, init);
+    // Forward the identity the BFF verified so the control plane can attribute the action
+    // (#335), and the request id for BFF↔control-plane correlation (#342). The two are
+    // independent: the actor headers stay non-GET only — a read has no acting user — while the
+    // request id goes on every method, so read paths, the SSE log stream and error responses
+    // correlate too. With `AUTH_MODE=none`, or on any unauthenticated path, there is no actor but
+    // correlation still works; the control plane then records `actor: "service"`.
+    const requestId = getRequestId();
+    const actor = method !== 'GET' ? getActor() : undefined;
+    if (actor !== undefined || requestId !== undefined) {
+      const headers: Record<string, string> = { ...(init.headers as Record<string, string>) };
+      if (actor !== undefined) {
+        headers['X-Sardeenz-Actor'] = actor;
+        const roles = getActorRoles();
+        if (roles) headers['X-Sardeenz-Actor-Roles'] = roles.join(',');
+      }
+      if (requestId !== undefined) headers['x-request-id'] = requestId;
+      init.headers = headers;
+    }
+    // No timeout here on purpose: the model-logs route streams through this method and must
+    // stay untimed. Buffered callers pass a composed signal from `request()`'s call sites.
+    if (signal) {
+      init.signal = signal;
+    }
+    // undici's `dispatcher` is not part of the DOM RequestInit type; spreading it into an
+    // `object`-typed value sidesteps TypeScript's excess-property check without a cast (same
+    // pattern as clients/prometheus.ts).
+    const initWithDispatcher: object = effectiveDispatcher
+      ? { ...init, dispatcher: effectiveDispatcher }
+      : init;
+    return fetch(url, initWithDispatcher);
   }
 
-  async request(method: string, path: string, body?: unknown): Promise<ProxyResult> {
-    let res: Response;
-    try {
-      res = await this.proxyRequest(method, path, body);
-    } catch (cause) {
-      throw BffError.upstreamError('Control plane unreachable', {
-        path,
-        cause: cause instanceof Error ? cause.message : String(cause),
-      });
+  /**
+   * Buffered control-plane call with the leader-aware retry (ADR-037): a `503 NOT_LEADER`, a
+   * transport failure, `502` and `504` are all retried after the shared schedule's next delay,
+   * and every attempt goes out on its own dispatcher so no keep-alive socket to a dead leader can
+   * be reused. Every retry is clamped to the caller's `upstreamTimeoutMs` budget; a delay that
+   * does not fit stops the loop, which then returns the last upstream answer unchanged (so a
+   * residual `NOT_LEADER` still reaches the browser machine-readable) or throws the terminal
+   * `504 UPSTREAM_TIMEOUT` / `502 UPSTREAM_ERROR` for a failure that produced no answer.
+   *
+   * `signal` keeps its meaning: a browser disconnect is rethrown untouched and the caller's own
+   * timeout still maps to `504 UPSTREAM_TIMEOUT`; only a timeout this method applied to a single
+   * attempt counts as a retryable transport failure.
+   */
+  async request(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    tokenOverride?: string,
+  ): Promise<ProxyResult> {
+    return this.runWithRetry(
+      (remainingMs) =>
+        this.attemptOnce(
+          method,
+          path,
+          body,
+          signal,
+          remainingMs,
+          (res) => this.decodeJson(res),
+          tokenOverride,
+        ),
+      path,
+      signal,
+    );
+  }
+
+  /**
+   * The export document: the same leader-aware retry, but the body is handed back as text with
+   * its content type. A non-2xx body is parsed best effort only to keep the `503 NOT_LEADER` /
+   * `502` / `504` retry classification working; the caller still receives the raw text and
+   * re-parses it to relay the JSON envelope.
+   */
+  async requestText(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    tokenOverride?: string,
+  ): Promise<TextResponse> {
+    return this.runWithRetry(
+      (remainingMs) =>
+        this.attemptOnce(
+          method,
+          path,
+          body,
+          signal,
+          remainingMs,
+          (res) => this.decodeText(res),
+          tokenOverride,
+        ),
+      path,
+      signal,
+    );
+  }
+
+  /** The shared leader-aware retry loop (ADR-037) around one generic attempt. */
+  private async runWithRetry<R>(
+    attempt: (remainingMs: number) => Promise<AttemptOutcome<R>>,
+    path: string,
+    signal: AbortSignal | undefined,
+  ): Promise<R> {
+    const deadline = Date.now() + this.upstreamTimeoutMs;
+    for (let attemptNo = 1; ; attemptNo++) {
+      if (signal?.aborted) {
+        // The caller gave up between attempts: keep today's classification instead of issuing a
+        // request that is already dead.
+        rethrowUpstreamAbort(signal.reason, 'control-plane');
+        throw BffError.upstreamError('Control plane unreachable', { path });
+      }
+
+      const outcome = await attempt(deadline - Date.now());
+      if (outcome.kind === 'response') return outcome.result;
+
+      // The schedule doubles as the attempt counter: one delay per retry, so `len + 1` attempts.
+      const delay = this.retryDelaysMs[attemptNo - 1];
+      if (delay === undefined) return this.exhaust(outcome.retry);
+      if (deadline - Date.now() < delay + RETRY_BUDGET_MARGIN_MS) {
+        return this.exhaust(outcome.retry);
+      }
+      await delayMs(delay);
     }
+  }
+
+  /** One buffered attempt on a fresh dispatcher, classified for the retry loop. */
+  private async attemptOnce<R>(
+    method: string,
+    path: string,
+    body: unknown,
+    signal: AbortSignal | undefined,
+    remainingMs: number,
+    decode: Decoder<R>,
+    tokenOverride?: string,
+  ): Promise<AttemptOutcome<R>> {
+    const perAttemptMs = perAttemptTimeoutMs(remainingMs, this.retryPerAttemptMs);
+    const attemptController = new AbortController();
+    const attemptTimer = setTimeout(() => {
+      attemptController.abort(new UpstreamAttemptTimeoutError());
+    }, perAttemptMs);
+    const composed = signal
+      ? AbortSignal.any([signal, attemptController.signal])
+      : attemptController.signal;
+    // A fresh dispatcher per attempt: its connection pool is empty, so the request opens a new
+    // TCP connection and the Service can balance it to a different replica. The TLS connect
+    // options ride along so a retry still trusts only the configured bundle (ADR-041).
+    const agent = new Agent(this.connect ? { connect: this.connect } : {});
+    try {
+      let res: Response;
+      try {
+        res = await this.proxyRequest(method, path, body, composed, agent, tokenOverride);
+      } catch (cause) {
+        if (cause instanceof UpstreamAttemptTimeoutError) {
+          // No answer at all. The pre-#329 outcome for an upstream that never replies is a
+          // gateway timeout, so a spent budget must end there, not in a bogus non-JSON error.
+          return this.retryWithoutAnswer(BffError.upstreamTimeout('control-plane'));
+        }
+        rethrowUpstreamAbort(cause, 'control-plane');
+        return this.retryWithoutAnswer(
+          BffError.upstreamError('Control plane unreachable', {
+            path,
+            cause: cause instanceof Error ? cause.message : String(cause),
+          }),
+        );
+      }
+
+      let decoded: { result: R; notLeader: boolean };
+      try {
+        decoded = await decode(res);
+      } catch (cause) {
+        // The composed signal covers the body read too: a timeout or client disconnect that
+        // lands mid-body must keep its timeout/502-vs-disconnect classification.
+        if (cause instanceof UpstreamAttemptTimeoutError) {
+          return this.retryWithoutAnswer(BffError.upstreamTimeout('control-plane'));
+        }
+        rethrowUpstreamAbort(cause, 'control-plane');
+        if (res.status === 502 || res.status === 504) {
+          // A gateway's HTML error page is the same class of reply: retry it like the status.
+          return this.retryWithoutAnswer(
+            BffError.upstreamError('Control plane unreachable', { path, status: res.status }),
+          );
+        }
+        throw BffError.upstreamError('Control plane returned non-JSON response', {
+          path,
+          status: res.status,
+        });
+      }
+
+      const { result } = decoded;
+      if (res.status === 503 && decoded.notLeader) {
+        return { kind: 'retry', retry: { lastResponse: result, error: null } };
+      }
+      if (res.status === 502 || res.status === 504) {
+        return { kind: 'retry', retry: { lastResponse: result, error: null } };
+      }
+      return { kind: 'response', result };
+    } finally {
+      clearTimeout(attemptTimer);
+      await agent.close();
+    }
+  }
+
+  /** JSON decoding, unchanged: 204/205 are bodyless; everything else is the contract envelope. */
+  private async decodeJson(res: Response): Promise<{ result: ProxyResult; notLeader: boolean }> {
     // 204 and 205 responses are intentionally bodyless. Trying to decode them as JSON turns a
     // successful mutation into a spurious 502 at the BFF boundary.
     if (res.status === 204 || res.status === 205) {
-      return { status: res.status, data: undefined };
+      return { result: { status: res.status, data: undefined }, notLeader: false };
     }
-    let data: unknown;
-    try {
-      data = await res.json();
-    } catch {
-      throw BffError.upstreamError('Control plane returned non-JSON response', {
-        path,
-        status: res.status,
-      });
-    }
-    return { status: res.status, data };
+    const data: unknown = await res.json();
+    return {
+      result: { status: res.status, data },
+      notLeader: res.status === 503 && isNotLeaderBody(data),
+    };
   }
 
-  async listModels(state?: string): Promise<ProxyResult> {
+  /** Text decoding: the raw body plus its content type, JSON-parsed only for classification. */
+  private async decodeText(res: Response): Promise<{ result: TextResponse; notLeader: boolean }> {
+    const body = await res.text();
+    let notLeader = false;
+    if (res.status === 503) {
+      try {
+        notLeader = isNotLeaderBody(JSON.parse(body));
+      } catch {
+        // Non-JSON 503: a plain retryable refusal, not a leader signal.
+      }
+    }
+    return {
+      result: { status: res.status, contentType: res.headers.get('content-type') ?? '', body },
+      notLeader,
+    };
+  }
+
+  /** A retryable failure with no upstream answer: `error` is terminal if the budget runs out. */
+  private retryWithoutAnswer<R>(error: BffError): AttemptOutcome<R> {
+    return { kind: 'retry', retry: { lastResponse: null, error } };
+  }
+
+  /** The budget is spent: hand back the last upstream answer, or throw its terminal error. */
+  private exhaust<R>(retry: Retryable<R>): R {
+    // Discriminate on `error`: `R` itself may be nullable, so `lastResponse` cannot narrow.
+    if (retry.error === null) return retry.lastResponse;
+    throw retry.error;
+  }
+
+  async listModels(state?: string, signal?: AbortSignal): Promise<ProxyResult> {
     const path = state ? `/api/v1/models?state=${encodeURIComponent(state)}` : '/api/v1/models';
-    return this.request('GET', path);
+    return this.request('GET', path, undefined, signal);
   }
 
-  async getModel(name: string): Promise<ProxyResult> {
-    return this.request('GET', `/api/v1/models/${encodeURIComponent(name)}`);
+  /** The export document as text; the BFF relays it with its content type. */
+  async exportModels(format: 'json' | 'yaml', signal?: AbortSignal): Promise<TextResponse> {
+    return this.requestText(
+      'GET',
+      `/api/v1/model-export?format=${encodeURIComponent(format)}`,
+      undefined,
+      signal,
+    );
   }
 
-  async deployModel(body: unknown): Promise<ProxyResult> {
-    return this.request('POST', '/api/v1/models', body);
+  async startModelImport(body: unknown, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('POST', '/api/v1/model-imports', body, signal);
   }
 
-  async updateModel(name: string, body: unknown): Promise<ProxyResult> {
-    return this.request('PUT', `/api/v1/models/${encodeURIComponent(name)}`, body);
+  async listModelImports(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', '/api/v1/model-imports', undefined, signal);
   }
 
-  async deleteModel(name: string, force = false): Promise<ProxyResult> {
+  async getModelImport(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'GET',
+      `/api/v1/model-imports/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+    );
+  }
+
+  async getModel(name: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', `/api/v1/models/${encodeURIComponent(name)}`, undefined, signal);
+  }
+
+  async deployModel(body: unknown, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('POST', '/api/v1/models', body, signal);
+  }
+
+  async updateModel(name: string, body: unknown, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('PUT', `/api/v1/models/${encodeURIComponent(name)}`, body, signal);
+  }
+
+  async deleteModel(name: string, force = false, signal?: AbortSignal): Promise<ProxyResult> {
     const query = force ? '?force=true' : '';
-    return this.request('DELETE', `/api/v1/models/${encodeURIComponent(name)}${query}`);
+    return this.request(
+      'DELETE',
+      `/api/v1/models/${encodeURIComponent(name)}${query}`,
+      undefined,
+      signal,
+    );
   }
 
-  async sleepModel(name: string): Promise<ProxyResult> {
-    return this.request('POST', `/api/v1/models/${encodeURIComponent(name)}/sleep`);
+  async sleepModel(name: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      `/api/v1/models/${encodeURIComponent(name)}/sleep`,
+      undefined,
+      signal,
+    );
   }
 
-  async wakeModel(name: string): Promise<ProxyResult> {
-    return this.request('POST', `/api/v1/models/${encodeURIComponent(name)}/wake`);
+  async wakeModel(name: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      `/api/v1/models/${encodeURIComponent(name)}/wake`,
+      undefined,
+      signal,
+    );
   }
 
-  async stopModel(name: string, force = false): Promise<ProxyResult> {
+  async stopModel(name: string, force = false, signal?: AbortSignal): Promise<ProxyResult> {
     const query = force ? '?force=true' : '';
-    return this.request('POST', `/api/v1/models/${encodeURIComponent(name)}/stop${query}`);
+    return this.request(
+      'POST',
+      `/api/v1/models/${encodeURIComponent(name)}/stop${query}`,
+      undefined,
+      signal,
+    );
   }
 
-  async startModel(name: string): Promise<ProxyResult> {
-    return this.request('POST', `/api/v1/models/${encodeURIComponent(name)}/start`);
+  async startModel(name: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      `/api/v1/models/${encodeURIComponent(name)}/start`,
+      undefined,
+      signal,
+    );
   }
 
-  async createInstance(name: string): Promise<ProxyResult> {
-    return this.request('POST', `/api/v1/models/${encodeURIComponent(name)}/instances`);
+  async createInstance(name: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      `/api/v1/models/${encodeURIComponent(name)}/instances`,
+      undefined,
+      signal,
+    );
   }
 
-  async deleteInstance(name: string, instanceId: string): Promise<ProxyResult> {
+  async deleteInstance(
+    name: string,
+    instanceId: string,
+    signal?: AbortSignal,
+  ): Promise<ProxyResult> {
     return this.request(
       'DELETE',
       `/api/v1/models/${encodeURIComponent(name)}/instances/${encodeURIComponent(instanceId)}`,
+      undefined,
+      signal,
     );
   }
 
-  async sleepInstance(name: string, instanceId: string): Promise<ProxyResult> {
+  async sleepInstance(
+    name: string,
+    instanceId: string,
+    signal?: AbortSignal,
+  ): Promise<ProxyResult> {
     return this.request(
       'POST',
-      `/api/v1/models/${encodeURIComponent(name)}/instances/${encodeURIComponent(instanceId)}/sleep`,
+      `/api/v1/models/${encodeURIComponent(name)}/instances/${encodeURIComponent(
+        instanceId,
+      )}/sleep`,
+      undefined,
+      signal,
     );
   }
 
-  async wakeInstance(name: string, instanceId: string): Promise<ProxyResult> {
+  async wakeInstance(name: string, instanceId: string, signal?: AbortSignal): Promise<ProxyResult> {
     return this.request(
       'POST',
       `/api/v1/models/${encodeURIComponent(name)}/instances/${encodeURIComponent(instanceId)}/wake`,
+      undefined,
+      signal,
     );
   }
 
@@ -129,81 +586,186 @@ export class ControlPlaneClient {
     name: string,
     instanceId: string,
     body: ControlPlaneComponents['schemas']['MoveModelInstanceRequest'],
+    signal?: AbortSignal,
   ): Promise<ProxyResult> {
     return this.request(
       'POST',
       `/api/v1/models/${encodeURIComponent(name)}/instances/${encodeURIComponent(instanceId)}/move`,
       body,
+      signal,
     );
   }
 
-  async browseWeights(path?: string): Promise<ProxyResult> {
+  async browseWeights(path?: string, signal?: AbortSignal): Promise<ProxyResult> {
     const qs = path ? `?path=${encodeURIComponent(path)}` : '';
-    return this.request('GET', `/api/v1/weights${qs}`);
+    return this.request('GET', `/api/v1/weights${qs}`, undefined, signal);
   }
 
-  async listWorkers(): Promise<ProxyResult> {
-    return this.request('GET', '/api/v1/workers');
+  async startWeightsPlacement(body: unknown, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('POST', '/api/v1/weights/placements', body, signal, this.weightsApiToken);
   }
 
-  async getWorker(id: string): Promise<ProxyResult> {
-    return this.request('GET', `/api/v1/workers/${encodeURIComponent(id)}`);
+  async listWeightsPlacements(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', '/api/v1/weights/placements', undefined, signal);
   }
 
-  async getClusterStatus(): Promise<ProxyResult> {
-    return this.request('GET', '/api/v1/cluster/status');
+  async getWeightsPlacement(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'GET',
+      `/api/v1/weights/placements/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+    );
   }
 
-  async getClusterMemory(): Promise<ProxyResult> {
-    return this.request('GET', '/api/v1/cluster/memory');
+  async cancelWeightsPlacement(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'DELETE',
+      `/api/v1/weights/placements/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+      this.weightsApiToken,
+    );
   }
 
+  async getWeightsProvenance(path: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'GET',
+      `/api/v1/weights/provenance?path=${encodeURIComponent(path)}`,
+      undefined,
+      signal,
+    );
+  }
+
+  async listWorkers(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', '/api/v1/workers', undefined, signal);
+  }
+
+  async getWorker(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', `/api/v1/workers/${encodeURIComponent(id)}`, undefined, signal);
+  }
+
+  async getClusterStatus(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', '/api/v1/cluster/status', undefined, signal);
+  }
+
+  async getClusterMemory(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', '/api/v1/cluster/memory', undefined, signal);
+  }
+
+  /** ADR-045: rebalancing status. A read: any replica answers. */
+  async getRebalancing(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', '/api/v1/rebalancing', undefined, signal);
+  }
+
+  /**
+   * Not leader-gated upstream. Idempotent, so the shared retry (timeout/502/504 and 503 NOT_LEADER)
+   * is harmless; a 503 DATABASE_ERROR is returned as-is (not retried) — nothing was stored.
+   */
+  async setRebalancingMode(
+    mode: ControlPlaneComponents['schemas']['RebalancingMode'],
+    signal?: AbortSignal,
+  ): Promise<ProxyResult> {
+    const body: ControlPlaneComponents['schemas']['RebalancingModeUpdateRequest'] = { mode };
+    return this.request('PUT', '/api/v1/rebalancing/mode', body, signal);
+  }
+
+  /**
+   * Leader-gated upstream, bodyless. `request()` retries a 503 NOT_LEADER (ADR-037) and also
+   * transport timeouts and 502/504; a retry after a committed first attempt surfaces as a 409
+   * recommendation-not-proposed (same as moveInstance), corrected by the SPA's refetch.
+   */
+  async applyRecommendation(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      `/api/v1/rebalancing/recommendations/${encodeURIComponent(id)}/apply`,
+      undefined,
+      signal,
+    );
+  }
+
+  async dismissRecommendation(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      `/api/v1/rebalancing/recommendations/${encodeURIComponent(id)}/dismiss`,
+      undefined,
+      signal,
+    );
+  }
+
+  // Health probes are server-initiated (no browser client to disconnect), so they only need
+  // the timeout — a hung control plane must not stall /readyz for undici's ~300 s default.
   async isHealthy(): Promise<boolean> {
     try {
-      const res = await fetch(`${this.baseUrl}/healthz`);
+      // The global fetch has no dispatcher of its own: without this the probe verifies against
+      // system roots and a TLS-enabled control plane makes /readyz permanently false (ADR-041).
+      const init: object = {
+        signal: AbortSignal.timeout(this.upstreamTimeoutMs),
+        ...(this.tlsDispatcher ? { dispatcher: this.tlsDispatcher } : {}),
+      };
+      const res = await fetch(`${this.baseUrl}/healthz`, init);
       return res.ok;
     } catch {
       return false;
     }
   }
 
-  async listCatalog(): Promise<ProxyResult> {
-    return this.request('GET', '/api/v1/catalog');
+  async listCatalog(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', '/api/v1/catalog', undefined, signal);
   }
 
-  async refreshCatalog(): Promise<ProxyResult> {
-    return this.request('POST', '/api/v1/catalog/refresh');
+  async refreshCatalog(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('POST', '/api/v1/catalog/refresh', undefined, signal);
   }
 
-  async importRunner(id: string): Promise<ProxyResult> {
-    return this.request('POST', `/api/v1/catalog/${encodeURIComponent(id)}/import`);
+  async importRunner(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      `/api/v1/catalog/${encodeURIComponent(id)}/import`,
+      undefined,
+      signal,
+    );
   }
 
-  async uninstallRunner(id: string): Promise<ProxyResult> {
-    return this.request('DELETE', `/api/v1/catalog/${encodeURIComponent(id)}`);
+  async uninstallRunner(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('DELETE', `/api/v1/catalog/${encodeURIComponent(id)}`, undefined, signal);
   }
 
-  async listNotifications(limit?: number, offset?: number): Promise<ProxyResult> {
+  async listNotifications(
+    limit?: number,
+    offset?: number,
+    signal?: AbortSignal,
+  ): Promise<ProxyResult> {
     const params = new URLSearchParams();
     if (limit !== undefined) params.set('limit', String(limit));
     if (offset !== undefined) params.set('offset', String(offset));
     const qs = params.toString();
-    return this.request('GET', `/api/v1/notifications${qs ? `?${qs}` : ''}`);
+    return this.request('GET', `/api/v1/notifications${qs ? `?${qs}` : ''}`, undefined, signal);
   }
 
-  async markNotificationRead(id: string): Promise<ProxyResult> {
-    return this.request('POST', `/api/v1/notifications/${encodeURIComponent(id)}/read`);
+  async markNotificationRead(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      `/api/v1/notifications/${encodeURIComponent(id)}/read`,
+      undefined,
+      signal,
+    );
   }
 
-  async markAllNotificationsRead(): Promise<ProxyResult> {
-    return this.request('POST', '/api/v1/notifications/read-all');
+  async markAllNotificationsRead(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('POST', '/api/v1/notifications/read-all', undefined, signal);
   }
 
-  async removeNotification(id: string): Promise<ProxyResult> {
-    return this.request('DELETE', `/api/v1/notifications/${encodeURIComponent(id)}`);
+  async removeNotification(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'DELETE',
+      `/api/v1/notifications/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+    );
   }
 
-  async clearAllNotifications(): Promise<ProxyResult> {
-    return this.request('DELETE', '/api/v1/notifications');
+  async clearAllNotifications(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('DELETE', '/api/v1/notifications', undefined, signal);
   }
 }

@@ -1,7 +1,7 @@
 /**
  * Pure-logic tests for ModelsPlacementPanel's attribution/bar-data helpers (#163 — v1
  * GpuMemoryPanel port). Kept separate from the component per the project's established
- * convention of testing logic directly rather than rendering PatternFly/nivo.
+ * convention of testing logic directly rather than rendering PatternFly charts.
  */
 import { describe, it, expect } from 'vitest';
 import { ModelLifecycleState, type ControlPlaneComponents } from '@sardeenz/types';
@@ -9,8 +9,8 @@ import {
   attributeModelsToDevice,
   buildDeviceBarData,
   buildKvcacheData,
+  modelBelongsToDevice,
   summarizeWorkerVram,
-  SLEEPING_PATTERN_ID,
   KVCACHE_COLORS,
 } from '../../utils/gpuMemoryPanel';
 import { MODEL_PALETTE_HEX } from '../../utils/memorySegments';
@@ -71,6 +71,17 @@ describe('attributeModelsToDevice', () => {
     expect(attributed).toHaveLength(0);
   });
 
+  it('returns nothing for a device no model names (a GPU 0 model must not repeat on GPU 1)', () => {
+    const models = [
+      makeModel({ modelName: 'llama', deviceIndices: [0], memoryUsedBytes: 8 * 1024 ** 3 }),
+      makeModel({ modelName: 'mistral', deviceIndices: [0], memoryUsedBytes: 4 * 1024 ** 3 }),
+    ];
+    const gpu0 = attributeModelsToDevice(makeDevice({ deviceIndex: 0 }), 2, models);
+    const gpu1 = attributeModelsToDevice(makeDevice({ deviceIndex: 1 }), 2, models);
+    expect(gpu0.map((m) => m.modelName)).toEqual(['llama', 'mistral']);
+    expect(gpu1).toEqual([]);
+  });
+
   it('returns an empty array when there are no models', () => {
     expect(attributeModelsToDevice(makeDevice(), 1, undefined)).toEqual([]);
     expect(attributeModelsToDevice(makeDevice(), 1, [])).toEqual([]);
@@ -99,7 +110,7 @@ describe('buildDeviceBarData', () => {
     ]);
     const bar = buildDeviceBarData(device, attributed);
     expect(bar.otherBytes).toBe(3 * 1024 ** 3);
-    expect(bar.keys).toContain('Other');
+    expect(bar.segments.map((segment) => segment.key)).toContain('Other');
   });
 
   it('clamps Other to 0 when attributed models exceed the device used bytes (never negative)', () => {
@@ -109,7 +120,7 @@ describe('buildDeviceBarData', () => {
     ]);
     const bar = buildDeviceBarData(device, attributed);
     expect(bar.otherBytes).toBe(0);
-    expect(bar.keys).not.toContain('Other');
+    expect(bar.segments.map((segment) => segment.key)).not.toContain('Other');
   });
 
   it('computes Free as total minus used, clamped to 0', () => {
@@ -138,7 +149,7 @@ describe('buildDeviceBarData', () => {
     expect(bar.entries.map((e) => e.modelName)).toEqual(['real-model']);
   });
 
-  it('adds a sleeping-pattern fill entry for sleeping models only', () => {
+  it('marks the sleeping model segment and only that one', () => {
     const device = makeDevice();
     const attributed = attributeModelsToDevice(device, 1, [
       makeModel({
@@ -155,9 +166,10 @@ describe('buildDeviceBarData', () => {
       }),
     ]);
     const bar = buildDeviceBarData(device, attributed);
-    expect(bar.fill).toHaveLength(1);
-    expect(bar.fill[0].id).toBe(SLEEPING_PATTERN_ID);
-    expect(bar.fill[0].match.id).toBe('sleepy#i1');
+    const sleepingKeys = bar.segments
+      .filter((segment) => segment.sleeping)
+      .map((segment) => segment.key);
+    expect(sleepingKeys).toEqual(['sleepy#i1']);
   });
 
   it('orders entries by modelName then instanceId for stable rendering', () => {
@@ -170,14 +182,46 @@ describe('buildDeviceBarData', () => {
     expect(bar.entries.map((e) => e.modelName)).toEqual(['a-model', 'b-model']);
   });
 
-  it('every model gets a distinct color key mapped in bar.colors', () => {
+  it('every segment carries its color, models and Free included', () => {
     const device = makeDevice();
     const attributed = attributeModelsToDevice(device, 1, [
       makeModel({ modelName: 'model-a', memoryUsedBytes: 1024 }),
     ]);
     const bar = buildDeviceBarData(device, attributed);
-    expect(bar.colors['model-a']).toBeDefined();
-    expect(bar.colors['Free']).toBeDefined();
+    expect(bar.segments.find((segment) => segment.key === 'model-a')?.color).toBeDefined();
+    expect(bar.segments.find((segment) => segment.key === 'Free')?.color).toBeDefined();
+  });
+});
+
+describe('deduped route figures (CP scope rule, issue #278)', () => {
+  it('renders deduped figures without double-counting: a co-located instance absent from models[] surfaces in Other', () => {
+    // Post-fix route output: the CP dropped the device-scope co-tenant row, so models[]
+    // holds only the runner-scope instance; the device's usedBytes is the whole 14 GiB.
+    const device = makeDevice({
+      memoryTotalBytes: 16 * 1024 ** 3,
+      memoryUsedBytes: 14 * 1024 ** 3,
+    });
+    const models = [makeModel({ instanceId: 'inst-a', memoryUsedBytes: 4 * 1024 ** 3 })];
+
+    const deviceBar = buildDeviceBarData(device, attributeModelsToDevice(device, 1, models));
+    expect(deviceBar.entries.map((e) => e.instanceId)).toEqual(['inst-a']);
+    expect(deviceBar.otherBytes).toBe(10 * 1024 ** 3); // the dropped co-tenant's bytes
+    expect(deviceBar.freeBytes).toBe(2 * 1024 ** 3);
+  });
+
+  it('sole-resident promoted figure attributes cleanly and Other clamps to 0', () => {
+    // The CP promoted the sole resident's device-scope row: memoryUsedBytes equals the
+    // device's used bytes — attributed total covers everything, Other clamps to 0.
+    const device = makeDevice({
+      memoryTotalBytes: 16 * 1024 ** 3,
+      memoryUsedBytes: 14 * 1024 ** 3,
+    });
+    const models = [makeModel({ instanceId: 'inst-a', memoryUsedBytes: 14 * 1024 ** 3 })];
+
+    const deviceBar = buildDeviceBarData(device, attributeModelsToDevice(device, 1, models));
+    expect(deviceBar.entries[0].bytes).toBe(14 * 1024 ** 3);
+    expect(deviceBar.otherBytes).toBe(0);
+    expect(deviceBar.segments.map((segment) => segment.key)).not.toContain('Other');
   });
 });
 
@@ -189,13 +233,14 @@ describe('buildKvcacheData (issue #165)', () => {
     freeBytes: 6 * 1024 ** 3,
   };
 
-  it('builds the single-row Prealloc/Used/Free dataset from the device kvCache block', () => {
+  it('builds the Prealloc/Used/Free segments from the device kvCache block', () => {
     const bar = buildKvcacheData(makeDevice({ kvCache }), true);
     expect(bar).not.toBeNull();
-    expect(bar!.data).toEqual([
-      { id: 'KVCache', Prealloc: kvCache.preallocBytes, Used: kvCache.usedBytes, Free: kvCache.freeBytes },
+    expect(bar!.segments.map(({ key, bytes, color }) => ({ key, bytes, color }))).toEqual([
+      { key: 'Prealloc', bytes: kvCache.preallocBytes, color: KVCACHE_COLORS.Prealloc },
+      { key: 'Used', bytes: kvCache.usedBytes, color: KVCACHE_COLORS.Used },
+      { key: 'Free', bytes: kvCache.freeBytes, color: KVCACHE_COLORS.Free },
     ]);
-    expect(bar!.keys).toEqual(['Prealloc', 'Used', 'Free']);
     expect(bar!.totalBytes).toBe(kvCache.totalBytes);
   });
 
@@ -204,7 +249,9 @@ describe('buildKvcacheData (issue #165)', () => {
   });
 
   it('returns null when the pool has no capacity (totalBytes 0)', () => {
-    expect(buildKvcacheData(makeDevice({ kvCache: { ...kvCache, totalBytes: 0 } }), true)).toBeNull();
+    expect(
+      buildKvcacheData(makeDevice({ kvCache: { ...kvCache, totalBytes: 0 } }), true),
+    ).toBeNull();
   });
 
   it('returns null when the worker has no models (v1 guard: a pool with nothing serving is not rendered)', () => {
@@ -252,5 +299,32 @@ describe('summarizeWorkerVram', () => {
 
   it('returns 0% for a worker with no devices (divide-by-zero guard)', () => {
     expect(summarizeWorkerVram([]).usedPercent).toBe(0);
+  });
+});
+
+describe('modelBelongsToDevice', () => {
+  it('attaches a model only to the devices it names', () => {
+    const model = makeModel({ deviceIndices: [0] });
+    expect(modelBelongsToDevice(model, 0, 2, true)).toBe(true);
+    expect(modelBelongsToDevice(model, 1, 2, true)).toBe(false);
+  });
+
+  it('attaches a tensor-parallel model to every device it names', () => {
+    const model = makeModel({ deviceIndices: [0, 1] });
+    expect(modelBelongsToDevice(model, 0, 2, true)).toBe(true);
+    expect(modelBelongsToDevice(model, 1, 2, true)).toBe(true);
+  });
+
+  it('gives an unattributed model to a single-device worker when nothing carries attribution', () => {
+    expect(modelBelongsToDevice(makeModel(), 0, 1, false)).toBe(true);
+  });
+
+  it('claims an unattributed model for no device on a multi-device worker', () => {
+    expect(modelBelongsToDevice(makeModel(), 0, 2, false)).toBe(false);
+    expect(modelBelongsToDevice(makeModel(), 1, 2, false)).toBe(false);
+  });
+
+  it('does not fall back for an unattributed model once another model carries attribution', () => {
+    expect(modelBelongsToDevice(makeModel(), 0, 1, true)).toBe(false);
   });
 });

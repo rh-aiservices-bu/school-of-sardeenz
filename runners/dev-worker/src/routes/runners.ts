@@ -1,8 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { ConflictError, NotFoundError, type RunnerManager } from '../runner-manager.js';
+import { isEntrypointAllowed, type EntrypointAllowlist } from '../entrypoint-allowlist.js';
 
-export function registerRunnerRoutes(app: FastifyInstance, runnerManager: RunnerManager): void {
+export function registerRunnerRoutes(
+  app: FastifyInstance,
+  runnerManager: RunnerManager,
+  entrypointAllowlist: EntrypointAllowlist,
+): void {
   app.post<{
     Body: {
       modelName: string;
@@ -16,6 +21,7 @@ export function registerRunnerRoutes(app: FastifyInstance, runnerManager: Runner
       engineConfig?: Record<string, unknown>;
       engineArgs?: string[];
       servedModelName?: string;
+      allowUnsafeWeights?: boolean;
       entrypoint?: string[];
       devices: { deviceIndex: number; deviceType: string }[];
     };
@@ -37,6 +43,30 @@ export function registerRunnerRoutes(app: FastifyInstance, runnerManager: Runner
       });
     }
 
+    // Defense-in-depth at the worker's own edge (#238): the CP sources `entrypoint` from trusted
+    // catalog metadata, but anything reaching exec must be a known shim invocation. Absent/empty
+    // is accepted (the launcher falls back to the configured SARDEENZ_RUNNER_ENTRYPOINT).
+    if (!isEntrypointAllowed(entrypointAllowlist, body.entrypoint)) {
+      console.warn(
+        `[worker] POST /runners rejected: entrypoint argv not allowed: ${JSON.stringify(body.entrypoint)}`,
+      );
+      return reply.status(400).send({
+        error:
+          'entrypoint must equal the worker-configured SARDEENZ_RUNNER_ENTRYPOINT verbatim, or (when that vector has the <exec> -m <module> shape) be a <exec> -m <known-shim-module> invocation',
+        code: 'BAD_REQUEST',
+      });
+    }
+
+    // Reject rather than coerce a non-boolean (#336): `=== true` coercion would turn garbage into
+    // a decision, and the wrong direction (an unrefused pickle) is the unsafe one.
+    if (body.allowUnsafeWeights !== undefined && typeof body.allowUnsafeWeights !== 'boolean') {
+      console.warn('[worker] POST /runners rejected: allowUnsafeWeights is not a boolean');
+      return reply.status(400).send({
+        error: 'allowUnsafeWeights must be a boolean',
+        code: 'BAD_REQUEST',
+      });
+    }
+
     // instanceId is optional/back-compat in the contract — the control plane always sends one,
     // but a fallback keeps older callers (and manual testing) working.
     const instanceId = body.instanceId ?? `inst-${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -54,10 +84,13 @@ export function registerRunnerRoutes(app: FastifyInstance, runnerManager: Runner
         engineConfig: body.engineConfig,
         engineArgs: body.engineArgs,
         servedModelName: body.servedModelName,
+        allowUnsafeWeights: body.allowUnsafeWeights,
         entrypoint: body.entrypoint,
         devices: body.devices,
       });
-      return reply.status(201).send(result);
+      // 201 only when *this* request spawned a process; a READY reuse or an in-flight join answers
+      // 200 with the same endpoint and `reused: true` (#288).
+      return reply.status(result.reused ? 200 : 201).send(result);
     } catch (err) {
       if (err instanceof ConflictError) {
         console.warn(`[worker] POST /runners conflict for instance ${instanceId}: ${err.message}`);
@@ -70,6 +103,13 @@ export function registerRunnerRoutes(app: FastifyInstance, runnerManager: Runner
     }
   });
 
+  // Registry enumeration (#286): the control plane's reverse reconciliation lists this worker's
+  // runners to find ones whose instance record it has lost. READY + STARTING, see
+  // RunnerManager.getAllRunnerSummaries. Auth is the server's global onRequest hook — no change.
+  app.get('/runners', (_req, reply) => {
+    return reply.status(200).send({ runners: runnerManager.getAllRunnerSummaries() });
+  });
+
   // Recovery lookup for an ambiguous POST /runners outcome. `instanceRunners` is populated
   // before the launcher is awaited, while `runners` is populated only after startup succeeds,
   // so the two maps distinguish a still-running cold start (202) from a ready runner (200)
@@ -77,6 +117,19 @@ export function registerRunnerRoutes(app: FastifyInstance, runnerManager: Runner
   app.get<{ Params: { instanceId: string } }>(
     '/runners/by-instance/:instanceId/status',
     (req, reply) => {
+      // A failed launch whose process could not be confirmed dead (#288) outranks both registry
+      // lookups: the instance slot was rolled back, so without this the control plane would see
+      // STARTING (sealed log buffer) and then 404 while the process may still hold VRAM. Only the
+      // ids are returned — there is no endpoint to recover, and the caller must DELETE the runner.
+      const retained = runnerManager.getRetainedLaunchForInstance(req.params.instanceId);
+      if (retained) {
+        return reply.status(200).send({
+          instanceId: req.params.instanceId,
+          runnerId: retained.runnerId,
+          state: 'FAILED',
+        });
+      }
+
       const runnerId = runnerManager.getRunnerIdForInstance(req.params.instanceId);
       if (!runnerId) {
         return reply.status(404).send({

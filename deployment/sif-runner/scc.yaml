@@ -1,15 +1,22 @@
 # The mild custom SCC that unlocks in-container user namespaces (ADR-016, spike §5/§9.1).
-# It is restricted-v2 with the single change of permitting seccomp `Unconfined` — that removes the
-# RuntimeDefault seccomp filter that blocks Apptainer's userns creation. NO privilege, NO added
-# caps beyond NET_BIND_SERVICE, NO hostUsers:false. Grant only to the worker ServiceAccount.
+# It is restricted-v2 with two deliberate deltas: seccomp `Unconfined` (the userns unlock —
+# removes the RuntimeDefault filter blocking Apptainer's userns creation) and `fsGroup: RunAsAny`
+# (gid-0 writes to a group-writable /scratch under the arbitrary UID). `supplementalGroups` is
+# `MustRunAs` — deliberately tighter than stock (`RunAsAny`), so a pod may only carry the
+# namespace's allocated group and cannot request an arbitrary one; validated on OKD for the
+# worker and the librarian (#315, 2026-12-09). NO privilege, NO added caps, NO hostUsers:false.
+# Grant only to the worker ServiceAccount.
 apiVersion: security.openshift.io/v1
 kind: SecurityContextConstraints
 metadata:
   name: sardeenz-sif-runner
   annotations:
     kubernetes.io/description: >-
-      restricted-v2 plus seccomp Unconfined, for Sardeenz worker Pods that run Apptainer with an
-      in-container user namespace to exec engine SIFs. No privilege, no added capabilities.
+      restricted-v2 plus two deliberate deltas, for Sardeenz worker Pods that run Apptainer
+      with an in-container user namespace to exec engine SIFs — seccomp Unconfined (the userns
+      unlock) and fsGroup RunAsAny (gid-0 writes to a group-writable /scratch). supplementalGroups
+      is MustRunAs, tighter than stock: the namespace's allocated group is assigned and no other
+      may be requested (validated on OKD, #315). No privilege, no added capabilities.
 allowHostDirVolumePlugin: false
 allowHostIPC: false
 allowHostNetwork: false
@@ -17,7 +24,6 @@ allowHostPID: false
 allowHostPorts: false
 allowPrivilegeEscalation: false
 allowPrivilegedContainer: false
-allowedCapabilities: [NET_BIND_SERVICE]
 requiredDropCapabilities: [ALL]
 # RunAsAny so the worker/librarian Pods can request fsGroup: 0 (group-writable /scratch for the
 # arbitrary UID). MustRunAs without an explicit range derives from the namespace SCC annotation,
@@ -25,7 +31,11 @@ requiredDropCapabilities: [ALL]
 fsGroup: { type: RunAsAny }
 runAsUser: { type: MustRunAsRange }
 seLinuxContext: { type: MustRunAs }
-supplementalGroups: { type: RunAsAny }
+# Tighter than stock restricted-v2 (`RunAsAny`): `MustRunAs` without an explicit range derives
+# the allowed set from the namespace's `openshift.io/sa.scc.supplemental-groups` annotation and
+# assigns its first group to the pod. No Sardeenz pod selects a supplemental group, and the worker,
+# the librarian and Apptainer all work with the assigned group (validated on OKD, #315).
+supplementalGroups: { type: MustRunAs }
 seccompProfiles: [runtime/default, unconfined]
 readOnlyRootFilesystem: false
 volumes:

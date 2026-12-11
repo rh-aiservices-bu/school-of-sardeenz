@@ -30,7 +30,7 @@ Phase 0          Phase 1          Phase 2          Phase 3        Phase 3.5     
 Contracts   ──►  Proxy       ──►  Control Plane ──►  Dashboard  ──►  UI Polish  ──►  Dev Worker  ──►  SIF Runners ──►  kvcached
 (spec only)      (Rust)           (TypeScript)       (React)        (chrome)        (dev tooling)    (Apptainer)      co-location
                                                                                                           │
-                                                                                          Milestones M2 … M13 (backlog track)
+                                                                                          Milestones M2 … M20 (backlog track)
 ```
 
 Phases are sequential because each depends on the output of the previous one. Phases 3 and 4 have limited overlap potential (the dashboard can begin while the runtime work starts), but the critical path runs through Phases 0 → 1 → 2.
@@ -113,7 +113,7 @@ Lifecycle management (drain, stop) is a worker-level concern — the control pla
 
 #### Definition of Done
 
-- [ ] Proxy routes requests to active models with < 1ms overhead (p99, excluding network transit)
+- [x] Proxy routes requests to active models with < 1ms overhead (p99, excluding network transit) — [measured on loopback](../architecture/components/proxy.md#measured-overhead)
 - [x] Connection parking works end-to-end: client sends request → proxy parks → model wakes → client receives response, with no client-side retry needed
 - [x] Thundering herd: 100 concurrent requests to the same sleeping model produce exactly 1 wake trigger
 - [x] Circuit breaker trips after configurable failure threshold and recovers after backoff
@@ -390,8 +390,8 @@ two vLLM runners can share a GPU via kvcached (spike Gate 9); Phase 5 turns that
 policy: which models may co-locate, how much oversubscription is allowed, and how eviction reacts
 when a shared pool is under pressure.
 
-**Status:** not started. Detailed scope will be written as `phase5.md` when the milestone backlog
-in front of it (M13) is closed.
+**Status:** the phase plan and its on-cluster verification recipe (Gate 9b, deploy-only) live in
+[`phase5.md`](phase5.md).
 
 **Dependencies:** Phase 4 complete; measured-only VRAM telemetry (#163/#164) so pool pressure is
 observed, not estimated; per-device kvcached pool reporting from the runner contract.
@@ -401,8 +401,22 @@ observed, not estimated; per-device kvcached pool reporting from the runner cont
 ## Milestone Track
 
 Alongside the phases, issues from the full audit (August 2026) are grouped into GitHub milestones
-and executed one milestone per branch, merged to `dev`. M2 through M12 are complete; M13 is next.
-The list of themes and what each delivered is maintained in [`status.md`](status.md).
+and executed one milestone per branch, merged to `dev`. M2 through M15 are merged (M15 — Security
+Hardening — Cluster & Auth — via #270/#271), M17 merged via #275, and M19's Phase 5 via #281 with
+its on-cluster Gate 9b run recorded; M16 is complete — #242 (async wake eviction), #245
+(parking-herd fast-fail), #240 (crashed-worker Redis key leak / join-leave flap), #254
+(phantom device-memory gauge series), #246 (protocol-family admission) and #258
+(control-plane/proxy cleanups, two PRs) all merged — after its early P1/P2 merges
+#286/#288 (via #292/#294). In M19 the image/supply-chain half (#266 via #316) and the ADR-016/SCC
+wording (#267 via #318) are merged, the four Gate 9b follow-ups (#286–#289) are all fixed
+(#287's published-image republish is the remaining operational step), and the docs/contracts items
+merged too (#249 via #319, #248 via #320, #268 closed — fix via #273). What remains is #315
+(cluster-only) and the deploy-only vLLM SIF republish/rollout. M18 (CI & test infrastructure)
+merged via #324, M20 (Dashboard Performance & Resilience) via #326, M21 (Failure-Mode Resilience)
+via #345, M22 (Security Posture & Supply Chain) via #344, M23 (High Availability & Operability) via
+#360 and M24 (Encrypted Internal Hops & Weights Lifecycle) via #374…#380. M25 (Backlog Hardening)
+is complete on its milestone branch and awaiting the owner's push and PR. The
+list of themes and what each delivered is maintained in [`status.md`](status.md).
 
 ---
 
@@ -416,11 +430,11 @@ All inter-component communication is defined by OpenAPI specs in `packages/contr
 
 ### Testing Strategy
 
-| Level       | Scope                              | Tooling                                                                 |
-| ----------- | ---------------------------------- | ----------------------------------------------------------------------- |
-| Unit        | Individual functions and modules   | Vitest (TypeScript), `cargo test` (Rust)                                |
-| Integration | Component against real data stores | Vitest + test containers (TypeScript), integration test harness (Rust)  |
-| E2E         | Full system workflows              | Playwright (dashboard), custom harness (proxy + control plane + runner) |
+| Level       | Scope                              | Tooling                                                                                                            |
+| ----------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Unit        | Individual functions and modules   | Vitest (TypeScript), `cargo test` (Rust)                                                                           |
+| Integration | Component against real data stores | Vitest against real Postgres + Valkey (compose locally, service containers in CI), integration test harness (Rust) |
+| E2E         | Full system workflows              | Playwright (dashboard), custom harness (proxy + control plane + runner)                                            |
 
 Integration tests use real Redis and PostgreSQL instances — no mocks for data stores.
 
@@ -430,7 +444,11 @@ Every component exposes a Prometheus scrape endpoint from Phase 1 onward. Key me
 
 ### CI/CD
 
-The monorepo uses a unified Makefile. CI runs `make all` (typecheck + lint) and `make test` on every PR. OpenAPI validation (`redocly lint`) is part of the lint step. Generated types are committed to the repo so consumers don't need to run codegen.
+The monorepo uses a unified Makefile. CI (`.github/workflows/ci.yml`) runs the typecheck + lint
+quality job, unit tests, the Playwright e2e suite, the Python shim/conformance job, contract-codegen
+drift, and — since M18 — the control-plane integration suite against real Postgres + Valkey
+(blocking since its first green run). OpenAPI validation (`redocly lint`) is part of the lint step.
+Generated types are committed to the repo so consumers don't need to run codegen.
 
 ### Security Boundaries
 

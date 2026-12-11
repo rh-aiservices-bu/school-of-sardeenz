@@ -1,0 +1,43 @@
+{{- if and .Values.openshift.enabled .Values.openshift.createScc }}
+# restricted-v2 with two deliberate deltas (ADR-016): seccomp Unconfined (lets Apptainer create
+# its user namespace) and fsGroup RunAsAny (gid-0 writes to /scratch). supplementalGroups is
+# MustRunAs, tighter than stock. No privilege, no added capabilities. Cluster-scoped.
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: sardeenz-sif-runner
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+  annotations:
+    kubernetes.io/description: >-
+      restricted-v2 plus two deliberate deltas, for Sardeenz worker Pods that run Apptainer
+      with an in-container user namespace to exec engine SIFs — seccomp Unconfined (the userns
+      unlock) and fsGroup RunAsAny (gid-0 writes to a group-writable /scratch). supplementalGroups
+      is MustRunAs, tighter than stock: the namespace's allocated group is assigned and no other
+      may be requested (validated on OKD, #315). No privilege, no added capabilities.
+allowHostDirVolumePlugin: false
+allowHostIPC: false
+allowHostNetwork: false
+allowHostPID: false
+allowHostPorts: false
+allowPrivilegeEscalation: false
+allowPrivilegedContainer: false
+requiredDropCapabilities: [ALL]
+fsGroup: { type: RunAsAny }
+runAsUser: { type: MustRunAsRange }
+seLinuxContext: { type: MustRunAs }
+supplementalGroups: { type: MustRunAs }
+seccompProfiles: [runtime/default, unconfined]
+readOnlyRootFilesystem: false
+volumes:
+  - configMap
+  - csi
+  - downwardAPI
+  - emptyDir
+  - ephemeral
+  - persistentVolumeClaim
+  - projected
+  - secret
+users: []
+groups: []
+{{- end }}

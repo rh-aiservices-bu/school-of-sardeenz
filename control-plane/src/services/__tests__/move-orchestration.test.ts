@@ -63,13 +63,24 @@ function build(over: { barrier?: () => Promise<boolean>; op?: MoveOperation } = 
     }),
     getInstance: vi.fn((_model: string, id: string) => Promise.resolve(instances.get(id) ?? null)),
     getInstancesForModel: vi.fn(() => Promise.resolve([...instances.values()])),
-    transition: vi.fn((_model: string, id: string, state: ModelLifecycleState) => {
-      order.push(`transition:${state}`);
-      const current = instances.get(id)!;
-      const updated = { ...current, state };
-      instances.set(id, updated);
-      return Promise.resolve(updated);
-    }),
+    transition: vi.fn(
+      (
+        _model: string,
+        id: string,
+        state: ModelLifecycleState,
+        options?: { errorMessage?: string },
+      ) => {
+        order.push(`transition:${state}`);
+        const current = instances.get(id)!;
+        const updated = {
+          ...current,
+          state,
+          ...(options?.errorMessage ? { errorMessage: options.errorMessage } : {}),
+        };
+        instances.set(id, updated);
+        return Promise.resolve(updated);
+      },
+    ),
     setRunnerEndpoint: vi.fn(
       (
         _model: string,
@@ -153,6 +164,39 @@ function build(over: { barrier?: () => Promise<boolean>; op?: MoveOperation } = 
 }
 
 describe('MoveOrchestrationService', () => {
+  it('finish listeners get one success event and one failure event; a throwing listener is logged and does not break finish (#421)', async () => {
+    const ok = build();
+    const events: Array<{ success: boolean; failureMessage?: string; operationId: string }> = [];
+    ok.service.addFinishListener(() => {
+      throw new Error('listener bug');
+    });
+    ok.service.addFinishListener((e) =>
+      events.push({
+        success: e.success,
+        operationId: e.operation.operationId,
+        ...(e.failureMessage ? { failureMessage: e.failureMessage } : {}),
+      }),
+    );
+    await ok.service.resume('m1');
+    expect(events).toEqual([{ success: true, operationId: 'move-1' }]);
+    expect(ok.lifecycle.removeMoveOperation).toHaveBeenCalledTimes(1);
+
+    const op = { ...operation, phase: 'CUTTING_OVER' as const };
+    const bad = build({ op });
+    bad.instances.delete('inst-replacement');
+    const failures: Array<{ success: boolean; failureMessage?: string }> = [];
+    bad.service.addFinishListener((e) =>
+      failures.push({
+        success: e.success,
+        ...(e.failureMessage ? { failureMessage: e.failureMessage } : {}),
+      }),
+    );
+    await bad.service.resume('m1');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.success).toBe(false);
+    expect(typeof failures[0]?.failureMessage).toBe('string');
+  });
+
   it('waits for the proxy barrier before draining and removing the source', async () => {
     const { service, lifecycle, order } = build();
 
@@ -167,6 +211,41 @@ describe('MoveOrchestrationService', () => {
       'finish',
     ]);
     expect(lifecycle.removeMoveOperation).toHaveBeenCalledWith('m1', 'move-1');
+    expect(lifecycle.removeInstance).toHaveBeenCalledWith('m1', 'inst-source', 'runner-stopped');
+  });
+
+  it("audits a source record that names a runner but no worker as 'worker-unreachable'", async () => {
+    const op = { ...operation, phase: 'CUTTING_OVER' as const };
+    const { service, lifecycle, instances, stopRunner } = build({ op });
+    // The one shape that skips the stop block entirely: a runnerId with no owning workerId.
+    instances.set('inst-source', {
+      ...instance('inst-source', ModelLifecycleState.DRAINING, 'worker-1', 8000),
+      workerId: null,
+    });
+
+    await service.resume('m1');
+
+    expect(stopRunner).not.toHaveBeenCalled();
+    expect(lifecycle.removeInstance).toHaveBeenCalledWith(
+      'm1',
+      'inst-source',
+      'worker-unreachable',
+    );
+    expect(instances.has('inst-source')).toBe(false);
+  });
+
+  it("derives 'not-dispatched' for a source record that never named a runner", async () => {
+    const op = { ...operation, phase: 'CUTTING_OVER' as const };
+    const { service, lifecycle, instances } = build({ op });
+    instances.set('inst-source', {
+      ...instance('inst-source', ModelLifecycleState.DRAINING, 'worker-1', 8000),
+      runnerId: null,
+    });
+
+    await service.resume('m1');
+
+    expect(lifecycle.removeInstance).toHaveBeenCalledWith('m1', 'inst-source', 'not-dispatched');
+    expect(instances.has('inst-source')).toBe(false);
   });
 
   it('retains both instances and the durable transaction when the barrier is not acknowledged', async () => {
@@ -276,7 +355,7 @@ describe('MoveOrchestrationService', () => {
     expect(routingMap.addEndpoint).toHaveBeenCalledWith(
       'm1',
       expect.objectContaining({ runnerId: 'runner-recovered', port: 9001 }),
-      'openai',
+      undefined,
     );
     expect(instances.get('inst-replacement')?.state).toBe(ModelLifecycleState.ACTIVE);
     expect(memoryBudget.releaseInstanceReservations).toHaveBeenCalledWith('inst-replacement');
@@ -320,5 +399,74 @@ describe('MoveOrchestrationService', () => {
     expect(getRunnerByInstance).toHaveBeenCalledWith('inst-replacement');
     expect(instances.has('inst-replacement')).toBe(false);
     expect(lifecycle.removeMoveOperation).toHaveBeenCalledWith('m1', 'move-1');
+  });
+
+  // A retained failed launch (#288) is definitive: nothing more can arrive, so the replacement is
+  // failed at once and the zombie is stopped instead of being adopted as a routing endpoint.
+  it('stops a retained failed replacement launch and fails the replacement without an endpoint', async () => {
+    const op = {
+      ...operation,
+      phase: 'REPLACEMENT_STARTING' as const,
+      createdAt: new Date().toISOString(),
+    };
+    const { service, instances, lifecycle, routingMap, getRunnerByInstance, stopRunner, order } =
+      build({
+        op,
+      });
+    instances.set('inst-replacement', {
+      ...instance('inst-replacement', ModelLifecycleState.STARTING, 'worker-2', 9000),
+      runnerHost: null,
+      runnerPort: null,
+      runnerEnginePort: null,
+      runnerId: null,
+    });
+    getRunnerByInstance.mockResolvedValueOnce({
+      status: 'failed',
+      runnerId: 'runner-zombie',
+    });
+
+    await service.resume('m1');
+
+    expect(stopRunner).toHaveBeenCalledOnce();
+    expect(stopRunner).toHaveBeenCalledWith('runner-zombie');
+    expect(order).toContain(`transition:${ModelLifecycleState.ERROR}`);
+    expect(lifecycle.updateMoveOperation).toHaveBeenCalledWith('m1', 'move-1', {
+      phase: 'REPLACEMENT_CLEANUP',
+      errorMessage: 'replacement runner runner-zombie failed to start and was stopped',
+    });
+    expect(lifecycle.setRunnerEndpoint).not.toHaveBeenCalled();
+    expect(routingMap.addEndpoint).not.toHaveBeenCalled();
+    expect(instances.has('inst-replacement')).toBe(false);
+    expect(instances.get('inst-source')?.state).toBe(ModelLifecycleState.ACTIVE);
+  });
+
+  it('stops a retained failed launch during cleanup teardown and audits the stop', async () => {
+    const op = { ...operation, phase: 'REPLACEMENT_CLEANUP' as const };
+    const { service, lifecycle, instances, getRunnerByInstance, stopRunner } = build({ op });
+    instances.set('inst-replacement', {
+      ...instance('inst-replacement', ModelLifecycleState.ERROR, 'worker-2', 9000),
+      runnerHost: null,
+      runnerPort: null,
+      runnerEnginePort: null,
+      runnerId: null,
+      runnerStartAmbiguous: true,
+    });
+    getRunnerByInstance.mockResolvedValueOnce({
+      status: 'failed',
+      runnerId: 'runner-zombie',
+    });
+
+    await service.resume('m1');
+
+    expect(stopRunner).toHaveBeenCalledOnce();
+    expect(stopRunner).toHaveBeenCalledWith('runner-zombie');
+    // No endpoint is recorded for a launch that never became usable.
+    expect(lifecycle.setRunnerEndpoint).not.toHaveBeenCalled();
+    expect(lifecycle.removeInstance).toHaveBeenCalledWith(
+      'm1',
+      'inst-replacement',
+      'runner-stopped',
+    );
+    expect(instances.has('inst-replacement')).toBe(false);
   });
 });

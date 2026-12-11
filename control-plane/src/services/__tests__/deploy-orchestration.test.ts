@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import type { Mock } from 'vitest';
 import {
   ModelLifecycleState,
   ModelState,
@@ -61,28 +62,28 @@ function makeRunnerResponse(overrides: Partial<StartRunnerResponse> = {}): Start
 
 interface MockDeps {
   lifecycle: {
-    transition: ReturnType<typeof vi.fn>;
-    getInstance: ReturnType<typeof vi.fn>;
-    getInstancesForModel: ReturnType<typeof vi.fn>;
-    setRunnerEndpoint: ReturnType<typeof vi.fn>;
+    transition: Mock;
+    getInstance: Mock;
+    getInstancesForModel: Mock;
+    setRunnerEndpoint: Mock;
   };
   routingMap: {
-    setModelState: ReturnType<typeof vi.fn>;
-    addEndpoint: ReturnType<typeof vi.fn>;
-    removeModel: ReturnType<typeof vi.fn>;
+    setModelState: Mock;
+    addEndpoint: Mock;
+    removeModel: Mock;
   };
   workerPool: {
-    getWorker: ReturnType<typeof vi.fn>;
+    getWorker: Mock;
   };
   memoryBudget: {
-    releaseInstanceReservations: ReturnType<typeof vi.fn>;
+    releaseInstanceReservations: Mock;
   };
   workerClient: {
-    startRunner: ReturnType<typeof vi.fn>;
-    stopRunner: ReturnType<typeof vi.fn>;
+    startRunner: Mock;
+    stopRunner: Mock;
   };
   runnerClient: {
-    getHealth: ReturnType<typeof vi.fn>;
+    getHealth: Mock;
   };
 }
 
@@ -256,6 +257,24 @@ describe('DeployOrchestrationService', () => {
       );
     });
 
+    it('forwards allowUnsafeWeights into the worker StartRunnerRequest (#336)', async () => {
+      await service.deployModel(makeParams({ allowUnsafeWeights: true }));
+
+      expect(mocks.workerClient.startRunner).toHaveBeenCalledWith(
+        expect.objectContaining({ allowUnsafeWeights: true }),
+      );
+    });
+
+    it('omits allowUnsafeWeights from the start request by default (#336)', async () => {
+      await service.deployModel(makeParams());
+
+      const requestArg = mocks.workerClient.startRunner.mock.calls[0]?.[0] as
+        | Record<string, unknown>
+        | undefined;
+      // Absent and false are the same launch identity: nothing truthy reaches the worker.
+      expect(requestArg?.allowUnsafeWeights).toBeUndefined();
+    });
+
     it('releases the model reservation after transitioning to ACTIVE (#87)', async () => {
       await service.deployModel(makeParams());
 
@@ -290,6 +309,31 @@ describe('DeployOrchestrationService', () => {
         'test-model',
         ModelState.ACTIVE,
         Protocol.openai,
+      );
+    });
+
+    it('accepts a 200 reuse reply and persists the worker-returned runnerId', async () => {
+      mocks.workerClient.startRunner.mockResolvedValue(
+        makeRunnerResponse({ runnerId: 'runner-preexisting', reused: true }),
+      );
+
+      await service.deployModel(makeParams());
+
+      expect(mocks.lifecycle.setRunnerEndpoint).toHaveBeenCalledWith(
+        'test-model',
+        INSTANCE_ID,
+        expect.objectContaining({ runnerId: 'runner-preexisting' }),
+      );
+      expect(mocks.routingMap.addEndpoint).toHaveBeenCalledWith(
+        'test-model',
+        expect.objectContaining({ runnerId: 'runner-preexisting' }),
+        Protocol.openai,
+      );
+      expect(mocks.lifecycle.transition).toHaveBeenCalledWith(
+        'test-model',
+        INSTANCE_ID,
+        ModelLifecycleState.ACTIVE,
+        expect.any(Object),
       );
     });
 
@@ -478,6 +522,29 @@ describe('DeployOrchestrationService', () => {
       expect(mocks.memoryBudget.releaseInstanceReservations).not.toHaveBeenCalled();
     });
 
+    it('records the lost-reply message and retains capacity when the start reply is lost', async () => {
+      const lostReply = new Error(
+        'Worker start reply lost after 960s (TypeError: fetch failed (UND_ERR_HEADERS_TIMEOUT)); ' +
+          'the runner may still be starting',
+      );
+      mocks.workerClient.startRunner.mockRejectedValue(lostReply);
+
+      await expect(service.deployModel(makeParams())).rejects.toThrow(
+        /^Worker start reply lost after /,
+      );
+
+      expect(mocks.lifecycle.transition).toHaveBeenCalledWith(
+        'test-model',
+        INSTANCE_ID,
+        ModelLifecycleState.ERROR,
+        expect.objectContaining({
+          errorMessage: lostReply.message,
+          runnerStartAmbiguous: true,
+        }),
+      );
+      expect(mocks.memoryBudget.releaseInstanceReservations).not.toHaveBeenCalled();
+    });
+
     it.each([409, 500, 503])(
       'retains capacity when an HTTP %i response cannot prove that no runner exists',
       async (status) => {
@@ -532,6 +599,40 @@ describe('DeployOrchestrationService', () => {
         ModelLifecycleState.ACTIVE,
         expect.any(Object),
       );
+    });
+
+    it('dispatches exactly one startRunner when the health poll times out', async () => {
+      mocks.runnerClient.getHealth.mockResolvedValue({
+        state: RunnerState.STARTING,
+        activeRequests: 0,
+      });
+
+      // createService hardcodes a 5s timeout; build the short-timeout variant directly.
+      const shortTimeoutService = new DeployOrchestrationService(
+        mocks.lifecycle as unknown as ModelLifecycleService,
+        mocks.routingMap as unknown as RoutingMapService,
+        mocks.workerPool as unknown as WorkerPoolService,
+        mocks.memoryBudget as unknown as MemoryBudgetService,
+        () => mocks.workerClient as unknown as WorkerClient,
+        () => mocks.runnerClient as unknown as RunnerClient,
+        50,
+        10,
+      );
+
+      await expect(shortTimeoutService.deployModel(makeParams())).rejects.toMatchObject({
+        code: 'RUNNER_TIMEOUT',
+      });
+
+      // A timeout happens after the start reply arrived, so the CP never re-dispatches the start…
+      expect(mocks.workerClient.startRunner).toHaveBeenCalledTimes(1);
+      expect(mocks.lifecycle.transition).toHaveBeenCalledWith(
+        'test-model',
+        INSTANCE_ID,
+        ModelLifecycleState.ERROR,
+        expect.objectContaining({ errorMessage: expect.any(String) as string }),
+      );
+      // …and, since the start is not ambiguous, the capacity hold is released.
+      expect(mocks.memoryBudget.releaseInstanceReservations).toHaveBeenCalledWith(INSTANCE_ID);
     });
 
     it('accepts BUSY as a ready state', async () => {

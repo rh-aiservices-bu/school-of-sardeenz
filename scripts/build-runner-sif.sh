@@ -144,6 +144,8 @@ EOF
 
 publish_sif() {
   local source_ref oras_ref sif_work_dir build_sif_script name
+  local cosign_verify="${COSIGN_VERIFY:-false}"
+  local verify_args=()
   validate_common
   for name in SIF_NAME ORAS_REPOSITORY ORAS_TAG SIGN_SIF; do
     require_var "$name"
@@ -159,6 +161,29 @@ publish_sif() {
   if [[ "$SIGN_SIF" != "true" && "$SIGN_SIF" != "false" ]]; then
     echo "SIGN_SIF must be true or false" >&2
     exit 2
+  fi
+  # Source-image verification (#138, ADR-040): a half-configured trust anchor fails here, not
+  # silently downstream in build-sif.sh, and never degrades into "skipped".
+  if [[ "$cosign_verify" != "true" && "$cosign_verify" != "false" ]]; then
+    echo "COSIGN_VERIFY must be true or false" >&2
+    exit 2
+  fi
+  if [[ "$cosign_verify" == "true" ]]; then
+    if [[ -n "${COSIGN_KEY:-}" && ( -n "${COSIGN_IDENTITY_REGEXP:-}" || -n "${COSIGN_OIDC_ISSUER:-}" ) ]]; then
+      echo "COSIGN_KEY cannot be combined with COSIGN_IDENTITY_REGEXP/COSIGN_OIDC_ISSUER" >&2
+      exit 2
+    fi
+    if [[ -n "${COSIGN_KEY:-}" ]]; then
+      verify_args=(--cosign-key "$COSIGN_KEY")
+    elif [[ -n "${COSIGN_IDENTITY_REGEXP:-}" && -n "${COSIGN_OIDC_ISSUER:-}" ]]; then
+      verify_args=(
+        --cosign-identity-regexp "$COSIGN_IDENTITY_REGEXP"
+        --cosign-oidc-issuer "$COSIGN_OIDC_ISSUER"
+      )
+    else
+      echo "COSIGN_VERIFY=true needs COSIGN_IDENTITY_REGEXP and COSIGN_OIDC_ISSUER, or COSIGN_KEY" >&2
+      exit 2
+    fi
   fi
   if [[ ! -s "${RESULTS_DIR}/oci-image-ref" ]]; then
     echo "OCI build result is missing" >&2
@@ -179,7 +204,8 @@ publish_sif() {
     --name "$SIF_NAME" \
     --oras-ref "$oras_ref" \
     --sign "$SIGN_SIF" \
-    --modules-dir "${sif_work_dir}/published"
+    --modules-dir "${sif_work_dir}/published" \
+    "${verify_args[@]}"
   echo "==> Source commit: $(<"${RESULTS_DIR}/git-commit")"
   echo "==> Catalog source: ${oras_ref}"
 }

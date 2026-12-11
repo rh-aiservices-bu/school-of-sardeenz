@@ -16,6 +16,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     listenPort: 4000,
     logLevel: 'silent',
     controlPlaneUrl: 'http://cp.test',
+    serviceCaPath: '',
     redisUrl: 'redis://localhost:6379',
     redisKeyPrefix: 'sardeenz',
     prometheusUrl: 'http://prom.test',
@@ -25,6 +26,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     inferenceUrl: 'http://inference.test:8080',
     repoStatsUrl: 'https://api.github.com/repos/rh-aiservices-bu/school-of-sardeenz',
     maxConcurrentInferenceRequestsPerUser: 4,
+    upstreamTimeoutMs: 15_000,
     authMode: 'none',
     adminUsername: 'admin',
     adminPassword: 'admin-secret-should-never-leak',
@@ -36,6 +38,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     k8sApiUrl: '',
     namespace: 'sardeenz',
     controlPlaneApiToken: 'api-token-should-never-leak',
+    weightsApiToken: '',
     publicUrl: '',
     ...overrides,
   };

@@ -427,6 +427,100 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/model-export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export every model configuration as a portable document
+         * @description Builds a `SardeenzModelList` document from the model records: configuration only
+         *     (`modelName`, `displayName`, `servedModelName`, `runnerType`, `modelPath`,
+         *     `requiredMemory`, `deviceType`, `tensorParallel`, `engineConfig`, `engineArgs`,
+         *     `runtimeModule`, `pinned`, `allowCoLocation`, `allowUnsafeWeights`, `allowAutoMove`). Lifecycle state,
+         *     instances, placement, measured memory and timestamps are never exported. Instance-only
+         *     names (Redis instances with no configuration row) carry no configuration and are omitted.
+         *
+         *     `requiredMemory` is a placement input, never a measured or reserved figure. A legacy row
+         *     without one is exported as `0` and logged; importing that entry is rejected (the deploy
+         *     rule is `requiredMemory > 0`).
+         *
+         *     A read: any replica answers, including a follower. Not leader-gated.
+         */
+        get: operations["exportModels"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-imports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * In-flight imports plus the last 20 terminal ones, newest first
+         * @description Read-only; any replica answers from the shared Redis ledger.
+         */
+        get: operations["listModelImports"];
+        put?: never;
+        /**
+         * Validate and start one model import job (leader only)
+         * @description Validates the whole document before touching anything: the structural pass (`kind`,
+         *     `version`, entry field rules, duplicate `modelName`, caps), then every entry's weights
+         *     path (containment, refusal scan, marker check), then a preflight over every model the
+         *     plan would destroy. Nothing is stopped, deleted or created on a `400` or `409`.
+         *
+         *     On `202` the job runs detached and is observed by polling
+         *     `GET /api/v1/model-imports/{importId}` (no SSE event type exists for imports). Execution
+         *     is sequential; a failure after execution starts is reported per operation and is never
+         *     rolled back. At most one import may be `RUNNING` cluster-wide.
+         *
+         *     `400` `IMPORT_DOCUMENT_INVALID` with `details.reason` one of `unparseable`, `too-large`,
+         *     `too-many-models`, `invalid`; entry failures are in `details.errors` (all of them, up to
+         *     50). A request body over the 4 MiB transport limit is answered as `too-large`. A malformed
+         *     envelope (`mode`, `document`, `onExisting`) is `400` `INVALID_REQUEST` and nothing is
+         *     parsed. `409` `INVALID_STATE` with `details.reason` `import-in-progress` (plus
+         *     `details.importId`) or `import-blocked` (plus `details.blockers[]`). Leader-only: a
+         *     follower answers the retryable `503` `NOT_LEADER` before validating anything.
+         */
+        post: operations["startModelImport"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-imports/{importId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import id returned by `startModelImport`. */
+                importId: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Status of one import job (any replica)
+         * @description Read-only from the shared ledger; id validation happens before any Redis read.
+         */
+        get: operations["getModelImport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workers": {
         parameters: {
             query?: never;
@@ -505,6 +599,126 @@ export type paths = {
         get: operations["getClusterMemory"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rebalancing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Rebalancing mode, thresholds, pressured devices and recommendations
+         * @description Returns the effective rebalancing settings, the active policy and its boot-time
+         *     thresholds, the circuit breaker, every device currently in a pressure episode, and
+         *     the recommendation history: every non-terminal record plus the most recent 50
+         *     terminal ones, newest first.
+         *
+         *     A read: any replica answers, including a follower. Not leader-gated. The settings
+         *     come from Postgres and the episodes/recommendations from the leader-written shared
+         *     ledger. When Postgres is unreachable the route answers `503` (`code:
+         *     DATABASE_ERROR`) rather than fabricating `source: default`. Consumers refetch on a
+         *     `REBALANCE_STATE_CHANGED` cluster event.
+         */
+        get: operations["getRebalancingStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rebalancing/mode": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the rebalancing mode (off, advisory, automatic)
+         * @description Stores the rebalancing mode in the runtime settings store and returns the new
+         *     settings (`source: stored`, with `updatedAt` and the asserted actor as
+         *     `updatedBy`, ADR-035). Every replica reads the stored value; the leader's tick
+         *     observes it within one reconciliation tick. Emits a `REBALANCE_STATE_CHANGED`
+         *     cluster event (`reason: mode-changed`) and an info notification, and is audited.
+         *
+         *     Not leader-gated: it is a Postgres write that any replica can serve (ADR-037
+         *     reserves the gate for leader-only work). When Postgres is unreachable the route
+         *     answers `503` (`code: DATABASE_ERROR`) and nothing is stored.
+         */
+        put: operations["setRebalancingMode"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rebalancing/recommendations/{recommendationId}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Recommendation id (`RebalanceRecommendation.id`). */
+                recommendationId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply a proposed recommendation by starting its move (leader only)
+         * @description Starts the recommended move through the ordinary move transaction (the same
+         *     initiation as `POST /api/v1/models/{modelName}/instances/{instanceId}/move`, which
+         *     re-validates everything) with the request's asserted actor, then marks the record
+         *     `APPLYING` (`initiatedBy` = that actor) and answers `202`. Poll
+         *     `GET /api/v1/rebalancing` or the model detail for progress; the record settles to
+         *     `APPLIED` or `FAILED`.
+         *
+         *     Leader-only: a `503 NOT_LEADER` is thrown before any work, so nothing moved and
+         *     the request is safe to retry (the dashboard BFF retries it, ADR-037). The id is
+         *     validated before any ledger read. Only a `PROPOSED` record can be applied
+         *     (`409`, `details.reason: recommendation-not-proposed`). A refusal from the move
+         *     initiation (for example `move-in-progress`, `identical-source-placement`,
+         *     `PLACEMENT_FAILED`) is passed through unchanged with its own status, code and
+         *     `details`, and the record stays `PROPOSED`.
+         */
+        post: operations["applyRebalanceRecommendation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rebalancing/recommendations/{recommendationId}/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Recommendation id (`RebalanceRecommendation.id`). */
+                recommendationId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Dismiss a proposed recommendation (leader only)
+         * @description Marks a `PROPOSED` record `DISMISSED`. A dismissal suppresses new proposals for that
+         *     device until its pressure episode closes. Audited with the asserted actor.
+         *
+         *     Leader-only: a `503 NOT_LEADER` is thrown before any work and the request is safe
+         *     to retry (ADR-037). The id is validated before any ledger read.
+         */
+        post: operations["dismissRebalanceRecommendation"];
         delete?: never;
         options?: never;
         head?: never;
@@ -602,8 +816,11 @@ export type paths = {
         /**
          * Uninstall an imported runner (delete its SIF)
          * @description Removes the imported SIF for catalog entry `id` from the module store.
-         *     Rejected with `409` if a runner started from that module is currently
-         *     running (in use).
+         *     Rejected with `409 MODULE_IN_USE` if a runner started from that module is
+         *     currently running (in use), or if an import for that entry is in
+         *     progress on the serving replica: imports are owned by the leader process,
+         *     so a removal never cancels or interleaves with a publish — retry once the
+         *     import finishes.
          */
         delete: operations["uninstallRunner"];
         options?: never;
@@ -621,15 +838,121 @@ export type paths = {
         /**
          * Browse the shared model-weights directory
          * @description Lists the immediate subdirectories of the model-weights directory
-         *     (`SARDEENZ_WEIGHTS_DIR`) at the given relative `path`, so the dashboard
-         *     can offer a folder picker for the model path. Directories that look
-         *     like a model (they contain `config.json`, `*.safetensors`, `*.gguf`,
-         *     etc.) are flagged with `isModelDir` and are directly selectable. The
-         *     `path` query is resolved relative to the weights root and is rejected
-         *     (`400`) if it escapes it. A missing weights root yields an empty
-         *     listing rather than an error.
+         *     (`SARDEENZ_WEIGHTS_DIR`) at the given relative `path`, so the dashboard can
+         *     offer a folder picker for the model path and render the Weights page. Each
+         *     entry reports its root-relative `relativePath`, a bounded `sizeBytes` and
+         *     `fileCount` (nested walk capped at 4 directory levels, 5000 regular files per
+         *     entry and 20000 regular files per listing response across all entries, at most
+         *     4 entries scanned concurrently, symlinks not followed, `sizeCapped` when a cap
+         *     or an unreadable directory stopped the measurement) and filename-only
+         *     `manifestHints` — no file is opened. Directories that directly contain a
+         *     documented weights marker (a framework config file, a `*.index.json` manifest
+         *     or an allowed weight format) are flagged with `isModelDir` and are directly
+         *     selectable; pickle formats (`.bin`, `.pt`, `.pth`) are refused formats, not
+         *     markers. The `path` query is resolved relative to the weights root and is
+         *     rejected (`400`) if it escapes it syntactically or resolves outside it through
+         *     a symlink (both sides are `realpath(2)`-resolved). A missing weights root
+         *     yields an empty listing rather than an error.
          */
         get: operations["browseWeights"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/weights/placements": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List weights placements
+         * @description Returns the in-flight placements plus the last 20 terminal ones, newest first.
+         *     Read-only: this accepts the shared `SARDEENZ_API_TOKEN`. The store is
+         *     process-local, so the listing is what the serving replica knows.
+         */
+        get: operations["listWeightsPlacements"];
+        put?: never;
+        /**
+         * Pull and place a weights artifact (leader only)
+         * @description Starts an asynchronous placement of one model directory: the control plane
+         *     streams the single digest-verified layer of the digest-pinned ORAS artifact
+         *     `reference`, extracts it into `<weights>/.staging/<name>.<random>` with a
+         *     hardened reader, writes the `.sardeenz-weights.json` provenance sidecar inside
+         *     that staging directory, and promotes the directory into `<weights>/<name>` with
+         *     one atomic `rename(2)`. Progress is published on the SSE event stream as
+         *     `WEIGHTS_PLACEMENT_*` events and is also readable from the status endpoint.
+         *
+         *     Leader-only: every write is performed by the serving replica holding the
+         *     leader Lease, so a `503 NOT_LEADER` is thrown before any work and the request
+         *     is safe to retry (the dashboard BFF retries it, ADR-037). Statuses are
+         *     process-local — after a leader change a previously returned `id` answers `404`.
+         *
+         *     This route requires the dedicated `SARDEENZ_WEIGHTS_API_TOKEN` (held by the
+         *     dashboard BFF only), not the shared `SARDEENZ_API_TOKEN`: it is the one write
+         *     path the shared token cannot reach (ADR-042). A control plane with no weights
+         *     token configured answers `503 PLACEMENT_FAILED` and accepts nothing.
+         */
+        post: operations["startWeightsPlacement"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/weights/placements/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Placement id returned by `startWeightsPlacement`. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read one weights placement status
+         * @description Read-only (shared `SARDEENZ_API_TOKEN`). Statuses are process-local: an id from a
+         *     previous leader answers `404`.
+         */
+        get: operations["getWeightsPlacement"];
+        put?: never;
+        post?: never;
+        /**
+         * Cancel an in-flight weights placement (leader only)
+         * @description Aborts the job and removes its staging directory; nothing becomes visible under
+         *     `<weights>/`. Leader-only, and authorised by the dedicated
+         *     `SARDEENZ_WEIGHTS_API_TOKEN` like the submit route (ADR-042).
+         */
+        delete: operations["cancelWeightsPlacement"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/weights/provenance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the placement provenance of a weights directory
+         * @description Reads the `.sardeenz-weights.json` sidecar the platform wrote inside a placed
+         *     directory. It **records** the artifact reference, the layer digest, the asserted
+         *     actor and the placement time; it is not a signature and grants nothing
+         *     (ADR-032, ADR-042). Read-only (shared `SARDEENZ_API_TOKEN`).
+         *
+         *     `404` means "no platform placement is recorded" (a directory placed before this
+         *     feature, or a hand-edited sidecar), never a platform error.
+         */
+        get: operations["getWeightsProvenance"];
         put?: never;
         post?: never;
         delete?: never;
@@ -761,6 +1084,42 @@ export type components = {
         WorkerStatus: WorkerStatus;
         /**
          * @description Type of cluster event emitted on the SSE stream.
+         *
+         *     - `RUNNER_ORPHANED` — a runner existed/was stopped without a
+         *       control-plane instance record to account for it. `data.reason` is
+         *       `record-dropped`, `unclaimed`, or `mass-divergence`, and determines
+         *       the shape of the rest of `data`:
+         *       - `record-dropped` — one instance record deleted while its runner's
+         *         fate was unconfirmed: singular `instanceId`, `runnerId`,
+         *         `disposition`.
+         *       - `unclaimed` — one leaked runner stopped: singular `runnerId`,
+         *         `instanceId`, `modelName`.
+         *       - `mass-divergence` — refusal, because the control plane held no
+         *         runtime state to compare against: neither instance records nor
+         *         ledger rows (runner sweep), or no instance records at all while
+         *         ledger rows exist (instance-table guard). Plural `runnerIds` and
+         *         `modelNames` arrays covering every affected runner on the event's
+         *         `workerId` (runner sweep), or plural `instanceIds` and `modelNames`
+         *         arrays with no `workerId` (instance-table guard — cluster-wide).
+         *
+         *     - `RECOVERY_STALLED` — a ledger row whose worker has not returned for
+         *       `stalledAfterTicks` reconciliation ticks: `data.reason` is
+         *       `recovery-stalled` with `instanceIds` / `modelNames` arrays carrying
+         *       exactly one entry each (one event per instance per stall episode)
+         *       and `stalledTicks`. The operator remedy is deleting the model
+         *       through the leader-gated API.
+         *
+         *     - `WEIGHTS_PLACEMENT_{STARTED,PROGRESS,COMPLETED,FAILED,CANCELLED}` — one
+         *       weights placement (ADR-042) changed state. `data` carries `id`, `name`,
+         *       `reference`, `state`, `percentComplete` and, on failure, `error`.
+         *
+         *     - `REBALANCE_STATE_CHANGED` — the rebalancing state changed (ADR-045). `data` is
+         *       `RebalanceStateChangedData` (`reason`, `recommendationId?`, `workerId?`,
+         *       `deviceIndex?`); `recommendationId` is present for `recommendation-updated`,
+         *       and `workerId` / `deviceIndex` for the episode and `no-target` reasons. The
+         *       top-level `ClusterEvent.workerId` is unset for this event; `data.workerId` and
+         *       `data.deviceIndex` are authoritative. The event is a change signal only: consumers refetch
+         *       `GET /api/v1/rebalancing`.
          * @enum {string}
          */
         ClusterEventType: ClusterEventType;
@@ -880,8 +1239,42 @@ export type components = {
              * @default false
              */
             pinned: boolean;
+            /**
+             * @description Opt-in to kvcached elastic co-location: this model's instances may
+             *     be placed on a device past naive byte-sum capacity when every
+             *     instance already resident on that device (including sleeping ones)
+             *     belongs to a runner type declaring kvCacheElasticSharing on the
+             *     target worker, and the device reports a kvcached pool. Headroom is
+             *     bounded by the control plane's oversubscription cap. Default
+             *     false: bytes must fit (unchanged placement).
+             * @default false
+             */
+            allowCoLocation: boolean;
+            /**
+             * @description Opt-in to loading pickle-based weight formats (.bin, .pt, .pth,
+             *     .ckpt, .pkl, .pickle, .joblib). These formats deserialize with
+             *     pickle and can execute arbitrary code on the worker, so the runner
+             *     shim refuses them at startup unless this is true. Safetensors,
+             *     ONNX, GGUF and XGBoost .bst are unaffected. Persisted on the model
+             *     record so every later start keeps the opt-in, and delivered to the
+             *     runner as SARDEENZ_ALLOW_UNSAFE_WEIGHTS=1.
+             * @default false
+             */
+            allowUnsafeWeights: boolean;
+            /**
+             * @description Whether automatic rebalancing (ADR-045) may relocate this model's instances
+             *     to relieve memory pressure on a shared device. Independent of `pinned`:
+             *     pinning forbids eviction, while a move keeps the model serving. Default true.
+             *     When false the model is never a candidate for an automatic or recommended
+             *     move; a manual move through the move route is unaffected.
+             * @default true
+             */
+            allowAutoMove: boolean;
         };
-        /** @description Complete replacement for a stopped model's mutable configuration. */
+        /**
+         * @description Complete replacement for a stopped model's mutable configuration. `allowAutoMove`
+         *     is the one optional flag: when absent the stored value is kept.
+         */
         ModelConfigurationUpdateRequest: {
             displayName?: components["schemas"]["ModelDeploymentRequest"]["displayName"];
             servedModelName?: components["schemas"]["ModelDeploymentRequest"]["servedModelName"];
@@ -894,6 +1287,10 @@ export type components = {
             engineArgs?: components["schemas"]["ModelDeploymentRequest"]["engineArgs"];
             runtimeModule?: components["schemas"]["ModelDeploymentRequest"]["runtimeModule"];
             pinned: components["schemas"]["ModelDeploymentRequest"]["pinned"];
+            allowCoLocation: components["schemas"]["ModelDeploymentRequest"]["allowCoLocation"];
+            allowUnsafeWeights: components["schemas"]["ModelDeploymentRequest"]["allowUnsafeWeights"];
+            /** @description Allow the automatic rebalancer to move this model (ADR-045). Absent keeps the stored value. */
+            allowAutoMove?: boolean;
         };
         /**
          * @description Response after a deployment request is accepted. The model is now
@@ -926,6 +1323,170 @@ export type components = {
             previousState?: components["schemas"]["ModelLifecycleState"];
             /** @description Human-readable status message. */
             message?: string;
+        };
+        /**
+         * @description Portable model-list document. A wrapper object (not a bare array) so `kind` and `version`
+         *     gate forward compatibility: an importer refuses a different discriminator or version.
+         */
+        ModelExportDocument: {
+            /**
+             * @description Fixed document discriminator.
+             * @enum {string}
+             */
+            kind: ModelExportDocumentKind;
+            /**
+             * @description Document format version.
+             * @enum {integer}
+             */
+            version: ModelExportDocumentVersion;
+            /**
+             * Format: date-time
+             * @description When the document was built. Informational; an import ignores it.
+             */
+            exportedAt: string;
+            models: components["schemas"]["ModelExportEntry"][];
+        };
+        /**
+         * @description The deployable configuration of one model — exactly the fields `POST /api/v1/models`
+         *     accepts, and nothing about runtime state, instances, placement, measured memory or
+         *     timestamps. Absent optional fields are omitted, never `null`.
+         */
+        ModelExportEntry: {
+            /**
+             * @description Configuration name and the duplicate key for an import. Uniqueness is decided on this
+             *     field only (exact, case-sensitive); `displayName` and `servedModelName` are never
+             *     uniqueness inputs.
+             */
+            modelName: string;
+            displayName?: components["schemas"]["ModelDeploymentRequest"]["displayName"];
+            servedModelName?: components["schemas"]["ModelDeploymentRequest"]["servedModelName"];
+            runnerType: components["schemas"]["ModelDeploymentRequest"]["runnerType"];
+            modelPath: components["schemas"]["ModelDeploymentRequest"]["modelPath"];
+            requiredMemory: components["schemas"]["ModelDeploymentRequest"]["requiredMemory"];
+            deviceType?: components["schemas"]["ModelDeploymentRequest"]["deviceType"];
+            tensorParallel?: components["schemas"]["ModelDeploymentRequest"]["tensorParallel"];
+            engineConfig?: components["schemas"]["ModelDeploymentRequest"]["engineConfig"];
+            engineArgs?: components["schemas"]["ModelDeploymentRequest"]["engineArgs"];
+            runtimeModule?: components["schemas"]["ModelDeploymentRequest"]["runtimeModule"];
+            pinned?: components["schemas"]["ModelDeploymentRequest"]["pinned"];
+            allowCoLocation?: components["schemas"]["ModelDeploymentRequest"]["allowCoLocation"];
+            allowUnsafeWeights?: components["schemas"]["ModelDeploymentRequest"]["allowUnsafeWeights"];
+            allowAutoMove?: components["schemas"]["ModelDeploymentRequest"]["allowAutoMove"];
+        };
+        /**
+         * @description How an import treats the existing inventory.
+         *
+         *     - `MERGE` — apply the document to the current models, honouring `onExisting`
+         *     - `REPLACE_ALL` — stop and delete every existing model, then deploy the document
+         * @enum {string}
+         */
+        ModelImportMode: ModelImportMode;
+        /**
+         * @description Merge behaviour for a `modelName` that already exists. Ignored for `REPLACE_ALL`.
+         *     `KEEP` skips the entry (the existing model is untouched); `REPLACE` stops and deletes it
+         *     before creating the entry.
+         * @enum {string}
+         */
+        ModelImportExistingPolicy: ModelImportExistingPolicy;
+        /**
+         * @description One import submission. `document` is the raw export document (YAML or JSON), not an
+         *     object: the control plane owns the format, parses it once and normalizes it.
+         */
+        ModelImportRequest: {
+            mode: components["schemas"]["ModelImportMode"];
+            /**
+             * @description Merge duplicate policy. Defaults to `KEEP`; ignored for `REPLACE_ALL`.
+             *
+             *     Note for generated clients: a property carrying `default` is emitted as **required**
+             *     by the generator (openapi-typescript), the same as `tensorParallel` in
+             *     `ModelDeploymentRequest`. The control plane still accepts an omitted value and applies
+             *     `KEEP`; only the generated type insists on it.
+             * @default KEEP
+             */
+            onExisting: components["schemas"]["ModelImportExistingPolicy"];
+            /**
+             * @description Raw YAML or JSON export document (`kind: SardeenzModelList`, `version: 1`). Capped at
+             *     1048576 UTF-8 bytes; the HTTP body is bounded at 4 MiB on both hops so the JSON-escaped
+             *     text fits.
+             * @example kind: SardeenzModelList
+             *     version: 1
+             *     exportedAt: '2026-12-10T12:34:56.789Z'
+             *     models:
+             *       - modelName: meta-llama/Llama-3.1-8B-Instruct
+             *         runnerType: vllm
+             *         modelPath: /weights/meta-llama/Llama-3.1-8B-Instruct
+             *         requiredMemory: 17179869184
+             */
+            document: string;
+        };
+        /**
+         * @description State of one import job.
+         *
+         *     - `RUNNING` — the plan is executing
+         *     - `SUCCEEDED` — every operation succeeded (skips count as success)
+         *     - `PARTIAL` — the run completed with at least one failed operation
+         *     - `FAILED` — the run aborted before completing every operation
+         *     - `INTERRUPTED` — a leader change resolved the job; completed operations keep their result
+         * @enum {string}
+         */
+        ModelImportState: ModelImportState;
+        /**
+         * @description One planned operation. `DELETE` stops and deletes an existing model, `CREATE` deploys one
+         *     document entry (exactly one instance), `SKIP` leaves a merge duplicate untouched.
+         * @enum {string}
+         */
+        ModelImportAction: ModelImportAction;
+        /**
+         * @description Per-operation state. `SKIPPED` is the terminal state of a `SKIP` operation; a `DELETE` or
+         *     `CREATE` ends `SUCCEEDED` or `FAILED`.
+         * @enum {string}
+         */
+        ModelImportOperationState: ModelImportOperationState;
+        ModelImportOperation: {
+            /** @description The configuration name this operation acts on. */
+            modelName: string;
+            action: components["schemas"]["ModelImportAction"];
+            state: components["schemas"]["ModelImportOperationState"];
+            /** @description Failure reason or other human-readable detail; absent on success. */
+            message?: string;
+        };
+        /** @description Planned and settled counts. `skip` counts skip operations (always successful). */
+        ModelImportSummary: {
+            delete: {
+                planned: number;
+                succeeded: number;
+                failed: number;
+            };
+            create: {
+                planned: number;
+                succeeded: number;
+                failed: number;
+            };
+            skip: number;
+        };
+        /**
+         * @description One import job. Published by the shared Redis ledger: in-flight jobs plus the last 20
+         *     terminal ones are served to every replica.
+         */
+        ModelImportStatus: {
+            /** @description Import id (uuid). */
+            importId: string;
+            state: components["schemas"]["ModelImportState"];
+            mode: components["schemas"]["ModelImportMode"];
+            onExisting: components["schemas"]["ModelImportExistingPolicy"];
+            /** Format: date-time */
+            startedAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            /**
+             * Format: date-time
+             * @description Set when the job reaches a terminal state.
+             */
+            finishedAt?: string;
+            /** @description Terminal summary ("3 deleted, 4 created, 2 skipped, 1 failed") or interruption note. */
+            message?: string;
+            operations: components["schemas"]["ModelImportOperation"][];
+            summary: components["schemas"]["ModelImportSummary"];
         };
         /**
          * @description Summary information for a model in the list view. A model may have
@@ -1096,6 +1657,25 @@ export type components = {
             engineConfig?: {
                 [key: string]: unknown;
             };
+            /**
+             * @description Whether the model opted in to kvcached elastic co-location
+             *     (see ModelDeploymentRequest.allowCoLocation). Present in the
+             *     detail payload so the edit form can hydrate the switch.
+             */
+            allowCoLocation?: boolean;
+            /**
+             * @description Whether the model opted in to pickle-based (unsafe) weight formats
+             *     (see ModelDeploymentRequest.allowUnsafeWeights). Present in the
+             *     detail payload so the edit form can hydrate the switch.
+             */
+            allowUnsafeWeights?: boolean;
+            /**
+             * @description Whether automatic rebalancing may relocate this model
+             *     (see ModelDeploymentRequest.allowAutoMove). Present in the
+             *     detail payload so the edit form can hydrate the switch; readers
+             *     treat an absent value as true (the default).
+             */
+            allowAutoMove?: boolean;
             /** @description Ordered CLI tokens passed verbatim to the engine. */
             engineArgs?: string[];
             /**
@@ -1208,7 +1788,11 @@ export type components = {
             /**
              * @description Measured state of the kvcached elastic KV-cache pool on this
              *     device (prealloc/used/free breakdown), relayed from the worker's
-             *     memory report. Telemetry only — never feeds placement math.
+             *     memory report. Since Phase 5 (#276), the placement pipeline's
+             *     elastic co-location branch reads `freeBytes`/`preallocBytes` as
+             *     bounded headroom (see `allowCoLocation` on
+             *     ModelDeploymentRequest); every other consumer — and all
+             *     non-elastic placement math — treats it as telemetry only.
              *     Absent when no kvcached pool is reported for this device; absent
              *     means absent, not zero.
              */
@@ -1253,7 +1837,11 @@ export type components = {
              * @description Measured device memory consumed by this instance, in bytes,
              *     from the worker's NVML process attribution (stub-simulated on
              *     hosts without NVML). Absent when no measurement is attributed
-             *     yet (e.g. the instance is still starting).
+             *     yet (e.g. the instance is still starting), or when a co-located
+             *     device-scope (or unknown-scope) memory row was deliberately
+             *     dropped from per-instance figures because its device has other
+             *     >0-byte rows — the dropped bytes surface in the dashboard's
+             *     Other bucket instead.
              */
             memoryUsedBytes?: number;
             /**
@@ -1356,8 +1944,224 @@ export type components = {
                 devices: components["schemas"]["DeviceInfo"][];
                 /** @description Models consuming memory on this worker. */
                 models?: components["schemas"]["WorkerModelInfo"][];
+                memorySource?: components["schemas"]["MemorySource"];
             }[];
             summary: components["schemas"]["ClusterMemorySummary"];
+        };
+        /**
+         * @description Where a worker's device and instance memory figures came from, relayed from the
+         *     worker memory report's `source` (worker-agent contract). `nvml` — read from NVML;
+         *     `simulated` — derived from the worker's runner allocation ledger on a host without
+         *     NVML. Absent means unknown, and consumers must treat unknown as not measured
+         *     (ADR-045: a simulated or unknown figure never triggers automatic rebalancing).
+         * @enum {string}
+         */
+        MemorySource: MemorySource;
+        /**
+         * @description Runtime rebalancing mode (ADR-045 Decision 7). `off` — no detection side effects,
+         *     no recommendations, no moves; `advisory` — recommendations are recorded for an
+         *     administrator to apply or dismiss; `automatic` — the same recommendation is
+         *     created and executed immediately.
+         * @enum {string}
+         */
+        RebalancingMode: RebalancingMode;
+        /** @description Body of `PUT /api/v1/rebalancing/mode`. */
+        RebalancingModeUpdateRequest: {
+            mode: components["schemas"]["RebalancingMode"];
+        };
+        /** @description The effective rebalancing settings. */
+        RebalancingSettings: {
+            mode: components["schemas"]["RebalancingMode"];
+            /**
+             * @description `stored` — read from the runtime settings store. `default` — no stored value
+             *     exists, so the mode came from `SARDEENZ_REBALANCE_DEFAULT_MODE`.
+             * @enum {string}
+             */
+            source: RebalancingSettingsSource;
+            /**
+             * Format: date-time
+             * @description When the stored value was last written. Present only with `source: stored`.
+             */
+            updatedAt?: string;
+            /**
+             * @description Asserted actor that last wrote the stored value (ADR-035). Present only with
+             *     `source: stored`.
+             */
+            updatedBy?: string;
+        };
+        /**
+         * @description Measured signal that opened a pressure episode. `device-memory` — the device's NVML
+         *     `usedBytes/totalBytes`; `kv-pool` — the kvcached pool's
+         *     `kvCache.usedBytes/kvCache.totalBytes`.
+         * @enum {string}
+         */
+        RebalanceSignal: RebalanceSignal;
+        /** @description The measured figures and limits a recommendation was decided on. */
+        RebalanceTrigger: {
+            signal: components["schemas"]["RebalanceSignal"];
+            /** @description Worker hosting the pressured device. */
+            workerId: string;
+            /** @description Zero-based index of the pressured device. */
+            deviceIndex: number;
+            /**
+             * Format: int64
+             * @description Measured used bytes of the signal (device or pool) at decision time.
+             */
+            usedBytes: number;
+            /**
+             * Format: int64
+             * @description Total bytes of the signal (device or pool) at decision time.
+             */
+            totalBytes: number;
+            /** @description Move threshold of the signal, integer percent. */
+            thresholdPercent: number;
+            /** @description Release target of the signal, integer percent. */
+            releaseTargetPercent: number;
+        };
+        /**
+         * @description Lifecycle of a recommendation record. `PROPOSED` — recorded, awaiting apply,
+         *     dismissal or automatic execution; `APPLYING` — its move transaction is running;
+         *     `APPLIED` — the move completed; `FAILED` — the move started and failed (the source
+         *     kept serving); `DISMISSED` — an administrator dismissed it; `EXPIRED` — superseded,
+         *     its episode closed, or the mode turned `off`. `APPLIED`, `FAILED`, `EXPIRED` and
+         *     `DISMISSED` are all terminal for retention and listing: a `DISMISSED` record counts
+         *     toward the "most recent 50 terminal" cap of `RebalancingStatus.recommendations`.
+         *     Separately, a `DISMISSED` record suppresses new proposals for its device until the
+         *     episode closes.
+         * @enum {string}
+         */
+        RebalanceRecommendationStatus: RebalanceRecommendationStatus;
+        /** @description One recommended (and possibly executed) automatic move. */
+        RebalanceRecommendation: {
+            /**
+             * Format: uuid
+             * @description Recommendation identifier.
+             */
+            id: string;
+            status: components["schemas"]["RebalanceRecommendationStatus"];
+            /**
+             * Format: date-time
+             * @description When the record was created.
+             */
+            createdAt: string;
+            /**
+             * Format: date-time
+             * @description When the record last changed status.
+             */
+            updatedAt: string;
+            /**
+             * @description The rebalancing mode in effect when the record was created.
+             * @enum {string}
+             */
+            mode: RebalanceRecommendationMode;
+            trigger: components["schemas"]["RebalanceTrigger"];
+            /** @description Configuration name of the model to move. */
+            modelName: string;
+            /** @description Instance on the pressured device that the move relocates. */
+            sourceInstanceId: string;
+            /**
+             * Format: int64
+             * @description The source instance's runner-scope measured bytes on the pressured device
+             *     (ADR-027: device- or unknown-scope figures are never used).
+             */
+            footprintBytes: number;
+            /**
+             * @description Whether this one move is expected to bring the device to its release target.
+             *     False when no single candidate suffices and the largest placeable one was chosen.
+             */
+            sufficient: boolean;
+            /** @description Placement chosen for the replacement instance. */
+            target: {
+                /** @description Worker that will host the replacement instance. */
+                workerId: string;
+                /** @description Zero-based device indices for the replacement instance. */
+                deviceIndices: number[];
+            };
+            /**
+             * @description Who started the move: the asserted actor of an apply request (ADR-035) or
+             *     `system:rebalancer` for an automatic move. `system:rebalancer` is never a
+             *     client-asserted value (the `system:` prefix is reserved, see `ActorHeader`).
+             *     Absent until the move starts.
+             */
+            initiatedBy?: string;
+            /** @description The replacement instance created by the move. Absent until the move starts. */
+            replacementInstanceId?: string;
+            /** @description Why the move failed. Present only with status `FAILED`. */
+            failureReason?: string;
+        };
+        /** @description A device currently in an open pressure episode. */
+        PressuredDevice: {
+            /** @description Worker hosting the device. */
+            workerId: string;
+            /** @description Zero-based device index. */
+            deviceIndex: number;
+            signal: components["schemas"]["RebalanceSignal"];
+            /**
+             * Format: int64
+             * @description Latest measured used bytes of the episode's signal.
+             */
+            usedBytes: number;
+            /**
+             * Format: int64
+             * @description Latest total bytes of the episode's signal.
+             */
+            totalBytes: number;
+            /**
+             * Format: date-time
+             * @description When the episode opened.
+             */
+            since: string;
+            /**
+             * @description What the balancer is doing about the episode. `pending` — no decision yet;
+             *     `recommended` — a `PROPOSED` record exists; `moving` — its move is `APPLYING`;
+             *     `dismissed` — an administrator dismissed the proposal (suppressed until the
+             *     episode closes); `no-target` — no candidate could be placed.
+             * @enum {string}
+             */
+            remedy: PressuredDeviceRemedy;
+            /**
+             * Format: uuid
+             * @description The episode's current recommendation, when one exists.
+             */
+            recommendationId?: string;
+        };
+        /** @description Response of `GET /api/v1/rebalancing`. */
+        RebalancingStatus: {
+            settings: components["schemas"]["RebalancingSettings"];
+            /**
+             * @description Name of the active rebalancing policy (one implementation today).
+             * @enum {string}
+             */
+            policy: RebalancingStatusPolicy;
+            /** @description Boot-time policy thresholds (environment variables, not runtime-mutable). */
+            thresholds: {
+                /** @description Device-memory move threshold, integer percent. */
+                memoryThresholdPercent: number;
+                /** @description Device-memory release target, integer percent (below the threshold). */
+                memoryReleaseTargetPercent: number;
+                /** @description kvcached-pool move threshold, integer percent. */
+                poolThresholdPercent: number;
+                /** @description kvcached-pool release target, integer percent (below the threshold). */
+                poolReleaseTargetPercent: number;
+                /** @description Consecutive triggering leader ticks that open an episode. */
+                debounceTicks: number;
+            };
+            /** @description Circuit breaker that pauses automatic execution after consecutive failed moves. */
+            breaker: {
+                /** @description Whether automatic execution is paused. */
+                open: boolean;
+                /** @description Trailing run of failed system-initiated moves. */
+                consecutiveFailures: number;
+                /**
+                 * Format: date-time
+                 * @description When the breaker closes again. Present only while open.
+                 */
+                openUntil?: string;
+            };
+            /** @description Every device in an open pressure episode. */
+            pressuredDevices: components["schemas"]["PressuredDevice"][];
+            /** @description Every non-terminal record plus the most recent 50 terminal ones, newest first. */
+            recommendations: components["schemas"]["RebalanceRecommendation"][];
         };
         /**
          * @description Import state of a catalog entry relative to the shared module store.
@@ -1369,6 +2173,19 @@ export type components = {
          * @enum {string}
          */
         CatalogItemState: CatalogItemState;
+        /**
+         * @description Why an imported catalog entry is flagged `updateAvailable`.
+         *
+         *     - `digest-changed` — the module store's recorded digest (or absence of one) does
+         *       not equal the digest pinned in the catalog `image`.
+         *     - `shim-source-advanced` — digests match, but the catalog advertises a
+         *       `shimSource` and the imported module recorded a different one.
+         *     - `unprovenanced` — digests match and the catalog advertises a `shimSource`,
+         *       but the imported module recorded none (legacy schema-v1 sidecar, or a module
+         *       imported before the catalog declared a source). Re-import records it.
+         * @enum {string}
+         */
+        CatalogUpdateReason: CatalogUpdateReason;
         /**
          * @description A single runner published in the catalog. Mirrors the `runners.yaml`
          *     schema (see the repo-root sample).
@@ -1443,6 +2260,14 @@ export type components = {
              *     SARDEENZ_RUNNER_ENTRYPOINT (default the vLLM shim). Mirrors the runners.yaml field.
              */
             entrypoint?: string[];
+            /**
+             * @description Optional git commit of the runner-shim source tree this image was built
+             *     from — the "Source commit" the librarian pipeline logs. The control plane
+             *     records it in the module metadata sidecar at import and flags an imported
+             *     module whose provenance is missing or different as `updateAvailable`.
+             *     Omitted by catalogs that publish no provenance (e.g. mlserver).
+             */
+            shimSource?: string;
         };
         /** @description The import state of one catalog entry. */
         CatalogItemStatus: {
@@ -1456,14 +2281,29 @@ export type components = {
         };
         /**
          * @description A catalog entry merged with its current import state. `updateAvailable`
-         *     is true when the entry is imported but the catalog advertises a
-         *     different image/version than what is on the store.
+         *     is true when the entry is imported but the store disagrees with what the
+         *     catalog advertises: a different image digest/version, a runner shim source
+         *     that has advanced since the module's import, or a module with no recorded
+         *     shim provenance while the catalog advertises one. When true,
+         *     `updateReason` names the specific reason (digest change versus shim
+         *     provenance/staleness).
          */
         CatalogItem: {
             entry: components["schemas"]["CatalogEntry"];
             status: components["schemas"]["CatalogItemStatus"];
-            /** @description True when an imported entry has a newer catalog version. */
+            /**
+             * @description True when an imported entry has a newer catalog version. When true,
+             *     `updateReason` says why.
+             */
             updateAvailable: boolean;
+            updateReason?: components["schemas"]["CatalogUpdateReason"];
+            /** @description The `shimSource` the catalog advertises for this entry, when it has one. */
+            catalogShimSource?: string;
+            /**
+             * @description The `shimSource` recorded in the module sidecar at import time, when the
+             *     imported module recorded one. Absent for legacy/unknown provenance.
+             */
+            importedShimSource?: string;
         };
         /**
          * @description The catalog merged against the module store: catalog entries with their
@@ -1496,24 +2336,170 @@ export type components = {
                 reason: string;
             }[];
         };
+        /**
+         * @description Placement lifecycle of one weights artifact.
+         *
+         *     - `PULLING` — resolving the manifest and streaming the layer; `percentComplete` is 1–79
+         *     - `EXTRACTING` — writing the verified tar entries into the staging directory; 80–99
+         *     - `PLACED` — renamed into `<weights>/<name>`; 100
+         *     - `FAILED` — the pull, the extraction or the promotion failed; `error` says why
+         *     - `CANCELLED` — cancelled through the API before the rename
+         * @enum {string}
+         */
+        WeightsPlacementState: WeightsPlacementState;
+        /**
+         * @description One model directory to place. The reference is digest-pinned — a mutable tag is
+         *     refused before any network call — and the artifact must carry exactly one tar
+         *     layer (`application/vnd.oci.image.layer.v1.tar` or `…tar+gzip`) holding the
+         *     directory's contents, published with `cd <modeldir> && oras push <ref> .`.
+         */
+        WeightsPlacementRequest: {
+            /** @description Digest-pinned ORAS reference of the artifact. */
+            reference: string;
+            /**
+             * @description Name of the directory to create directly under the weights root. Cannot be
+             *     `.`, `..`, start with a dot, or contain a path separator, so placement can
+             *     only ever create a direct child of the root.
+             */
+            name: string;
+        };
+        /**
+         * @description Current state of one placement. `percentComplete` bands the phases: 1–79 while
+         *     `PULLING` (byte-based), 80–99 while `EXTRACTING`, 100 once `PLACED`.
+         */
+        WeightsPlacementStatus: {
+            /** @description Placement id (uuid). */
+            id: string;
+            /** @description Destination directory name. */
+            name: string;
+            /** @description The digest-pinned reference that was submitted. */
+            reference: string;
+            /**
+             * @description The single layer's digest — the bytes that were extracted. Absent until the
+             *     manifest resolves; the reference itself carries the manifest digest.
+             */
+            digest?: string;
+            state: components["schemas"]["WeightsPlacementState"];
+            /** @description Progress percent (a status exists before the first byte, hence 0). */
+            percentComplete: number;
+            /** @description Absolute path of the placed directory; set when `state` is `PLACED`. */
+            path?: string;
+            /** @description Failure reason; set when `state` is `FAILED`. */
+            error?: string;
+            /**
+             * Format: date-time
+             * @description When the placement was accepted.
+             */
+            startedAt: string;
+            /**
+             * Format: date-time
+             * @description When the placement reached a terminal state.
+             */
+            finishedAt?: string;
+        };
+        /**
+         * @description Contents of the `.sardeenz-weights.json` sidecar written inside the staging
+         *     directory before the atomic rename. It **records** what the platform did — the
+         *     artifact reference, the extracted layer's digest, the asserted actor (ADR-035)
+         *     and the placement time. It is not a signature and is never used for
+         *     authorisation (ADR-032, ADR-042).
+         */
+        WeightsProvenance: {
+            /** @description The digest-pinned ORAS reference that was placed. */
+            reference: string;
+            /** @description The placed layer's digest. */
+            digest: string;
+            /** @description The actor asserted by the BFF and recorded in the audit line. */
+            actor: string;
+            /**
+             * Format: date-time
+             * @description When the sidecar was written (before the rename).
+             */
+            placedAt: string;
+        };
         /** @description A subdirectory within the model-weights directory. */
         WeightsEntry: {
             /** @description The directory's own name (no path separators). */
             name: string;
+            /**
+             * @description The entry's location relative to the weights root, POSIX separators, no
+             *     leading slash (e.g. `org-a/model-x`). Stable identity: use it as the
+             *     `path` query to descend, and as the key for any per-directory operation.
+             */
+            relativePath: string;
             /**
              * @description Absolute path to the directory, usable directly as a model path
              *     (the weights root joined with the entry's relative location).
              */
             path: string;
             /**
-             * @description True if the directory looks like it holds model weights (contains
-             *     `config.json`, `*.safetensors`, `*.gguf`, `*.bin`, etc.).
+             * @description True iff the directory directly contains a documented weights marker:
+             *     one of `config.json`, `model-settings.json`, `tokenizer.json`,
+             *     `tokenizer.model`, a `*.index.json` manifest, or an allowed weight format
+             *     (`.safetensors`, `.gguf`, `.onnx`, `.msgpack`, `.h5`, `.keras`, `.npy`,
+             *     `.npz`, `.bst`). "Directly" is exact: a marker inside a nested directory
+             *     does not set this flag. Pickle formats (`.bin`, `.pt`, `.pth`) are NOT
+             *     markers — they are refused by the weights policy (ADR-032).
              */
             isModelDir: boolean;
+            /**
+             * Format: int64
+             * @description Sum of the sizes of regular files found by a bounded walk from the
+             *     directory: the walk reads at most 4 directory levels below the entry (the
+             *     entry itself is level 0) and counts at most 5000 regular files, and it
+             *     does not follow symlinks (`lstat`). Across one listing response at most
+             *     20000 regular files are measured, a budget shared by every entry. Nested
+             *     directories therefore contribute their in-cap files, and a file deeper than
+             *     4 levels, beyond the 5000th file or beyond the response's 20000-file budget
+             *     is not counted. A bounded estimate, not a recursive `du`; when a cap stopped
+             *     the walk, `sizeBytes` and `fileCount` are lower bounds and `sizeCapped` is
+             *     true.
+             */
+            sizeBytes: number;
+            /**
+             * @description Number of regular files counted by the same bounded walk (depth cap 4,
+             *     file cap 5000 per entry, 20000 per listing response across all entries, no
+             *     symlink following). Lower bound when `sizeCapped` is true.
+             */
+            fileCount: number;
+            /**
+             * @description True when the bounded walk stopped at a cap — the depth cap (a directory
+             *     exists at 4 levels below the entry), the 5000-file per-entry cap, or the
+             *     response-wide 20000-file budget — or when the entry's directory could not be
+             *     read at all. When true, both `sizeBytes` and `fileCount` are lower bounds; an
+             *     entry whose measurement turn came after the budget was spent, or whose
+             *     directory could not be read, reports `0` for both.
+             */
+            sizeCapped: boolean;
+            manifestHints: components["schemas"]["WeightsManifestHints"];
         };
         /**
-         * @description A single-level listing of the model-weights directory, used by the
-         *     dashboard's model-path folder picker.
+         * @description Filename-derived hints about a weight directory's layout. No file is opened:
+         *     every field is computed from the entry's immediate `readdir` names only (a
+         *     marker inside a nested directory does not count).
+         */
+        WeightsManifestHints: {
+            /**
+             * @description The most specific allowed weight format present, by that precedence; `other`
+             *     when only a non-precedence allowed format is present (`.msgpack`, `.h5`,
+             *     `.keras`, `.npy`, `.npz`, `.bst`); `none` when no allowed weight file is
+             *     present.
+             * @enum {string}
+             */
+            format: WeightsManifestHintsFormat;
+            /** @description A `*.index.json` manifest is present. */
+            sharded: boolean;
+            /** @description `config.json` or `model-settings.json` is present. */
+            hasConfig: boolean;
+            /** @description `tokenizer.json` or `tokenizer.model` is present. */
+            hasTokenizer: boolean;
+        };
+        /**
+         * @description A single-level listing of the model-weights directory. Backs both the deploy
+         *     form's model-path folder picker and the dashboard's Weights page: each entry
+         *     carries its root-relative identity, a bounded size/file-count estimate and
+         *     filename-only manifest hints. `entries` remains sorted by name; a missing
+         *     weights root yields an empty listing rather than an error.
          */
         WeightsListing: {
             /** @description Absolute path of the weights root (`SARDEENZ_WEIGHTS_DIR`). */
@@ -1551,6 +2537,27 @@ export type components = {
             data?: {
                 [key: string]: unknown;
             };
+        };
+        /**
+         * @description Why a `REBALANCE_STATE_CHANGED` event was emitted (ADR-045).
+         * @enum {string}
+         */
+        RebalanceStateChangedReason: RebalanceStateChangedReason;
+        /**
+         * @description Shape of `ClusterEvent.data` for `REBALANCE_STATE_CHANGED`. Documentation only:
+         *     `ClusterEvent.data` stays a generic object.
+         */
+        RebalanceStateChangedData: {
+            reason: components["schemas"]["RebalanceStateChangedReason"];
+            /**
+             * Format: uuid
+             * @description Present for `recommendation-updated`.
+             */
+            recommendationId?: string;
+            /** @description Present for the episode and `no-target` reasons. */
+            workerId?: string;
+            /** @description Present for the episode and `no-target` reasons. */
+            deviceIndex?: number;
         };
         /**
          * @description A single captured line of runner output, streamed as the `data` of a
@@ -1606,14 +2613,89 @@ export type components = {
         NotificationList: {
             notifications: components["schemas"]["Notification"][];
         };
+        /**
+         * @description Machine-readable reason carried in `ConflictErrorResponse.details.reason` when a
+         *     model-level action is refused because another mutating operation is already
+         *     backgrounding for the same model (`409`, code `INVALID_STATE`, via
+         *     `ControlPlaneError.operationInProgress`).
+         *
+         *     - `delete-in-progress` — a model DELETE is backgrounding; launches (deploy,
+         *       add-instance, start) and further deletes are refused until teardown settles.
+         *     - `move-in-progress` — a move (durable transaction or process-local claim) is
+         *       running for the model; conflicting moves, deletes, and launches are refused.
+         *     - `configuration-update-in-progress` — a configuration update is backgrounding
+         *       for the model; launches and deletes are refused until it settles.
+         *     - `stop-in-progress` — a stop (force or graceful) is claimed; concurrent
+         *       deletes and stops are refused.
+         *     - `instance-operation-in-progress` — an instance-scoped operation
+         *       (delete/sleep/wake) is running on one replica; model-level deletes that
+         *       would teardown that same instance are refused.
+         *     - `operation-in-progress` — any other mutating lifecycle operation (launch,
+         *       sleep/wake drain, config update, instance op) is in flight; moves, config
+         *       updates, sleeps and wakes are refused.
+         *     - `move-ownership-lost` — the durable move transaction is no longer owned by
+         *       this request (e.g. a leader handoff removed it); the replacement launch is
+         *       refused before a runner is created.
+         *     - `deployment-cancelled` — a stop/delete/instance-op claimed the model in the
+         *       window between placement and worker dispatch; the runner launch throws
+         *       instead of dispatching.
+         *
+         *     Non-conflict responses may also set a free-form `details.reason` — move-target
+         *     validation (`400`), missing model/instance (`404`), and placement failures
+         *     (`503`, `PLACEMENT_FAILED`). Those values are deliberately outside this enum.
+         * @enum {string}
+         */
+        ConflictReason: ConflictReason;
         /** @description Error response returned by any endpoint on failure. */
         ErrorResponse: {
             /** @description Human-readable error message. */
             error: string;
-            /** @description Machine-readable error code for programmatic handling. */
+            /**
+             * @description Machine-readable error code for programmatic handling. The closed value set is
+             *     `ErrorCode` in the control plane (`control-plane/src/errors.ts`). One value carries
+             *     retry semantics: `NOT_LEADER`, which appears on a `503` when the serving replica
+             *     does not hold the leader Lease. It is thrown before any work, so the request
+             *     claimed nothing and is safe to retry; the dashboard BFF retries it on a fresh
+             *     connection after a delay (ADR-037). Every other code is terminal for the client.
+             */
             code?: string;
             /** @description Additional structured error details. */
             details?: {
+                [key: string]: unknown;
+            };
+        };
+        /**
+         * @description 409 conflict response. Same base shape as `ErrorResponse`; on these responses
+         *     `details.reason` is machine-constrained to the `ConflictReason` enum when present.
+         *     Conflict replies that name no operation (e.g. `MODEL_ALREADY_EXISTS`,
+         *     `MODULE_IN_USE`) simply omit `reason`.
+         */
+        ConflictErrorResponse: components["schemas"]["ErrorResponse"] & {
+            details?: {
+                reason?: components["schemas"]["ConflictReason"];
+            } & {
+                [key: string]: unknown;
+            };
+        };
+        /**
+         * @description Machine-readable `details.reason` of a `409` from the rebalancing recommendation
+         *     routes. Deliberately outside `ConflictReason`, which names model-lifecycle
+         *     operations in flight.
+         *
+         *     - `recommendation-not-proposed` — the record is not `PROPOSED` (already applying,
+         *       settled, dismissed or expired), so it cannot be applied or dismissed.
+         * @enum {string}
+         */
+        RebalanceConflictReason: RebalanceConflictReason;
+        /**
+         * @description 409 conflict response of the rebalancing recommendation routes. Same base shape as
+         *     `ErrorResponse`; `details.reason` is either a `RebalanceConflictReason` or, on apply,
+         *     a `ConflictReason` passed through unchanged from the move initiation.
+         */
+        RebalanceConflictErrorResponse: components["schemas"]["ErrorResponse"] & {
+            details?: {
+                reason?: components["schemas"]["ConflictReason"] | components["schemas"]["RebalanceConflictReason"];
+            } & {
                 [key: string]: unknown;
             };
         };
@@ -1653,7 +2735,12 @@ export type components = {
         SleepLevel: SleepLevel;
     };
     responses: never;
-    parameters: never;
+    parameters: {
+        /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+        ActorHeader: string;
+        /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+        ActorRolesHeader: string;
+    };
     requestBodies: never;
     headers: never;
     pathItems: never;
@@ -1715,7 +2802,12 @@ export interface operations {
     deployModel: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -1761,7 +2853,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
@@ -1774,8 +2866,11 @@ export interface operations {
                 };
             };
             /**
-             * @description Control plane cannot accept deployments (not leader, or
-             *     required services unavailable)
+             * @description The serving replica is not the leader (`code: NOT_LEADER`, thrown before any work,
+             *     so nothing was created and the request is safe to retry) or placement failed
+             *     (`code: PLACEMENT_FAILED`, no worker has capacity even after eviction). The
+             *     dashboard BFF retries `NOT_LEADER` on a fresh connection after the shared
+             *     schedule's next delay (ADR-037); every other `503` code is returned to the caller.
              */
             503: {
                 headers: {
@@ -1840,7 +2935,12 @@ export interface operations {
     updateModel: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description Immutable model configuration name */
                 modelName: string;
@@ -1895,7 +2995,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
@@ -1907,7 +3007,12 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The control plane cannot accept the request (not leader) */
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -1924,7 +3029,12 @@ export interface operations {
                 /** @description Immediately remove configuration, routing, lifecycle, and capacity bookkeeping without contacting the worker. This can orphan a live runner process and must only be used after an operator has confirmed that no runner remains. Force deletion also clears a stranded move transaction; ordinary deletion clears a failed move that has already entered replacement cleanup. */
                 force?: boolean;
             };
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description The model name (routing key) */
                 modelName: string;
@@ -1960,13 +3070,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description An instance is in a non-cancellable transient state (PENDING, DRAINING, or STOPPING), or another mutating operation is already in progress for the model (a delete, a stop, or an instance-scoped op). All use code `INVALID_STATE`; the transient-state body names the offending instance and its state, and the in-progress-operation body carries a `details.reason` (`delete-in-progress` / `stop-in-progress` / `instance-operation-in-progress` / `move-in-progress`) so a client can distinguish them. A move in replacement cleanup is already failed and can be superseded by deletion; force deletion can supersede a stranded move in any phase. */
+            /** @description An instance is in a non-cancellable transient state (PENDING, DRAINING, or STOPPING), or another mutating operation is already in progress for the model (a delete, a stop, or an instance-scoped op). All use code `INVALID_STATE`; the transient-state body names the offending instance and its state, and the in-progress-operation body carries a `details.reason` drawn from the `ConflictReason` enum so a client can distinguish them. A move in replacement cleanup is already failed and can be superseded by deletion; force deletion can supersede a stranded move in any phase. */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
@@ -1978,7 +3088,12 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The control plane cannot accept the request (not leader) */
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2116,7 +3231,12 @@ export interface operations {
     sleepModel: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description The model name (routing key) */
                 modelName: string;
@@ -2158,11 +3278,25 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2175,7 +3309,12 @@ export interface operations {
     wakeModel: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description The model name (routing key) */
                 modelName: string;
@@ -2217,11 +3356,25 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2237,7 +3390,12 @@ export interface operations {
                 /** @description Remove runtime instance bookkeeping without contacting the worker, retaining the model configuration in STOPPED state. This can orphan a live process and is intended only for failed starts whose absence has been confirmed by an operator. */
                 force?: boolean;
             };
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description The model name (routing key) */
                 modelName: string;
@@ -2279,7 +3437,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
@@ -2292,8 +3450,11 @@ export interface operations {
                 };
             };
             /**
-             * @description No worker has sufficient capacity even after eviction, or the
-             *     control plane cannot accept the request (not leader)
+             * @description No worker has sufficient capacity even after eviction (`code: PLACEMENT_FAILED`),
+             *     or the serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry). The dashboard BFF
+             *     retries `NOT_LEADER` on a fresh connection after the shared schedule's next delay
+             *     (ADR-037); every other `503` code is returned to the caller.
              */
             503: {
                 headers: {
@@ -2308,7 +3469,12 @@ export interface operations {
     startModel: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description The model name (routing key) */
                 modelName: string;
@@ -2353,13 +3519,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Model already has runtime state (running or transitioning), or a delete is already in progress for the model. Both use code `INVALID_STATE`; an in-progress operation carries `details.reason` (`delete-in-progress` or `move-in-progress`). */
+            /** @description Model already has runtime state (running or transitioning), or a delete is already in progress for the model. Both use code `INVALID_STATE`; an in-progress operation carries a `details.reason` from the `ConflictReason` enum. */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
@@ -2372,8 +3538,11 @@ export interface operations {
                 };
             };
             /**
-             * @description No worker has sufficient capacity even after eviction, or the
-             *     control plane cannot accept the request (not leader)
+             * @description No worker has sufficient capacity even after eviction (`code: PLACEMENT_FAILED`),
+             *     or the serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry). The dashboard BFF
+             *     retries `NOT_LEADER` on a fresh connection after the shared schedule's next delay
+             *     (ADR-037); every other `503` code is returned to the caller.
              */
             503: {
                 headers: {
@@ -2388,7 +3557,12 @@ export interface operations {
     createModelInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description The model name (routing key) */
                 modelName: string;
@@ -2404,6 +3578,20 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ModelActionResponse"];
+                };
+            };
+            /**
+             * @description Invalid deployment request — the stored model record's `modelPath` no
+             *     longer resolves inside the weights directory (it is absent, or resolves
+             *     outside it through a symlink), or the record has no usable
+             *     `requiredMemory`. Code `INVALID_REQUEST`.
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Missing or invalid API token */
@@ -2424,13 +3612,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description A delete is already in progress for the model — a new instance cannot be minted for a model whose teardown is backgrounding, or a move is in progress. Code `INVALID_STATE`, `details.reason: delete-in-progress` or `move-in-progress`. */
+            /** @description A delete is already in progress for the model — a new instance cannot be minted for a model whose teardown is backgrounding, or a move is in progress. Code `INVALID_STATE`, with a `details.reason` from the `ConflictReason` enum. */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
@@ -2443,8 +3631,11 @@ export interface operations {
                 };
             };
             /**
-             * @description No worker has sufficient capacity even after eviction, or the
-             *     control plane cannot accept the request (not leader)
+             * @description No worker has sufficient capacity even after eviction (`code: PLACEMENT_FAILED`),
+             *     or the serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry). The dashboard BFF
+             *     retries `NOT_LEADER` on a fresh connection after the shared schedule's next delay
+             *     (ADR-037); every other `503` code is returned to the caller.
              */
             503: {
                 headers: {
@@ -2459,7 +3650,12 @@ export interface operations {
     deleteModelInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description The model name (routing key) */
                 modelName: string;
@@ -2497,13 +3693,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Instance is in a non-cancellable transient state (PENDING, DRAINING, or STOPPING), a delete is already in progress, or a move is in progress (`details.reason: move-in-progress`) */
+            /** @description Instance is in a non-cancellable transient state (PENDING, DRAINING, or STOPPING), a delete is already in progress, or a move is in progress (`details.reason` from the `ConflictReason` enum) */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
@@ -2515,7 +3711,12 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The control plane cannot accept the request (not leader) */
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2529,7 +3730,12 @@ export interface operations {
     moveModelInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 modelName: string;
                 instanceId: string;
@@ -2578,13 +3784,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Source is not active or another mutating operation/move is in progress (`INVALID_STATE`, with `details.reason` for an in-progress move). */
+            /** @description Source is not active or another mutating operation/move is in progress (`INVALID_STATE`, with a `details.reason` from the `ConflictReason` enum). */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Corrupt active source endpoint. */
@@ -2596,7 +3802,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Not leader or target cannot satisfy the fixed placement without eviction. */
+            /**
+             * @description The serving replica is not the leader (`code: NOT_LEADER`, thrown before any work,
+             *     so nothing moved and the request is safe to retry) or the target cannot satisfy
+             *     the fixed placement without eviction (`code: PLACEMENT_FAILED`). The dashboard BFF
+             *     retries `NOT_LEADER` on a fresh connection after the shared schedule's next delay
+             *     (ADR-037); every other `503` code is returned to the caller.
+             */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2610,7 +3822,12 @@ export interface operations {
     sleepModelInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description The model name (routing key) */
                 modelName: string;
@@ -2654,11 +3871,25 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2671,7 +3902,12 @@ export interface operations {
     wakeModelInstance: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description The model name (routing key) */
                 modelName: string;
@@ -2715,10 +3951,265 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    exportModels: {
+        parameters: {
+            query?: {
+                /** @description Serialization of the document. Defaults to `json`. */
+                format?: PathsApiV1ModelExportGetParametersQueryFormat;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The export document in the requested format */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelExportDocument"];
+                    "application/yaml": string;
+                };
+            };
+            /** @description Unknown `format` (only `json` and `yaml` are accepted) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The model records could not be read */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listModelImports: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import jobs, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        imports: components["schemas"]["ModelImportStatus"][];
+                    };
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The shared ledger could not be read */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    startModelImport: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Import accepted and running; poll its status */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelImportStatus"];
+                };
+            };
+            /**
+             * @description Unparseable, over-size, over-count or invalid document, or a malformed request
+             *     envelope. `code` is `IMPORT_DOCUMENT_INVALID` for a document problem — `details.reason`
+             *     is `unparseable`, `too-large` (including a request body over the 4 MiB transport
+             *     limit), `too-many-models` or `invalid`, and `details.errors` lists every entry
+             *     failure — and `INVALID_REQUEST` for an envelope-level check (`mode`, `document`,
+             *     `onExisting`) that fails before the document is parsed.
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description Refused before any work. `code` is `INVALID_STATE`; `details.reason` is a free-form
+             *     string: `import-in-progress` (with `details.importId` of the running job) or
+             *     `import-blocked` (with `details.blockers[]`, one
+             *     `{ modelName, reason, state?, instanceId? }` per planned delete that cannot proceed;
+             *     `reason` is `transient-state`, `operation-in-progress` or `move-in-progress`).
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unexpected failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `NOT_LEADER` when the serving replica does not hold the leader Lease (thrown before
+             *     any work, safe to retry), or `MODEL_IMPORT_FAILED` when the job could not be
+             *     registered in the shared ledger (nothing ran).
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getModelImport: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import id returned by `startModelImport`. */
+                importId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelImportStatus"];
+                };
+            };
+            /** @description Malformed `importId` (characters outside `[A-Za-z0-9-]`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No import with that id (`code` is `MODEL_IMPORT_NOT_FOUND`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The shared ledger could not be read */
             500: {
                 headers: {
                     [name: string]: unknown;
@@ -2922,6 +4413,318 @@ export interface operations {
             };
         };
     };
+    getRebalancingStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current rebalancing status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalancingStatus"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The shared rebalancing ledger could not be read */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The settings store (Postgres) is unreachable (`code` is `DATABASE_ERROR`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    setRebalancingMode: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RebalancingModeUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Mode stored; the effective settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalancingSettings"];
+                };
+            };
+            /** @description Missing body or `mode` not one of `off`, `advisory`, `automatic` (`code` is `INVALID_REQUEST`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal control plane error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The settings store (Postgres) is unreachable (`code` is `DATABASE_ERROR`); nothing was stored */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    applyRebalanceRecommendation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path: {
+                /** @description Recommendation id (`RebalanceRecommendation.id`). */
+                recommendationId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Move started; the record is now `APPLYING` */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalanceRecommendation"];
+                };
+            };
+            /**
+             * @description Malformed `recommendationId` (not a UUID; `code` is `INVALID_REQUEST`), or a
+             *     move-target validation refusal passed through from the move initiation (e.g.
+             *     `details.reason: identical-source-placement`).
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description No recommendation with that id (`code` is `REBALANCE_RECOMMENDATION_NOT_FOUND`),
+             *     or the model, source instance or target worker no longer exists (passed through
+             *     from the move initiation: `MODEL_NOT_FOUND`, `WORKER_NOT_FOUND`).
+             */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `code: INVALID_STATE`. Either the record is not `PROPOSED`
+             *     (`details.reason: recommendation-not-proposed`), or the move initiation refused
+             *     because the source is not active or another operation holds the model
+             *     (`details.reason` from `ConflictReason`, passed through unchanged).
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalanceConflictErrorResponse"];
+                };
+            };
+            /**
+             * @description The shared rebalancing ledger could not be read or written; a corrupt active source
+             *     endpoint; or the move started but the record could not be updated afterwards
+             *     (`code: INTERNAL_ERROR`, `details.replacementInstanceId`): the move is running, so do
+             *     not retry.
+             */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+             *     work, so nothing moved and the request is safe to retry), or the target cannot
+             *     satisfy the placement without eviction (`code: PLACEMENT_FAILED`, passed through).
+             *     The dashboard BFF retries `NOT_LEADER` on a fresh connection after the shared
+             *     schedule's next delay (ADR-037); every other `503` code is returned to the caller.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    dismissRebalanceRecommendation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path: {
+                /** @description Recommendation id (`RebalanceRecommendation.id`). */
+                recommendationId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recommendation dismissed; the record is now `DISMISSED` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalanceRecommendation"];
+                };
+            };
+            /** @description Malformed `recommendationId` (not a UUID; `code` is `INVALID_REQUEST`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No recommendation with that id (`code` is `REBALANCE_RECOMMENDATION_NOT_FOUND`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The record is not `PROPOSED` (`code: INVALID_STATE`, `details.reason: recommendation-not-proposed`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalanceConflictErrorResponse"];
+                };
+            };
+            /** @description The shared rebalancing ledger could not be read or written */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+             *     work, safe to retry; the dashboard BFF retries it, ADR-037).
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listCatalog: {
         parameters: {
             query?: never;
@@ -2972,7 +4775,12 @@ export interface operations {
     refreshCatalog: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -3019,7 +4827,12 @@ export interface operations {
     importRunner: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description Catalog entry id. */
                 id: string;
@@ -3064,12 +4877,31 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     uninstallRunner: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description Catalog entry id. */
                 id: string;
@@ -3109,11 +4941,25 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["ConflictErrorResponse"];
                 };
             };
             /** @description Internal control plane error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader: `code` is `NOT_LEADER`, thrown before any
+             *     work, so nothing was changed and the request is safe to retry. The dashboard BFF
+             *     retries it on a fresh connection after the shared schedule's next delay (ADR-037).
+             *     Every other `503` code is returned to the caller.
+             */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3128,7 +4974,9 @@ export interface operations {
             query?: {
                 /**
                  * @description Directory to list, relative to the weights root. Defaults to the
-                 *     root. Must not escape the root (no absolute paths or `..` traversal).
+                 *     root. Must be a single string (a repeated query parameter is rejected with
+                 *     `400`) and must not escape the root — neither syntactically (absolute paths
+                 *     or `..` traversal) nor by resolving outside it through a symlink.
                  */
                 path?: string;
             };
@@ -3167,6 +5015,278 @@ export interface operations {
             };
             /** @description Internal control plane error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    listWeightsPlacements: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Placement statuses, newest first */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WeightsPlacementStatus"][];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    startWeightsPlacement: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WeightsPlacementRequest"];
+            };
+        };
+        responses: {
+            /** @description Placement accepted and started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WeightsPlacementStatus"];
+                };
+            };
+            /**
+             * @description The `reference` is not a digest-pinned `oras://` reference, or `name` is not a
+             *     single directory name (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`).
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid weights API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description Refused before any work. `code` is `INVALID_STATE` and `details.reason` is a
+             *     free-form string: `placement-in-progress` when a placement of the same `name`
+             *     is already running, `directory-exists` when `<weights>/<name>` already exists
+             *     (replacing a placed directory is out of scope).
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `NOT_LEADER` when the serving replica does not hold the leader Lease (thrown
+             *     before any work, safe to retry), or `PLACEMENT_FAILED` when weights placement
+             *     is not configured (no `SARDEENZ_WEIGHTS_API_TOKEN`) or the weights root is not
+             *     writable.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getWeightsPlacement: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Placement id returned by `startWeightsPlacement`. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Placement status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WeightsPlacementStatus"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No placement with that id on this replica */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    cancelWeightsPlacement: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path: {
+                /** @description Placement id returned by `startWeightsPlacement`. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancellation accepted; the status is `CANCELLED` */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WeightsPlacementStatus"];
+                };
+            };
+            /** @description Missing or invalid weights API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No placement with that id on this replica */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The placement is already terminal. `code` is `INVALID_STATE` and
+             *     `details.reason` is `placement-terminal`.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `NOT_LEADER` (thrown before any work, safe to retry) or `PLACEMENT_FAILED`
+             *     when weights placement is not configured.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getWeightsProvenance: {
+        parameters: {
+            query: {
+                /**
+                 * @description Directory relative to the weights root. Must be a single non-empty string and
+                 *     must not escape the root — neither syntactically nor by resolving outside it
+                 *     through a symlink (both sides are `realpath(2)`-resolved).
+                 */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recorded provenance */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WeightsProvenance"];
+                };
+            };
+            /** @description The `path` is missing, repeated, or escapes the weights root */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No provenance sidecar, or it is unparsable */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3231,7 +5351,12 @@ export interface operations {
     clearAllNotifications: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -3276,7 +5401,12 @@ export interface operations {
     markNotificationRead: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description Notification ID */
                 id: string;
@@ -3324,7 +5454,12 @@ export interface operations {
     markAllNotificationsRead: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -3369,7 +5504,12 @@ export interface operations {
     removeNotification: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
             path: {
                 /** @description Notification ID */
                 id: string;
@@ -3415,6 +5555,10 @@ export interface operations {
         };
     };
 }
+export enum PathsApiV1ModelExportGetParametersQueryFormat {
+    json = "json",
+    yaml = "yaml"
+}
 export enum StartupLogSessionOutcome {
     IN_PROGRESS = "IN_PROGRESS",
     SUCCEEDED = "SUCCEEDED",
@@ -3451,7 +5595,15 @@ export enum ClusterEventType {
     CATALOG_IMPORT_PROGRESS = "CATALOG_IMPORT_PROGRESS",
     CATALOG_IMPORT_COMPLETED = "CATALOG_IMPORT_COMPLETED",
     CATALOG_IMPORT_FAILED = "CATALOG_IMPORT_FAILED",
-    CATALOG_MODULE_REMOVED = "CATALOG_MODULE_REMOVED"
+    CATALOG_MODULE_REMOVED = "CATALOG_MODULE_REMOVED",
+    WEIGHTS_PLACEMENT_STARTED = "WEIGHTS_PLACEMENT_STARTED",
+    WEIGHTS_PLACEMENT_PROGRESS = "WEIGHTS_PLACEMENT_PROGRESS",
+    WEIGHTS_PLACEMENT_COMPLETED = "WEIGHTS_PLACEMENT_COMPLETED",
+    WEIGHTS_PLACEMENT_FAILED = "WEIGHTS_PLACEMENT_FAILED",
+    WEIGHTS_PLACEMENT_CANCELLED = "WEIGHTS_PLACEMENT_CANCELLED",
+    RUNNER_ORPHANED = "RUNNER_ORPHANED",
+    RECOVERY_STALLED = "RECOVERY_STALLED",
+    REBALANCE_STATE_CHANGED = "REBALANCE_STATE_CHANGED"
 }
 export enum NotificationVariant {
     success = "success",
@@ -3464,19 +5616,131 @@ export enum NotificationSourceType {
     worker = "worker",
     system = "system"
 }
+export enum ModelExportDocumentKind {
+    SardeenzModelList = "SardeenzModelList"
+}
+export enum ModelExportDocumentVersion {
+    Value1 = 1
+}
+export enum ModelImportMode {
+    MERGE = "MERGE",
+    REPLACE_ALL = "REPLACE_ALL"
+}
+export enum ModelImportExistingPolicy {
+    KEEP = "KEEP",
+    REPLACE = "REPLACE"
+}
+export enum ModelImportState {
+    RUNNING = "RUNNING",
+    SUCCEEDED = "SUCCEEDED",
+    PARTIAL = "PARTIAL",
+    FAILED = "FAILED",
+    INTERRUPTED = "INTERRUPTED"
+}
+export enum ModelImportAction {
+    DELETE = "DELETE",
+    CREATE = "CREATE",
+    SKIP = "SKIP"
+}
+export enum ModelImportOperationState {
+    PENDING = "PENDING",
+    RUNNING = "RUNNING",
+    SUCCEEDED = "SUCCEEDED",
+    FAILED = "FAILED",
+    SKIPPED = "SKIPPED"
+}
+export enum MemorySource {
+    nvml = "nvml",
+    simulated = "simulated"
+}
+export enum RebalancingMode {
+    off = "off",
+    advisory = "advisory",
+    automatic = "automatic"
+}
+export enum RebalancingSettingsSource {
+    default = "default",
+    stored = "stored"
+}
+export enum RebalanceSignal {
+    device_memory = "device-memory",
+    kv_pool = "kv-pool"
+}
+export enum RebalanceRecommendationStatus {
+    PROPOSED = "PROPOSED",
+    APPLYING = "APPLYING",
+    APPLIED = "APPLIED",
+    FAILED = "FAILED",
+    DISMISSED = "DISMISSED",
+    EXPIRED = "EXPIRED"
+}
+export enum RebalanceRecommendationMode {
+    advisory = "advisory",
+    automatic = "automatic"
+}
+export enum PressuredDeviceRemedy {
+    pending = "pending",
+    recommended = "recommended",
+    moving = "moving",
+    dismissed = "dismissed",
+    no_target = "no-target"
+}
+export enum RebalancingStatusPolicy {
+    pressure_relief = "pressure-relief"
+}
 export enum CatalogItemState {
     NOT_IMPORTED = "NOT_IMPORTED",
     IMPORTING = "IMPORTING",
     IMPORTED = "IMPORTED",
     FAILED = "FAILED"
 }
+export enum CatalogUpdateReason {
+    digest_changed = "digest-changed",
+    shim_source_advanced = "shim-source-advanced",
+    unprovenanced = "unprovenanced"
+}
 export enum CatalogEntryProtocol {
     openai = "openai",
     oip = "oip"
 }
+export enum WeightsPlacementState {
+    PULLING = "PULLING",
+    EXTRACTING = "EXTRACTING",
+    PLACED = "PLACED",
+    FAILED = "FAILED",
+    CANCELLED = "CANCELLED"
+}
+export enum WeightsManifestHintsFormat {
+    safetensors = "safetensors",
+    gguf = "gguf",
+    onnx = "onnx",
+    other = "other",
+    none = "none"
+}
+export enum RebalanceStateChangedReason {
+    mode_changed = "mode-changed",
+    episode_opened = "episode-opened",
+    episode_closed = "episode-closed",
+    recommendation_updated = "recommendation-updated",
+    breaker_changed = "breaker-changed",
+    no_target = "no-target"
+}
 export enum RunnerLogLineStream {
     stdout = "stdout",
     stderr = "stderr"
+}
+export enum ConflictReason {
+    configuration_update_in_progress = "configuration-update-in-progress",
+    delete_in_progress = "delete-in-progress",
+    deployment_cancelled = "deployment-cancelled",
+    instance_operation_in_progress = "instance-operation-in-progress",
+    move_in_progress = "move-in-progress",
+    move_ownership_lost = "move-ownership-lost",
+    operation_in_progress = "operation-in-progress",
+    stop_in_progress = "stop-in-progress"
+}
+export enum RebalanceConflictReason {
+    recommendation_not_proposed = "recommendation-not-proposed"
 }
 export enum ModelType {
     LLM = "LLM",

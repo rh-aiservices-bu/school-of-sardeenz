@@ -186,7 +186,10 @@ export type components = {
             /**
              * @description Written by the control plane. The proxy filters both model
              *     listings on this value — `/openai/v1/models` lists only `openai`
-             *     entries, `/oip/v2/models` only `oip` — so it must be present on
+             *     entries, `/oip/v2/models` only `oip` — and admits inference and
+             *     readiness only under the matching family's prefix: a request for
+             *     this model under the other prefix answers `404 model_not_found`
+             *     and is never parked, woken or forwarded. It must be present on
              *     every entry.
              */
             protocol: components["schemas"]["Protocol"];
@@ -397,8 +400,11 @@ export interface operations {
                 };
             };
             /**
-             * @description Model is not in a wakeable state. It may already be active,
-             *     starting, or in an error state.
+             * @description Model is not in a wakeable state: no instance is `SLEEPING` and none is
+             *     `ACTIVE` or `STARTING` (for example every instance is in an error,
+             *     stopping or draining state). A model with an `ACTIVE` instance answers
+             *     `200` and one with a `STARTING` instance answers `202` — this endpoint is
+             *     idempotent, so "already awake" and "already waking" are never refusals.
              */
             409: {
                 headers: {
@@ -410,6 +416,49 @@ export interface operations {
             };
             /** @description Internal control plane error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description Not emitted by the control plane itself: a dead endpoint or an intermediary
+             *     produces it. Clients treat it as retryable exactly like a transport failure —
+             *     the wake was not observed to be claimed, so a retry on a fresh connection is safe.
+             */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description This replica is not the leader: `code` is `NOT_LEADER`. Thrown **before any
+             *     work** — nothing is claimed, launched or woken — so it is safe to retry, and the
+             *     proxy retries it on a fresh connection after the shared schedule's next delay
+             *     (0/2/5/10/20 s; ADR-037) so the Service can balance the request to the replica
+             *     that holds the Lease. A zero-delay retry would only burn the attempt budget,
+             *     because a leaderless pair keeps answering `NOT_LEADER` until the survivor
+             *     acquires the Lease. A `503` with any other `code` is not retryable and must be
+             *     surfaced.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description Not emitted by the control plane itself: a dead endpoint or an intermediary
+             *     produces it. Retried exactly like `502`.
+             */
+            504: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -10,6 +10,7 @@ const mockConfig: Config = {
   listenPort: 4000,
   logLevel: 'silent',
   controlPlaneUrl: 'http://cp.test',
+  serviceCaPath: '',
   redisUrl: 'redis://localhost:6379',
   redisKeyPrefix: 'sardeenz',
   prometheusUrl: 'http://prom.test',
@@ -18,6 +19,7 @@ const mockConfig: Config = {
   prometheusTenantNamespace: '',
   inferenceUrl: 'http://inference.test',
   maxConcurrentInferenceRequestsPerUser: 4,
+  upstreamTimeoutMs: 15_000,
   authMode: 'none',
   adminUsername: 'admin',
   adminPassword: '',
@@ -29,6 +31,7 @@ const mockConfig: Config = {
   k8sApiUrl: '',
   namespace: 'sardeenz',
   controlPlaneApiToken: '',
+  weightsApiToken: '',
   publicUrl: '',
   repoStatsUrl: '',
 };

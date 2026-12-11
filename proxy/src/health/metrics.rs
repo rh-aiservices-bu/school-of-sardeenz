@@ -48,12 +48,20 @@ pub fn describe_metrics() {
     );
     describe_gauge!("sardeenz_proxy_active_connections", "Currently active forwarded connections");
     describe_gauge!(
+        "sardeenz_proxy_buffered_body_bytes",
+        "Bytes currently held in buffered inference request bodies"
+    );
+    describe_gauge!(
         "sardeenz_proxy_parked_connections",
         "Currently parked connections, labeled by model"
     );
     describe_counter!(
         "sardeenz_proxy_wake_triggers_total",
         "Wake triggers sent to the control plane"
+    );
+    describe_counter!(
+        "sardeenz_proxy_wake_herd_fastfail_total",
+        "Piggybacked parked requests failed fast because the shared wake trigger failed, labeled by model"
     );
     describe_histogram!(
         "sardeenz_proxy_parking_duration_seconds",
@@ -66,6 +74,30 @@ pub fn describe_metrics() {
     describe_counter!(
         "sardeenz_proxy_routing_parse_errors_total",
         "Routing entries that failed to deserialize during Redis sync, labeled by model"
+    );
+    describe_counter!(
+        "sardeenz_proxy_inference_auth_rejections_total",
+        "Inference requests rejected by the optional static API key (no labels; the key is never a label value)"
+    );
+    describe_counter!(
+        "sardeenz_proxy_request_rejections_total",
+        "Inference requests rejected before forwarding, by reason. Only requests that reached an inference handler; router-level 404/405 answers are not counted."
+    );
+    describe_gauge!(
+        "sardeenz_proxy_redis_connected",
+        "1 while the Redis sync loop is connected and the process admits traffic, 0 otherwise"
+    );
+    describe_gauge!(
+        "sardeenz_proxy_routing_map_sync_age_seconds",
+        "Seconds since the routing map was last successfully loaded or refreshed (published on the 5 s presence heartbeat; full resync every 12th heartbeat)"
+    );
+    describe_gauge!(
+        "sardeenz_proxy_parking_limit",
+        "Configured parking admission limits (SARDEENZ_PARKING_MAX_PER_MODEL / _GLOBAL); 0 disables parking for that scope"
+    );
+    describe_gauge!(
+        "sardeenz_proxy_parking_max_bytes",
+        "Configured aggregate parked-body byte budget (SARDEENZ_PARKING_MAX_BYTES)"
     );
 }
 

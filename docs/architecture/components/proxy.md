@@ -13,7 +13,7 @@ The proxy owns the **inference request path** — from client connection to runn
 - **Make orchestration decisions.** The control plane decides where models run, when to sleep them, and how to allocate device memory. The proxy reads the output of those decisions (the routing map) and acts on them.
 - **Health-check runners directly.** The control plane owns runner health. The proxy applies its own per-endpoint circuit breaker as a last-resort backstop, but does not poll runners.
 - **Persist state.** The proxy is fully stateless across replicas. Routing state lives in Redis. Circuit breaker and parking state are per-replica and ephemeral.
-- **Serve admin traffic.** Admin routes (`/healthz`, `/readyz`, `/metrics`) are on a separate port and not part of the inference path.
+- **Serve admin traffic.** Admin routes (`/healthz`, `/readyz`, `/metrics`, `/drain`) are on a separate port and not part of the inference path.
 
 ## Overview
 
@@ -33,6 +33,12 @@ across two **protocol-family path prefixes** — `/openai` for the OpenAI-compat
 The prefix names the **protocol family, never the engine** — it is stripped before forwarding, so
 runners always receive canonical `/v1/*` or `/v2/*` paths. Both prefixes are always mounted; a
 protocol family with no deployed models simply lists nothing.
+
+A request under the wrong family's prefix is not a routing question: if the entry's `protocol`
+tag is the other family, the proxy answers its own JSON `404` with `type: "model_not_found"` and
+message `model not found under this protocol family: <model>`, before parking, waking or
+forwarding — the same holds for the `/oip/v2/models/{model}/ready` probe. Nothing reaches an
+engine, and a sleeping model is not woken.
 
 ### Protocol families
 
@@ -55,10 +61,17 @@ The proxy is designed to run as multiple stateless replicas behind a load balanc
 
 Every inference request follows the same steps:
 
-1. Read the raw request body (buffered, max 1 MiB by default — `SARDEENZ_PROXY_MAX_BODY_BYTES`)
+When the optional static inference API key is configured (`SARDEENZ_PROXY_INFERENCE_API_KEY`, see
+[Optional inference API key](#optional-inference-api-key)), an authentication middleware first
+rejects a request without a valid `Authorization: Bearer <key>` with `401` — before step 1, so no
+body is buffered, nothing parks and no wake fires.
+
+1. Read the raw request body (buffered, max 32 MiB by default — `SARDEENZ_PROXY_MAX_BODY_BYTES`; larger bodies get a JSON `413 request_too_large`). The aggregate of concurrently buffered bodies is capped by `SARDEENZ_PROXY_MAX_BUFFERED_BYTES` (256 MiB default, per process — each replica enforces its own budget); a request that would cross it gets a JSON `503 overloaded`, counted per data frame so framing cannot bypass it
 2. Extract the `model` field — from the JSON body for `/openai/*` requests, from the `{model}` URL
-   path segment for `/oip/*` requests. The rest of the path (resolve/park/wake/forward/circuit-break)
-   is protocol-agnostic.
+   path segment for `/oip/*` requests. Resolution then compares the entry's `protocol` tag with the
+   prefix's family and rejects a mismatch with `404 model_not_found` before any parking, wake or
+   forward, so a wrong-prefix request never reaches an engine; the rest of the path
+   (park/wake/forward/circuit-break) stays protocol-agnostic.
 3. Resolve the model's current state from the in-memory routing cache
 4. If sleeping, park the connection and fire a wake trigger; if starting (wake already in progress), park without triggering
 5. Filter endpoints through the circuit breaker
@@ -117,6 +130,8 @@ sequenceDiagram
         Note over Proxy: pending_wakes already has "llama-3"<br/>— skip wake trigger, park silently
     end
 
+    Note over Proxy: on trigger failure: remove entry + send_replace(Failed)<br/>→ every parked request returns 503 immediately (#245)
+
     loop Until Active or timeout (120s default)
         Proxy->>Proxy: watch::Receiver::changed()
         Note over Redis,Cache: Control plane updates<br/>routing map → Redis pub/sub<br/>→ cache.replace() → notify.send(())
@@ -168,30 +183,55 @@ sequenceDiagram
 
 The `WeightedRoundRobin` balancer computes cumulative weight bands over the endpoint list (e.g. weights `[3, 1]` produce bands `A=[0,3)`, `B=[3,4)`) and uses a global atomic counter modulo the total weight to select a band via an O(n) scan — no expanded endpoint list is allocated. Weight 0 effectively removes an endpoint from rotation — used for graceful drain.
 
+## Measured overhead
+
+The Phase 1 acceptance criterion is "< 1 ms p99 overhead, excluding network transit" for an active model ([phase plan](../../project/phase1.md#definition-of-done)). The benchmark behind the tick is [`proxy/tests/integration/bench_forwarding_overhead.rs`](../../../proxy/tests/integration/bench_forwarding_overhead.rs), an `#[ignore]`d release-mode integration test driven by [`scripts/bench-proxy-overhead.sh`](../../../scripts/bench-proxy-overhead.sh). It sends identical bodies through two arms on loopback — client → `MockRunner` directly and client → proxy → `MockRunner` — one request at a time, 2,000 recorded requests after 200 discarded warmups per arm, five rounds, alternating arm order. The figure reported is the median of the per-round p99 differences, with the range across rounds.
+
+The proxy arm is one socket round trip longer, so the delta includes an extra loopback hop: it counts the loopback "network transit" the criterion excludes and is therefore an upper bound on the proxy's own processing cost. It is sequential — not a load or throughput test.
+
+Measured 2026-11-30 on the shared container host — Intel Core Ultra 7 265H, 16 CPUs (one thread per core), Linux 7.3.6, rustc 1.100.0, release build, commit `3a44e6d`, CPU lock held:
+
+| Surface                             | Direct p50 / p99 | Proxy p50 / p99 | Added p50 (median) | Added p99, median [range]  |
+| ----------------------------------- | ---------------- | --------------- | ------------------ | -------------------------- |
+| `POST /openai/v1/chat/completions`  | 28.8 / 269.7 µs  | 94.6 / 622.2 µs | 66.2 µs            | **354.3 µs** [297.3–439.7] |
+| `POST /oip/v2/models/{model}/infer` | 26.3 / 264.4 µs  | 88.6 / 610.5 µs | 62.0 µs            | **356.9 µs** [250.1–497.4] |
+
+Both surfaces sit well under the 1 ms bar. The direct arm's p99 varies between rounds (101–337 µs in this run) because a ~30 µs request is dominated by scheduler wakeups on a shared CPU; that is why the delta is a five-round median. Reproduce with:
+
+```bash
+scripts/bench-proxy-overhead.sh    # takes the CPU lock, records lscpu/date/sha, writes logs/
+# or the raw command:
+(cd proxy && cargo test --release --test integration bench_proxy_forwarding_overhead \
+  -- --ignored --nocapture)
+```
+
 ## Connection Parking Protocol
 
 When the resolver returns `Resolution::Sleeping`, the request enters the parking subsystem. The `ParkingManager` holds the Tokio task at an `await` point, preserving the client connection without consuming a thread.
 
 ### Thundering Herd Prevention
 
-The `pending_wakes` map (type `Arc<Mutex<HashMap<String, ()>>>`) serializes wake triggers:
+The `pending_wakes` map (type `Arc<Mutex<HashMap<String, watch::Sender<WakeState>>>>`) serializes wake triggers and carries the trigger outcome to the whole herd:
 
 ```
 park("llama-3", fire_wake: true):
   1. lock pending_wakes
-  2. if "llama-3" not present:
-       insert "llama-3" → ()
-       drop lock
+  2. entry absent (and fire_wake):
+       insert "llama-3" → watch::Sender(InFlight)
+       subscribe() to it, drop lock
        call wake_client.trigger_wake("llama-3")  ← only this task fires the trigger
-  3. else:
-       drop lock                                  ← all other tasks skip the trigger
+       on success: send(Triggered); on failure: remove the entry, send(Failed)
+  3. entry present:
+       subscribe() to that entry's sender, drop lock   ← piggyback, skip the trigger
   4. subscribe to routing_cache watch channel
-  5. loop: wait for cache change or timeout
+  5. loop: wait for cache change, wake failure, or timeout
 ```
 
 All parked tasks for the same model share the same `watch::Receiver` subscription — they all wake up when the routing cache is updated, check whether the model is now `ACTIVE`, and proceed if so.
 
-If the wake trigger call fails, `pending_wakes` removes the entry so the next parked task can retry.
+If the wake trigger call fails, the first parker removes the `pending_wakes` entry (so the next arrival retries) **and** publishes `WakeState::Failed` on it; every piggybacked parker holding that entry's receiver returns `503 model_unavailable` ("wake trigger failed for <model>") immediately instead of waiting out the parking deadline, and increments `sardeenz_proxy_wake_herd_fastfail_total{model}`. Once the entry is removed no new request can join that wake, so the failure signal is never missed by a subscriber that already observed `InFlight`.
+
+The wake trigger itself retries a leaderless or dying control plane (ADR-037, #329): `503 NOT_LEADER`, transport failures and 502/504 are retried on a **fresh connection** (`pool_max_idle_per_host(0)`, so an attempt can never reuse a socket the Service balanced to a dead leader) with the schedule 0/2/5/10/20 s, each attempt capped at 5 s and the whole loop clamped to the caller's parking budget. The herd stays parked across the attempts — the `Failed` fan-out fires only after the last attempt fails. The dashboard BFF's control-plane client mirrors the same schedule in TypeScript for its mutations.
 
 ### `Starting` State
 
@@ -201,13 +241,14 @@ When the resolver returns `Resolution::Starting`, the model's wake is already in
 
 The parking loop checks for the following terminal conditions on every wake from `receiver.changed()`:
 
-| State in cache | Action                                                                                                                                                                                                                                                                  |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ACTIVE`       | Remove from `pending_wakes`, return `Ok(())`, proceed to forward                                                                                                                                                                                                        |
-| `ERROR`        | Remove from `pending_wakes`, return `Err(ModelUnavailable)` → 503                                                                                                                                                                                                       |
-| Entry removed  | Remove from `pending_wakes`, return `Err(ModelNotFound)` → 404                                                                                                                                                                                                          |
-| `DRAINING`     | Remove from `pending_wakes`, return `Err(ModelUnavailable)` → 503 (matches the resolver's up-front fail-fast for draining models)                                                                                                                                       |
-| `SLEEPING`     | If the model has already left `SLEEPING` during this wait, treat as a rollback: remove from `pending_wakes`, return `Err(ModelUnavailable)` → 503 (client retry re-triggers cleanly). Still-`SLEEPING` before the wake has progressed is not a rollback — keep waiting. |
+| State in cache      | Action                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ACTIVE`            | Remove from `pending_wakes`, return `Ok(())`, proceed to forward                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `ERROR`             | Remove from `pending_wakes`, return `Err(ModelUnavailable)` → 503                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Entry removed       | Remove from `pending_wakes`, return `Err(ModelNotFound)` → 404                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Wake trigger failed | The failing first parker has already removed the entry and published `Failed`: every parked request returns `Err(ModelUnavailable)` → 503 ("wake trigger failed for <model>" for piggybacked requests; the first parker keeps "wake trigger failed: …"). Generic wording only — no control-plane status/body/URL reaches the client (#97). A dropped sender (channel closed, entry removed on a terminal arm) is **not** terminal here; the rows above and the deadline decide. |
+| `DRAINING`          | Remove from `pending_wakes`, return `Err(ModelUnavailable)` → 503 (matches the resolver's up-front fail-fast for draining models)                                                                                                                                                                                                                                                                                                                                               |
+| `SLEEPING`          | If the model has already left `SLEEPING` during this wait, treat as a rollback: remove from `pending_wakes`, return `Err(ModelUnavailable)` → 503 (client retry re-triggers cleanly). Still-`SLEEPING` before the wake has progressed is not a rollback — keep waiting.                                                                                                                                                                                                         |
 
 `STARTING` — and `SLEEPING` before the model has been observed leaving it — cause the loop to keep waiting; the wake is still in progress.
 
@@ -221,6 +262,9 @@ Three independent limits protect the proxy from runaway parking:
 | Global cap    | `SARDEENZ_PARKING_MAX_GLOBAL`    | 10000   | Across all models            |
 | Byte cap      | `SARDEENZ_PARKING_MAX_BYTES`     | 1 GiB   | Sum of parked request bodies |
 | Deadline      | `SARDEENZ_PARKING_TIMEOUT_SECS`  | 120     | Per parked request           |
+
+All three are per-process (per replica) counters: every proxy replica enforces its own, so the
+effective cluster capacity is the configured value × the replica count.
 
 Limits are checked before incrementing the count. Excess requests receive a 503 (`parking_limit_reached`). The deadline uses `tokio::time::sleep_until` inside a `select!` with the `receiver.changed()` future — if the deadline fires first, the task returns `Err(ParkingTimeout)` → 503 (`parking_timeout`).
 
@@ -265,9 +309,11 @@ Each hash field value is a JSON-serialized `RoutingEntry`:
 ```
 
 A sleeping model has `"state": "SLEEPING"` and an empty `endpoints` array. `protocol` is a required
-top-level field ([ADR-021](../adrs/adr-021-protocol-family-path-prefixes.md)) — it drives which
-listing (`/openai/v1/models` or `/oip/v2/models`) the entry appears under. The metadata block
-remains optional and is passed through to the `openai` listing response without interpretation.
+top-level field ([ADR-021](../adrs/adr-021-protocol-family-path-prefixes.md)) — it gates admission
+and listing: the model is invocable — and, for `oip`, probeable — only under its own family's
+prefix (the other prefix answers the proxy's `404 model_not_found`) and appears only in that
+family's listing. The metadata block remains optional and is passed through to the `openai` listing
+response without interpretation.
 
 The `updatedAt` timestamp is written by the control plane for operator diagnostics and dashboard display. The proxy deserializes it for round-trip fidelity but does not consult it for routing or staleness decisions — cache freshness is determined entirely by Redis pub/sub notifications (see [Cache Invalidation](#cache-invalidation) below).
 
@@ -375,7 +421,7 @@ Circuit breaker state is per-replica and not shared across proxy replicas. A fai
 ## Forwarding Concurrency Limits
 
 The proxy applies an optional cap on concurrently **forwarded** (in-flight upstream) requests, both
-globally (`SARDEENZ_PROXY_MAX_CONCURRENT_FORWARDS`) and per-model
+globally within the process (`SARDEENZ_PROXY_MAX_CONCURRENT_FORWARDS`) and per-model
 (`SARDEENZ_PROXY_MAX_CONCURRENT_PER_MODEL`). A request over the limit is rejected immediately with
 `503 Service Unavailable` (`overloaded`). Both default to `0` (unlimited).
 
@@ -402,26 +448,30 @@ replicas.
 
 All configuration is read from environment variables at startup via `Config::from_env()`.
 
-| Variable                                  | Type         | Default                  | Description                                                                                        |
-| ----------------------------------------- | ------------ | ------------------------ | -------------------------------------------------------------------------------------------------- |
-| `SARDEENZ_PROXY_LISTEN_ADDR`              | `SocketAddr` | `0.0.0.0:8080`           | Inference server bind address (the legacy `SARDEENZ_LISTEN_ADDR` name is still read as a fallback) |
-| `SARDEENZ_ADMIN_ADDR`                     | `SocketAddr` | `0.0.0.0:9099`           | Admin server bind address (health + metrics)                                                       |
-| `SARDEENZ_REDIS_URL`                      | `String`     | `redis://127.0.0.1:6379` | Redis/Valkey connection URL                                                                        |
-| `SARDEENZ_CONTROL_PLANE_URL`              | `String`     | `http://127.0.0.1:3000`  | Control plane base URL for wake triggers                                                           |
-| `SARDEENZ_LOG_LEVEL`                      | `String`     | `info`                   | Log level (`trace`, `debug`, `info`, `warn`, `error`)                                              |
-| `SARDEENZ_UPSTREAM_TIMEOUT_SECS`          | `u64`        | `300`                    | Timeout for forwarded requests to runners (includes streaming)                                     |
-| `SARDEENZ_REDIS_KEY_PREFIX`               | `String`     | `sardeenz`               | Prefix for Redis keys and pub/sub channels (e.g. `sardeenz:routing-map`)                           |
-| `SARDEENZ_PARKING_TIMEOUT_SECS`           | `u64`        | `120`                    | Max time a request can be parked before returning 503                                              |
-| `SARDEENZ_PARKING_MAX_PER_MODEL`          | `usize`      | `1000`                   | Max concurrently parked requests per model                                                         |
-| `SARDEENZ_PARKING_MAX_GLOBAL`             | `usize`      | `10000`                  | Max concurrently parked requests across all models                                                 |
-| `SARDEENZ_PARKING_MAX_BYTES`              | `usize`      | `1073741824`             | Max total bytes of parked request bodies (1 GiB)                                                   |
-| `SARDEENZ_PROXY_MAX_BODY_BYTES`           | `usize`      | `1048576`                | Max buffered request body size (1 MiB); larger bodies are rejected                                 |
-| `SARDEENZ_API_TOKEN`                      | `String`     | unset                    | Bearer token sent on wake-trigger calls to the control plane (required when its auth is enabled)   |
-| `SARDEENZ_CB_FAILURE_THRESHOLD`           | `u32`        | `5`                      | Failures within window to trip a circuit breaker                                                   |
-| `SARDEENZ_CB_FAILURE_WINDOW_SECS`         | `u64`        | `30`                     | Sliding window for circuit breaker failure counting                                                |
-| `SARDEENZ_CB_RECOVERY_TIMEOUT_SECS`       | `u64`        | `15`                     | Time before an open circuit transitions to half-open                                               |
-| `SARDEENZ_PROXY_MAX_CONCURRENT_FORWARDS`  | `usize`      | `0` (unlimited)          | Max concurrently forwarded (in-flight upstream) requests, across all models                        |
-| `SARDEENZ_PROXY_MAX_CONCURRENT_PER_MODEL` | `usize`      | `0` (unlimited)          | Max concurrently forwarded requests for a single model                                             |
+| Variable                                  | Type         | Default                  | Description                                                                                                                                                                              |
+| ----------------------------------------- | ------------ | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SARDEENZ_PROXY_LISTEN_ADDR`              | `SocketAddr` | `0.0.0.0:8080`           | Inference server bind address (the legacy `SARDEENZ_LISTEN_ADDR` name is still read as a fallback)                                                                                       |
+| `SARDEENZ_ADMIN_ADDR`                     | `SocketAddr` | `0.0.0.0:9099`           | Admin server bind address (health + metrics)                                                                                                                                             |
+| `SARDEENZ_REDIS_URL`                      | `String`     | `redis://127.0.0.1:6379` | Redis/Valkey connection URL                                                                                                                                                              |
+| `SARDEENZ_CONTROL_PLANE_URL`              | `String`     | `http://127.0.0.1:3000`  | Control plane base URL for wake triggers                                                                                                                                                 |
+| `SARDEENZ_SERVICE_CA_PATH`                | `String`     | _(empty)_                | PEM CA bundle trusted for the control-plane wake endpoint; required when `SARDEENZ_CONTROL_PLANE_URL` is `https://` (ADR-041)                                                            |
+| `SARDEENZ_LOG_LEVEL`                      | `String`     | `info`                   | Log level (`trace`, `debug`, `info`, `warn`, `error`)                                                                                                                                    |
+| `SARDEENZ_UPSTREAM_TIMEOUT_SECS`          | `u64`        | `300`                    | Timeout for forwarded requests to runners (includes streaming)                                                                                                                           |
+| `SARDEENZ_REDIS_KEY_PREFIX`               | `String`     | `sardeenz`               | Prefix for Redis keys and pub/sub channels (e.g. `sardeenz:routing-map`)                                                                                                                 |
+| `SARDEENZ_PARKING_TIMEOUT_SECS`           | `u64`        | `120`                    | Max time a request can be parked before returning 503                                                                                                                                    |
+| `SARDEENZ_PARKING_MAX_PER_MODEL`          | `usize`      | `1000`                   | Max concurrently parked requests per model                                                                                                                                               |
+| `SARDEENZ_PARKING_MAX_GLOBAL`             | `usize`      | `10000`                  | Max concurrently parked requests across all models                                                                                                                                       |
+| `SARDEENZ_PARKING_MAX_BYTES`              | `usize`      | `1073741824`             | Max total bytes of parked request bodies (1 GiB)                                                                                                                                         |
+| `SARDEENZ_PROXY_MAX_BODY_BYTES`           | `usize`      | `33554432`               | Max buffered request body size (32 MiB); larger bodies are rejected with 413 request_too_large                                                                                           |
+| `SARDEENZ_PROXY_MAX_BUFFERED_BYTES`       | `usize`      | `268435456`              | Per-process budget over buffered bodies (256 MiB per replica); excess gets 503 overloaded. 0 = unlimited (WARN at startup)                                                               |
+| `SARDEENZ_API_TOKEN`                      | `String`     | unset                    | Bearer token sent on wake-trigger calls to the control plane (required when its auth is enabled)                                                                                         |
+| `SARDEENZ_PROXY_INFERENCE_API_KEY`        | `String`     | unset                    | Optional static bearer key(s) for `/openai/*` and `/oip/*` (comma-separated rotation list; a blank segment fails startup; see [Optional inference API key](#optional-inference-api-key)) |
+| `SARDEENZ_CB_FAILURE_THRESHOLD`           | `u32`        | `5`                      | Failures within window to trip a circuit breaker                                                                                                                                         |
+| `SARDEENZ_CB_FAILURE_WINDOW_SECS`         | `u64`        | `30`                     | Sliding window for circuit breaker failure counting                                                                                                                                      |
+| `SARDEENZ_CB_RECOVERY_TIMEOUT_SECS`       | `u64`        | `15`                     | Time before an open circuit transitions to half-open                                                                                                                                     |
+| `SARDEENZ_PROXY_MAX_CONCURRENT_FORWARDS`  | `usize`      | `0` (unlimited)          | Max concurrently forwarded (in-flight upstream) requests, across all models                                                                                                              |
+| `SARDEENZ_PROXY_MAX_CONCURRENT_PER_MODEL` | `usize`      | `0` (unlimited)          | Max concurrently forwarded requests for a single model                                                                                                                                   |
+| `SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS`      | `u64`        | `45`                     | Drain margin; the in-process shutdown deadline is `SARDEENZ_PARKING_TIMEOUT_SECS` + this (see [Graceful shutdown](#graceful-shutdown))                                                   |
 
 All socket address and numeric values are validated at startup; a parse failure causes the process to exit immediately.
 
@@ -429,16 +479,24 @@ All socket address and numeric values are validated at startup; a parse failure 
 
 Metrics are exposed in Prometheus text format on `GET /metrics` (admin port). All metric names use the `sardeenz_proxy_` prefix.
 
-| Metric                                      | Type      | Labels                             | Description                                                             |
-| ------------------------------------------- | --------- | ---------------------------------- | ----------------------------------------------------------------------- |
-| `sardeenz_proxy_requests_total`             | Counter   | `model`, `endpoint`, `status_code` | Total inference requests, by outcome                                    |
-| `sardeenz_proxy_request_duration_seconds`   | Histogram | —                                  | End-to-end request latency, excluding parking wait time                 |
-| `sardeenz_proxy_active_connections`         | Gauge     | —                                  | Currently active forwarded connections                                  |
-| `sardeenz_proxy_parked_connections`         | Gauge     | `model`                            | Currently parked connections, per model                                 |
-| `sardeenz_proxy_wake_triggers_total`        | Counter   | —                                  | Wake triggers fired to the control plane                                |
-| `sardeenz_proxy_parking_duration_seconds`   | Histogram | —                                  | Time a request spent parked before forwarding                           |
-| `sardeenz_proxy_circuit_breaker_state`      | Gauge     | `endpoint`                         | Circuit breaker state: 0=closed, 1=open, 2=half-open                    |
-| `sardeenz_proxy_routing_parse_errors_total` | Counter   | `model`                            | Routing entries that failed to deserialize during Redis sync, per model |
+| Metric                                           | Type      | Labels                          | Description                                                                                                                                                                                                                                       |
+| ------------------------------------------------ | --------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sardeenz_proxy_requests_total`                  | Counter   | `model`, `endpoint`, `status`   | Total inference requests, by outcome                                                                                                                                                                                                              |
+| `sardeenz_proxy_request_duration_seconds`        | Histogram | —                               | End-to-end request latency, excluding parking wait time                                                                                                                                                                                           |
+| `sardeenz_proxy_active_connections`              | Gauge     | —                               | Currently active forwarded connections                                                                                                                                                                                                            |
+| `sardeenz_proxy_buffered_body_bytes`             | Gauge     | —                               | Bytes currently held in buffered inference request bodies (per replica)                                                                                                                                                                           |
+| `sardeenz_proxy_parked_connections`              | Gauge     | `model`                         | Currently parked connections, per model                                                                                                                                                                                                           |
+| `sardeenz_proxy_wake_triggers_total`             | Counter   | `result`                        | Wake triggers fired to the control plane                                                                                                                                                                                                          |
+| `sardeenz_proxy_wake_herd_fastfail_total`        | Counter   | `model`                         | Piggybacked parked requests failed fast because the shared wake trigger failed                                                                                                                                                                    |
+| `sardeenz_proxy_parking_duration_seconds`        | Histogram | —                               | Time a request spent parked before forwarding                                                                                                                                                                                                     |
+| `sardeenz_proxy_circuit_breaker_state`           | Gauge     | `endpoint`                      | Circuit breaker state: 0=closed, 1=open, 2=half-open                                                                                                                                                                                              |
+| `sardeenz_proxy_routing_parse_errors_total`      | Counter   | `model`                         | Routing entries that failed to deserialize during Redis sync, per model                                                                                                                                                                           |
+| `sardeenz_proxy_inference_auth_rejections_total` | Counter   | —                               | Inference requests rejected by the optional static API key (no labels; the key is never a label value)                                                                                                                                            |
+| `sardeenz_proxy_request_rejections_total`        | Counter   | `reason`                        | Admission rejections before forwarding, by reason (`parking_limit_reached`, `parking_timeout`, `overloaded`, `model_unavailable`, `all_endpoints_unhealthy`, `body_budget`); inference-handler answers only, router-level 404/405 are not counted |
+| `sardeenz_proxy_redis_connected`                 | Gauge     | —                               | 1 while the Redis sync loop is connected and the process admits traffic, 0 otherwise                                                                                                                                                              |
+| `sardeenz_proxy_routing_map_sync_age_seconds`    | Gauge     | —                               | Seconds since the routing map was last successfully refreshed                                                                                                                                                                                     |
+| `sardeenz_proxy_parking_limit`                   | Gauge     | `scope` (`per_model`, `global`) | Configured parking admission limits (so saturation alerts do not hard-code a tunable)                                                                                                                                                             |
+| `sardeenz_proxy_parking_max_bytes`               | Gauge     | —                               | Configured aggregate parked-body byte budget                                                                                                                                                                                                      |
 
 Both histograms are registered with explicit bucket boundaries (seconds) so they render as
 Prometheus histograms (`_bucket` series) rather than summaries — required for the dashboard's
@@ -465,6 +523,44 @@ Redis connection drops. Kubernetes should use this endpoint for readiness gates 
 handlers enforce the same readiness check, so a disconnected proxy cannot keep selecting an old
 endpoint while a move cutover is in progress.
 
+Once a SIGTERM starts the drain the endpoint returns `503` even though Redis is still connected, so
+the terminating pod leaves the Service's ready endpoints while it finishes in-flight work (see
+[Graceful shutdown](#graceful-shutdown)).
+
+### `GET /drain`
+
+Admin-port hook for the Deployment's `preStop` (`#330`). It holds the response for 5 s and then
+answers `200 drained`; the kubelet blocks on it before sending SIGTERM, which gives router and
+endpoint removal time to propagate. It exists because the runtime image is distroless — there is no
+shell and no `sleep` for an `exec` hook. Like the other admin endpoints it is cluster-internal
+(`sardeenz-proxy-admin`, reachable only per the proxy NetworkPolicy) and it changes no state.
+
+## Graceful shutdown
+
+On SIGTERM the proxy runs a bounded, three-stage shutdown (`proxy/src/shutdown.rs`):
+
+1. `/readyz` flips to `503` (`AppState::set_shutting_down`), so the pod leaves the Service's ready
+   endpoints and the inference handlers' admission check declines new work through their existing
+   `503` path.
+2. Both servers stop accepting and disable keep-alive on live connections; in-flight requests — and
+   requests already parked on a wake — continue.
+3. `shutdown::drain_with_deadline` waits for the servers and the Redis-sync task up to a deadline
+   **derived** as `SARDEENZ_PARKING_TIMEOUT_SECS + SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS`
+   (`Config::shutdown_deadline`, 165 s at the defaults), never a constant, so raising the parking
+   timeout cannot silently invalidate the Deployment's `terminationGracePeriodSeconds`.
+
+Because the deadline is the parking timeout plus a margin, a parked request always resolves first:
+it is served, or returns its ordinary parking `503`. On expiry the proxy logs a `WARN` with the
+deadline and the current parked count, aborts the remaining tasks, and exits — connections past the
+deadline are cut (the client sees a connection reset, not a JSON error). Long SSE streams therefore
+need a `SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS` (and grace period) that covers them.
+
+The Deployment sets `terminationGracePeriodSeconds: 180` and a `preStop` `GET /drain`; the invariant
+is `terminationGracePeriodSeconds ≥ 5 s (preStop) + parking timeout + drain secs`. It runs two
+replicas with a PodDisruptionBudget (`minAvailable: 1`) and soft hostname spread, so one pod can
+drain while the other serves — see
+[`deployment/proxy/README.md`](../../../deployment/proxy/README.md#high-availability-and-graceful-shutdown).
+
 ## Relationship to the Control Plane
 
 The proxy and control plane communicate through two channels: Redis (shared state) and a direct HTTP call (wake trigger).
@@ -484,9 +580,9 @@ The proxy and control plane communicate through two channels: Redis (shared stat
 The proxy makes exactly one HTTP call to the control plane: `POST /api/v1/wake` when a sleeping model needs to wake. This call is:
 
 - **Fire-and-forget at the protocol level.** The control plane responds `202 Accepted` immediately; the actual wake-up is asynchronous.
-- **Deduplicated by the proxy.** The `pending_wakes` map ensures only one trigger per model per wake event, regardless of how many requests are parked.
+- **Deduplicated by the proxy.** The `pending_wakes` map ensures only one trigger per model per wake event, regardless of how many requests are parked, and one failed trigger aborts all of them together.
 - **Deduplicated by the control plane.** The spec declares this endpoint idempotent — duplicate triggers from multiple proxy replicas are safe.
-- **Timeout-bounded.** The wake trigger HTTP call has a 5-second timeout. A timeout causes the triggering task to fail with `ModelUnavailable` and removes the `pending_wakes` entry so subsequent parked tasks can retry.
+- **Timeout-bounded.** The wake trigger HTTP call has a 5-second timeout. A timeout or non-2xx response fails the triggering task with `ModelUnavailable` (generic wording, no control-plane detail), removes the `pending_wakes` entry so subsequent parked tasks can retry, and publishes `Failed` so the already-parked herd aborts at once instead of waiting out `SARDEENZ_PARKING_TIMEOUT_SECS` (#245).
 
 ### Wake Trigger Contract
 
@@ -525,6 +621,31 @@ The proxy trusts the routing map completely. It forwards requests to whatever `h
 
 **Implication:** compromising Redis or the routing-map writer (the control plane) is equivalent to controlling all request routing. An attacker who can write to `sardeenz:routing-map` can redirect inference traffic to arbitrary endpoints (SSRF via routing map poisoning).
 
+### Optional inference API key
+
+`SARDEENZ_PROXY_INFERENCE_API_KEY` adds an optional static bearer key to the inference port for
+deployments that cannot put an authenticated gateway in front of the proxy. Unset is the default —
+and an install whose `sardeenz-service-tokens` Secret omits the key behaves exactly as described
+above. When set, every `/openai/*` and `/oip/*` request must carry `Authorization: Bearer <key>` or
+receive `401` in the proxy's shared JSON error envelope (`type: "authentication_error"`, message
+`missing or invalid inference API key`) — before the body is read and before any parking or wake
+trigger, so an unauthenticated caller can neither buffer a body nor cold-start a model.
+
+Keys are compared in constant time against every configured value, so a comma-separated list allows
+zero-downtime rotation (put the new key first, roll the proxy, roll the dashboard, remove the old
+key); a blank or whitespace-only segment fails startup. While the key is enabled the client's
+`Authorization` header is not forwarded to the runner. The admin port (`/healthz`, `/readyz`,
+`/metrics`) stays unauthenticated so probes and Prometheus scraping keep working, and the dashboard
+BFF holds the same Secret key server-side (as `SARDEENZ_INFERENCE_API_KEY`), presenting only the
+first key of the list — a bearer token is one value, and the BFF does not rotate by itself — so the
+playground keeps working through the roll; the browser never sees the key.
+
+What it is not: a single shared secret carries no per-client identity, no quotas and no rate
+limiting, so it cannot enforce per-tenant policy. It closes an open inference port cheaply; an
+authenticated gateway remains the production answer. There is deliberately no inference-port
+OpenAPI spec (ADR-021's path families are the contract; D4 on #332), so the `401` shape is
+documented here in prose rather than as a spec response.
+
 ### Trust Boundaries
 
 | Trust boundary          | What it protects                       | Required controls                                |
@@ -539,10 +660,13 @@ The proxy trusts the routing map completely. It forwards requests to whatever `h
 A Phase 1 deployment **must** include at minimum:
 
 - **Authenticated ingress/gateway** in front of the proxy — the proxy does not authenticate clients
+  beyond the [optional static inference API key](#optional-inference-api-key), which is a stopgap
+  for a test or demo Route, not a gateway
 - **Ingress-level rate limiting and admission control** in front of the proxy — the proxy has no
-  concept of client identity, tenants, or API keys, so it cannot enforce per-tenant quotas or fair
-  sharing. Per-tenant/per-client rate limiting is the ingress's responsibility, not the proxy's. The
-  proxy's own `SARDEENZ_PROXY_MAX_CONCURRENT_FORWARDS[_PER_MODEL]` (see
+  concept of client identity or tenants (its optional static key is one shared secret), so it
+  cannot enforce per-tenant quotas or fair sharing. Per-tenant/per-client rate limiting is the
+  ingress's responsibility, not the proxy's. The proxy's own
+  `SARDEENZ_PROXY_MAX_CONCURRENT_FORWARDS[_PER_MODEL]` (see
   [Forwarding Concurrency Limits](#forwarding-concurrency-limits)) is a coarse, identity-blind
   backstop against runner overload — it complements ingress rate limiting, it does not replace it.
 - **Network policy** isolating proxy, control plane, Redis, and runners into a trusted mesh

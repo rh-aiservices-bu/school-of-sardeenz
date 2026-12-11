@@ -1,6 +1,6 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { realpath as nodeRealpath } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { basename, resolve, sep } from 'node:path';
 import type {
   LaunchHandle,
   LaunchHandleSink,
@@ -20,6 +20,14 @@ const RESERVED_ENGINE_FLAGS = new Set([
   '--tensor-parallel-size',
   '--engine-port',
 ]);
+
+// kvcached only patches the vLLM Model Runner V2 path from vLLM 0.28 onwards, so these kvcached
+// modules must be launched with Model Runner V1 forced on. Keep in sync with
+// containers/runners/vllm/<version>/Containerfile, which bakes the same pin into the SIF.
+const VLLM_MODEL_RUNNER_V1_MODULES: Record<string, true> = {
+  'vllm-0.24': true,
+  'vllm-0.26': true,
+};
 
 // Production launcher: `apptainer exec`s an engine SIF from the shared module volume.
 //
@@ -47,6 +55,8 @@ export interface ApptainerLauncherConfig {
   verifySif: boolean;
   healthTimeoutMs: number;
   healthIntervalMs: number;
+  /** Per-probe request budget for the /health poll; bounds one probe, not the overall start. */
+  healthProbeTimeoutMs?: number; // default 5_000
   stopGraceMs: number;
   /** Address advertised in the launch handle's `host` (control-plane-reachable). */
   advertiseHost: string;
@@ -70,6 +80,10 @@ export const DEFAULT_APPTAINER_CONFIG: ApptainerLauncherConfig = {
   // finish before this SIGKILL backstop fires. The pod cgroup is the ultimate backstop if the
   // shim itself wedges.
   healthIntervalMs: 1_000,
+  // A wedged shim can accept the TCP connection and never answer; the per-probe budget turns
+  // that into a null probe so waitUntilHealthy regains control and keeps re-evaluating the
+  // 15-minute deadline (granularity degrades to ≤ budget + interval — fine at 15 minutes).
+  healthProbeTimeoutMs: 5_000,
   stopGraceMs: 30_000,
   advertiseHost: 'localhost',
   mlserverParallelWorkers: 0,
@@ -108,7 +122,7 @@ export interface HealthProbe {
   message?: string;
 }
 /** Probe a runner's `/health`. Resolves the reported state, or null if unreachable/not-ok yet. */
-export type HealthCheckFn = (url: string) => Promise<HealthProbe | null>;
+export type HealthCheckFn = (url: string, signal: AbortSignal) => Promise<HealthProbe | null>;
 export type SleepFn = (ms: number) => Promise<void>;
 export type NowFn = () => number;
 
@@ -137,9 +151,9 @@ const defaultRunOnce: RunOnceFn = (command, args) =>
     child.once('exit', (code) => resolve(code ?? -1));
   });
 
-const defaultHealthCheck: HealthCheckFn = async (url) => {
+const defaultHealthCheck: HealthCheckFn = async (url, signal) => {
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { signal });
     if (!res.ok) return null;
     const body = (await res.json()) as { state?: string; message?: string };
     return { state: body.state ?? 'UNKNOWN', message: body.message };
@@ -160,6 +174,7 @@ export class ApptainerLauncher implements RunnerLauncher {
   private readonly spawn: SpawnFn;
   private readonly runOnce: RunOnceFn;
   private readonly healthCheck: HealthCheckFn;
+  private readonly healthProbeTimeoutMs: number;
   private readonly sleep: SleepFn;
   private readonly now: NowFn;
   private readonly realpath: RealpathFn;
@@ -174,6 +189,8 @@ export class ApptainerLauncher implements RunnerLauncher {
     this.sleep = deps.sleep ?? defaultSleep;
     this.now = deps.now ?? (() => Date.now());
     this.realpath = deps.realpath ?? defaultRealpath;
+    // Resolved once: the per-probe budget is read on every poll iteration.
+    this.healthProbeTimeoutMs = this.config.healthProbeTimeoutMs ?? 5_000;
   }
 
   // Resolve which SIF to exec. Prefer the explicit runtimeModule; fall back to
@@ -277,15 +294,22 @@ export class ApptainerLauncher implements RunnerLauncher {
       // asyncio.get_event_loop() before installing a loop. Zero bypasses that redundant pool.
       MLSERVER_PARALLEL_WORKERS: String(this.config.mlserverParallelWorkers ?? 0),
     };
-    // vLLM 0.24 may select Model Runner V2 by default, but kvcached's autopatch targets Model
-    // Runner V1. Pass this explicitly as well as baking it into the SIF so already-published 0.24
-    // modules become usable as soon as the worker is upgraded.
-    if (sifPath.endsWith('/vllm-0.24.sif')) {
+    // vLLM 0.24+ may select Model Runner V2 by default, but kvcached only autopatches the Model
+    // Runner V2 path from vLLM 0.28 onwards, so the 0.24 and 0.26 modules must stay on V1. Pass
+    // this explicitly as well as baking it into the SIF so already-published modules become usable
+    // as soon as the worker is upgraded.
+    if (VLLM_MODEL_RUNNER_V1_MODULES[basename(sifPath, '.sif')]) {
       envFlags.VLLM_USE_V2_MODEL_RUNNER = '0';
     }
     if (useNv) {
       envFlags.CUDA_VISIBLE_DEVICES = spec.devices.map((d) => d.deviceIndex).join(',');
       envFlags.SARDEENZ_DEVICE_INDICES = spec.devices.map((d) => d.deviceIndex).join(',');
+    }
+    // Weights-format opt-in (#336): only the explicit opt-in emits the variable — every
+    // non-opted-in model's argv stays byte-identical to today. --cleanenv above means this must
+    // be an --env flag, not a worker-process env var.
+    if (spec.allowUnsafeWeights === true) {
+      envFlags.SARDEENZ_ALLOW_UNSAFE_WEIGHTS = '1';
     }
     // NOTE: HOME is deliberately NOT an `--env` flag — Apptainer rejects it. It is passed as a
     // process env var below so the container inherits a writable HOME on node-local scratch.
@@ -425,6 +449,10 @@ export class ApptainerLauncher implements RunnerLauncher {
       port: spec.port,
       enginePort: spec.enginePort,
       pid: child.pid,
+      // The exec is alive until its 'exit'/'error' event fires (`exited`). `stopChild` can resolve
+      // on its backstop timer without that event, so this is the only reliable answer to "did the
+      // process actually die" (#288).
+      isAlive: () => !exited,
       stop: () => this.stopChild(child, () => exited),
     };
     onLaunchHandle?.(handle);
@@ -460,7 +488,25 @@ export class ApptainerLauncher implements RunnerLauncher {
       if (hasExited()) {
         throw new Error(`Runner on :${port} exited before becoming healthy`);
       }
-      const probe = await this.healthCheck(url);
+      // Every probe races an abortable timer: a health check that ignores its signal (or a
+      // wedged shim that accepts the connection and never writes) can never exceed the
+      // per-probe budget, so the loop always regains control to re-check hasExited() and the
+      // 15-minute deadline instead of hanging on one probe forever.
+      const controller = new AbortController();
+      let timer: NodeJS.Timeout | undefined;
+      const probe = await Promise.race([
+        this.healthCheck(url, controller.signal),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            resolve(null);
+          }, this.healthProbeTimeoutMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      // The probe won the race — release the losing fetch's socket rather than leaving the
+      // cleanup to the (already-fired) per-probe timer.
+      controller.abort();
       if (probe) {
         if (probe.state === 'READY') return;
         // Fail fast: the runner reached a terminal error state (e.g. vLLM failed to load the model)
@@ -472,6 +518,12 @@ export class ApptainerLauncher implements RunnerLauncher {
           );
         }
       }
+      // A null probe (including a timer-won one) may have masked an exit observed while the
+      // probe was wedged — re-check before sleeping so the failure is immediate instead of
+      // waiting out healthIntervalMs.
+      if (hasExited()) {
+        throw new Error(`Runner on :${port} exited before becoming healthy`);
+      }
       await this.sleep(this.config.healthIntervalMs);
     }
     throw new Error(
@@ -481,7 +533,7 @@ export class ApptainerLauncher implements RunnerLauncher {
 
   // SIGTERM, then SIGKILL after the grace period if it hasn't exited (spike Gate 5: no orphan).
   private stopChild(child: ChildHandle, hasExited: () => boolean): Promise<void> {
-    return new Promise((resolve) => {
+    return new Promise<void>((resolve, reject) => {
       // Already exited — nothing to signal. Covers both a normal exit (exitCode set) and a
       // signal-killed child (exitCode null, signalCode set) — hasExited() tracks either.
       if (hasExited()) {
@@ -496,9 +548,11 @@ export class ApptainerLauncher implements RunnerLauncher {
         clearTimeout(backstopTimer);
         resolve();
       };
-      child.once('exit', finish);
-      child.once('error', finish);
-      child.kill('SIGTERM');
+      // Arm both timers before wiring the listeners and signalling: a child that emits 'exit'
+      // synchronously inside kill('SIGTERM') must find both timers initialized (they are in the
+      // temporal dead zone until these consts run) and leaves nothing armed once finish() clears
+      // them. finish() is only reachable from timer callbacks and 'exit'/'error' listeners, which
+      // never run synchronously, so closing over later consts is safe.
       const killTimer = setTimeout(() => {
         child.kill('SIGKILL');
       }, this.config.stopGraceMs);
@@ -509,6 +563,21 @@ export class ApptainerLauncher implements RunnerLauncher {
       // not unref()'d — a stop() caller waiting on this promise should keep the process alive until
       // it settles.
       const backstopTimer = setTimeout(finish, this.config.stopGraceMs + 5_000);
+      child.once('exit', finish);
+      child.once('error', finish);
+      try {
+        child.kill('SIGTERM');
+      } catch (err) {
+        // The signal was never delivered: settle the once-guard (a later 'exit'/'error' is a
+        // no-op), drop both timers — the backstop deliberately holds the loop open — and reject
+        // while the promise is still pending, which is the only way the failure is observable.
+        done = true;
+        clearTimeout(killTimer);
+        clearTimeout(backstopTimer);
+        // `kill` is typed to return a boolean, so a throw is unexpected and its reason unknown;
+        // promise rejections stay Error-typed (lint rule), non-Error throws are wrapped.
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 }

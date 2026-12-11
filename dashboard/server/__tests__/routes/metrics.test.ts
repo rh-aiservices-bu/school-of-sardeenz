@@ -13,6 +13,7 @@ const mockConfig: Config = {
   listenPort: 4000,
   logLevel: 'silent',
   controlPlaneUrl: 'http://cp.test',
+  serviceCaPath: '',
   redisUrl: 'redis://localhost:6379',
   redisKeyPrefix: 'sardeenz',
   prometheusUrl: 'http://prom.test',
@@ -21,6 +22,7 @@ const mockConfig: Config = {
   prometheusTenantNamespace: '',
   inferenceUrl: 'http://inference.test',
   maxConcurrentInferenceRequestsPerUser: 4,
+  upstreamTimeoutMs: 15_000,
   authMode: 'none',
   adminUsername: 'admin',
   adminPassword: '',
@@ -32,6 +34,7 @@ const mockConfig: Config = {
   k8sApiUrl: '',
   namespace: 'sardeenz',
   controlPlaneApiToken: '',
+  weightsApiToken: '',
   publicUrl: '',
   repoStatsUrl: '',
 };
@@ -114,7 +117,11 @@ describe('GET /api/metrics/memory', () => {
 
     // The query must use the control-plane-prefixed name that the control plane actually exports.
     // The old bug used 'sardeenz_device_memory_bytes' which does not exist in the control plane.
-    expect(queryInstantFn).toHaveBeenCalledWith('sardeenz_control_plane_device_memory_bytes');
+    expect(queryInstantFn).toHaveBeenCalledWith(
+      'sardeenz_control_plane_device_memory_bytes',
+      undefined,
+      expect.any(AbortSignal),
+    );
     expect(queryInstantFn).not.toHaveBeenCalledWith('sardeenz_device_memory_bytes');
   });
 
@@ -242,10 +249,11 @@ describe('GET /api/metrics/throughput', () => {
     await app.inject({ method: 'GET', url: '/api/metrics/throughput' });
     await app.close();
 
-    // The Rust proxy exports 'sardeenz_proxy_requests_total' as a counter.
-    // The BFF wraps it in rate() to produce a per-second throughput.
+    // The Rust proxy exports 'sardeenz_proxy_requests_total' as a counter; the BFF wraps it in
+    // rate() and aggregates by model so each served model is exactly one line.
     const [query] = queryRangeFn.mock.calls[0] as [string, ...unknown[]];
     expect(query).toContain('sardeenz_proxy_requests_total');
+    expect(query).toContain('sum by (model)');
     expect(query).toContain('rate(');
   });
 
@@ -708,12 +716,14 @@ describe('GET /api/metrics/operations', () => {
           `sum(increase(sardeenz_control_plane_${op}_duration_seconds_sum[3600s]))`,
         ),
         '2026-01-01T01:00:00Z',
+        expect.any(AbortSignal),
       );
       expect(queryInstantFn).toHaveBeenCalledWith(
         expect.stringContaining(
           `sum(increase(sardeenz_control_plane_${op}_duration_seconds_count[3600s]))`,
         ),
         '2026-01-01T01:00:00Z',
+        expect.any(AbortSignal),
       );
     }
   });
@@ -731,6 +741,7 @@ describe('GET /api/metrics/operations', () => {
     expect(queryInstantFn).toHaveBeenCalledWith(
       expect.stringContaining('[60s]'),
       expect.any(String),
+      expect.any(AbortSignal),
     );
   });
 

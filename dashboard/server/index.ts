@@ -1,6 +1,8 @@
 import { loadRootEnv } from './load-env.js';
-import { loadConfig, validateAuthConfig, redactUrl } from './config.js';
+import { loadConfig, validateAuthConfig, redactUrl, controlPlaneUsesTls } from './config.js';
 import { buildServer } from './server.js';
+import { waitForFile } from './wait-for-file.js';
+import { needsServiceCaWait } from './service-ca.js';
 import { ControlPlaneClient } from './clients/control-plane.js';
 import { RedisReader } from './clients/redis.js';
 import { PrometheusClient } from './clients/prometheus.js';
@@ -11,6 +13,13 @@ async function main(): Promise<void> {
   loadRootEnv();
   const config = loadConfig();
   validateAuthConfig(config);
+
+  // Same bounded wait as the control plane: a fresh install can start before the service-ca
+  // operator injects service-ca.crt, and the bundle is read once (ADR-041). The Redis client
+  // reads it too (#371), so a `rediss`-only BFF waits here as well (#377).
+  if (needsServiceCaWait(config)) {
+    await waitForFile([config.serviceCaPath]);
+  }
 
   const controlPlane = new ControlPlaneClient(config);
   const redis = new RedisReader(config);
@@ -38,6 +47,7 @@ async function main(): Promise<void> {
     {
       address: `${config.listenAddr}:${config.listenPort}`,
       controlPlaneUrl: redactUrl(config.controlPlaneUrl),
+      controlPlaneTls: controlPlaneUsesTls(config),
       redisUrl: redactUrl(config.redisUrl),
       prometheusUrl: redactUrl(config.prometheusUrl),
       prometheusAuth: Boolean(config.prometheusBearerTokenPath),

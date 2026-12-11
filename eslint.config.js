@@ -25,8 +25,13 @@ export default tseslint.config(
       '**/node_modules/',
       '**/target/',
       '**/coverage/',
+      'logs/',
+      'site/',
+      // Code-drawn explainer films, kept byte-identical to their source (docs/how-it-works)
+      'docs/assets/films/',
       '**/.claude/',
       '**/.qwen/worktrees/',
+      '**/.omp/worktrees/',
       'packages/types/src/generated/',
       'vitest.config.ts',
       'vitest.workspace.ts',
@@ -53,6 +58,14 @@ export default tseslint.config(
       // first argument to determine fixture dependencies — `{}` for "no fixtures needed" is
       // required syntax, not an accidental empty pattern (see e2e/fixtures.ts).
       'no-empty-pattern': 'off',
+    },
+  },
+  {
+    // Maintainer CLI outside every tsconfig project: lint it without type information.
+    files: ['control-plane/scripts/**/*.mts'],
+    ...tseslint.configs.disableTypeChecked,
+    languageOptions: {
+      parserOptions: { projectService: false },
     },
   },
 );

@@ -1,5 +1,6 @@
 import { test, expect, bffUrl } from './fixtures.js';
-import type { MockModelInfo } from './fixtures.js';
+import type { MockModelInfo, MockControlPlane } from './fixtures.js';
+import type { Page } from '@playwright/test';
 
 const ACTIVE_MODEL: MockModelInfo = {
   modelName: 'meta-llama/Llama-3.1-8B-Instruct',
@@ -123,8 +124,9 @@ test.describe('Model Management', () => {
       await page.goto(bffUrl(bffPort, '/models'));
 
       await expect(page.getByRole('grid', { name: 'Models' })).toBeVisible();
-      // Instances column renders a link with the pluralized count (models.json list.instances.count).
-      await expect(page.getByRole('link', { name: '2 instance(s)' })).toBeVisible();
+      // Instances column renders a link with the pluralized count (models.json
+      // list.instances.count / count_other).
+      await expect(page.getByRole('link', { name: '2 instances' })).toBeVisible();
     });
 
     test('Add instance action increments the model instance count', async ({
@@ -135,15 +137,107 @@ test.describe('Model Management', () => {
       mockControlPlane.setModels([ACTIVE_MODEL]); // auto-derives 1 instance
 
       await page.goto(bffUrl(bffPort, '/models'));
-      await expect(page.getByRole('link', { name: '1 instance(s)' })).toBeVisible();
+      await expect(page.getByRole('link', { name: '1 instance' })).toBeVisible();
 
       await page.locator(`button[aria-label="Actions for ${ACTIVE_MODEL.modelName}"]`).click();
       await page.getByRole('menuitem', { name: 'Add instance' }).click();
 
       // POST /instances -> 202, mutation invalidates ['models'] -> refetch shows the new count.
-      await expect(page.getByRole('link', { name: '2 instance(s)' })).toBeVisible({
+      await expect(page.getByRole('link', { name: '2 instances' })).toBeVisible({
         timeout: 5_000,
       });
+    });
+
+    test('single-page results render only the top paginator', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setModels([ACTIVE_MODEL, SLEEPING_MODEL]);
+
+      await page.goto(bffUrl(bffPort, '/models'));
+
+      await expect(page.getByRole('navigation', { name: 'Models pagination (top)' })).toBeVisible();
+      // Two models fit on one page (page size 20), so the bottom paginator is not rendered.
+      await expect(
+        page.getByRole('navigation', { name: 'Models pagination (bottom)' }),
+      ).toHaveCount(0);
+    });
+
+    test('search filters by model name case-insensitively and clears', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setModels([ACTIVE_MODEL, SLEEPING_MODEL]);
+
+      await page.goto(bffUrl(bffPort, '/models'));
+
+      const search = page.getByRole('textbox', { name: 'Filter models by name' });
+      await search.fill('MISTRAL');
+
+      await expect(page.getByRole('link', { name: SLEEPING_MODEL.modelName })).toBeVisible();
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).not.toBeVisible();
+
+      await page.getByRole('button', { name: 'Clear search' }).click();
+
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).toBeVisible();
+      await expect(page.getByRole('link', { name: SLEEPING_MODEL.modelName })).toBeVisible();
+    });
+
+    test('search matches display names', async ({ page, bffPort, mockControlPlane }) => {
+      mockControlPlane.setModels([
+        ACTIVE_MODEL,
+        { ...SLEEPING_MODEL, displayName: 'Friendly Mistral' },
+      ]);
+
+      await page.goto(bffUrl(bffPort, '/models'));
+
+      await page.getByRole('textbox', { name: 'Filter models by name' }).fill('friendly');
+
+      await expect(page.getByRole('link', { name: 'Friendly Mistral' })).toBeVisible();
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).not.toBeVisible();
+    });
+
+    test('search with no matches shows the filtered empty state and Clear filters resets it', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setModels([ACTIVE_MODEL]);
+
+      await page.goto(bffUrl(bffPort, '/models'));
+
+      await page.getByRole('textbox', { name: 'Filter models by name' }).fill('no-such-model');
+
+      await expect(page.getByText('No models match the filter')).toBeVisible();
+
+      await page.getByRole('button', { name: 'Clear filters' }).click();
+
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).toBeVisible();
+    });
+
+    test('search composes with the URL-backed state filter', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setModels([ACTIVE_MODEL, SLEEPING_MODEL]);
+
+      await page.goto(bffUrl(bffPort, '/models?state=ACTIVE'));
+
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).toBeVisible();
+      await expect(page.getByRole('link', { name: SLEEPING_MODEL.modelName })).not.toBeVisible();
+
+      const search = page.getByRole('textbox', { name: 'Filter models by name' });
+      await search.fill('mistral');
+
+      // The sleeping model matches the search but not the state filter.
+      await expect(page.getByText('No models match the filter')).toBeVisible();
+
+      await search.fill('llama');
+
+      await expect(page.getByRole('link', { name: ACTIVE_MODEL.modelName })).toBeVisible();
     });
   });
 
@@ -344,11 +438,18 @@ test.describe('Model Management', () => {
       mockControlPlane.setModels([ACTIVE_MODEL]);
 
       const encodedName = encodeURIComponent(ACTIVE_MODEL.modelName);
+      // Register the waiter before navigation — the startup-logs hook fires on mount.
+      const startupLogsResponse = page.waitForResponse((response) =>
+        response.url().endsWith(`/api/models/${encodedName}/startup-logs`),
+      );
       await page.goto(bffUrl(bffPort, `/models/${encodedName}`));
 
       await expect(
         page.getByRole('heading', { level: 1, name: ACTIVE_MODEL.modelName }),
       ).toBeVisible();
+
+      const response = await startupLogsResponse;
+      expect(response.status()).toBe(200);
     });
   });
 
@@ -428,5 +529,321 @@ test.describe('Model Management', () => {
       await expect(page.getByRole('link', { name: 'Qwen test 1' })).toBeVisible();
       await expect(page.getByText('test-model/displayname')).toBeVisible();
     });
+  });
+});
+
+test.describe('Export / Import', () => {
+  const yamlDoc = `kind: SardeenzModelList
+version: 1
+exportedAt: '2026-12-10T12:34:56.789Z'
+models:
+  - modelName: fresh/model
+    runnerType: vllm
+    modelPath: /weights/fresh/model
+    requiredMemory: 1024
+`;
+
+  const duplicateKeepDoc = `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: models/a
+    runnerType: vllm
+    modelPath: /weights/models/a
+    requiredMemory: 1024
+`;
+
+  const mergeReplaceDoc = `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: models/a
+    runnerType: vllm
+    modelPath: /weights/models/a
+    requiredMemory: 1024
+  - modelName: models/b
+    runnerType: vllm
+    modelPath: /weights/models/b
+    requiredMemory: 1024
+`;
+
+  const replaceAllDoc = `kind: SardeenzModelList
+version: 1
+models:
+  - modelName: models/fresh-one
+    runnerType: vllm
+    modelPath: /weights/models/fresh-one
+    requiredMemory: 1024
+  - modelName: models/fresh-two
+    runnerType: vllm
+    modelPath: /weights/models/fresh-two
+    requiredMemory: 1024
+`;
+
+  /** Open the import dialog, load `document`, choose the mode, and start the job. */
+  async function startImport(
+    page: Page,
+    document: string,
+    mode: 'keep' | 'merge-replace' | 'replace-all',
+  ): Promise<void> {
+    await page.getByRole('button', { name: 'Import models' }).click();
+    if (mode === 'replace-all') {
+      await page.getByRole('radio', { name: /Replace all existing models/ }).click();
+    } else if (mode === 'merge-replace') {
+      await page
+        .getByRole('checkbox', { name: /Replace existing models with the same name/ })
+        .click();
+    }
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'models.yaml',
+      mimeType: 'application/yaml',
+      buffer: Buffer.from(document),
+    });
+    if (mode !== 'keep') {
+      await page
+        .getByRole('checkbox', { name: /I understand that existing models will be stopped/ })
+        .click();
+    }
+    const start = page.getByRole('button', { name: /^Start import$/ });
+    await expect(start).toBeEnabled();
+    await start.click();
+    // Observe RUNNING before completing the job: the list invalidation on the terminal transition
+    // only fires for a job this view watched run (adopting an already-terminal job is silent).
+    await expect(page.getByText(/Import running/)).toBeVisible({ timeout: 10_000 });
+  }
+
+  /** The plan the mock control plane derived from the submitted body, in execution order. */
+  function dispatchedPlan(mock: MockControlPlane): string[] | undefined {
+    return mock.lastImport()?.operations.map((op) => `${op.action}:${op.modelName}`);
+  }
+
+  /** The rendered operation rows of the terminal import result view. */
+  async function resultRows(page: Page): Promise<string[]> {
+    const rows = await page
+      .getByRole('grid', { name: 'Import result' })
+      .locator('tbody tr')
+      .allInnerTexts();
+    return rows.map((text) => text.replace(/\s+/g, ' ').trim());
+  }
+
+  /** Wait for the terminal result view and assert the plan it renders. */
+  async function expectResult(page: Page, expected: string[]): Promise<void> {
+    await expect(page.getByText(/Import result/)).toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => resultRows(page)).toEqual(expected);
+  }
+
+  test('export menu offers YAML and JSON', async ({ page, bffPort, mockControlPlane }) => {
+    mockControlPlane.setModels([ACTIVE_MODEL]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    await expect(page.getByRole('button', { name: 'Export models' })).toBeVisible();
+    await page.getByRole('button', { name: 'Export models' }).click();
+    await expect(page.getByRole('menuitem', { name: 'Export as JSON' })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'Export as YAML' })).toBeVisible();
+  });
+
+  test('exporting JSON downloads a configuration-only document', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    const { readFile } = await import('node:fs/promises');
+    mockControlPlane.setModels([ACTIVE_MODEL]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page
+        .getByRole('button', { name: 'Export models' })
+        .click()
+        .then(() => page.getByRole('menuitem', { name: 'Export as JSON' }).click()),
+    ]);
+    const text = await readFile(await download.path(), 'utf8');
+    expect(text).toContain(ACTIVE_MODEL.modelName);
+    expect(text).not.toContain('"state"');
+    expect(text).not.toContain('"currentMemory"');
+  });
+
+  test('exporting YAML downloads a .yaml file', async ({ page, bffPort, mockControlPlane }) => {
+    const { readFile } = await import('node:fs/promises');
+    mockControlPlane.setModels([ACTIVE_MODEL]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page
+        .getByRole('button', { name: 'Export models' })
+        .click()
+        .then(() => page.getByRole('menuitem', { name: 'Export as YAML' }).click()),
+    ]);
+    const text = await readFile(await download.path(), 'utf8');
+    expect(text.split('\n')[0]).toBe('kind: SardeenzModelList');
+    expect(download.suggestedFilename()).toMatch(/\.yaml$/);
+  });
+
+  test('importing a YAML file shows the running view, then the result', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setModels([]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    await page.getByRole('button', { name: 'Import models' }).click();
+
+    const fileInput = page.locator('input[type="file"]');
+    await fileInput.setInputFiles({
+      name: 'models.yaml',
+      mimeType: 'application/yaml',
+      buffer: Buffer.from(yamlDoc),
+    });
+    await page.getByRole('button', { name: /^Start import$/ }).click();
+    await expect(page.getByText(/Import running/)).toBeVisible();
+
+    mockControlPlane.completeImport();
+    await expect(page.getByText(/Import result/)).toBeVisible();
+    // Scoped to the result table: the Models list behind the dialog also shows the name.
+    await expect(page.getByRole('grid', { name: 'Import result' })).toContainText('fresh/model');
+  });
+
+  test('duplicate KEEP plans a SKIP and leaves the existing model untouched', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setModels([
+      { modelName: 'models/a', state: 'ACTIVE', runnerType: 'vllm', requiredMemory: 4096 },
+    ]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    await startImport(page, duplicateKeepDoc, 'keep');
+
+    // The mock derives its plan from the submitted body, so these assertions prove what the
+    // browser actually dispatched — not just what the dialog later displays.
+    await expect.poll(() => dispatchedPlan(mockControlPlane)).toEqual(['SKIP:models/a']);
+    expect(mockControlPlane.lastImport()?.mode).toBe('MERGE');
+    expect(mockControlPlane.lastImport()?.onExisting).toBe('KEEP');
+    expect(mockControlPlane.importRequestCount()).toBe(1);
+
+    mockControlPlane.completeImport();
+    await expectResult(page, ['models/a Skip Skipped']);
+    const inventory = mockControlPlane.getModels();
+    expect(inventory.map((m) => m.modelName)).toEqual(['models/a']);
+    expect(inventory[0]?.state).toBe('ACTIVE');
+  });
+
+  test('merge/replace dispatches DELETE for the overlapping model, then CREATEs both', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setModels([
+      { modelName: 'models/a', state: 'ACTIVE', runnerType: 'vllm', requiredMemory: 4096 },
+    ]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    await startImport(page, mergeReplaceDoc, 'merge-replace');
+
+    await expect
+      .poll(() => dispatchedPlan(mockControlPlane))
+      .toEqual(['DELETE:models/a', 'CREATE:models/a', 'CREATE:models/b']);
+    expect(mockControlPlane.lastImport()?.mode).toBe('MERGE');
+    expect(mockControlPlane.lastImport()?.onExisting).toBe('REPLACE');
+    expect(mockControlPlane.importRequestCount()).toBe(1);
+
+    mockControlPlane.completeImport();
+    await expectResult(page, [
+      'models/a Delete Succeeded',
+      'models/a Create Succeeded',
+      'models/b Create Succeeded',
+    ]);
+    const inventory = mockControlPlane.getModels();
+    expect(inventory.map((m) => m.modelName).sort()).toEqual(['models/a', 'models/b']);
+    // The overlapping name was re-created as stopped configuration, not kept.
+    expect(inventory.find((m) => m.modelName === 'models/a')?.state).toBe('STOPPED');
+  });
+
+  test('replace-all dispatches DELETE for the whole inventory, then CREATEs the document', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setModels([
+      { modelName: 'models/old-one', state: 'ACTIVE', runnerType: 'vllm', requiredMemory: 4096 },
+      { modelName: 'models/old-two', state: 'SLEEPING', runnerType: 'vllm', requiredMemory: 2048 },
+    ]);
+    await page.goto(bffUrl(bffPort, '/models'));
+    await startImport(page, replaceAllDoc, 'replace-all');
+
+    await expect
+      .poll(() => dispatchedPlan(mockControlPlane))
+      .toEqual([
+        'DELETE:models/old-one',
+        'DELETE:models/old-two',
+        'CREATE:models/fresh-one',
+        'CREATE:models/fresh-two',
+      ]);
+    expect(mockControlPlane.lastImport()?.mode).toBe('REPLACE_ALL');
+    expect(mockControlPlane.importRequestCount()).toBe(1);
+
+    mockControlPlane.completeImport();
+    await expectResult(page, [
+      'models/old-one Delete Succeeded',
+      'models/old-two Delete Succeeded',
+      'models/fresh-one Create Succeeded',
+      'models/fresh-two Create Succeeded',
+    ]);
+    // Every inventory name was deleted before the document's two names were created.
+    expect(mockControlPlane.getModels().map((m) => m.modelName)).toEqual([
+      'models/fresh-one',
+      'models/fresh-two',
+    ]);
+  });
+
+  test('replace-all requires the confirmation checkbox', async ({ page, bffPort }) => {
+    await page.goto(bffUrl(bffPort, '/models'));
+    await page.getByRole('button', { name: 'Import models' }).click();
+    await page.getByRole('radio', { name: /Replace all existing models/ }).click();
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'models.yaml',
+      mimeType: 'application/yaml',
+      buffer: Buffer.from(yamlDoc),
+    });
+    expect(await page.getByRole('button', { name: /^Start import$/ }).isDisabled()).toBe(true);
+    await page
+      .getByRole('checkbox', { name: /I understand that existing models will be stopped/ })
+      .click();
+    expect(await page.getByRole('button', { name: /^Start import$/ }).isDisabled()).toBe(false);
+  });
+
+  test('an over-limit file is refused client-side and posts nothing', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    await page.goto(bffUrl(bffPort, '/models'));
+    await page.getByRole('button', { name: 'Import models' }).click();
+    const tooLarge = 'not a document: ' + 'x'.repeat(1_100_000);
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'models.yaml',
+      mimeType: 'application/yaml',
+      buffer: Buffer.from(tooLarge),
+    });
+    await expect(page.getByText('The document is larger than 1 MiB.')).toBeVisible();
+    expect(await page.getByRole('button', { name: /^Start import$/ }).isDisabled()).toBe(true);
+    expect(mockControlPlane.importRequestCount()).toBe(0);
+  });
+
+  test('an invalid document is rejected by the server and renders the error', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    await page.goto(bffUrl(bffPort, '/models'));
+    await page.getByRole('button', { name: 'Import models' }).click();
+    // Small enough to pass the client-side size check; the mock control plane rejects any
+    // document without the SardeenzModelList marker with 400 IMPORT_DOCUMENT_INVALID.
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'models.yaml',
+      mimeType: 'application/yaml',
+      buffer: Buffer.from('kind: [unclosed'),
+    });
+    const start = page.getByRole('button', { name: /^Start import$/ });
+    await expect(start).toBeEnabled();
+    await start.click();
+    await expect(page.getByText('The document was rejected')).toBeVisible();
+    expect(mockControlPlane.importRequestCount()).toBe(1);
   });
 });

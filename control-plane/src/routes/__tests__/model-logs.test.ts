@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { Mock } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { ServerResponse } from 'node:http';
 import { ModelLifecycleState } from '@sardeenz/types';
@@ -64,10 +65,10 @@ function make404Response(): Response {
 }
 
 interface Mocks {
-  lifecycle: { getInstancesForModel: ReturnType<typeof vi.fn> };
-  modelRepository: { findByName: ReturnType<typeof vi.fn> };
-  workerPool: { getWorker: ReturnType<typeof vi.fn> };
-  createWorkerClient: ReturnType<typeof vi.fn>;
+  lifecycle: { getInstancesForModel: Mock };
+  modelRepository: { findByName: Mock };
+  workerPool: { getWorker: Mock };
+  createWorkerClient: Mock;
 }
 
 function createMocks(): Mocks {
@@ -103,6 +104,11 @@ function toDeps(mocks: Mocks, deployTimeoutSecs = 5): RouteDeps {
     catalogService: {} as RouteDeps['catalogService'],
     moduleStore: {} as RouteDeps['moduleStore'],
     weightsBrowser: {} as RouteDeps['weightsBrowser'],
+    weightsPolicy: {} as RouteDeps['weightsPolicy'],
+    rebalancingSettings: {} as RouteDeps['rebalancingSettings'],
+    rebalancer: {} as RouteDeps['rebalancer'],
+    weightsPlacement: {} as RouteDeps['weightsPlacement'],
+    modelImport: {} as RouteDeps['modelImport'],
     proxyProtocols: {} as RouteDeps['proxyProtocols'],
     createRunnerClient: vi.fn(),
     createWorkerClient: mocks.createWorkerClient,
@@ -161,7 +167,10 @@ describe('GET /api/v1/models/:modelName/logs', () => {
     expect(res.headers['content-type']).toContain('text/event-stream');
     expect(res.body).toContain('event: log\ndata: hello world');
     expect(res.body).toContain('event: end');
-    expect(mocks.createWorkerClient).toHaveBeenCalledWith('http://worker-1:8080');
+    expect(mocks.createWorkerClient).toHaveBeenCalledWith(
+      'http://worker-1:8080',
+      expect.any(String),
+    );
     expect(streamRunnerLogsByInstance).toHaveBeenCalledWith(
       'inst-000000000001',
       expect.any(AbortSignal),
@@ -259,7 +268,10 @@ describe('GET /api/v1/models/:modelName/logs', () => {
     await app.inject({ method: 'GET', url: '/api/v1/models/test-model/logs' });
 
     // The STARTING instance's worker (worker-1) is attached to, not the older ACTIVE one.
-    expect(mocks.createWorkerClient).toHaveBeenCalledWith('http://worker-1:8080');
+    expect(mocks.createWorkerClient).toHaveBeenCalledWith(
+      'http://worker-1:8080',
+      expect.any(String),
+    );
     expect(streamRunnerLogsByInstance).toHaveBeenCalledWith(
       'inst-starting',
       expect.any(AbortSignal),
@@ -344,5 +356,21 @@ describe('durable instance startup logs', () => {
     expect(response.statusCode).toBe(200);
     expect(response.body).toContain('startup complete');
     expect(response.body).toContain('event: end');
+  });
+
+  it('rejects a malformed instanceId with 400 before any repository lookup (#236)', async () => {
+    const find = vi.fn();
+    const deps = toDeps(createMocks());
+    deps.startupLogRepository = { find } as never;
+    app = await buildTestApp(deps);
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/v1/models/test-model/instances/foo%3Abar/startup-logs',
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({ code: 'INVALID_REQUEST' });
+    expect(find).not.toHaveBeenCalled();
   });
 });

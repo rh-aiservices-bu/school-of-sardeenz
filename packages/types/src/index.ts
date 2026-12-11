@@ -5,6 +5,7 @@ export {
   DeviceType,
   ModelType,
   LoadingPhase,
+  DeviceMemoryUsageAttribution,
 } from './generated/engine-runner.js';
 
 export type {
@@ -26,7 +27,28 @@ export {
   NotificationVariant,
   NotificationSourceType,
   CatalogItemState,
+  CatalogUpdateReason,
+  ConflictReason,
   StartupLogSessionOutcome,
+  WeightsManifestHintsFormat,
+  WeightsPlacementState,
+  ModelExportDocumentKind,
+  ModelExportDocumentVersion,
+  ModelImportMode,
+  ModelImportExistingPolicy,
+  ModelImportState,
+  ModelImportAction,
+  ModelImportOperationState,
+  MemorySource,
+  RebalancingMode,
+  RebalancingSettingsSource,
+  RebalanceSignal,
+  RebalanceRecommendationStatus,
+  RebalanceRecommendationMode,
+  PressuredDeviceRemedy,
+  RebalancingStatusPolicy,
+  RebalanceConflictReason,
+  RebalanceStateChangedReason,
 } from './generated/control-plane.js';
 
 export type {
@@ -34,4 +56,9 @@ export type {
   operations as WorkerAgentOperations,
   paths as WorkerAgentPaths,
 } from './generated/worker-agent.js';
-export { RunnerByInstanceResponseState } from './generated/worker-agent.js';
+export {
+  RunnerByInstanceResponseState,
+  RunnerProcessState,
+  InstanceMemoryMeasurementAttribution,
+  WorkerMemoryReportSource,
+} from './generated/worker-agent.js';

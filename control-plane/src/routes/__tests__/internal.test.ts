@@ -1,11 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Mock } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { ModelLifecycleState } from '@sardeenz/types';
 
 import { registerInternalRoutes } from '../internal.js';
-import { ControlPlaneError } from '../../errors.js';
+import { ControlPlaneError, StateConflictError } from '../../errors.js';
 import type { RouteDeps } from '../deps.js';
 import type { InstanceState } from '../../services/model-lifecycle.js';
+import type { WakeModelOptions } from '../../services/sleep-wake.js';
 
 const INSTANCE_ID = 'inst-000000000001';
 
@@ -41,28 +43,28 @@ function makeSleepingState(overrides: Partial<InstanceState> = {}): InstanceStat
 
 // Mocks keyed by method name for easy vi.fn() access without unbound-method warnings.
 interface MockLifecycle {
-  getInstancesForModel: ReturnType<typeof vi.fn>;
-  transition: ReturnType<typeof vi.fn>;
-  getAllInstances: ReturnType<typeof vi.fn>;
-  createInstance: ReturnType<typeof vi.fn>;
-  removeInstance: ReturnType<typeof vi.fn>;
+  getInstancesForModel: Mock;
+  transition: Mock;
+  getAllInstances: Mock;
+  createInstance: Mock;
+  removeInstance: Mock;
 }
 
 interface MockSleepWake {
-  wakeModel: ReturnType<typeof vi.fn>;
+  wakeModel: Mock;
 }
 
 interface MockRoutingMap {
-  getRoutingMap: ReturnType<typeof vi.fn>;
-  setModelState: ReturnType<typeof vi.fn>;
-  removeModel: ReturnType<typeof vi.fn>;
+  getRoutingMap: Mock;
+  setModelState: Mock;
+  removeModel: Mock;
 }
 
 interface Mocks {
   lifecycle: MockLifecycle;
   sleepWake: MockSleepWake;
   routingMap: MockRoutingMap;
-  createRunnerClient: ReturnType<typeof vi.fn>;
+  createRunnerClient: Mock;
   leaderElection: { isLeader: boolean };
 }
 
@@ -110,6 +112,11 @@ function toDeps(mocks: Mocks): RouteDeps {
     catalogService: {} as RouteDeps['catalogService'],
     moduleStore: {} as RouteDeps['moduleStore'],
     weightsBrowser: {} as RouteDeps['weightsBrowser'],
+    weightsPolicy: {} as RouteDeps['weightsPolicy'],
+    rebalancingSettings: {} as RouteDeps['rebalancingSettings'],
+    rebalancer: {} as RouteDeps['rebalancer'],
+    weightsPlacement: {} as RouteDeps['weightsPlacement'],
+    modelImport: {} as RouteDeps['modelImport'],
     proxyProtocols: {} as RouteDeps['proxyProtocols'],
     createRunnerClient: mocks.createRunnerClient,
     createWorkerClient: vi.fn(),
@@ -195,17 +202,24 @@ describe('POST /api/v1/wake — internal wake route', () => {
       INSTANCE_ID,
       ModelLifecycleState.STARTING,
     );
+    // #323: the route hands its successful claim to wakeModel so an unclaimed wake is a no-op.
+    expect(mocks.sleepWake.wakeModel).toHaveBeenCalledWith(
+      'test-model',
+      INSTANCE_ID,
+      expect.anything(),
+      expect.objectContaining({ claimed: true }),
+    );
+    // #342: the background wake also gets a child logger labelled with the correlation id.
+    const wakeOptions = mocks.sleepWake.wakeModel.mock.calls[0]?.[3] as
+      WakeModelOptions | undefined;
+    expect(wakeOptions?.logger).toBeDefined();
   });
 
-  it('does not launch background wake when CAS transition fails (concurrent request lost the race)', async () => {
+  it('returns the benign already-waking 202 when the CAS transition loses the race', async () => {
     mocks.lifecycle.getInstancesForModel.mockResolvedValue([makeSleepingState()]);
     // Simulate CAS failure: another request already moved the state to STARTING
     mocks.lifecycle.transition.mockRejectedValue(
-      ControlPlaneError.invalidState(
-        'test-model',
-        ModelLifecycleState.STARTING,
-        'transition to STARTING',
-      ),
+      new StateConflictError('test-model', ModelLifecycleState.STARTING, 'transition to STARTING'),
     );
     app = await buildTestApp(toDeps(mocks));
 
@@ -215,11 +229,36 @@ describe('POST /api/v1/wake — internal wake route', () => {
       payload: { modelName: 'test-model' },
     });
 
-    // The route should propagate the error (409 INVALID_STATE)
-    expect(res.statusCode).toBe(409);
-    expect(res.json<ErrorResponse>().code).toBe('INVALID_STATE');
+    // Idempotent 202 (proxy-control-plane.yaml): a 409 would make the losing proxy abort its herd
+    expect(res.statusCode).toBe(202);
+    expect(res.json<WakeResponse>()).toEqual({
+      accepted: true,
+      modelName: 'test-model',
+      currentState: ModelLifecycleState.STARTING,
+      message: 'Model is already waking up',
+    });
 
-    // Background wake must NOT have been started
+    // Background wake must NOT have been started, and the loser does not refresh the routing map
+    expect(mocks.sleepWake.wakeModel).not.toHaveBeenCalled();
+    expect(mocks.routingMap.setModelState).not.toHaveBeenCalled();
+  });
+
+  it('propagates a non-conflict transition error', async () => {
+    mocks.lifecycle.getInstancesForModel.mockResolvedValue([makeSleepingState()]);
+    mocks.lifecycle.transition.mockRejectedValue(new Error('redis unavailable'));
+    app = await buildTestApp(toDeps(mocks));
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/wake',
+      payload: { modelName: 'test-model' },
+    });
+
+    expect(res.statusCode).toBe(500);
+    expect(res.json<ErrorResponse>()).toEqual({
+      error: 'redis unavailable',
+      code: 'INTERNAL_ERROR',
+    });
     expect(mocks.sleepWake.wakeModel).not.toHaveBeenCalled();
   });
 
@@ -297,12 +336,18 @@ describe('POST /api/v1/wake — internal wake route', () => {
       payload: { modelName: 'test-model' },
     });
 
-    expect(mocks.createRunnerClient).toHaveBeenCalledWith('10.0.0.1', 5001);
+    // The route's correlation id rides along so the runner's /wake log line joins the trace.
+    expect(mocks.createRunnerClient).toHaveBeenCalledWith('10.0.0.1', 5001, expect.any(String));
     expect(mocks.sleepWake.wakeModel).toHaveBeenCalledWith(
       'test-model',
       INSTANCE_ID,
       mockRunnerClient,
+      expect.objectContaining({ claimed: true }),
     );
+    // The child logger carries the request correlation id into the background wake (#342).
+    const wakeOptions = mocks.sleepWake.wakeModel.mock.calls[0]?.[3] as
+      WakeModelOptions | undefined;
+    expect(wakeOptions?.logger).toBeDefined();
   });
 
   it('wakes the most-recently-active SLEEPING instance when several exist', async () => {

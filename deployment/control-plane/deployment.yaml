@@ -3,7 +3,20 @@ kind: Deployment
 metadata:
   name: sardeenz-control-plane
 spec:
-  replicas: 1
+  replicas: 2
+  # RollingUpdate, maxUnavailable: 0: readiness is "Redis + Postgres reachable"
+  # (health/probes.ts) — a follower is Ready, so the surge pod joins the Service
+  # immediately, serves leader-gated routes with 503 NOT_LEADER, and the clients
+  # retry it on a fresh connection (ADR-037). The old pod keeps the Lease until it
+  # exits; the surge pod acquires it within one renew interval (10 s) of a release,
+  # or one lease duration (30 s) plus the survivor's next renew tick (10 s) — up to
+  # 40 s — after a hard kill. Termination needs no preStop: the SIGTERM handler
+  # releases the Lease, which is what bounds a graceful handover.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app.kubernetes.io/name: sardeenz-control-plane
@@ -19,12 +32,30 @@ spec:
       containers:
         - name: control-plane
           image: quay.io/rh-aiservices-bu/sardeenz-control-plane:latest
-          imagePullPolicy: IfNotPresent
+          # Always: :latest is mutable — re-resolve it at every pod start so a republished tag
+          # actually rolls out; unchanged layers still come from the node cache.
+          imagePullPolicy: Always
           env:
             - name: SARDEENZ_CONTROL_PLANE_LISTEN_ADDR
               value: 0.0.0.0:3000
+            # Scrape/probe listener: /metrics (plus the /healthz + /readyz the probes below use).
+            # Separate from the API listener so an API-port client cannot scrape metrics.
+            - name: SARDEENZ_CONTROL_PLANE_ADMIN_ADDR
+              value: 0.0.0.0:3001
+            # API-listener TLS (ADR-041): the serving-cert Secret is required — without it the pod
+            # does not start, which is the intended fail-closed posture on a fresh install.
+            - name: SARDEENZ_CONTROL_PLANE_TLS_CERT_PATH
+              value: /etc/sardeenz/tls/tls.crt
+            - name: SARDEENZ_CONTROL_PLANE_TLS_KEY_PATH
+              value: /etc/sardeenz/tls/tls.key
+            # Generic platform-Service trust bundle. No consumer in I1 (declared for #371).
+            - name: SARDEENZ_SERVICE_CA_PATH
+              value: /etc/sardeenz/service-ca/service-ca.crt
             - name: SARDEENZ_REDIS_URL
-              value: redis://sardeenz-redis:6379
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-redis-credentials
+                  key: SARDEENZ_REDIS_URL
             - name: SARDEENZ_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -49,6 +80,56 @@ spec:
               value: /etc/sardeenz/registry/auth.json
             - name: SARDEENZ_VERIFY_SIF
               value: 'true'
+            # Phase 5 (#276): elastic co-location oversubscription cap, percent of the device's
+            # reported KV-pool totalBytes; 0 disables elastic headroom (plain byte-fit only).
+            - name: SARDEENZ_COLOCATION_MAX_POOL_HEADROOM_PERCENT
+              value: '50'
+            # Phase 5 (#277): shared-pool pressure response. Off by default until the
+            # on-cluster pressure behaviour is proven; flip ENABLED to 'true' to activate.
+            # Threshold triggers at usedBytes/totalBytes >= percent (1-100); the release
+            # target must stay below the threshold (both percents 1-100, cross-checked at
+            # boot); debounce is the count of consecutive triggering ticks (1-60) before the
+            # eviction wave fires.
+            - name: SARDEENZ_POOL_PRESSURE_ENABLED
+              value: 'false'
+            - name: SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT
+              value: '90'
+            - name: SARDEENZ_POOL_PRESSURE_RELEASE_TARGET_PERCENT
+              value: '75'
+            - name: SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS
+              value: '3'
+            # ADR-045 (M29): automatic GPU rebalancing. The mode is a runtime setting (dashboard
+            # Rebalancing page or PUT /api/v1/rebalancing/mode, stored in Postgres); DEFAULT_MODE is
+            # only what applies while no mode is stored, and ships 'off' so an upgrade moves nothing.
+            # Thresholds are integer percents 1-100 of measured (NVML) device memory or of the
+            # kvcached pool; each release target must stay below its threshold, and the pool
+            # threshold below SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT while the stop above is
+            # enabled (all cross-checked at boot, whatever the mode). Debounce 1-60 leader ticks;
+            # min-active and cooldowns 0-86400 s (0 disables a cooldown); breaker 1-100 consecutive
+            # failed automatic moves, paused for a 1-86400 s window. The dev-only simulated-telemetry
+            # opt-in must never be set in these manifests.
+            - name: SARDEENZ_REBALANCE_DEFAULT_MODE
+              value: 'off'
+            - name: SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT
+              value: '80'
+            - name: SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT
+              value: '70'
+            - name: SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT
+              value: '80'
+            - name: SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT
+              value: '70'
+            - name: SARDEENZ_REBALANCE_DEBOUNCE_TICKS
+              value: '3'
+            - name: SARDEENZ_REBALANCE_MIN_ACTIVE_SECS
+              value: '300'
+            - name: SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS
+              value: '900'
+            - name: SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS
+              value: '1800'
+            - name: SARDEENZ_REBALANCE_BREAKER_THRESHOLD
+              value: '3'
+            - name: SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS
+              value: '1800'
             - name: SARDEENZ_API_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -59,26 +140,43 @@ spec:
                 secretKeyRef:
                   name: sardeenz-service-tokens
                   key: SARDEENZ_WORKER_TOKEN
+            # ADR-042: the dedicated weights placement writer credential (fail-closed). Only the
+            # dashboard BFF holds the same value; the shared API token keeps read-only access.
+            - name: SARDEENZ_WEIGHTS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_WEIGHTS_API_TOKEN
+            # Model export/import caps: entries per document (1-200) and document text size
+            # in UTF-8 bytes (1024-1048576, the contract's own ceiling). The HTTP body is bounded
+            # at 4 MiB on both hops, so a larger document cap could never be carried.
+            - name: SARDEENZ_MODEL_IMPORT_MAX_MODELS
+              value: '50'
+            - name: SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES
+              value: '1048576'
           ports:
             - name: http
               containerPort: 3000
               protocol: TCP
+            - name: admin
+              containerPort: 3001
+              protocol: TCP
           startupProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: admin
             periodSeconds: 5
             failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /readyz
-              port: http
+              port: admin
             periodSeconds: 10
             timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
-              port: http
+              port: admin
             periodSeconds: 20
             timeoutSeconds: 5
           resources:
@@ -92,19 +190,30 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ['ALL']
+            readOnlyRootFilesystem: true
             runAsNonRoot: true
           volumeMounts:
             - name: modules
               mountPath: /modules
+            # Read-write: the control plane is the ONLY writer of the weights claim (ADR-042;
+            # guarded by ../sif-runner/weights-pvc-write-protection.yaml). Staging and the atomic
+            # promotion both live on this claim — never on the /tmp emptyDir (EXDEV).
             - name: weights
               mountPath: /weights
-              readOnly: true
             - name: signing-key
               mountPath: /etc/sardeenz/keys
+              readOnly: true
+            - name: tls
+              mountPath: /etc/sardeenz/tls
+              readOnly: true
+            - name: service-ca
+              mountPath: /etc/sardeenz/service-ca
               readOnly: true
             - name: registry-auth
               mountPath: /etc/sardeenz/registry
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: modules
           persistentVolumeClaim:
@@ -116,6 +225,16 @@ spec:
           configMap:
             name: sardeenz-sif-signing-pubkey
             optional: true
+        # Not optional: no Secret, no listener — the pod must not start plaintext by accident.
+        - name: tls
+          secret:
+            secretName: sardeenz-control-plane-serving-cert
+        # optional: the ConfigMap is owned/rendered by deployment/dashboard (see ADR-041); the
+        # bounded wait surfaces a missing or un-injected bundle instead of blocking the mount.
+        - name: service-ca
+          configMap:
+            name: sardeenz-dashboard-service-ca
+            optional: true
         - name: registry-auth
           secret:
             secretName: sardeenz-librarian-registry
@@ -123,3 +242,5 @@ spec:
             items:
               - key: .dockerconfigjson
                 path: auth.json
+        - name: tmp
+          emptyDir: {}

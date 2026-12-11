@@ -1,3 +1,5 @@
+mod auth;
+mod body_budget;
 mod config;
 mod error;
 mod forwarding;
@@ -7,17 +9,16 @@ mod health;
 mod inference_tracker;
 mod parking;
 mod protocol;
+mod redis_client;
+mod request_id;
 mod routes;
 mod routing;
+mod shutdown;
 mod state;
 
-use axum::routing::get;
-use axum::Router;
 use tokio::net::TcpListener;
 use tokio::signal;
 use tokio::sync::watch;
-use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -63,12 +64,27 @@ async fn main() -> anyhow::Result<()> {
         .with_thread_ids(true)
         .init();
 
+    // Fresh install: the service-ca operator injects the bundle asynchronously, and the client
+    // reads it once here (ADR-041: rotation is a rollout restart). Plaintext mode skips the wait;
+    // a configured https URL ends in a loud error if the bundle never arrives, never plaintext.
+    let config = config.with_tls_material().await?;
+
     tracing::info!(
         listen_addr = %config.listen_addr,
         admin_addr = %config.admin_addr,
         redis_url = %redact_url(&config.redis_url),
+        tls = config.control_plane_tls.is_some(),
         "starting sardeenz-proxy"
     );
+
+    // Emitted here, not in `Config::from_env`: the subscriber initialised above is what
+    // makes the line visible, and a warn fired before it would be lost. `0` is an
+    // explicit opt-out (#300) — counting and the gauge keep running either way.
+    if config.max_buffered_bytes == 0 {
+        tracing::warn!(
+            "buffered-body budget enforcement disabled (SARDEENZ_PROXY_MAX_BUFFERED_BYTES=0)"
+        );
+    }
 
     // Metrics
     let metrics_handle = health::setup_metrics();
@@ -104,45 +120,12 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // Proxy routes (inference traffic)
-    let proxy_app = crate::routes::build_proxy_router(state.clone())
-        .layer(
-            TraceLayer::new_for_http()
-                .make_span_with(|request: &axum::http::Request<_>| {
-                    let request_id = request
-                        .headers()
-                        .get("x-request-id")
-                        .and_then(|v| v.to_str().ok())
-                        .map(String::from)
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-                    tracing::info_span!(
-                        "request",
-                        method = %request.method(),
-                        path = %request.uri().path(),
-                        request_id = %request_id,
-                    )
-                })
-                .on_response(
-                    |response: &axum::http::Response<_>,
-                     latency: std::time::Duration,
-                     _span: &tracing::Span| {
-                        tracing::info!(
-                            status = response.status().as_u16(),
-                            latency_ms = latency.as_millis(),
-                            "response"
-                        );
-                    },
-                ),
-        )
-        .layer(RequestBodyLimitLayer::new(config.max_body_bytes));
+    // Proxy routes (inference traffic): shared builders so prod and the integration
+    // harness exercise the same routers, tracing span and x-request-id layer (#125, #342).
+    let proxy_app = crate::routes::build_inference_app(state.clone());
 
     // Admin routes (health + metrics, separate port)
-    let admin_app = Router::new()
-        .route("/healthz", get(health::healthz))
-        .route("/readyz", get(health::readyz))
-        .route("/metrics", get(handlers::handle_metrics))
-        .with_state(state.clone());
+    let admin_app = crate::routes::build_admin_router(state.clone());
 
     // Bind listeners
     let proxy_listener = TcpListener::bind(config.listen_addr).await?;
@@ -176,20 +159,24 @@ async fn main() -> anyhow::Result<()> {
     // Wait for shutdown signal
     shutdown_signal().await;
 
-    // Signal all tasks to stop
+    // Readiness flips first: the pod leaves the Service's endpoint pool and
+    // inference handlers decline new work while in-flight requests drain.
+    state.set_shutting_down(true);
+
+    // Signal all tasks to stop accepting new connections (keep-alive disabled
+    // on live connections; in-flight requests continue).
     drop(shutdown_tx);
 
-    // Wait for both servers to drain gracefully
-    let (proxy_result, admin_result) = tokio::join!(proxy_handle, admin_handle);
-    if let Err(e) = proxy_result {
-        tracing::error!(error = %e, "proxy server task failed");
-    }
-    if let Err(e) = admin_result {
-        tracing::error!(error = %e, "admin server task failed");
-    }
-
-    // Wait for Redis sync to stop
-    let _ = redis_handle.await;
+    // Drain within the derived deadline (parking timeout + drain margin):
+    // parked requests always resolve first; only longer streams are cut.
+    shutdown::drain_with_deadline(
+        proxy_handle,
+        admin_handle,
+        redis_handle,
+        &state,
+        config.shutdown_deadline(),
+    )
+    .await;
 
     tracing::info!("proxy shut down");
     Ok(())

@@ -9,6 +9,8 @@ import {
   DatePicker,
   EmptyState,
   EmptyStateBody,
+  Flex,
+  FlexItem,
   Grid,
   GridItem,
   HelperText,
@@ -51,7 +53,7 @@ import {
   type TimeRange,
   type CustomRange,
 } from '../../hooks/useMetrics';
-import { useEventStream } from '../../hooks/useEventStream';
+import { useEventStreamStatus } from '../../hooks/useEventStream';
 import { formatBytes } from '../../utils/format';
 import type { OperationDurationsResponse, OperationName } from '../../api/client';
 
@@ -122,21 +124,97 @@ interface ChartPoint {
 }
 
 function seriesLabel(metric: Record<string, string>, fallback = 'series'): string {
-  if (metric['model'] != null) return metric['model'];
-  if (metric['from'] != null && metric['to'] != null) return `${metric['from']}→${metric['to']}`;
+  // Truthiness, not `!= null`: a routed request the proxy could not attribute carries `model=""`,
+  // and an empty legend/tooltip label is worse than the next fallback.
+  const model = metric['model'];
+  if (model) return model;
+  const from = metric['from'];
+  const to = metric['to'];
+  if (from != null && to != null) return `${from}→${to}`;
+  const worker = metric['worker_id'];
+  const deviceIndex = metric['device_index'];
+  if (worker != null && deviceIndex != null) {
+    const state = metric['state'];
+    return state
+      ? `${worker} · device ${deviceIndex} (${state})`
+      : `${worker} · device ${deviceIndex}`;
+  }
   return metric['reason'] ?? metric['instance'] ?? metric['device'] ?? fallback;
 }
 
-function parseRangeSeries(data: unknown): ChartPoint[][] {
+function parseRangeSeries(data: unknown, fallback = 'series'): ChartPoint[][] {
   if (!isPrometheusRangeResult(data)) return [];
   return data.data.result.map((series) => {
-    const name = seriesLabel(series.metric);
+    const name = seriesLabel(series.metric, fallback);
     return series.values.map(([ts, val]) => ({
       x: new Date(ts * 1000),
       y: parseFloat(val),
       name,
     }));
   });
+}
+
+// PatternFly v6 chart design tokens: the multi-color *unordered* scale PF recommends for line and
+// area charts. Passing it explicitly keeps every series and its legend swatch on the same
+// index-based color (Victory cycles the scale by series index). Each var() carries the literal
+// fallback from @patternfly/react-tokens, so a missing token cannot blank a series.
+const SERIES_COLORS: string[] = [
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--100, #0066cc)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--200, #dca614)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--300, #63993d)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--400, #5e40be)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--500, #ca6c0f)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--600, #37a3a3)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--700, #c7c7c7)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--800, #92c5f9)',
+];
+
+interface LegendEntry {
+  name: string;
+  color: string;
+}
+
+/** One entry per distinct series name, in series order, colored by the series' own index. */
+function buildLegend(seriesData: ChartPoint[][]): LegendEntry[] {
+  const entries: LegendEntry[] = [];
+  const seen = new Set<string>();
+  seriesData.forEach((points, index) => {
+    const name = points[0]?.name;
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    const color = SERIES_COLORS[index % SERIES_COLORS.length] ?? SERIES_COLORS[0] ?? 'currentColor';
+    entries.push({ name, color });
+  });
+  return entries;
+}
+
+/** Legend for multi-series charts; a single series is already named by the card title. */
+function SeriesLegend({ entries }: { entries: LegendEntry[] }) {
+  if (entries.length < 2) return null;
+  return (
+    <Flex
+      flexWrap={{ default: 'wrap' }}
+      spaceItems={{ default: 'spaceItemsSm' }}
+      style={{ marginTop: 'var(--pf-t--global--spacer--sm)' }}
+    >
+      {entries.map((entry) => (
+        <FlexItem key={entry.name}>
+          <span
+            aria-hidden="true"
+            style={{
+              display: 'inline-block',
+              width: '12px',
+              height: '3px',
+              backgroundColor: entry.color,
+              marginRight: 'var(--pf-t--global--spacer--xs)',
+              verticalAlign: 'middle',
+            }}
+          />
+          {entry.name}
+        </FlexItem>
+      ))}
+    </Flex>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -151,10 +229,18 @@ function MetricsEmptyState({ title }: MetricsEmptyStateProps) {
   const { t } = useTranslation('metrics');
   return (
     <EmptyState
-      variant="sm"
+      variant="xs"
       icon={ChartLineIcon}
       titleText={title ?? t('empty.title')}
       headingLevel="h2"
+      // Compact no-data card: keep the message but drop the tall default empty-state padding,
+      // so a wall of data-less charts does not turn into hundreds of pixels of whitespace.
+      style={{
+        paddingBlockStart: 'var(--pf-t--global--spacer--sm)',
+        paddingBlockEnd: 'var(--pf-t--global--spacer--sm)',
+        paddingInlineStart: 'var(--pf-t--global--spacer--lg)',
+        paddingInlineEnd: 'var(--pf-t--global--spacer--lg)',
+      }}
     >
       <EmptyStateBody>{t('empty.body')}</EmptyStateBody>
     </EmptyState>
@@ -191,7 +277,10 @@ interface LineChartCardProps {
   hasError: boolean;
   seriesData: ChartPoint[][];
   yLabel: string;
+  /** Tooltip value, units included. */
   formatY: (y: number) => string;
+  /** Axis ticks: values only, because `yLabel` already carries the unit. Defaults to `formatY`. */
+  formatTickY?: (y: number) => string;
 }
 
 function LineChartCard({
@@ -201,8 +290,12 @@ function LineChartCard({
   seriesData,
   yLabel,
   formatY,
+  formatTickY,
 }: LineChartCardProps) {
   const hasData = seriesData.length > 0 && seriesData.some((s) => s.length > 0);
+  const legend = useMemo(() => buildLegend(seriesData), [seriesData]);
+  const namedTooltips = legend.length > 1;
+  const tickY = formatTickY ?? formatY;
 
   return (
     <Card>
@@ -213,46 +306,53 @@ function LineChartCard({
         {isLoading && <MetricsCardLoading />}
         {!isLoading && (hasError || !hasData) && <MetricsEmptyState />}
         {!isLoading && !hasError && hasData && (
-          <div style={{ height: '300px' }}>
-            <Chart
-              ariaDesc={title}
-              ariaTitle={title}
-              containerComponent={
-                <ChartVoronoiContainer
-                  labels={({ datum }: { datum: ChartPoint }) =>
-                    `${datum.name}: ${formatY(datum.y)}\n${formatHHMM(datum.x)}`
-                  }
-                  constrainToVisibleArea
+          <>
+            <div style={{ height: '300px' }}>
+              <Chart
+                ariaDesc={title}
+                ariaTitle={title}
+                colorScale={SERIES_COLORS}
+                containerComponent={
+                  <ChartVoronoiContainer
+                    labels={({ datum }: { datum: ChartPoint }) =>
+                      namedTooltips
+                        ? `${datum.name}: ${formatY(datum.y)}\n${formatHHMM(datum.x)}`
+                        : `${formatY(datum.y)}\n${formatHHMM(datum.x)}`
+                    }
+                    voronoiDimension="x"
+                    constrainToVisibleArea
+                  />
+                }
+                height={300}
+                padding={{ bottom: 50, left: 80, right: 20, top: 20 }}
+                themeColor={ChartThemeColor.multiUnordered}
+                scale={{ x: 'time', y: 'linear' }}
+              >
+                <ChartAxis
+                  tickFormat={(t: Date | number) => {
+                    const d = t instanceof Date ? t : new Date(t);
+                    return formatHHMM(d);
+                  }}
+                  style={{ tickLabels: { fontSize: 10 } }}
                 />
-              }
-              height={300}
-              padding={{ bottom: 50, left: 70, right: 20, top: 20 }}
-              themeColor={ChartThemeColor.multi}
-              scale={{ x: 'time', y: 'linear' }}
-            >
-              <ChartAxis
-                tickFormat={(t: Date | number) => {
-                  const d = t instanceof Date ? t : new Date(t);
-                  return formatHHMM(d);
-                }}
-                style={{ tickLabels: { fontSize: 10 } }}
-              />
-              <ChartAxis
-                dependentAxis
-                label={yLabel}
-                tickFormat={(v: number) => formatY(v)}
-                style={{
-                  axisLabel: { fontSize: 11, padding: 55 },
-                  tickLabels: { fontSize: 10 },
-                }}
-              />
-              <ChartGroup>
-                {seriesData.map((series, idx) => (
-                  <ChartLine key={idx} data={series} x="x" y="y" />
-                ))}
-              </ChartGroup>
-            </Chart>
-          </div>
+                <ChartAxis
+                  dependentAxis
+                  label={yLabel}
+                  tickFormat={(v: number) => tickY(v)}
+                  style={{
+                    axisLabel: { fontSize: 11, padding: 60 },
+                    tickLabels: { fontSize: 10 },
+                  }}
+                />
+                <ChartGroup>
+                  {seriesData.map((series, idx) => (
+                    <ChartLine key={idx} data={series} x="x" y="y" />
+                  ))}
+                </ChartGroup>
+              </Chart>
+            </div>
+            <SeriesLegend entries={legend} />
+          </>
         )}
       </CardBody>
     </Card>
@@ -269,7 +369,10 @@ interface AreaChartCardProps {
   hasError: boolean;
   seriesData: ChartPoint[][];
   yLabel: string;
+  /** Tooltip value, units included. */
   formatY: (y: number) => string;
+  /** Axis ticks: values only, because `yLabel` already carries the unit. Defaults to `formatY`. */
+  formatTickY?: (y: number) => string;
 }
 
 function AreaChartCard({
@@ -279,8 +382,12 @@ function AreaChartCard({
   seriesData,
   yLabel,
   formatY,
+  formatTickY,
 }: AreaChartCardProps) {
   const hasData = seriesData.length > 0 && seriesData.some((s) => s.length > 0);
+  const legend = useMemo(() => buildLegend(seriesData), [seriesData]);
+  const namedTooltips = legend.length > 1;
+  const tickY = formatTickY ?? formatY;
 
   return (
     <Card>
@@ -291,46 +398,53 @@ function AreaChartCard({
         {isLoading && <MetricsCardLoading />}
         {!isLoading && (hasError || !hasData) && <MetricsEmptyState />}
         {!isLoading && !hasError && hasData && (
-          <div style={{ height: '300px' }}>
-            <Chart
-              ariaDesc={title}
-              ariaTitle={title}
-              containerComponent={
-                <ChartVoronoiContainer
-                  labels={({ datum }: { datum: ChartPoint }) =>
-                    `${datum.name}: ${formatY(datum.y)}\n${formatHHMM(datum.x)}`
-                  }
-                  constrainToVisibleArea
+          <>
+            <div style={{ height: '300px' }}>
+              <Chart
+                ariaDesc={title}
+                ariaTitle={title}
+                colorScale={SERIES_COLORS}
+                containerComponent={
+                  <ChartVoronoiContainer
+                    labels={({ datum }: { datum: ChartPoint }) =>
+                      namedTooltips
+                        ? `${datum.name}: ${formatY(datum.y)}\n${formatHHMM(datum.x)}`
+                        : `${formatY(datum.y)}\n${formatHHMM(datum.x)}`
+                    }
+                    voronoiDimension="x"
+                    constrainToVisibleArea
+                  />
+                }
+                height={300}
+                padding={{ bottom: 50, left: 80, right: 20, top: 20 }}
+                themeColor={ChartThemeColor.multiUnordered}
+                scale={{ x: 'time', y: 'linear' }}
+              >
+                <ChartAxis
+                  tickFormat={(t: Date | number) => {
+                    const d = t instanceof Date ? t : new Date(t);
+                    return formatHHMM(d);
+                  }}
+                  style={{ tickLabels: { fontSize: 10 } }}
                 />
-              }
-              height={300}
-              padding={{ bottom: 50, left: 80, right: 20, top: 20 }}
-              themeColor={ChartThemeColor.multi}
-              scale={{ x: 'time', y: 'linear' }}
-            >
-              <ChartAxis
-                tickFormat={(t: Date | number) => {
-                  const d = t instanceof Date ? t : new Date(t);
-                  return formatHHMM(d);
-                }}
-                style={{ tickLabels: { fontSize: 10 } }}
-              />
-              <ChartAxis
-                dependentAxis
-                label={yLabel}
-                tickFormat={(v: number) => formatY(v)}
-                style={{
-                  axisLabel: { fontSize: 11, padding: 65 },
-                  tickLabels: { fontSize: 10 },
-                }}
-              />
-              <ChartGroup>
-                {seriesData.map((series, idx) => (
-                  <ChartArea key={idx} data={series} x="x" y="y" />
-                ))}
-              </ChartGroup>
-            </Chart>
-          </div>
+                <ChartAxis
+                  dependentAxis
+                  label={yLabel}
+                  tickFormat={(v: number) => tickY(v)}
+                  style={{
+                    axisLabel: { fontSize: 11, padding: 65 },
+                    tickLabels: { fontSize: 10 },
+                  }}
+                />
+                <ChartGroup>
+                  {seriesData.map((series, idx) => (
+                    <ChartArea key={idx} data={series} x="x" y="y" />
+                  ))}
+                </ChartGroup>
+              </Chart>
+            </div>
+            <SeriesLegend entries={legend} />
+          </>
         )}
       </CardBody>
     </Card>
@@ -551,7 +665,7 @@ export function MetricsDashboard() {
   const { t } = useTranslation('metrics');
   const [selectedRange, setSelectedRange] = useState<TimeRange>('1h');
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const { status: sseStatus } = useEventStream();
+  const sseStatus = useEventStreamStatus();
 
   // Custom range state
   const defaultEnd = new Date();
@@ -621,7 +735,12 @@ export function MetricsDashboard() {
     ];
   }, [latencySeriesP50, latencySeriesP95, latencySeriesP99]);
 
-  const throughputSeries = useMemo(() => parseRangeSeries(throughput.data), [throughput.data]);
+  // `sum by (model)` gives the bare `rate()` series with `model=""` a name too: the proxy only
+  // labels a request with its model on a successful outcome, so that bucket is every failure.
+  const throughputSeries = useMemo(
+    () => parseRangeSeries(throughput.data, t('series.failedRequests')),
+    [throughput.data, t],
+  );
 
   // Connections
   const connectionsData = connections.data as { active?: unknown; parked?: unknown } | undefined;
@@ -664,6 +783,39 @@ export function MetricsDashboard() {
   );
 
   const presetRanges: Exclude<TimeRange, 'custom'>[] = ['15m', '1h', '6h', '24h', '7d'];
+
+  // One page-level empty state instead of eight data-less cards: once every query has settled,
+  // nothing failed, and no series carries a point, the per-card placeholders are pure noise.
+  const memoryRows = useMemo(
+    () => (isPrometheusInstantResult(memory.data) ? memory.data.data.result : []),
+    [memory.data],
+  );
+  const chartQueries = [
+    latency,
+    throughput,
+    memory,
+    connections,
+    parkingDuration,
+    wakeTriggers,
+    stateTransitions,
+    evictions,
+    memoryHistory,
+    operations,
+  ];
+  const chartsLoading = chartQueries.some((query) => query.isLoading);
+  const chartsErrored = chartQueries.some((query) => query.error != null);
+  const hasAnyChartData =
+    latencySeries.length > 0 ||
+    throughputSeries.length > 0 ||
+    activeConnectionsSeries.length > 0 ||
+    parkingDurationSeries.length > 0 ||
+    wakeTriggersSeries.length > 0 ||
+    stateTransitionsSeries.length > 0 ||
+    evictionsSeries.length > 0 ||
+    memoryHistorySeries.length > 0 ||
+    memoryRows.length > 0 ||
+    (operations.data?.operations.some((op) => op.count > 0) ?? false);
+  const showUnifiedEmpty = !chartsLoading && !chartsErrored && !hasAnyChartData;
 
   return (
     <>
@@ -776,117 +928,137 @@ export function MetricsDashboard() {
       </PageSection>
 
       <PageSection>
-        <Grid hasGutter>
-          {/* Row 1: Request Traffic */}
-          <GridItem md={6}>
-            <LineChartCard
-              title={t('charts.requestLatency')}
-              isLoading={latency.isLoading}
-              hasError={!!latency.error}
-              seriesData={latencySeries}
-              yLabel={t('yLabels.latency')}
-              formatY={(v) => `${v.toFixed(3)} s`}
-            />
-          </GridItem>
-          <GridItem md={6}>
-            <LineChartCard
-              title={t('charts.requestThroughput')}
-              isLoading={throughput.isLoading}
-              hasError={!!throughput.error}
-              seriesData={throughputSeries}
-              yLabel={t('yLabels.throughput')}
-              formatY={(v) => `${v.toFixed(2)} req/s`}
-            />
-          </GridItem>
+        {showUnifiedEmpty ? (
+          <Card>
+            <CardBody>
+              <MetricsEmptyState />
+            </CardBody>
+          </Card>
+        ) : (
+          <Grid hasGutter>
+            {/* Row 1: Request Traffic */}
+            <GridItem md={6}>
+              <LineChartCard
+                title={t('charts.requestLatency')}
+                isLoading={latency.isLoading}
+                hasError={!!latency.error}
+                seriesData={latencySeries}
+                yLabel={t('yLabels.latency')}
+                formatY={(v) => `${v.toFixed(3)} s`}
+                formatTickY={(v) => v.toFixed(2)}
+              />
+            </GridItem>
+            <GridItem md={6}>
+              <LineChartCard
+                title={t('charts.requestThroughput')}
+                isLoading={throughput.isLoading}
+                hasError={!!throughput.error}
+                seriesData={throughputSeries}
+                yLabel={t('yLabels.throughput')}
+                formatY={(v) => `${v.toFixed(2)} req/s`}
+                formatTickY={(v) => v.toFixed(1)}
+              />
+            </GridItem>
 
-          {/* Row 2: Connections & Parking */}
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.activeConnections')}
-              isLoading={connections.isLoading}
-              hasError={!!connections.error}
-              seriesData={activeConnectionsSeries}
-              yLabel={t('yLabels.connections')}
-              formatY={(v) => v.toFixed(0)}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.parkedConnections')}
-              isLoading={connections.isLoading}
-              hasError={!!connections.error}
-              seriesData={parkedConnectionsSeries}
-              yLabel={t('yLabels.connections')}
-              formatY={(v) => v.toFixed(0)}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.parkingDuration')}
-              isLoading={parkingDuration.isLoading}
-              hasError={!!parkingDuration.error}
-              seriesData={parkingDurationSeries}
-              yLabel={t('yLabels.duration')}
-              formatY={(v) => `${v.toFixed(3)} s`}
-            />
-          </GridItem>
+            {/* Row 2: Connections & Parking */}
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.activeConnections')}
+                isLoading={connections.isLoading}
+                hasError={!!connections.error}
+                seriesData={activeConnectionsSeries}
+                yLabel={t('yLabels.connections')}
+                formatY={(v) => v.toFixed(0)}
+                formatTickY={(v) => v.toFixed(0)}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.parkedConnections')}
+                isLoading={connections.isLoading}
+                hasError={!!connections.error}
+                seriesData={parkedConnectionsSeries}
+                yLabel={t('yLabels.connections')}
+                formatY={(v) => v.toFixed(0)}
+                formatTickY={(v) => v.toFixed(0)}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.parkingDuration')}
+                isLoading={parkingDuration.isLoading}
+                hasError={!!parkingDuration.error}
+                seriesData={parkingDurationSeries}
+                yLabel={t('yLabels.duration')}
+                formatY={(v) => `${v.toFixed(3)} s`}
+                formatTickY={(v) => v.toFixed(2)}
+              />
+            </GridItem>
 
-          {/* Row 3: Model Lifecycle */}
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.wakeTriggers')}
-              isLoading={wakeTriggers.isLoading}
-              hasError={!!wakeTriggers.error}
-              seriesData={wakeTriggersSeries}
-              yLabel={t('yLabels.triggers')}
-              formatY={(v) => `${v.toFixed(3)}/s`}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.stateTransitions')}
-              isLoading={stateTransitions.isLoading}
-              hasError={!!stateTransitions.error}
-              seriesData={stateTransitionsSeries}
-              yLabel={t('yLabels.transitions')}
-              formatY={(v) => `${v.toFixed(3)}/s`}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <LineChartCard
-              title={t('charts.evictions')}
-              isLoading={evictions.isLoading}
-              hasError={!!evictions.error}
-              seriesData={evictionsSeries}
-              yLabel={t('yLabels.evictions')}
-              formatY={(v) => `${v.toFixed(3)}/s`}
-            />
-          </GridItem>
+            {/* Row 3: Model Lifecycle */}
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.wakeTriggers')}
+                isLoading={wakeTriggers.isLoading}
+                hasError={!!wakeTriggers.error}
+                seriesData={wakeTriggersSeries}
+                yLabel={t('yLabels.triggers')}
+                formatY={(v) => `${v.toFixed(3)}/s`}
+                formatTickY={(v) => v.toFixed(3)}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.stateTransitions')}
+                isLoading={stateTransitions.isLoading}
+                hasError={!!stateTransitions.error}
+                seriesData={stateTransitionsSeries}
+                yLabel={t('yLabels.transitions')}
+                formatY={(v) => `${v.toFixed(3)}/s`}
+                formatTickY={(v) => v.toFixed(3)}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <LineChartCard
+                title={t('charts.evictions')}
+                isLoading={evictions.isLoading}
+                hasError={!!evictions.error}
+                seriesData={evictionsSeries}
+                yLabel={t('yLabels.evictions')}
+                formatY={(v) => `${v.toFixed(3)}/s`}
+                formatTickY={(v) => v.toFixed(3)}
+              />
+            </GridItem>
 
-          {/* Row 4: Memory & Operations */}
-          <GridItem md={4}>
-            <AreaChartCard
-              title={t('charts.memoryOverTime')}
-              isLoading={memoryHistory.isLoading}
-              hasError={!!memoryHistory.error}
-              seriesData={memoryHistorySeries}
-              yLabel={t('yLabels.vram')}
-              formatY={(v) => formatBytes(v)}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <BarChartCard
-              title={t('charts.operationDuration')}
-              isLoading={operations.isLoading}
-              hasError={!!operations.error}
-              data={operations.data}
-              yLabel={t('yLabels.duration')}
-            />
-          </GridItem>
-          <GridItem md={4}>
-            <MemoryCard isLoading={memory.isLoading} hasError={!!memory.error} data={memory.data} />
-          </GridItem>
-        </Grid>
+            {/* Row 4: Memory & Operations */}
+            <GridItem md={4}>
+              <AreaChartCard
+                title={t('charts.memoryOverTime')}
+                isLoading={memoryHistory.isLoading}
+                hasError={!!memoryHistory.error}
+                seriesData={memoryHistorySeries}
+                yLabel={t('yLabels.vram')}
+                formatY={(v) => formatBytes(v)}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <BarChartCard
+                title={t('charts.operationDuration')}
+                isLoading={operations.isLoading}
+                hasError={!!operations.error}
+                data={operations.data}
+                yLabel={t('yLabels.duration')}
+              />
+            </GridItem>
+            <GridItem md={4}>
+              <MemoryCard
+                isLoading={memory.isLoading}
+                hasError={!!memory.error}
+                data={memory.data}
+              />
+            </GridItem>
+          </Grid>
+        )}
       </PageSection>
     </>
   );

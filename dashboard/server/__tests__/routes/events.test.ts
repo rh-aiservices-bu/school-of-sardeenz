@@ -183,4 +183,16 @@ describe('cluster-events channel passthrough', () => {
     const roundTripped = JSON.parse(JSON.stringify(original)) as ClusterEvent;
     expect(roundTripped).toEqual(original);
   });
+
+  it('REBALANCE_STATE_CHANGED events survive the relay unchanged', () => {
+    const original: ClusterEvent = {
+      type: ClusterEventType.REBALANCE_STATE_CHANGED,
+      timestamp: NOW,
+      data: { reason: 'episode-opened', workerId: 'worker-1', deviceIndex: 0 },
+    };
+
+    const roundTripped = JSON.parse(JSON.stringify(original)) as ClusterEvent;
+    expect(roundTripped).toEqual(original);
+    expect(roundTripped.type).toBe(ClusterEventType.REBALANCE_STATE_CHANGED);
+  });
 });

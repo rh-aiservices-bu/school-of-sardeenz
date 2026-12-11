@@ -60,6 +60,9 @@ interface FormState {
   tensorParallel: string;
   runtimeModule: string;
   pinned: boolean;
+  allowCoLocation: boolean;
+  allowAutoMove: boolean;
+  allowUnsafeWeights: boolean;
   engineArgs: string;
   servedModelName: string;
 }
@@ -186,6 +189,9 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
     tensorParallel: '1',
     runtimeModule: '',
     pinned: false,
+    allowCoLocation: false,
+    allowAutoMove: true,
+    allowUnsafeWeights: false,
     engineArgs: '',
     servedModelName: '',
   });
@@ -261,6 +267,9 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
       tensorParallel: String(model.tensorParallel ?? 1),
       runtimeModule: model.runtimeModule ?? '',
       pinned: model.pinned ?? false,
+      allowCoLocation: model.allowCoLocation ?? false,
+      allowAutoMove: model.allowAutoMove ?? true,
+      allowUnsafeWeights: model.allowUnsafeWeights ?? false,
       engineArgs: model.engineArgs?.join('\n') ?? '',
       servedModelName: model.servedModelName ?? '',
     });
@@ -298,6 +307,9 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
       modelPath: form.modelPath.trim(),
       requiredMemory: Math.round(parseFloat(form.requiredMemoryGib) * GIB),
       tensorParallel: parseInt(form.tensorParallel, 10),
+      allowCoLocation: form.allowCoLocation,
+      allowAutoMove: form.allowAutoMove,
+      allowUnsafeWeights: form.allowUnsafeWeights,
       pinned: form.pinned,
     };
 
@@ -340,6 +352,8 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
     const body: ModelDeploymentRequest = {
       ...configuration,
       modelName: form.modelName.trim(),
+      // Optional on the update type, required on the generated deploy type; the form always sets it.
+      allowAutoMove: configuration.allowAutoMove ?? true,
     };
 
     deployModel.mutate(body, {
@@ -525,6 +539,50 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
                 onChange={(_ev, checked) => set('pinned', checked)}
               />
               <FieldHelper hint={t('deploy.hints.pinned')} showError={false} fieldId="pinned" />
+            </FormGroup>
+
+            <FormGroup label={t('deploy.fields.allowCoLocation')} fieldId="allow-co-location">
+              <Switch
+                id="allow-co-location"
+                label={t('deploy.fields.allowCoLocation')}
+                isChecked={form.allowCoLocation}
+                onChange={(_ev, checked) => set('allowCoLocation', checked)}
+              />
+              <FieldHelper
+                hint={t('deploy.hints.allowCoLocation')}
+                showError={false}
+                fieldId="allow-co-location"
+              />
+            </FormGroup>
+
+            <FormGroup label={t('deploy.fields.allowAutoMove')} fieldId="allow-auto-move">
+              <Switch
+                id="allow-auto-move"
+                label={t('deploy.fields.allowAutoMove')}
+                isChecked={form.allowAutoMove}
+                onChange={(_ev, checked) => set('allowAutoMove', checked)}
+              />
+              <FieldHelper
+                hint={t('deploy.hints.allowAutoMove')}
+                showError={false}
+                fieldId="allow-auto-move"
+              />
+            </FormGroup>
+
+            <FormGroup label={t('deploy.fields.allowUnsafeWeights')} fieldId="allow-unsafe-weights">
+              <Switch
+                id="allow-unsafe-weights"
+                label={t('deploy.fields.allowUnsafeWeights')}
+                isChecked={form.allowUnsafeWeights}
+                onChange={(_ev, checked) => set('allowUnsafeWeights', checked)}
+              />
+              <FormHelperText>
+                <HelperText>
+                  <HelperTextItem variant="warning">
+                    {t('deploy.hints.allowUnsafeWeights')}
+                  </HelperTextItem>
+                </HelperText>
+              </FormHelperText>
             </FormGroup>
 
             {/* Runner section: runner type, then runner-specific fields. */}

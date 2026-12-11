@@ -1,11 +1,9 @@
 import { mkdirSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { parse as parseYaml } from 'yaml';
 import { loadRootEnv } from './load-env.js';
 import { loadConfig } from './config.js';
+import { loadCatalogCapabilities } from './runner-catalog.js';
 import {
   WorkerRegistration,
-  type CatalogCapabilityOverrides,
   type MeasuredMemorySample,
   type MeasuredInstanceSample,
 } from './registration.js';
@@ -17,67 +15,19 @@ import { resolveDevices, type DeviceReport } from './gpu-detect.js';
 import { createNvmlReader } from './nvml.js';
 import { buildMeasuredSample } from './measured-sample.js';
 import { createServer } from './server.js';
-import { Redis } from 'ioredis';
+import { buildEntrypointAllowlist } from './entrypoint-allowlist.js';
+import { createWorkerRedis, needsServiceCaWait } from './redis-client.js';
+import { waitForFile } from './wait-for-file.js';
 
 loadRootEnv();
 const config = loadConfig();
-
-// Reads the runner catalog (local file path or file:// URL — remote http(s) catalogs are the
-// control plane's concern) and extracts capability fields for every runner family this generic
-// worker advertises.
-async function loadCatalogCapabilities(
-  catalogUrl: string,
-  runnerTypes: string[],
-): Promise<Map<string, CatalogCapabilityOverrides>> {
-  const result = new Map<string, CatalogCapabilityOverrides>();
-  if (!catalogUrl) return result;
-  try {
-    const path = catalogUrl.startsWith('file://') ? new URL(catalogUrl).pathname : catalogUrl;
-    const raw = await readFile(path, 'utf8');
-    const doc = parseYaml(raw) as { runners?: Array<Record<string, unknown>> };
-    for (const runnerType of runnerTypes) {
-      const entry = doc.runners?.find((r) => r.runnerType === runnerType);
-      if (!entry) continue;
-      const overrides: CatalogCapabilityOverrides = {};
-      if (Array.isArray(entry.supportedModelTypes)) {
-        overrides.supportedModelTypes = entry.supportedModelTypes.filter(
-          (v): v is string => typeof v === 'string',
-        );
-      }
-      if (Array.isArray(entry.supportedDeviceTypes)) {
-        overrides.supportedDeviceTypes = entry.supportedDeviceTypes.filter(
-          (v): v is string => typeof v === 'string',
-        );
-      }
-      if (Array.isArray(entry.supportedSleepLevels)) {
-        overrides.supportedSleepLevels = entry.supportedSleepLevels.filter(
-          (v): v is string => typeof v === 'string',
-        );
-      }
-      if (typeof entry.version === 'string') overrides.engineVersion = entry.version;
-      if (typeof entry.maxTensorParallelism === 'number') {
-        overrides.maxTensorParallelism = entry.maxTensorParallelism;
-      }
-      if (typeof entry.kvCacheElasticSharing === 'boolean') {
-        overrides.kvCacheElasticSharing = entry.kvCacheElasticSharing;
-      }
-      if (entry.features && typeof entry.features === 'object' && !Array.isArray(entry.features)) {
-        overrides.features = entry.features as Record<string, unknown>;
-      }
-      result.set(runnerType, overrides);
-    }
-    return result;
-  } catch (err) {
-    console.warn(
-      `[dev-worker] Failed to load runner catalog from ${catalogUrl}: ${(err as Error).message}`,
-    );
-    return result;
-  }
-}
+// Seeds the POST /runners entrypoint allowlist (#238); loadConfig guarantees this is non-empty.
+const entrypointAllowlist = buildEntrypointAllowlist(config.apptainer.runnerEntrypoint);
 
 const catalogCapabilities = await loadCatalogCapabilities(
   config.catalogUrl,
   config.runnerTypes ?? [config.runnerType],
+  { allowInsecureCatalog: config.allowInsecureCatalog },
 );
 
 function createLauncher(): RunnerLauncher {
@@ -125,6 +75,7 @@ function ledgerInstancesProvider(): Promise<MeasuredInstanceSample[]> {
       modelName: s.modelName,
       deviceIndex: s.deviceIndex,
       memoryUsedBytes: s.bytes,
+      attribution: s.attribution,
     })),
   );
 }
@@ -140,7 +91,12 @@ function kvCacheDeviceProvider(): Promise<Map<number, KVCacheDeviceStats> | null
 // configured (simulated) fleet. Done before registration so the control plane budgets real VRAM.
 const deviceReport = resolveDevices(config, nvmlReader);
 
-const redis = new Redis(config.redisUrl);
+// Fresh install: the service-ca operator injects the bundle asynchronously, and an opted-in Redis
+// client reads it once here (#377, ADR-041 §6). Plaintext runs never wait.
+if (needsServiceCaWait(config)) {
+  await waitForFile([config.serviceCaPath]);
+}
+const redis = createWorkerRedis(config);
 const registration = new WorkerRegistration(
   redis,
   config,
@@ -150,6 +106,7 @@ const registration = new WorkerRegistration(
   measuredProvider,
   ledgerInstancesProvider,
   kvCacheDeviceProvider,
+  deviceReport.source === 'nvml',
 );
 const runnerManager = new RunnerManager(
   config,
@@ -159,8 +116,7 @@ const runnerManager = new RunnerManager(
   probePortAvailable,
 );
 runnerManagerRef.current = runnerManager;
-
-const server = createServer(runnerManager, config.workerToken);
+const server = createServer(runnerManager, config.workerToken, entrypointAllowlist);
 
 // Human-readable one-liner for the fleet, e.g. "1x CUDA @ 8 GiB" (or a per-device list if mixed).
 function summarizeFleet(report: DeviceReport): string {
@@ -183,7 +139,7 @@ async function start(): Promise<void> {
   await server.listen({ port: config.workerPort, host: '0.0.0.0' });
   if (!config.workerToken) {
     console.warn(
-      '[dev-worker] SARDEENZ_WORKER_TOKEN is not set — worker API authentication is disabled',
+      '[dev-worker] unauthenticated mode enabled (SARDEENZ_ALLOW_UNAUTHENTICATED_API) — worker API authentication is disabled',
     );
   }
   // Be explicit about where the fleet came from so fabricated numbers aren't read as real hardware:

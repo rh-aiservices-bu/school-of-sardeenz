@@ -161,7 +161,6 @@ Set up the Fastify application with the foundational infrastructure that all sub
 - `SARDEENZ_LEASE_NAMESPACE` — K8s namespace for Lease (default from downward API)
 - `SARDEENZ_REDIS_KEY_PREFIX` — prefix for Redis keys and pub/sub channels (default `sardeenz`)
 - `SARDEENZ_WORKER_HEARTBEAT_TIMEOUT_SECS` — how long before a silent worker is considered dead (default `30`)
-- `SARDEENZ_PARKING_TIMEOUT_SECS` — timeout for model wake-up before returning 503 (default `120`)
 - `SARDEENZ_EVICTION_MAX_PER_CYCLE` — max models to evict in a single placement cycle (default `3`)
 - `SARDEENZ_SLEEP_TIMEOUT_SECS` — timeout for runner sleep command (default `300`)
 - `SARDEENZ_WAKE_TIMEOUT_SECS` — timeout for runner wake command (default `300`)
@@ -613,20 +612,20 @@ Health endpoints and Prometheus metrics.
 
 **Prometheus metrics** (on `/metrics`):
 
-| Metric                                                    | Type      | Description                                                |
-| --------------------------------------------------------- | --------- | ---------------------------------------------------------- |
-| `sardeenz_control_plane_models_total`                     | Gauge     | Number of models by state (`ACTIVE`, `SLEEPING`, etc.)     |
-| `sardeenz_control_plane_workers_total`                    | Gauge     | Number of registered workers by status                     |
-| `sardeenz_control_plane_device_memory_bytes`              | Gauge     | Device memory by worker and state (total, used, available) |
-| `sardeenz_control_plane_placement_duration_seconds`       | Histogram | Time to complete placement pipeline                        |
-| `sardeenz_control_plane_evictions_total`                  | Counter   | Evictions triggered, labeled by reason (placement, manual) |
-| `sardeenz_control_plane_eviction_duration_seconds`        | Histogram | Time to complete eviction cycle                            |
-| `sardeenz_control_plane_sleep_duration_seconds`           | Histogram | Time for runner sleep operation                            |
-| `sardeenz_control_plane_wake_duration_seconds`            | Histogram | Time for runner wake operation                             |
-| `sardeenz_control_plane_wake_triggers_total`              | Counter   | Wake triggers received from proxy                          |
-| `sardeenz_control_plane_state_transitions_total`          | Counter   | Model state transitions, labeled by from/to state          |
-| `sardeenz_control_plane_leader_is_leader`                 | Gauge     | 1 if this instance is the leader, 0 otherwise              |
-| `sardeenz_control_plane_runner_health_check_errors_total` | Counter   | Failed runner health checks                                |
+| Metric                                                    | Type      | Description                                                                                            |
+| --------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------ |
+| `sardeenz_control_plane_models_total`                     | Gauge     | Number of model instances by state (`ACTIVE`, `SLEEPING`, etc.; per-instance since the instance split) |
+| `sardeenz_control_plane_workers_total`                    | Gauge     | Number of registered workers by status                                                                 |
+| `sardeenz_control_plane_device_memory_bytes`              | Gauge     | Device memory by worker and state (total, used, available)                                             |
+| `sardeenz_control_plane_placement_duration_seconds`       | Histogram | Time to complete placement pipeline                                                                    |
+| `sardeenz_control_plane_evictions_total`                  | Counter   | Evictions triggered, labeled by reason (placement, manual)                                             |
+| `sardeenz_control_plane_eviction_duration_seconds`        | Histogram | Time to complete eviction cycle                                                                        |
+| `sardeenz_control_plane_sleep_duration_seconds`           | Histogram | Time for runner sleep operation                                                                        |
+| `sardeenz_control_plane_wake_duration_seconds`            | Histogram | Time for runner wake operation                                                                         |
+| `sardeenz_control_plane_wake_triggers_total`              | Counter   | Wake triggers received from proxy                                                                      |
+| `sardeenz_control_plane_state_transitions_total`          | Counter   | Model state transitions, labeled by from/to state                                                      |
+| `sardeenz_control_plane_leader_is_leader`                 | Gauge     | 1 if this instance is the leader, 0 otherwise                                                          |
+| `sardeenz_control_plane_runner_health_check_errors_total` | Counter   | Failed runner health checks                                                                            |
 
 **Structured logging** — all log lines are JSON with fields for request ID, model name, worker ID, duration, and outcome. State transitions log both the old and new state.
 

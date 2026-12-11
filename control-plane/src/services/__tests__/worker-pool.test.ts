@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { MockInstance } from 'vitest';
+import { WorkerStatus } from '@sardeenz/types';
 
 import { WorkerPoolService } from '../worker-pool.js';
 import type { Redis } from '../../clients/redis.js';
@@ -42,6 +44,55 @@ function makeService(redis: Redis): WorkerPoolService {
   return new WorkerPoolService(redis, KEY_PREFIX, HEARTBEAT_TIMEOUT_SECS);
 }
 
+/**
+ * Map-backed Redis for stateful discovery tests: SCAN with one `*`, pipelines of get/set, and del.
+ * TTL arguments are accepted and ignored (no test waits for expiry).
+ */
+function makeMutableRedis(seed: Record<string, string> = {}) {
+  const store = new Map<string, string>(Object.entries(seed));
+  const matches = (pattern: string, key: string): boolean => {
+    const re = new RegExp(
+      '^' +
+        pattern
+          .split('*')
+          .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+          .join('.*') +
+        '$',
+    );
+    return re.test(key);
+  };
+  const scan = vi.fn((_cursor: string, _match: string, pattern: string) => {
+    const keys = Array.from(store.keys()).filter((k) => matches(pattern, k));
+    return Promise.resolve(['0', keys] as [string, string[]]);
+  });
+  const pipeline = vi.fn(() => {
+    const ops: Array<() => [null, unknown]> = [];
+    const pipe = {
+      get: vi.fn((key: string) => {
+        ops.push(() => [null, store.get(key) ?? null]);
+        return pipe;
+      }),
+      set: vi.fn((...args: unknown[]) => {
+        const [key, value] = args as [string, string];
+        ops.push(() => {
+          store.set(key, value);
+          return [null, 'OK'];
+        });
+        return pipe;
+      }),
+      exec: vi.fn(() => Promise.resolve(ops.map((op) => op()))),
+    };
+    return pipe;
+  });
+  const del = vi.fn((...keys: string[]) => {
+    let removed = 0;
+    for (const key of keys) if (store.delete(key)) removed += 1;
+    return Promise.resolve(removed);
+  });
+  const redis = { scan, pipeline, del } as unknown as Redis;
+  return { redis, store };
+}
+
 function validPayload(overrides: Record<string, unknown> = {}): string {
   return JSON.stringify({
     capabilities: [
@@ -64,7 +115,7 @@ function validPayload(overrides: Record<string, unknown> = {}): string {
 // ---------------------------------------------------------------------------
 
 describe('WorkerPoolService — parseWorkerInfo (via discoverWorkers)', () => {
-  let warnSpy: ReturnType<typeof vi.spyOn>;
+  let warnSpy: MockInstance<(...args: unknown[]) => void>;
 
   beforeEach(() => {
     warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -239,5 +290,105 @@ describe('WorkerPoolService — parseWorkerInfo (via discoverWorkers)', () => {
 
     expect(service.getWorker(workerId)).toBeNull();
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('managementUrl'));
+  });
+
+  it.each([
+    ['a bare host:port (no scheme)', 'worker1:9100'],
+    ['a non-http scheme', 'ftp://worker1:9100'],
+    ['a relative path', '/workers/w1'],
+  ])('rejects managementUrl that is %s', async (_label, managementUrl) => {
+    const workerId = 'w1';
+    const { redis } = makeMockRedis({ [infoKey(workerId)]: validPayload({ managementUrl }) });
+    const service = makeService(redis);
+
+    await service.discoverWorkers();
+
+    expect(service.getWorker(workerId)).toBeNull();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('managementUrl'));
+  });
+
+  it('accepts an https managementUrl', async () => {
+    const workerId = 'w1';
+    const { redis } = makeMockRedis({
+      [infoKey(workerId)]: validPayload({ managementUrl: 'https://worker1.example:9100' }),
+    });
+    const service = makeService(redis);
+
+    await service.discoverWorkers();
+
+    expect(service.getWorker(workerId)?.managementUrl).toBe('https://worker1.example:9100');
+  });
+
+  it('reports a completed empty scan as an empty proof set (#403)', async () => {
+    const { redis } = makeMockRedis({});
+    const service = makeService(redis);
+
+    await expect(service.discoverWorkers()).resolves.toEqual({ ok: true, workerIds: [] });
+  });
+
+  it('reports a failed batch read as no evidence (#403)', async () => {
+    const scan = vi.fn().mockResolvedValue(['0', [infoKey('w1')]]);
+    const pipeline = vi.fn(() => {
+      const pipe = {
+        get: vi.fn(() => pipe),
+        exec: vi.fn().mockResolvedValue(null),
+      };
+      return pipe;
+    });
+    const service = makeService({ scan, pipeline } as unknown as Redis);
+
+    await expect(service.discoverWorkers()).resolves.toEqual({ ok: false });
+  });
+
+  it('lists a worker whose info payload is rejected in the completed scan (#286/#403)', async () => {
+    const workerId = 'w1';
+    const { redis } = makeMockRedis({
+      [infoKey(workerId)]: validPayload({ managementUrl: 'not-a-url' }),
+    });
+    const service = makeService(redis);
+
+    // The key proves the worker is registered even though its payload cannot populate the pool.
+    await expect(service.discoverWorkers()).resolves.toEqual({
+      ok: true,
+      workerIds: [workerId],
+    });
+    expect(service.getWorker(workerId)).toBeNull();
+  });
+});
+
+describe('WorkerPoolService — deleteWorkerState (#240)', () => {
+  it('deletes exactly the info, heartbeat and memory keys', async () => {
+    const del = vi.fn().mockResolvedValue(3);
+    const service = makeService({ del } as unknown as Redis);
+
+    await service.deleteWorkerState('w1');
+
+    expect(del).toHaveBeenCalledTimes(1);
+    expect(del).toHaveBeenCalledWith(
+      'sardeenz:workers:w1:info',
+      'sardeenz:workers:w1:heartbeat',
+      'sardeenz:workers:w1:memory',
+    );
+  });
+
+  it('propagates a Redis error', async () => {
+    const service = makeService({
+      del: vi.fn().mockRejectedValue(new Error('redis down')),
+    } as unknown as Redis);
+
+    await expect(service.deleteWorkerState('w1')).rejects.toThrow('redis down');
+  });
+
+  it('a rediscovered OFFLINE worker leaves nothing for the next discovery after removeWorker + deleteWorkerState (#240)', async () => {
+    const { redis } = makeMutableRedis({ [infoKey('w1')]: validPayload() });
+    const service = makeService(redis);
+
+    await service.discoverWorkers();
+    expect(service.getWorker('w1')?.status).toBe(WorkerStatus.OFFLINE); // no heartbeat key
+    service.removeWorker('w1');
+    await service.deleteWorkerState('w1');
+    await service.discoverWorkers();
+
+    expect(service.getAllWorkers()).toEqual([]);
   });
 });

@@ -1,7 +1,7 @@
 /**
  * Pure logic for ModelsPlacementPanel (#163 — v1 GpuMemoryPanel port).
  *
- * Kept separate from the component so it's testable without rendering PatternFly/nivo (the
+ * Kept separate from the component so it's testable without rendering PatternFly charts (the
  * project's established pure-logic-test convention — see MemoryVisualization.test.tsx's
  * predecessor and ModelList.test.ts).
  */
@@ -11,9 +11,22 @@ import { colorHexForModel } from './memorySegments';
 type DeviceInfo = ControlPlaneComponents['schemas']['DeviceInfo'];
 type WorkerModelInfo = ControlPlaneComponents['schemas']['WorkerModelInfo'];
 
-export const OTHER_COLOR_HEX = '#8B8D8F';
-export const FREE_COLOR_HEX = '#D2D2D2';
-export const SLEEPING_PATTERN_ID = 'sleeping-pattern';
+export const OTHER_COLOR = 'var(--sdz-bar-other)';
+export const FREE_COLOR = 'var(--sdz-bar-free)';
+
+/**
+ * One segment of a stacked bar, chart-library agnostic (#255: the panel renders these with
+ * PatternFly charts / victory, one bar series per segment).
+ */
+export interface StackedBarSegment {
+  /** Segment identity: `${modelName}#${instanceId}`, `Other`, `Free`, or a KVCache key. */
+  key: string;
+  /** Measured bytes — the segment's stacked length. */
+  bytes: number;
+  color: string;
+  /** Sleeping model: drawn at reduced opacity (same treatment as the compact view's CSS bar). */
+  sleeping: boolean;
+}
 
 /**
  * KVCache mini-bar segment colors.
@@ -31,9 +44,8 @@ export const KVCACHE_COLORS: Record<'Prealloc' | 'Used' | 'Free', string> = {
 };
 
 export interface KvcacheBarData {
-  /** Single-row nivo dataset for the KVCache sub-bar (v1 buildKvcacheData port, #165). */
-  data: [{ id: 'KVCache'; Prealloc: number; Used: number; Free: number }];
-  keys: ['Prealloc', 'Used', 'Free'];
+  /** Prealloc → Used → Free, in render order (v1 buildKvcacheData port, #165). */
+  segments: StackedBarSegment[];
   totalBytes: number;
   usedBytes: number;
   preallocBytes: number;
@@ -41,7 +53,7 @@ export interface KvcacheBarData {
 }
 
 /**
- * Build the nivo dataset for one device's KVCache sub-bar (issue #165, v1 `buildKvcacheData`
+ * Build the stacked segments for one device's KVCache sub-bar (issue #165, v1 `buildKvcacheData`
  * port). Renders only when the device carries a kvcached pool report with capacity > 0 AND the
  * worker actually has models on it (a pool with nothing serving is not interesting — same
  * guard as v1). Returns null when the sub-bar should be omitted.
@@ -50,34 +62,22 @@ export function buildKvcacheData(device: DeviceInfo, hasModels: boolean): Kvcach
   const kvcache = device.kvCache;
   if (!kvcache || kvcache.totalBytes <= 0 || !hasModels) return null;
   return {
-    data: [
+    segments: [
       {
-        id: 'KVCache',
-        Prealloc: kvcache.preallocBytes,
-        Used: kvcache.usedBytes,
-        Free: kvcache.freeBytes,
+        key: 'Prealloc',
+        bytes: kvcache.preallocBytes,
+        color: KVCACHE_COLORS.Prealloc,
+        sleeping: false,
       },
+      { key: 'Used', bytes: kvcache.usedBytes, color: KVCACHE_COLORS.Used, sleeping: false },
+      { key: 'Free', bytes: kvcache.freeBytes, color: KVCACHE_COLORS.Free, sleeping: false },
     ],
-    keys: ['Prealloc', 'Used', 'Free'],
     totalBytes: kvcache.totalBytes,
     usedBytes: kvcache.usedBytes,
     preallocBytes: kvcache.preallocBytes,
     freeBytes: kvcache.freeBytes,
   };
 }
-
-/** nivo `defs`/`fill` pattern for sleeping model segments (diagonal hatching, v1 parity). */
-export const SLEEPING_PATTERN_DEFS = [
-  {
-    id: SLEEPING_PATTERN_ID,
-    type: 'patternLines' as const,
-    background: 'inherit',
-    color: 'rgba(0, 0, 0, 0.3)',
-    rotation: -45,
-    lineWidth: 3,
-    spacing: 8,
-  },
-];
 
 export interface AttributedModelBytes {
   /** Unique key for this attribution: `${modelName}#${instanceId}` when instanceId is known
@@ -87,9 +87,30 @@ export interface AttributedModelBytes {
   displayName?: string;
   instanceId?: string;
   state: WorkerModelInfo['state'];
-  /** Measured bytes attributed to this device (tensor-parallel models split evenly). */
+  /** Measured bytes attributed to this device (tensor-parallel models split evenly). Figures
+   * arrive already scope-deduped by the control plane (ADR-027 summation rule, #278): device-
+   * or unknown-scope memory rows never reach `WorkerModelInfo.memoryUsedBytes` when anything
+   * co-resident reports, so no panel-side dedupe exists — the dropped bytes surface in Other. */
   bytes: number;
   sleeping: boolean;
+}
+
+/**
+ * Whether a worker's model instance is placed on `deviceIndex`.
+ *
+ * Models that name devices are attributed only to those devices (a tensor-parallel model to
+ * each of them). When no model on the worker carries `deviceIndices` at all, a single-device
+ * worker owns every model; with several devices an unattributed model belongs to no device —
+ * copying it onto every GPU card would claim a placement the data does not support.
+ */
+export function modelBelongsToDevice(
+  model: WorkerModelInfo,
+  deviceIndex: number,
+  workerDeviceCount: number,
+  hasAnyAttribution: boolean,
+): boolean {
+  if ((model.deviceIndices?.length ?? 0) > 0) return model.deviceIndices!.includes(deviceIndex);
+  return !hasAnyAttribution && workerDeviceCount === 1;
 }
 
 /**
@@ -102,6 +123,11 @@ export interface AttributedModelBytes {
  * every model is attributed to the device only when the worker has exactly one — with more than
  * one device there's no way to say which GPU holds what, so nothing is attributed and the whole
  * used amount falls through to the "Other" bucket in buildDeviceBarData.
+ *
+ * The per-instance figures are already scope-deduped upstream: the control plane's summation
+ * (ADR-027 Decision 4, issue #278) drops device-/unknown-scope memory rows from
+ * `WorkerModelInfo.memoryUsedBytes` whenever anything co-resident reports on the same device,
+ * so a co-located whole-device observation can never be summed into these per-model bars.
  */
 export function attributeModelsToDevice(
   device: DeviceInfo,
@@ -111,11 +137,9 @@ export function attributeModelsToDevice(
   if (!models?.length) return [];
 
   const hasAnyAttribution = models.some((m) => (m.deviceIndices?.length ?? 0) > 0);
-  const forDevice = hasAnyAttribution
-    ? models.filter((m) => m.deviceIndices?.includes(device.deviceIndex))
-    : workerDeviceCount === 1
-      ? models
-      : [];
+  const forDevice = models.filter((m) =>
+    modelBelongsToDevice(m, device.deviceIndex, workerDeviceCount, hasAnyAttribution),
+  );
 
   return forDevice.map((m) => {
     const deviceCount = Math.max(1, m.deviceIndices?.length ?? 1);
@@ -133,11 +157,8 @@ export function attributeModelsToDevice(
 }
 
 export interface DeviceBarData {
-  /** Single-row nivo dataset — one object with one key per stacked segment. */
-  data: [Record<string, number | string>];
-  keys: string[];
-  colors: Record<string, string>;
-  fill: Array<{ match: { id: string }; id: string }>;
+  /** Stacked segments in render order: models (stable) → Other → Free. */
+  segments: StackedBarSegment[];
   /** Ordered attribution entries actually rendered (bytes > 0), for building the legend. */
   entries: AttributedModelBytes[];
   otherBytes: number;
@@ -145,7 +166,7 @@ export interface DeviceBarData {
 }
 
 /**
- * Build the nivo ResponsiveBar props for one device's stacked VRAM bar (v1 port).
+ * Build the stacked segments for one device's VRAM bar (v1 port).
  *
  * Segment order: attributed models (stable: by modelName, then instanceId) → Other (used bytes
  * not accounted for by any attributed model) → Free (total − used). All doctrine-measured: every
@@ -159,11 +180,6 @@ export function buildDeviceBarData(
    * assignment (`assignModelColors`) so co-displayed models never share a color. */
   colorFor: (modelName: string) => string = colorHexForModel,
 ): DeviceBarData {
-  const dataObj: Record<string, number | string> = { id: 'GPU' };
-  const keys: string[] = [];
-  const colors: Record<string, string> = {};
-  const fill: Array<{ match: { id: string }; id: string }> = [];
-
   const ordered = [...attributed]
     .filter((m) => m.bytes > 0)
     .sort(
@@ -172,27 +188,37 @@ export function buildDeviceBarData(
         (a.instanceId ?? '').localeCompare(b.instanceId ?? ''),
     );
 
-  for (const model of ordered) {
-    dataObj[model.key] = model.bytes;
-    keys.push(model.key);
-    colors[model.key] = colorFor(model.modelName);
-    if (model.sleeping) fill.push({ match: { id: model.key }, id: SLEEPING_PATTERN_ID });
-  }
+  const segments: StackedBarSegment[] = ordered.map((model) => ({
+    key: model.key,
+    bytes: model.bytes,
+    color: colorFor(model.modelName),
+    sleeping: model.sleeping,
+  }));
 
   const attributedTotal = ordered.reduce((sum, m) => sum + m.bytes, 0);
   const otherBytes = Math.max(0, device.memoryUsedBytes - attributedTotal);
   if (otherBytes > 0) {
-    dataObj['Other'] = otherBytes;
-    keys.push('Other');
-    colors['Other'] = OTHER_COLOR_HEX;
+    segments.push({ key: 'Other', bytes: otherBytes, color: OTHER_COLOR, sleeping: false });
   }
 
   const freeBytes = Math.max(0, device.memoryTotalBytes - device.memoryUsedBytes);
-  dataObj['Free'] = freeBytes;
-  keys.push('Free');
-  colors['Free'] = FREE_COLOR_HEX;
+  segments.push({ key: 'Free', bytes: freeBytes, color: FREE_COLOR, sleeping: false });
 
-  return { data: [dataObj], keys, colors, fill, entries: ordered, otherBytes, freeBytes };
+  return { segments, entries: ordered, otherBytes, freeBytes };
+}
+
+/**
+ * One inline segment of a compact-view device bar: a model's bytes on that device (largest
+ * first), or the Other/Free buckets the caller renders separately.
+ */
+export interface WorkerBarSegment {
+  /** Key: `${modelName}#${instanceId}` (or just modelName when no instance id is known). */
+  key: string;
+  /** Served name shown to users (`WorkerModelInfo.displayName`), falling back to the model name. */
+  displayName: string;
+  color: string;
+  bytes: number;
+  sleeping: boolean;
 }
 
 /** Worker-level rollup: total GPUs, total attributed models, and overall VRAM percent used. */

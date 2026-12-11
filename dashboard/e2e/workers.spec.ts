@@ -88,6 +88,47 @@ test.describe('Workers', () => {
       await expect(page.getByText('Offline')).toBeVisible();
     });
 
+    test('filters workers by worker ID search', async ({ page, bffPort, mockControlPlane }) => {
+      mockControlPlane.setWorkers([WORKER_ONLINE, WORKER_OFFLINE]);
+
+      await page.goto(bffUrl(bffPort, '/workers'));
+
+      const search = page.getByRole('textbox', { name: 'Search workers by ID' });
+      await search.fill(WORKER_ONLINE.workerId);
+
+      await expect(page.getByText(WORKER_ONLINE.workerId)).toBeVisible();
+      await expect(page.getByText(WORKER_OFFLINE.workerId)).toHaveCount(0);
+
+      await search.fill('');
+      await expect(page.getByText(WORKER_OFFLINE.workerId)).toBeVisible();
+    });
+
+    test('search and status filter compose and clear back to all workers', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setWorkers([WORKER_ONLINE, WORKER_OFFLINE]);
+
+      await page.goto(bffUrl(bffPort, '/workers'));
+
+      const search = page.getByRole('textbox', { name: 'Search workers by ID' });
+      await search.fill('gpu-node');
+
+      await page.getByRole('button', { name: 'All statuses' }).click();
+      await page.getByRole('option', { name: 'Offline' }).click();
+
+      await expect(page.getByText(WORKER_OFFLINE.workerId)).toBeVisible();
+      await expect(page.getByText(WORKER_ONLINE.workerId)).toHaveCount(0);
+
+      await search.fill('no-such-worker');
+      await expect(page.getByText('No workers match the filters')).toBeVisible();
+
+      await page.getByRole('button', { name: 'Clear filters' }).click();
+      await expect(page.getByText(WORKER_ONLINE.workerId)).toBeVisible();
+      await expect(page.getByText(WORKER_OFFLINE.workerId)).toBeVisible();
+    });
+
     test('shows empty state when no workers registered', async ({
       page,
       bffPort,
@@ -171,6 +212,70 @@ test.describe('Workers', () => {
       await expect(
         page.getByText('Worker not found').or(page.getByText('Failed to load worker')),
       ).toBeVisible();
+    });
+  });
+
+  test.describe('Fleet tabs', () => {
+    test('placement tab shows the measured GPU view for the same worker', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setWorkers([WORKER_ONLINE]);
+      mockControlPlane.setClusterMemory({
+        workers: [{ workerId: WORKER_ONLINE.workerId, devices: [DEVICE_GPU] }],
+      });
+
+      await page.goto(bffUrl(bffPort, '/workers'));
+      await page.getByRole('tab', { name: 'Placement' }).click();
+
+      await expect(page).toHaveURL(/\/workers\?tab=placement$/);
+      await expect(page.getByText('Models placement')).toBeVisible();
+      await expect(page.getByText(WORKER_ONLINE.workerId)).toBeVisible();
+    });
+
+    test('/gpu-memory redirects to the placement tab', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setWorkers([WORKER_ONLINE]);
+      mockControlPlane.setClusterMemory({
+        workers: [{ workerId: WORKER_ONLINE.workerId, devices: [DEVICE_GPU] }],
+      });
+
+      await page.goto(bffUrl(bffPort, '/gpu-memory'));
+
+      await expect(page).toHaveURL(/\/workers\?tab=placement$/);
+      await expect(page.getByRole('tab', { name: 'Placement' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      await expect(page.getByText('Models placement')).toBeVisible();
+    });
+
+    test('browser Back returns from the Placement tab to the Workers tab', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setWorkers([WORKER_ONLINE]);
+      mockControlPlane.setClusterMemory({
+        workers: [{ workerId: WORKER_ONLINE.workerId, devices: [DEVICE_GPU] }],
+      });
+
+      await page.goto(bffUrl(bffPort, '/workers'));
+      await page.getByRole('tab', { name: 'Placement' }).click();
+      await expect(page).toHaveURL(/\/workers\?tab=placement$/);
+
+      await page.goBack();
+
+      await expect(page).toHaveURL(/\/workers$/);
+      await expect(page.getByRole('tab', { name: 'Workers' })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      await expect(page.getByRole('grid', { name: 'Workers' })).toBeVisible();
     });
   });
 });

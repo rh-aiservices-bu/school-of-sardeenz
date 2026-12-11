@@ -1,0 +1,370 @@
+/*
+ * Sardeenz design system — application theme layer.
+ *
+ * Loaded AFTER PatternFly's base styles and after every component stylesheet (last import in
+ * main.tsx), so these overrides win. The full specification — token tables, component recipes,
+ * contrast notes — lives in docs/development/design-system.md.
+ *
+ * Rules:
+ *  - Application code uses `--sdz-*` tokens or PatternFly semantic tokens, never raw hex.
+ *  - Light values live in `:root`; dark values in `:root.pf-v6-theme-dark` (the class the
+ *    ThemeProvider toggles on <html>). Component blocks below must stay theme-agnostic and read
+ *    only tokens, so a new theme only touches the two token blocks.
+ */
+
+:root {
+  /* Surfaces */
+  --sdz-surface-page: #f1f5fb;
+  --sdz-surface-raised: #f5f9fc;
+  --sdz-surface-sidebar: #fafcfe;
+  --sdz-surface-inset: #ffffff;
+  --sdz-surface-control: #ffffff;
+  --sdz-surface-inset-strong: #e6edf6;
+  --sdz-surface-hover: #edf2f9;
+  --sdz-surface-active: #dcebfd;
+  --sdz-page-glow: #e3eefc;
+
+  /* Borders */
+  --sdz-border-subtle: #e6eaed;
+  --sdz-border-default: #d8e1ec;
+  --sdz-border-strong: #c6d2e0;
+
+  /* Text and icons */
+  --sdz-text: #16202e;
+  --sdz-text-muted: #5f7186;
+  --sdz-text-faint: #8494a8;
+
+  /* Accent */
+  --sdz-accent: #2f6fdb;
+  --sdz-accent-hover: #2761c2;
+  --sdz-accent-strong: #1d4fa8;
+  --sdz-accent-fill: #2f6fdb;
+  --sdz-accent-fill-hover: #2761c2;
+  --sdz-accent-fill-clicked: #1d4fa8;
+  --sdz-accent-soft: #dcebfd;
+  --sdz-link: #1d5ecf;
+  --sdz-link-hover: #174ba6;
+  --sdz-focus: #2f6fdb;
+
+  /* Status tints (labels, pills) */
+  --sdz-label-green-bg: #d3f9e3;
+  --sdz-label-green-text: #0e5c3a;
+  --sdz-label-blue-bg: #dbeafe;
+  --sdz-label-blue-text: #1e40af;
+  --sdz-label-orange-bg: #ffedd5;
+  --sdz-label-orange-text: #9a3412;
+  --sdz-label-red-bg: #fee2e2;
+  --sdz-label-red-text: #991b1b;
+  --sdz-label-gray-bg: #eef2f6;
+  --sdz-label-gray-text: #374151;
+
+  /* Charts and bars */
+  --sdz-bar-other: #94a3b8;
+  --sdz-bar-free: #e6e9ef;
+  --sdz-donut-track: #e6e9ef;
+  --sdz-donut-start: #18bbd3;
+  --sdz-donut-end: #2f6fdb;
+
+  /* Elevation and shape */
+  --sdz-shadow-card: 0 1px 2px rgb(16 24 40 / 4%), 0 2px 6px rgb(16 24 40 / 5%);
+  --sdz-shadow-inner: 0 1px 2px rgb(16 24 40 / 6%);
+  --sdz-shadow-float: 0 8px 24px rgb(16 24 40 / 12%);
+  --sdz-radius-card: 16px;
+  --sdz-radius-inset: 12px;
+  --sdz-radius-control: 8px;
+  --sdz-radius-pill: 6px;
+
+  /* PatternFly semantic mapping — surfaces */
+  --pf-t--global--background--color--primary--default: var(--sdz-surface-raised);
+  --pf-t--global--background--color--secondary--default: var(--sdz-surface-page);
+  --pf-t--global--background--color--tertiary--default: var(--sdz-surface-inset);
+  --pf-t--global--background--color--action--plain--default: transparent;
+  --pf-t--global--background--color--action--plain--hover: var(--sdz-surface-hover);
+  --pf-t--global--background--color--action--plain--clicked: var(--sdz-surface-hover);
+  --pf-t--global--background--color--action--plain--alt--hover: var(--sdz-surface-hover);
+  --pf-t--global--background--color--action--plain--alt--clicked: var(--sdz-surface-active);
+  --pf-t--global--background--color--control--default: var(--sdz-surface-control);
+  --pf-t--global--background--color--control--read-only: var(--sdz-surface-inset);
+  --pf-t--global--background--color--floating--default: var(--sdz-surface-raised);
+  --pf-t--global--background--color--floating--secondary--default: var(--sdz-surface-sidebar);
+  --pf-t--global--background--color--floating--hover: var(--sdz-surface-hover);
+  --pf-t--global--background--color--highlight--default: var(--sdz-accent-soft);
+
+  /* Borders */
+  --pf-t--global--border--color--50: var(--sdz-border-subtle);
+  --pf-t--global--border--color--100: var(--sdz-border-default);
+  --pf-t--global--border--color--200: var(--sdz-border-default);
+  --pf-t--global--border--color--300: var(--sdz-border-strong);
+  --pf-t--global--border--color--400: var(--sdz-border-strong);
+  --pf-t--global--border--color--subtle: var(--sdz-border-subtle);
+  --pf-t--global--border--color--default: var(--sdz-border-default);
+  --pf-t--global--border--color--control--default: var(--sdz-border-default);
+
+  /* Text and icons */
+  --pf-t--global--text--color--regular: var(--sdz-text);
+  --pf-t--global--text--color--subtle: var(--sdz-text-muted);
+  --pf-t--global--text--color--link--default: var(--sdz-link);
+  --pf-t--global--text--color--link--hover: var(--sdz-link-hover);
+  --pf-t--global--text--color--brand--default: var(--sdz-link);
+  --pf-t--global--text--color--brand--hover: var(--sdz-link-hover);
+  --pf-t--global--icon--color--regular: var(--sdz-text);
+  --pf-t--global--icon--color--subtle: var(--sdz-text-muted);
+  --pf-t--global--icon--color--brand--default: var(--sdz-accent);
+
+  /* Accent fill (buttons, selected controls, focus) */
+  --pf-t--global--color--brand--default: var(--sdz-accent-fill);
+  --pf-t--global--color--brand--hover: var(--sdz-accent-fill-hover);
+  --pf-t--global--color--brand--clicked: var(--sdz-accent-fill-clicked);
+  --pf-t--global--color--brand--subtle--default: var(--sdz-accent-soft);
+  --pf-t--global--text--color--on-brand--subtle--default: var(--sdz-text);
+  --pf-t--global--icon--color--on-brand--subtle--default: var(--sdz-accent);
+  --pf-t--global--border--color--brand--subtle--clicked: var(--sdz-accent-soft);
+
+  /* Status tints used by Labels */
+  --pf-t--global--color--nonstatus--green--default: var(--sdz-label-green-bg);
+  --pf-t--global--text--color--nonstatus--on-green--default: var(--sdz-label-green-text);
+  --pf-t--global--color--nonstatus--blue--default: var(--sdz-label-blue-bg);
+  --pf-t--global--text--color--nonstatus--on-blue--default: var(--sdz-label-blue-text);
+  --pf-t--global--color--nonstatus--orange--default: var(--sdz-label-orange-bg);
+  --pf-t--global--text--color--nonstatus--on-orange--default: var(--sdz-label-orange-text);
+  --pf-t--global--color--nonstatus--red--default: var(--sdz-label-red-bg);
+  --pf-t--global--text--color--nonstatus--on-red--default: var(--sdz-label-red-text);
+  --pf-t--global--color--nonstatus--gray--default: var(--sdz-label-gray-bg);
+  --pf-t--global--text--color--nonstatus--on-gray--default: var(--sdz-label-gray-text);
+
+  /* Charts: PF's chart tokens are fixed dark defaults, so make their labels follow the theme. */
+  --pf-v6-chart-bar--data--stroke: transparent;
+  --pf-v6-chart-donut--label--title--Fill: var(--sdz-text);
+  --pf-v6-chart-donut--label--subtitle--Fill: var(--sdz-text-muted);
+  --pf-v6-chart-global--label--Fill: var(--sdz-text-muted);
+
+  /* Shape: form controls and actions are softly rounded, not pills */
+  --pf-t--global--border--radius--control--default: var(--sdz-radius-control);
+  --pf-t--global--border--radius--action--default: var(--sdz-radius-control);
+}
+
+:root.pf-v6-theme-dark {
+  --sdz-surface-page: #111727;
+  --sdz-surface-raised: #121a2c;
+  --sdz-surface-sidebar: #0f1626;
+  --sdz-surface-inset: #1b2538;
+  --sdz-surface-control: #0e1626;
+  --sdz-surface-inset-strong: #22304a;
+  --sdz-surface-hover: #1a2436;
+  --sdz-surface-active: #1d2c47;
+  --sdz-page-glow: #182440;
+
+  --sdz-border-subtle: #243044;
+  --sdz-border-default: #2e3c52;
+  --sdz-border-strong: #3a4a63;
+
+  --sdz-text: #e8eef8;
+  --sdz-text-muted: #9aa9bf;
+  --sdz-text-faint: #74859c;
+
+  --sdz-accent: #4f8ef7;
+  --sdz-accent-hover: #6da3ff;
+  --sdz-accent-strong: #2f6fdb;
+  --sdz-accent-fill: #2f6fdb;
+  --sdz-accent-fill-hover: #2761c2;
+  --sdz-accent-fill-clicked: #1d4fa8;
+  --sdz-accent-soft: #1d2c47;
+  --sdz-link: #7aa7ff;
+  --sdz-link-hover: #a4c4ff;
+  --sdz-focus: #6da3ff;
+
+  --sdz-label-green-bg: #153535;
+  --sdz-label-green-text: #92cfb6;
+  --sdz-label-blue-bg: #18294a;
+  --sdz-label-blue-text: #a9c4ff;
+  --sdz-label-orange-bg: #3a2a14;
+  --sdz-label-orange-text: #f7c27a;
+  --sdz-label-red-bg: #3a1b1e;
+  --sdz-label-red-text: #f3a2a2;
+  --sdz-label-gray-bg: #1e293b;
+  --sdz-label-gray-text: #c2ccda;
+
+  --sdz-bar-other: #55657c;
+  --sdz-bar-free: #333f52;
+  --sdz-donut-track: #333f52;
+  --sdz-donut-start: #18bbd3;
+  --sdz-donut-end: #4f8ef7;
+
+  --sdz-shadow-card: 0 1px 2px rgb(0 0 0 / 35%);
+  --sdz-shadow-inner: 0 1px 2px rgb(0 0 0 / 25%);
+  --sdz-shadow-float: 0 10px 28px rgb(0 0 0 / 45%);
+}
+
+/* --------------------------------------------------------------------------
+ * Page shell
+ * ----------------------------------------------------------------------- */
+
+.pf-v6-c-page {
+  background-color: var(--sdz-surface-page);
+}
+
+.pf-v6-c-page__main-container,
+.pf-v6-c-page__main-section {
+  background-color: var(--sdz-surface-page);
+}
+
+.pf-v6-c-page__main-container {
+  background-image: radial-gradient(
+    1100px 560px at 100% 0%,
+    var(--sdz-page-glow) 0%,
+    transparent 60%
+  );
+  background-repeat: no-repeat;
+}
+
+.pf-v6-c-masthead {
+  background-color: var(--sdz-surface-page);
+  border-bottom: 1px solid var(--sdz-border-subtle);
+}
+
+.pf-v6-c-page__sidebar {
+  background-color: var(--sdz-surface-sidebar);
+  border-inline-end: 1px solid var(--sdz-border-subtle);
+}
+
+/* --------------------------------------------------------------------------
+ * Navigation
+ * ----------------------------------------------------------------------- */
+
+.pf-v6-c-page__sidebar .pf-v6-c-nav {
+  /* Compact rhythm: 7 destinations over 4 groups must stay well above the footer. */
+  --pf-v6-c-nav--RowGap: var(--pf-t--global--spacer--sm);
+  --pf-v6-c-nav__list--RowGap: 2px;
+  --pf-v6-c-nav__link--PaddingBlockStart: 6px;
+  --pf-v6-c-nav__link--PaddingBlockEnd: 6px;
+  --pf-v6-c-nav--PaddingBlockStart: var(--pf-t--global--spacer--sm);
+  --pf-v6-c-nav--PaddingBlockEnd: var(--pf-t--global--spacer--sm);
+}
+
+.pf-v6-c-page__sidebar .pf-v6-c-nav__section-title {
+  padding-inline: 16px;
+  margin-block: var(--pf-t--global--spacer--xs) 2px;
+  font-size: 13px;
+  font-weight: var(--pf-t--global--font--weight--bold);
+  color: var(--sdz-text);
+  letter-spacing: 0.01em;
+}
+
+.pf-v6-c-page__sidebar .pf-v6-c-nav__link {
+  margin-inline: 8px;
+  border-radius: var(--sdz-radius-control);
+  color: var(--sdz-text-muted);
+}
+
+.pf-v6-c-page__sidebar .pf-v6-c-nav__link:hover {
+  color: var(--sdz-text);
+}
+
+.pf-v6-c-page__sidebar .pf-v6-c-nav__link.pf-m-current {
+  position: relative;
+  background-color: var(--sdz-surface-active);
+  color: var(--sdz-text);
+  font-weight: var(--pf-t--global--font--weight--bold);
+}
+
+/* PF draws its own item-level indicator; the design uses a single centered bar, so hide it and
+   draw one on the link instead. */
+.pf-v6-c-page__sidebar .pf-v6-c-nav__item::before {
+  display: none;
+}
+
+/* Accent bar at the sidebar edge, outside the rounded active surface. */
+.pf-v6-c-page__sidebar .pf-v6-c-nav__link.pf-m-current::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: -8px;
+  inset-block-start: 50%;
+  width: 3px;
+  height: 26px;
+  border-radius: 2px;
+  background-color: var(--sdz-accent);
+  transform: translateY(-50%);
+}
+
+/* Inline model links in dense rows: inherit the row's colour, reveal the link on hover/focus. */
+.sdz-model-link {
+  color: inherit;
+  text-decoration: none;
+}
+
+.sdz-model-link:hover,
+.sdz-model-link:focus-visible {
+  color: var(--sdz-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* --------------------------------------------------------------------------
+ * Cards, tables, floating surfaces
+ * ----------------------------------------------------------------------- */
+
+.pf-v6-c-card {
+  box-shadow: var(--sdz-shadow-card);
+}
+
+a:hover > .pf-v6-c-card {
+  border-color: var(--sdz-border-default);
+}
+
+.pf-v6-c-menu,
+.pf-v6-c-modal-box,
+.pf-v6-c-popover {
+  box-shadow: var(--sdz-shadow-float);
+}
+
+.pf-v6-c-label {
+  border-radius: var(--sdz-radius-pill);
+  font-weight: var(--pf-t--global--font--weight--bold);
+}
+
+/* --------------------------------------------------------------------------
+ * Tables and controls
+ * ----------------------------------------------------------------------- */
+
+.pf-v6-c-table {
+  /* A sorted column's label stays body-text coloured; only its arrow carries the accent. */
+  --pf-v6-c-table__sort--m-selected__button--Color: var(--sdz-text);
+  --pf-v6-c-table__sort--m-selected__sort-indicator--Color: var(--sdz-accent);
+  border: 1px solid var(--sdz-border-subtle);
+  border-radius: var(--sdz-radius-inset);
+  overflow: hidden;
+}
+
+.pf-v6-c-table thead th {
+  background-color: var(--sdz-surface-inset);
+  color: var(--sdz-text);
+  font-weight: var(--pf-t--global--font--weight--bold);
+}
+
+.pf-v6-c-table thead .pf-v6-c-table__button,
+.pf-v6-c-table thead .pf-v6-c-table__text {
+  color: var(--sdz-text);
+}
+
+/* Buttons are softly rounded rectangles, matching the mockups (not pills). */
+.pf-v6-c-button {
+  --pf-v6-c-button--BorderRadius: var(--sdz-radius-control);
+}
+
+/* --------------------------------------------------------------------------
+ * Selection controls
+ * ----------------------------------------------------------------------- */
+
+.pf-v6-c-progress__bar {
+  background-color: var(--sdz-accent);
+}
+
+/* --------------------------------------------------------------------------
+ * Table links
+ * ----------------------------------------------------------------------- */
+
+/* In-cell links keep a visible but quiet underline so table rows stay readable. */
+.pf-v6-c-table a {
+  text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+}

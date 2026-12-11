@@ -1,4 +1,8 @@
-import { CatalogItemState, type ControlPlaneComponents } from '@sardeenz/types';
+import {
+  CatalogItemState,
+  CatalogUpdateReason,
+  type ControlPlaneComponents,
+} from '@sardeenz/types';
 import type { CatalogSnapshot } from './catalog-service.js';
 import type { ImportedModules } from './module-store.js';
 
@@ -7,30 +11,56 @@ type CatalogItem = ControlPlaneComponents['schemas']['CatalogItem'];
 type CatalogItemStatus = ControlPlaneComponents['schemas']['CatalogItemStatus'];
 
 // Merge the catalog snapshot with module-store contents + transient import states into the API view.
+// The transient mirror is keyed by the destination SIF stem (`sifName`) — the path is the import
+// resource — and is rebound to the entry's current catalog id, so an entry whose id changed on a
+// refresh still presents the status of the file being written to its path.
 export function buildCatalogView(
   snapshot: CatalogSnapshot,
   importedModules: ImportedModules,
-  transientById: Map<string, CatalogItemStatus>,
+  transientBySifName: Map<string, CatalogItemStatus>,
 ): RunnerCatalogView {
   const importedStems = new Set(importedModules.keys());
   const catalogStems = new Set(snapshot.entries.map((e) => e.sifName));
 
   const runners: CatalogItem[] = snapshot.entries.map((entry) => {
-    const transient = transientById.get(entry.id);
-    const status: CatalogItemStatus =
-      transient ??
-      ({
-        id: entry.id,
-        state: importedStems.has(entry.sifName)
-          ? CatalogItemState.IMPORTED
-          : CatalogItemState.NOT_IMPORTED,
-      } satisfies CatalogItemStatus);
+    const transient = transientBySifName.get(entry.sifName);
+    const status: CatalogItemStatus = transient
+      ? { ...transient, id: entry.id }
+      : {
+          id: entry.id,
+          state: importedStems.has(entry.sifName)
+            ? CatalogItemState.IMPORTED
+            : CatalogItemState.NOT_IMPORTED,
+        };
     const catalogDigest = entry.image.match(/@sha256:([a-fA-F0-9]{64})$/)?.[1]?.toLowerCase();
-    const importedDigest = importedModules.get(entry.sifName);
-    const updateAvailable =
-      status.state === CatalogItemState.IMPORTED &&
-      (catalogDigest === undefined || importedDigest !== catalogDigest);
-    return { entry, status, updateAvailable };
+    const provenance = importedModules.get(entry.sifName);
+    const importedDigest = provenance?.imageDigest;
+    const importedShimSource = provenance?.shimSource;
+
+    let updateAvailable = false;
+    let updateReason: CatalogUpdateReason | undefined;
+    if (status.state === CatalogItemState.IMPORTED) {
+      if (catalogDigest === undefined || importedDigest !== catalogDigest) {
+        updateAvailable = true;
+        updateReason = CatalogUpdateReason.digest_changed;
+      } else if (entry.shimSource !== undefined && importedShimSource !== undefined) {
+        if (entry.shimSource !== importedShimSource) {
+          updateAvailable = true;
+          updateReason = CatalogUpdateReason.shim_source_advanced;
+        }
+      } else if (entry.shimSource !== undefined) {
+        updateAvailable = true;
+        updateReason = CatalogUpdateReason.unprovenanced;
+      }
+    }
+    return {
+      entry,
+      status,
+      updateAvailable,
+      ...(updateReason !== undefined ? { updateReason } : {}),
+      ...(entry.shimSource !== undefined ? { catalogShimSource: entry.shimSource } : {}),
+      ...(importedShimSource !== undefined ? { importedShimSource } : {}),
+    };
   });
 
   const unmanagedModules = [...importedStems].filter((stem) => !catalogStems.has(stem)).sort();

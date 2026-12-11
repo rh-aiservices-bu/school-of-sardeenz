@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import Fastify from 'fastify';
 import { RunnerManager } from '../runner-manager.js';
 import { registerRunnerRoutes } from '../routes/runners.js';
+import { buildEntrypointAllowlist } from '../entrypoint-allowlist.js';
 import type { WorkerRegistration } from '../registration.js';
 import type { DevWorkerConfig } from '../config.js';
 
@@ -40,6 +41,8 @@ function makeConfig(): DevWorkerConfig {
     },
     workerToken: '',
     catalogUrl: '',
+    serviceCaPath: '',
+    allowInsecureCatalog: false,
   };
 }
 
@@ -47,6 +50,7 @@ function makeRegistration(): WorkerRegistration {
   return {
     allocateMemory: () => {},
     freeMemory: () => {},
+    pushMemoryReportOnce: () => {},
     getDeviceMemoryUsed: () => 0,
     register: async () => {},
     deregister: async () => {},
@@ -62,7 +66,11 @@ describe('Dev Worker E2E', () => {
   let baseUrl: string;
 
   beforeAll(async () => {
-    registerRunnerRoutes(server, manager);
+    registerRunnerRoutes(
+      server,
+      manager,
+      buildEntrypointAllowlist(config.apptainer.runnerEntrypoint),
+    );
     server.get('/healthz', () => ({ status: 'ok' }));
     const address = await server.listen({ port: 0, host: '127.0.0.1' });
     baseUrl = address;
@@ -180,7 +188,7 @@ describe('Dev Worker E2E', () => {
     expect(manager.getRunner(runnerId)).toBeUndefined();
   }, 15000);
 
-  it('returns 409 for duplicate instanceId (#120: conflict key is instanceId, not model name)', async () => {
+  it('returns the same runner for a duplicate instanceId with reused: true (#288)', async () => {
     const body = JSON.stringify({
       modelName: 'dup-model',
       instanceId: 'inst-dup-fixed',
@@ -204,9 +212,22 @@ describe('Dev Worker E2E', () => {
       headers: { 'Content-Type': 'application/json' },
       body,
     });
-    expect(r2.status).toBe(409);
+    expect(r2.status).toBe(200);
+    const duplicate = (await r2.json()) as { runnerId: string; reused?: boolean };
+    expect(duplicate.runnerId).toBe(runnerId);
+    expect(duplicate.reused).toBe(true);
 
-    await fetch(`${baseUrl}/runners/${runnerId}`, { method: 'DELETE' });
+    // One spawn, one registry entry — the second request allocated nothing.
+    expect(manager.getAllRunners()).toHaveLength(1);
+    expect(manager.getAllRunners()[0].runnerId).toBe(runnerId);
+
+    const listed = (await (await fetch(`${baseUrl}/runners`)).json()) as {
+      runners: Array<{ runnerId: string }>;
+    };
+    expect(listed.runners.filter((r) => r.runnerId === runnerId)).toHaveLength(1);
+
+    expect((await fetch(`${baseUrl}/runners/${runnerId}`, { method: 'DELETE' })).status).toBe(204);
+    expect(manager.getAllRunners()).toHaveLength(0);
   });
 
   it('allows two replicas of the same model on this worker with distinct instanceIds (#120)', async () => {
@@ -248,6 +269,48 @@ describe('Dev Worker E2E', () => {
       method: 'DELETE',
     });
     expect(res.status).toBe(404);
+  });
+
+  it('GET /runners lists the running runner, then nothing after stop (#286)', async () => {
+    const started = await fetch(`${baseUrl}/runners`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        modelName: 'list-model',
+        instanceId: 'inst-list-model',
+        runnerType: 'vllm',
+        modelPath: '/models/list',
+        requiredMemory: 1024 * 1024 * 1024,
+        tensorParallel: 1,
+        devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+      }),
+    });
+    expect(started.status).toBe(201);
+    const { runnerId, host, port } = (await started.json()) as {
+      runnerId: string;
+      host: string;
+      port: number;
+    };
+
+    const listed = await fetch(`${baseUrl}/runners`);
+    expect(listed.status).toBe(200);
+    const body = (await listed.json()) as {
+      runners: Array<{ runnerId: string; instanceId: string; state: string; port?: number }>;
+    };
+    const entry = body.runners.find((r) => r.runnerId === runnerId);
+    expect(entry).toMatchObject({
+      instanceId: 'inst-list-model',
+      state: 'READY',
+      host,
+      port,
+    });
+
+    expect((await fetch(`${baseUrl}/runners/${runnerId}`, { method: 'DELETE' })).status).toBe(204);
+
+    const afterStop = (await (await fetch(`${baseUrl}/runners`)).json()) as {
+      runners: Array<{ runnerId: string }>;
+    };
+    expect(afterStop.runners.some((r) => r.runnerId === runnerId)).toBe(false);
   });
 });
 

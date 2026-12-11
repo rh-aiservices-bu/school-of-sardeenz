@@ -1,4 +1,4 @@
-import { ModelLifecycleState, Protocol } from '@sardeenz/types';
+import { ModelLifecycleState } from '@sardeenz/types';
 
 import { WorkerHttpError, type WorkerClient } from '../clients/worker.js';
 import type { RunnerClient } from '../clients/runner.js';
@@ -19,12 +19,20 @@ export interface MoveOrchestrationLogger {
   error(obj: Record<string, unknown>, msg: string): void;
 }
 
+/** Delivered once per finished move (#421), after its durable operation was removed. */
+export interface MoveFinishEvent {
+  operation: MoveOperation;
+  success: boolean;
+  failureMessage?: string;
+}
+
 /**
  * Resumable move transaction executor. The durable MoveOperation is both the distributed
  * admission fence and the recovery cursor; process-local state is only a duplicate-work guard.
  */
 export class MoveOrchestrationService {
   private readonly running = new Set<string>();
+  private readonly finishListeners: Array<(event: MoveFinishEvent) => void> = [];
 
   constructor(
     private readonly lifecycle: ModelLifecycleService,
@@ -238,23 +246,29 @@ export class MoveOrchestrationService {
       initial.instanceId,
     );
     if (lookup.status === 'starting') return null;
+    if (lookup.status === 'failed') {
+      // The launch already failed and its process could not be confirmed stopped, so nothing more
+      // can arrive and the zombie is holding device memory: stop it, then fail the replacement
+      // now rather than waiting out the start-ambiguity grace (#288).
+      try {
+        await this.createWorkerClient(worker.managementUrl).stopRunner(lookup.runnerId);
+      } catch (err) {
+        if (!(err instanceof WorkerHttpError && err.status === 404)) throw err;
+      }
+      return this.failReplacementStart(
+        operation,
+        initial,
+        `replacement runner ${lookup.runnerId} failed to start and was stopped`,
+      );
+    }
     if (lookup.status === 'absent') {
       const ageMs = Date.now() - new Date(operation.createdAt).getTime();
       if (ageMs < this.ambiguousStartGraceMs) return null;
-      try {
-        return await this.lifecycle.transition(
-          operation.modelName,
-          initial.instanceId,
-          ModelLifecycleState.ERROR,
-          { errorMessage: 'replacement runner was not started before leader handoff' },
-        );
-      } catch (err) {
-        // The old leader may have completed activation between the lookup and transition. Treat
-        // that as recovered success; every other state/error remains retryable via the durable op.
-        const current = await this.lifecycle.getInstance(operation.modelName, initial.instanceId);
-        if (current?.state === ModelLifecycleState.ACTIVE) return current;
-        throw err;
-      }
+      return this.failReplacementStart(
+        operation,
+        initial,
+        'replacement runner was not started before leader handoff',
+      );
     }
 
     let replacement = initial;
@@ -281,7 +295,7 @@ export class MoveOrchestrationService {
         healthy: true,
         runnerId: lookup.runnerId,
       },
-      replacement.protocol ?? Protocol.openai,
+      replacement.protocol,
     );
 
     try {
@@ -307,12 +321,37 @@ export class MoveOrchestrationService {
     return replacement;
   }
 
+  /**
+   * Transition a replacement whose start can no longer succeed to ERROR. If the old leader
+   * completed activation between the lookup and the transition, that activation wins; every other
+   * state/error remains retryable via the durable operation.
+   */
+  private async failReplacementStart(
+    operation: MoveOperation,
+    initial: InstanceState,
+    errorMessage: string,
+  ): Promise<InstanceState | null> {
+    try {
+      return await this.lifecycle.transition(
+        operation.modelName,
+        initial.instanceId,
+        ModelLifecycleState.ERROR,
+        { errorMessage },
+      );
+    } catch (err) {
+      const current = await this.lifecycle.getInstance(operation.modelName, initial.instanceId);
+      if (current?.state === ModelLifecycleState.ACTIVE) return current;
+      throw err;
+    }
+  }
+
   private async teardown(
     operation: MoveOperation,
     initial: InstanceState,
     isReplacementCleanup: boolean,
   ): Promise<boolean> {
     let instance = initial;
+    let retainedLaunchStopped = false;
     try {
       if (instance.runnerStartAmbiguous && !instance.runnerId) {
         if (!instance.workerId) return false;
@@ -322,7 +361,17 @@ export class MoveOrchestrationService {
           instance.instanceId,
         );
         if (lookup.status === 'starting') return false;
-        if (lookup.status === 'absent') {
+        if (lookup.status === 'failed') {
+          // A retained failed launch (#288) is definitive — nothing more can arrive — so stop the
+          // zombie and fall through to the teardown body. No endpoint is recorded: there is no
+          // live runner to route to, only a process to kill.
+          try {
+            await this.createWorkerClient(worker.managementUrl).stopRunner(lookup.runnerId);
+          } catch (err) {
+            if (!(err instanceof WorkerHttpError && err.status === 404)) throw err;
+          }
+          retainedLaunchStopped = true;
+        } else if (lookup.status === 'absent') {
           const ageMs = Date.now() - new Date(instance.stateChangedAt).getTime();
           if (ageMs < this.ambiguousStartGraceMs) return false;
         } else {
@@ -352,7 +401,25 @@ export class MoveOrchestrationService {
         }
       }
 
-      await this.lifecycle.removeInstance(operation.modelName, instance.instanceId);
+      // The stop above is confirmed by construction for the shapes it covers: a runnerId with a
+      // workerId means the owning worker acknowledged it (2xx or tolerated 404 — an unknown worker
+      // threw), and no runnerId means nothing was dispatched. A runnerId with no workerId skipped
+      // that block entirely, so nothing is confirmed — same shape-and-verdict rule as
+      // `teardownInstance` (routes/models.ts): something was dispatched, we just cannot reach it,
+      // so it is audited and the reverse sweep finds the runner by instanceId (#286). A retained
+      // failed launch has no runnerId on the record, but its stop was already acknowledged above,
+      // so it is audited as stopped rather than as never dispatched (#288).
+      await this.lifecycle.removeInstance(
+        operation.modelName,
+        instance.instanceId,
+        instance.runnerId
+          ? instance.workerId
+            ? 'runner-stopped'
+            : 'worker-unreachable'
+          : retainedLaunchStopped
+            ? 'runner-stopped'
+            : 'not-dispatched',
+      );
       await this.instanceRepository.delete(instance.instanceId).catch(() => {});
       this.memoryBudget.releaseInstanceReservations(instance.instanceId);
       return true;
@@ -402,6 +469,14 @@ export class MoveOrchestrationService {
     if (!restored) throw new Error('source routing endpoint was not found during rollback');
   }
 
+  /**
+   * Observe move completions (the rebalancer caches failure reasons, #421). Additive: listeners
+   * cannot affect the transaction, and a throwing listener is logged and ignored.
+   */
+  addFinishListener(listener: (event: MoveFinishEvent) => void): void {
+    this.finishListeners.push(listener);
+  }
+
   private async finish(
     operation: MoveOperation,
     success: boolean,
@@ -412,6 +487,22 @@ export class MoveOrchestrationService {
       operation.operationId,
     );
     if (!removed) return;
+
+    const event: MoveFinishEvent = {
+      operation,
+      success,
+      ...(failureMessage !== undefined ? { failureMessage } : {}),
+    };
+    for (const listener of this.finishListeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Move finish listener failed',
+        );
+      }
+    }
 
     if (success) {
       this.logger.info(

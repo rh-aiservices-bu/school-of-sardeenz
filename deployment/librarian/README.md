@@ -25,7 +25,7 @@ node-local scratch for OCI-to-SIF conversion. A GPU is not required.
 | `signing-key-secret.example.yaml` | Optional private signing-key Secret shape.                                                       |
 | `kustomization.yaml`              | Installs the long-lived ServiceAccount and RBAC only.                                            |
 | `scripts/build-runner-sif.sh`     | Coordinates the OpenShift OCI build and SIF stage.                                               |
-| `scripts/build-sif.sh`            | Converts, optionally signs/verifies, and pushes the SIF.                                         |
+| `scripts/build-sif.sh`            | Converts, optionally verifies the source and signs/verifies the SIF, and pushes it.              |
 
 ## Parameters
 
@@ -44,7 +44,11 @@ The parameters normally changed for every build are:
 | `ORAS_REPOSITORY`   | `quay.io/rh-aiservices-bu/sardeenz-runners/vllm`             | SIF artifact destination without scheme/tag.                      |
 | `ORAS_TAG`          | `0.21-rc1`                                                   | Explicit ORAS artifact tag.                                       |
 | `SIGN_SIF`          | `false`                                                      | Sign and verify before pushing. Defaults to `false` for PoC use.  |
-| `SIF_BUILDER_IMAGE` | `quay.io/rh-aiservices-bu/sardeenz-worker-base@sha256:...`   | Image containing Apptainer and FUSE helpers.                      |
+| `COSIGN_VERIFY`     | `false`                                                      | Verify the source OCI image's own signature before conversion ([ADR-040](../../docs/architecture/adrs/adr-040-librarian-source-image-verification.md)). |
+| `COSIGN_IDENTITY_REGEXP` | `^https://github\.com/…/publish-(platform-)?images\.yml@refs/heads/dev$` | Keyless identity trusted for that signature; defaults to this repository's publish workflows on `dev`. |
+| `COSIGN_OIDC_ISSUER` | `https://token.actions.githubusercontent.com`               | OIDC issuer of the keyless certificate.                           |
+| `COSIGN_KEY`        | *(empty)*                                                    | Path to a cosign public key instead of the keyless identity, e.g. `/etc/sardeenz/signing/cosign.pub`. |
+| `SIF_BUILDER_IMAGE` | `quay.io/rh-aiservices-bu/sardeenz-worker-base@sha256:...`   | Image containing Apptainer, FUSE helpers **and cosign** (worker-base). |
 
 `CLI_IMAGE`, Secret names, and OCI/SIF resource budgets also have parameters. Inspect them with:
 
@@ -140,6 +144,40 @@ Unsigned catalog imports require `SARDEENZ_VERIFY_SIF=false` on both the control
 Use that only in a trusted PoC environment; an unsigned SIF bypasses the integrity check normally
 applied before import and execution.
 
+### 5. Optional: verify the source OCI image before conversion
+
+`SIGN_SIF` signs the SIF the pipeline produces; it does not check the OCI image that SIF was built
+from. `COSIGN_VERIFY=true` adds that check — `cosign verify` runs against the digest-pinned source
+image **before** `apptainer build`, and any failure (unsigned, wrong identity, tampered, no
+`cosign` in the builder image) aborts the Job with nothing converted, signed or published
+([ADR-040](../../docs/architecture/adrs/adr-040-librarian-source-image-verification.md)).
+
+The shipped defaults trust this repository's own keyless CI identity — the string ADR-030 decision 5
+pins — so enabling it is one parameter:
+
+```bash
+-p COSIGN_VERIFY=true
+-p COSIGN_IDENTITY_REGEXP='^https://github\.com/rh-aiservices-bu/school-of-sardeenz/\.github/workflows/publish-(platform-)?images\.yml@refs/heads/dev$' \
+-p COSIGN_OIDC_ISSUER=https://token.actions.githubusercontent.com
+```
+
+What it does **not** cover: an image this Job built itself in its `build-oci` stage. Nothing inside
+OpenShift carries a Sigstore identity, so such an image has no signature to verify and enabling the
+flag would fail every run; that path is trusted transitively through the pinned Git ref and the
+build's output digest. Leave `COSIGN_VERIFY=false` there (the default), and turn it on whenever the
+source image came from a publisher you can name.
+
+For a cluster that cannot reach Fulcio/Rekor, or that signs runner images with its own key, use the
+key instead of the identity: add the public key to the signing Secret
+(`--from-file=cosign.pub=cosign.pub` when creating it), then pass
+`-p COSIGN_VERIFY=true -p COSIGN_KEY=/etc/sardeenz/signing/cosign.pub`. `COSIGN_KEY` and the two
+identity parameters are mutually exclusive; a half-configured trust anchor is refused, never
+silently skipped.
+
+Registry credentials: `cosign` reads its own (`DOCKER_CONFIG`/`~/.docker/config.json`), not
+`APPTAINER_AUTH_FILE`. The public Quay repositories need no credentials to verify; a private source
+registry needs a Docker config in the publish-sif container.
+
 ## Run the pipeline
 
 Use a unique `PIPELINE_NAME` for every attempt. This example builds the vLLM runner from a feature
@@ -199,6 +237,53 @@ oc logs "build/$PIPELINE_NAME-oci" -n sardeenz
 
 After publishing, resolve the ORAS tag to its registry manifest digest and put the digest-pinned
 reference in `runners.yaml`; the catalog intentionally rejects mutable-only references.
+
+### Republishing the vLLM runner (shim provenance)
+
+Revendoring the runner shim (`runners/vllm`) means republishing every vLLM runner image so their
+`shimSource` — the commit the catalog advertises and the control plane records in the module sidecar
+at import — matches the tree. Use new `rc2` tags: the catalog pins `rc1` digests, and a tag must stay
+immutable once published.
+
+| engine | CONTAINERFILE                                  | OCI_TAG    | ORAS_TAG   | SIF_NAME    |
+| ------ | ---------------------------------------------- | ---------- | ---------- | ----------- |
+| 0.21   | `containers/runners/vllm/0.21.0/Containerfile` | `0.21-rc2` | `0.21-rc2` | `vllm-0.21` |
+| 0.24   | `containers/runners/vllm/0.24.0/Containerfile` | `0.24-rc2` | `0.24-rc2` | `vllm-0.24` |
+| 0.26   | `containers/runners/vllm/0.26.0/Containerfile` | `0.26-rc2` | `0.26-rc2` | `vllm-0.26` |
+
+`SIF_NAME` is the **catalog stem** (`vllm-0.21`), not the tag — `params.example.env` ships
+`vllm-0.21-rc1`, which is not the catalog's `sifName`; do not copy it. One job per row, each with a
+unique `PIPELINE_NAME`:
+
+```bash
+PIPELINE_NAME="vllm-021-rc2-$(date +%Y%m%d%H%M%S)"
+oc process -f deployment/librarian/job.yaml \
+  -p PIPELINE_NAME="$PIPELINE_NAME" \
+  -p GIT_URI=https://github.com/rh-aiservices-bu/school-of-sardeenz.git \
+  -p GIT_REF=<release sha> \
+  -p CONTEXT_DIR=. \
+  -p CONTAINERFILE=containers/runners/vllm/0.21.0/Containerfile \
+  -p OCI_REPOSITORY=quay.io/rh-aiservices-bu/sardeenz-runner-images/vllm \
+  -p OCI_TAG=0.21-rc2 \
+  -p SIF_NAME=vllm-0.21 \
+  -p ORAS_REPOSITORY=quay.io/rh-aiservices-bu/sardeenz-runners/vllm \
+  -p ORAS_TAG=0.21-rc2 \
+  -p SIGN_SIF=false \
+  -p SIF_BUILDER_IMAGE=quay.io/rh-aiservices-bu/sardeenz-worker-base@sha256:<digest> \
+  | oc create -f - -n sardeenz
+```
+
+Then read the provenance and digest out of the job:
+
+```bash
+oc logs job/<PIPELINE_NAME> -c publish-sif -n sardeenz | grep -E 'Source commit|Catalog source'
+skopeo inspect --format '{{.Digest}}' docker://quay.io/rh-aiservices-bu/sardeenz-runners/vllm:0.21-rc2
+```
+
+`Source commit` (written to `git-commit` by `scripts/build-runner-sif.sh`) is the new `shimSource`.
+Bump `image:` **and** `shimSource:` together in `runners.yaml` on `main`, then re-import and verify —
+the full runbook, including the staleness check script, is in
+[docs/usage/runner-catalog.md](../../docs/usage/runner-catalog.md#republishing-a-runner-and-recording-its-shim-source).
 
 ## Resource tuning
 

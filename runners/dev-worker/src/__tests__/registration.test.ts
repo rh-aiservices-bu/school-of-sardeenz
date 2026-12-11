@@ -5,6 +5,7 @@ import {
   type MeasuredMemorySample,
 } from '../registration.js';
 import type { DevWorkerConfig } from '../config.js';
+import type { DetectedDevice } from '../gpu-detect.js';
 import type { KVCacheStats, WorkerInfo, WorkerMemoryReport } from './response-types.js';
 
 function makeConfig(overrides: Partial<DevWorkerConfig> = {}): DevWorkerConfig {
@@ -42,6 +43,8 @@ function makeConfig(overrides: Partial<DevWorkerConfig> = {}): DevWorkerConfig {
     },
     workerToken: '',
     catalogUrl: '',
+    serviceCaPath: '',
+    allowInsecureCatalog: false,
     ...overrides,
   };
 }
@@ -79,6 +82,7 @@ function makeMockRedis() {
       setHistory.push({ key, value });
       return 'OK';
     }),
+    pexpire: vi.fn(() => Promise.resolve(1)),
     _pipelineCalls: pipelineCalls,
     _setHistory: setHistory,
     _pipeline: pipeline,
@@ -248,6 +252,16 @@ describe('WorkerRegistration', () => {
       expect(capability.kvCacheElasticSharing).toBe(false);
       expect(capability.features).toEqual({});
     });
+
+    it('register() writes info, heartbeat and memory with the same PX TTL', async () => {
+      await registration.register();
+      const sets = mockRedis._pipelineCalls.filter((c) => c.method === 'set');
+      expect(sets).toHaveLength(3);
+      for (const call of sets) {
+        expect(call.args[2]).toBe('PX');
+        expect(call.args[3]).toBe(config.heartbeatIntervalMs * 4); // 100 ms → 400
+      }
+    });
   });
 
   describe('heartbeat', () => {
@@ -291,6 +305,73 @@ describe('WorkerRegistration', () => {
         expect(call[2]).toBe('PX');
         expect(call[3]).toBe(config.heartbeatIntervalMs * 4);
       }
+    });
+
+    it('the heartbeat tick refreshes the info TTL and does not re-register while it exists', async () => {
+      vi.useFakeTimers();
+      try {
+        registration = new WorkerRegistration(
+          mockRedis as never,
+          config,
+          undefined,
+          makeFetchFn(true),
+        );
+        registration.startHeartbeat();
+        await vi.advanceTimersByTimeAsync(config.heartbeatIntervalMs);
+        registration.stopHeartbeat();
+
+        expect(mockRedis.pexpire).toHaveBeenCalledWith('sardeenz:workers:test-worker-0:info', 400);
+        expect(mockRedis.pipeline).not.toHaveBeenCalled(); // no re-registration
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('the heartbeat tick re-registers when the info key has vanished (#240)', async () => {
+      vi.useFakeTimers();
+      try {
+        mockRedis.pexpire.mockResolvedValue(0);
+        registration = new WorkerRegistration(
+          mockRedis as never,
+          config,
+          undefined,
+          makeFetchFn(true),
+        );
+        registration.startHeartbeat();
+        await vi.advanceTimersByTimeAsync(config.heartbeatIntervalMs);
+        registration.stopHeartbeat();
+
+        expect(mockRedis.pexpire).toHaveBeenCalledTimes(1);
+        expect(mockRedis.pipeline).toHaveBeenCalledTimes(1);
+        expect(mockRedis._pipeline.exec).toHaveBeenCalledTimes(1);
+        const sets = mockRedis._pipelineCalls.filter((c) => c.method === 'set');
+        expect(sets.map((c) => c.args[0])).toEqual([
+          'sardeenz:workers:test-worker-0:info',
+          'sardeenz:workers:test-worker-0:heartbeat',
+          'sardeenz:workers:test-worker-0:memory',
+        ]);
+        for (const call of sets) {
+          expect(call.args[2]).toBe('PX');
+          expect(call.args[3]).toBe(400);
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not refresh the info TTL nor re-register when healthz is unhealthy', async () => {
+      registration = new WorkerRegistration(
+        mockRedis as never,
+        config,
+        undefined,
+        makeFetchFn(false),
+      );
+      registration.startHeartbeat();
+      await new Promise((r) => setTimeout(r, 350));
+      registration.stopHeartbeat();
+
+      expect(mockRedis.pexpire).not.toHaveBeenCalled();
+      expect(mockRedis.pipeline).not.toHaveBeenCalled();
     });
 
     it('skips heartbeat write when healthz returns non-200', async () => {
@@ -444,7 +525,10 @@ describe('WorkerRegistration', () => {
       // device stats (the ledger has no notion of utilization/temperature/name).
       expect(report.devices[1].memoryUsedBytes).toBe(0);
       expect(report.devices[1].deviceName).toBeUndefined();
-      expect(report.instances).toEqual(sample.instances);
+      // NVML instance rows are stamped runner-scope at report assembly (ADR-027, #278).
+      expect(report.instances).toEqual(
+        sample.instances.map((row) => ({ ...row, attribution: 'runner' as const })),
+      );
     });
 
     it('falls back to the ledger for devices and to [] for instances when measuredProvider resolves null (CPU/stub box, no ledgerInstancesProvider wired)', async () => {
@@ -535,6 +619,116 @@ describe('WorkerRegistration', () => {
       ]);
     });
 
+    it('stamps NVML instance rows with attribution "runner" (#278)', async () => {
+      const sample: MeasuredMemorySample = {
+        devices: [{ deviceIndex: 0, memoryUsedBytes: 5_000_000 }],
+        instances: [
+          {
+            instanceId: 'inst-nvml-1',
+            modelName: 'llama-3-8b',
+            deviceIndex: 0,
+            memoryUsedBytes: 4_500_000,
+          },
+        ],
+      };
+      const measuredProvider = vi.fn(() => Promise.resolve(sample));
+      registration = new WorkerRegistration(
+        mockRedis as never,
+        config,
+        undefined,
+        undefined,
+        undefined,
+        measuredProvider,
+      );
+
+      await registration.register();
+
+      const memoryCall = mockRedis._pipelineCalls.find(
+        (c) => c.method === 'set' && (c.args[0] as string).endsWith(':memory'),
+      );
+      const report = JSON.parse(memoryCall!.args[1] as string) as WorkerMemoryReport;
+
+      // NVML rows are process-attributed by construction — the report stamps them runner-scope
+      // at assembly time (ADR-027, #278); measured-sample.ts stays untouched.
+      expect(report.instances).toEqual([
+        {
+          instanceId: 'inst-nvml-1',
+          modelName: 'llama-3-8b',
+          deviceIndex: 0,
+          memoryUsedBytes: 4_500_000,
+          attribution: 'runner',
+        },
+      ]);
+    });
+
+    it("carries the ledger share's source attribution through to the report (#278)", async () => {
+      const ledgerInstancesProvider = vi.fn(() =>
+        Promise.resolve([
+          {
+            instanceId: 'inst-stub-1',
+            modelName: 'stub-model',
+            deviceIndex: 0,
+            memoryUsedBytes: 2_000_000,
+            attribution: 'runner' as const,
+          },
+          {
+            instanceId: 'inst-shim-2',
+            modelName: 'real-shim-model',
+            deviceIndex: 0,
+            memoryUsedBytes: 9_000_000,
+            attribution: 'device' as const,
+          },
+          {
+            instanceId: 'inst-legacy-3',
+            modelName: 'legacy-model',
+            deviceIndex: 0,
+            memoryUsedBytes: 1_000_000,
+            // legacy shim: no attribution — carried as absent (unknown scope downstream)
+          },
+        ]),
+      );
+      registration = new WorkerRegistration(
+        mockRedis as never,
+        config,
+        undefined,
+        undefined,
+        undefined,
+        undefined, // no measuredProvider at all — stub mode
+        ledgerInstancesProvider,
+      );
+
+      await registration.register();
+
+      const memoryCall = mockRedis._pipelineCalls.find(
+        (c) => c.method === 'set' && (c.args[0] as string).endsWith(':memory'),
+      );
+      const report = JSON.parse(memoryCall!.args[1] as string) as WorkerMemoryReport;
+
+      // Shares carry their SOURCE scope verbatim — never relabeled; absence stays absent.
+      expect(report.instances).toEqual([
+        {
+          instanceId: 'inst-stub-1',
+          modelName: 'stub-model',
+          deviceIndex: 0,
+          memoryUsedBytes: 2_000_000,
+          attribution: 'runner',
+        },
+        {
+          instanceId: 'inst-shim-2',
+          modelName: 'real-shim-model',
+          deviceIndex: 0,
+          memoryUsedBytes: 9_000_000,
+          attribution: 'device',
+        },
+        {
+          instanceId: 'inst-legacy-3',
+          modelName: 'legacy-model',
+          deviceIndex: 0,
+          memoryUsedBytes: 1_000_000,
+        },
+      ]);
+    });
+
     it('never calls ledgerInstancesProvider when the NVML measuredProvider succeeds', async () => {
       const sample: MeasuredMemorySample = {
         devices: [{ deviceIndex: 0, memoryUsedBytes: 5_000_000 }],
@@ -577,6 +771,125 @@ describe('WorkerRegistration', () => {
       );
       const report = JSON.parse(memoryCall!.args[1] as string) as WorkerMemoryReport;
       expect(report.instances).toEqual([]);
+    });
+  });
+
+  describe('memory report source (#419)', () => {
+    const full: MeasuredMemorySample = {
+      devices: [
+        { deviceIndex: 0, memoryUsedBytes: 1_000 },
+        { deviceIndex: 1, memoryUsedBytes: 2_000 },
+      ],
+      instances: [],
+    };
+
+    function memoryReports(): WorkerMemoryReport[] {
+      return mockRedis._pipelineCalls
+        .filter((c) => c.method === 'set' && (c.args[0] as string).endsWith(':memory'))
+        .map((c) => JSON.parse(c.args[1] as string) as WorkerMemoryReport);
+    }
+
+    function withProvider(
+      provider?: () => Promise<MeasuredMemorySample | null>,
+      fleetMeasured = true,
+      devices?: DetectedDevice[],
+    ) {
+      registration = new WorkerRegistration(
+        mockRedis as never,
+        config,
+        devices,
+        undefined,
+        undefined,
+        provider,
+        undefined,
+        undefined,
+        fleetMeasured,
+      );
+    }
+
+    it('stamps "nvml" when the NVML sample covers every advertised device', async () => {
+      withProvider(() => Promise.resolve(full));
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('nvml');
+    });
+
+    it('stamps "simulated" for a configured fleet even when the NVML sample covers every device', async () => {
+      withProvider(() => Promise.resolve(full), false);
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('simulated');
+    });
+
+    it('stamps "simulated" for an empty fleet even with an NVML sample', async () => {
+      withProvider(() => Promise.resolve(full), true, []);
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('simulated');
+    });
+
+    it('stamps "simulated" when there is no measuredProvider (stub / no NVML reader)', async () => {
+      withProvider();
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('simulated');
+    });
+
+    it('stamps "simulated" when the reader yields nothing for a tick (provider resolves null)', async () => {
+      withProvider(() => Promise.resolve(null));
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('simulated');
+    });
+
+    it('stamps "simulated" when measuredProvider throws', async () => {
+      withProvider(() => Promise.reject(new Error('NVML query failed')));
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('simulated');
+    });
+
+    it('stamps "simulated" when the sample covers only some devices (partial NVML read)', async () => {
+      withProvider(() =>
+        Promise.resolve({ devices: [{ deviceIndex: 0, memoryUsedBytes: 1_000 }], instances: [] }),
+      );
+      await registration.register();
+      const report = memoryReports()[0];
+      expect(report.source).toBe('simulated');
+      expect(report.devices[0].memoryUsedBytes).toBe(1_000);
+    });
+
+    it('decides per report, not per process lifetime', async () => {
+      const provider = vi
+        .fn<() => Promise<MeasuredMemorySample | null>>()
+        .mockResolvedValueOnce(full)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(full);
+      withProvider(provider);
+      const sources: Array<string | undefined> = [];
+      // pipeline() resets the recorded calls on every register(), so collect after each one.
+      for (let i = 0; i < 3; i++) {
+        await registration.register();
+        sources.push(memoryReports()[0]?.source);
+      }
+      expect(sources).toEqual(['nvml', 'simulated', 'nvml']);
+    });
+
+    it('kvCache relay is independent of source', async () => {
+      const kvStats: KVCacheStats = {
+        totalBytes: 8_000,
+        usedBytes: 3_000,
+        preallocBytes: 1_000,
+        freeBytes: 4_000,
+      };
+      registration = new WorkerRegistration(
+        mockRedis as never,
+        config,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        vi.fn(() => Promise.resolve(new Map([[0, kvStats]]))),
+      );
+      await registration.register();
+      const report = memoryReports()[0];
+      expect(report.source).toBe('simulated');
+      expect(report.devices[0].kvCache).toEqual(kvStats);
     });
   });
 
@@ -624,7 +937,12 @@ describe('WorkerRegistration', () => {
         instances: [],
       };
       const measuredProvider = vi.fn(() => Promise.resolve(sample));
-      const kvCacheDeviceProvider = kvProvider(new Map([[0, kvStats], [1, kvStats]]));
+      const kvCacheDeviceProvider = kvProvider(
+        new Map([
+          [0, kvStats],
+          [1, kvStats],
+        ]),
+      );
       registration = new WorkerRegistration(
         mockRedis as never,
         config,
@@ -740,16 +1058,109 @@ describe('WorkerRegistration', () => {
   });
 
   describe('memory tracking', () => {
-    it('allocateMemory updates tracked usage and pushes report', async () => {
+    it('allocateMemory updates tracked usage without pushing (ledger-only, #257)', async () => {
       const bytes = 4 * 1024 * 1024 * 1024;
       registration.allocateMemory(0, bytes);
 
       expect(registration.getDeviceMemoryUsed(0)).toBe(bytes);
       expect(registration.getDeviceMemoryUsed(1)).toBe(0);
 
-      await new Promise((r) => setTimeout(r, 50));
+      // Ledger-only: nothing publishes until RunnerManager calls pushMemoryReportOnce().
+      // The coalesced push is microtask-scheduled: two deterministic macrotask turns drain the
+      // microtask, the redis.set promise and its .catch — no wall-clock wait.
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
       const memCalls = mockRedis._setHistory.filter((c) => c.key.endsWith(':memory'));
-      expect(memCalls.length).toBeGreaterThanOrEqual(1);
+      expect(memCalls.length).toBe(0);
+    });
+
+    it('pushMemoryReport writes memory with PX', async () => {
+      registration.pushMemoryReportOnce();
+      await new Promise((r) => setTimeout(r, 0)); // flush the queueMicrotask + report build
+      const memSet = mockRedis.set.mock.calls.find((c) => (c[0] as string).endsWith(':memory'));
+      expect(memSet).toBeDefined();
+      expect(memSet![2]).toBe('PX');
+      expect(memSet![3]).toBe(400);
+    });
+
+    it('coalesces N ledger updates in one tick into a single report push', async () => {
+      registration.allocateMemory(0, 1000);
+      registration.allocateMemory(1, 2000);
+      registration.freeMemory(0, 400);
+      registration.freeMemory(1, 500);
+      registration.pushMemoryReportOnce();
+
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const memCalls = mockRedis._setHistory.filter((c) => c.key.endsWith(':memory'));
+      expect(memCalls.length).toBe(1);
+      const report = JSON.parse(memCalls[0].value) as WorkerMemoryReport;
+      expect(report.devices[0].memoryUsedBytes).toBe(600);
+      expect(report.devices[1].memoryUsedBytes).toBe(1500);
+    });
+
+    it('concurrent pushMemoryReportOnce calls within one tick schedule only one push', async () => {
+      registration.allocateMemory(0, 1000);
+      registration.pushMemoryReportOnce();
+      registration.pushMemoryReportOnce();
+      registration.pushMemoryReportOnce();
+
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const memCalls = mockRedis._setHistory.filter((c) => c.key.endsWith(':memory'));
+      expect(memCalls.length).toBe(1);
+    });
+
+    it('a later tick can push again after a coalesced push (flag resets)', async () => {
+      registration.allocateMemory(0, 1000);
+      registration.pushMemoryReportOnce();
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      registration.allocateMemory(0, 1000);
+      registration.pushMemoryReportOnce();
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const memCalls = mockRedis._setHistory.filter((c) => c.key.endsWith(':memory'));
+      expect(memCalls.length).toBe(2);
+      expect(JSON.parse(String(memCalls[1].value))).toMatchObject({
+        devices: [{ memoryUsedBytes: 2000 }, { memoryUsedBytes: 0 }],
+      });
+    });
+
+    it('a failed ledger push is logged and never surfaces as an unhandled rejection', async () => {
+      const pushError = new Error('redis connection lost');
+      mockRedis.set.mockRejectedValueOnce(pushError);
+      const unhandled: unknown[] = [];
+      const onUnhandled = (err: unknown): void => {
+        unhandled.push(err);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        registration.allocateMemory(0, 1000);
+        registration.pushMemoryReportOnce();
+
+        // Drain microtasks plus macrotask turns: the scheduled microtask runs, the rejected
+        // redis.set settles, and the logged .catch lands.
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setImmediate(resolve));
+
+        // The rejected set never reaches _setHistory (the once-implementation replaces the
+        // recording default) — assert on the redis.set mock's call list instead.
+        const memSets = mockRedis.set.mock.calls.filter((c) =>
+          (c[0] as string).endsWith(':memory'),
+        );
+        expect(memSets).toHaveLength(1);
+        expect(errorSpy).toHaveBeenCalledWith('[worker] memory-report push failed', pushError);
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+        errorSpy.mockRestore();
+      }
     });
 
     it('freeMemory decreases tracked usage', () => {

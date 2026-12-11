@@ -1,10 +1,10 @@
 openapi: 3.1.0
 info:
   title: Sardeenz Worker Agent API
-  version: 0.1.2
+  version: 0.1.5
   description: |
     Management API exposed by each worker agent (dev or production). The control
-    plane calls these endpoints to start and stop runner processes on a worker.
+    plane calls these endpoints to start, list, and stop runner processes on a worker.
 
     This contract formalizes the implicit API previously defined only by the
     `WorkerClient` class in the control plane. It also documents the Redis
@@ -12,34 +12,87 @@ info:
 
     ## Interface Areas
 
-    1. **Runner management** — start and stop runner processes
+    1. **Runner management** — start, list, and stop runner processes
     2. **Self-registration** — Redis key schemas for worker discovery (documented
        here as schemas, not as HTTP endpoints)
 
 tags:
   - name: Runners
-    description: Start and stop inference engine runner processes on this worker.
+    description: Start, list, and stop inference engine runner processes on this worker.
   - name: Logs
     description: Stream captured stdout/stderr from a running runner process.
 
 paths:
   /runners:
+    # Static route: the worker registers this before /runners/{runnerId} for readability. Fastify's
+    # router (find-my-way) prioritizes static segments over param segments regardless of order, so
+    # registration order carries no behavioural meaning here.
+    get:
+      operationId: listRunners
+      summary: List the runners this worker currently hosts
+      description: |
+        Enumerates the worker's own runner registry: every READY runner plus every
+        launch still in flight (`STARTING`). In-flight launches are included
+        deliberately — the control plane's reverse reconciliation (issue #286)
+        must be able to see a runner whose instance record it has already lost,
+        including in the window before that launch completes.
+
+        The response is a point-in-time snapshot, not a fence: a runner may stop
+        or start between this call and any later `DELETE /runners/{runnerId}`, and
+        callers must tolerate that race.
+      tags:
+        - Runners
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
+      responses:
+        "200":
+          description: The runner registry at the moment of the call
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnerListResponse"
+        "500":
+          description: Internal worker error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
     post:
       operationId: startRunner
       summary: Start a runner process
       description: |
-        Instructs the worker to spawn a new runner process for the given model.
+        Instructs the worker to spawn a runner process for the given model.
         The worker allocates a port, starts the runner, waits for the runner's
         health endpoint to respond, and returns the runner's endpoint.
+
+        `instanceId` is the idempotency key (ADR-019): when the caller supplies
+        one, at most one runner process is ever started for it.
+
+        - `201` — this request spawned the process.
+        - `200` — a runner for this `instanceId` is already running with an
+          identical launch spec, or was still starting and this request joined
+          that launch. The reply describes that runner and
+          `StartRunnerResponse.reused` is `true`; this request spawned nothing
+          and allocated no port or memory.
+        - `409` — a runner for this `instanceId` exists with a different launch
+          spec, or a previous launch for it could not be stopped. The error
+          message names the existing `runnerId`; `DELETE /runners/{runnerId}`
+          clears it.
+
+        When `instanceId` is omitted the worker mints one, so every such request
+        starts a fresh runner (back-compat). A client that retries a start MUST
+        resend the same `instanceId` — the control plane does not retry today, and
+        any future retry loop must be idempotent through this key.
 
         Multiple runners for the same model name may run concurrently on one
         worker (replicas) as long as each has a distinct `instanceId`.
 
-        Returns `409` if a runner for the same `instanceId` is already running
-        on this worker. Returns `503` if the worker has no capacity to start
-        another runner.
+        Returns `503` if the worker has no capacity to start another runner.
       tags:
         - Runners
+      parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
       requestBody:
         required: true
         content:
@@ -48,7 +101,16 @@ paths:
               $ref: "#/components/schemas/StartRunnerRequest"
       responses:
         "201":
-          description: Runner started successfully
+          description: Runner started successfully by this request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StartRunnerResponse"
+        "200":
+          description: |
+            Runner already present for this `instanceId` — already running with an
+            identical launch spec, or joined while it was still starting. This
+            request spawned no process; `reused` is `true`.
           content:
             application/json:
               schema:
@@ -60,7 +122,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: A runner for this instanceId is already running
+          description: |
+            A runner for this `instanceId` exists with a different launch spec, or a
+            previous launch for it could not be stopped. The error message names
+            the existing `runnerId`.
           content:
             application/json:
               schema:
@@ -96,6 +161,7 @@ paths:
       tags:
         - Runners
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: runnerId
           in: path
           required: true
@@ -123,6 +189,7 @@ paths:
       tags:
         - Runners
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: runnerId
           in: path
           required: true
@@ -149,11 +216,19 @@ paths:
         live, `202` while its start is still in flight, and `404` when this
         worker has no current or in-flight runner for the instance.
 
+        A `200` with `state: FAILED` reports a launch that failed after its
+        process may have started and whose process could not be confirmed
+        stopped. Only `instanceId` and `runnerId` are present. The caller must
+        clear it with `DELETE /runners/{runnerId}`: retries for the instance
+        are refused with `409` until it is, and its process may still hold the
+        device memory it allocated.
+
         The control plane uses this endpoint to reconcile a lost start reply
         without either leaking the runner or releasing its capacity early.
       tags:
         - Runners
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: instanceId
           in: path
           required: true
@@ -162,7 +237,10 @@ paths:
           description: Control-plane-assigned instance identity.
       responses:
         "200":
-          description: Runner is live and its endpoint is recoverable
+          description: |
+            Runner is live and its endpoint is recoverable, or a failed launch
+            for this instance still holds a retained process (`state: FAILED`,
+            no endpoint fields — stop it with `DELETE /runners/{runnerId}`)
           content:
             application/json:
               schema:
@@ -210,6 +288,7 @@ paths:
       tags:
         - Logs
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: runnerId
           in: path
           required: true
@@ -261,6 +340,7 @@ paths:
       tags:
         - Logs
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: modelName
           in: path
           required: true
@@ -308,6 +388,7 @@ paths:
       tags:
         - Logs
       parameters:
+        - $ref: "#/components/parameters/RequestIdHeader"
         - name: instanceId
           in: path
           required: true
@@ -335,6 +416,18 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
 
 components:
+  parameters:
+    RequestIdHeader:
+      name: x-request-id
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 128
+        pattern: '^[A-Za-z0-9._:-]+$'
+      description: >-
+        Correlation id of the originating client request. Optional; a caller that
+        omits it still gets a response. See docs/usage/request-ids.md.
   schemas:
     # -------------------------------------------------------------------------
     # Runner management
@@ -429,6 +522,15 @@ components:
           description: |
             Ordered CLI tokens the worker appends verbatim to the engine argv
             after the shim's `--` separator. Never shell-interpreted.
+        allowUnsafeWeights:
+          type: boolean
+          description: |
+            Opt-in to pickle-based weight formats for this model. When true, the
+            worker emits SARDEENZ_ALLOW_UNSAFE_WEIGHTS=1 into the runner process
+            environment; when absent or false no variable is emitted and the
+            runner shim refuses pickle-based weights (.bin, .pt, .pth, .ckpt,
+            .pkl, .pickle, .joblib) at startup. Absent and false are the same
+            launch identity.
         entrypoint:
           type: array
           items:
@@ -440,6 +542,12 @@ components:
             SARDEENZ_RUNNER_ENTRYPOINT; when absent, the global default is used. Never
             shell-interpreted. The dev-worker stub launcher ignores it (it forks a fixed
             in-process stub), exactly as it ignores runtimeModule.
+            The worker validates the argv before exec: it must be the worker's configured
+            SARDEENZ_RUNNER_ENTRYPOINT verbatim, or — when that vector has the
+            `[<exec>, "-m", <module>]` shape — a `[<exec>, "-m", <module>]` invocation whose
+            module is a known shim module (sardeenz_vllm_runner, sardeenz_mlserver_runner) or the
+            configured module; any other argv is rejected with 400 before a process is spawned.
+            Absent or empty argv is always accepted (the configured default applies).
         devices:
           type: array
           items:
@@ -519,12 +627,24 @@ components:
             a port distinct from the management port; the control plane registers
             this port as the model's routing endpoint so the proxy forwards
             inference here. When omitted, inference is served on `port`.
+        reused:
+          type: boolean
+          description: |
+            Present and `true` when the runner was already running (or already
+            starting) for this `instanceId`; this request did not spawn a process.
+            Absent on a fresh `201`.
 
     RunnerByInstanceResponse:
       type: object
       description: |
         Worker-side runner identity recovered from a control-plane instance
         id. Endpoint fields are present only once `state` is `READY`.
+
+        `state: FAILED` reports a launch that failed after its process may have
+        started and that the worker could not confirm stopped; only
+        `instanceId` and `runnerId` are returned, and the caller must
+        `DELETE /runners/{runnerId}`. Retries for the instance are refused with
+        `409` until the retained launch is cleared.
       required:
         - instanceId
         - runnerId
@@ -541,6 +661,7 @@ components:
           enum:
             - STARTING
             - READY
+            - FAILED
         host:
           type: string
           description: Hostname or IP where the live runner is listening.
@@ -554,6 +675,75 @@ components:
           minimum: 1
           maximum: 65535
           description: Inference port of the live runner.
+
+    RunnerProcessState:
+      type: string
+      description: |
+        Lifecycle of a runner process in the worker's own registry: `STARTING`
+        while the launch is still in flight (`POST /runners` has not returned),
+        `READY` once the engine's health checks passed and the runner is
+        registered. `STARTING`/`READY` share their names with
+        `RunnerByInstanceResponse.state`; that lookup's `FAILED`, a retained
+        failed launch, is deliberately not a registry state — it is not a
+        runner, and `GET /runners` never lists it.
+      enum:
+        - STARTING
+        - READY
+
+    RunnerSummary:
+      type: object
+      description: |
+        One entry of the worker's runner registry, as returned by `GET /runners`.
+        A runner appears whether it is READY or still STARTING, so the control
+        plane can see a launch in flight even when it no longer has the instance
+        record that requested it.
+      required:
+        - runnerId
+        - instanceId
+        - modelName
+        - state
+      properties:
+        runnerId:
+          type: string
+          description: Worker-assigned runner identity.
+        instanceId:
+          type: string
+          description: Control-plane-assigned instance identity this runner serves.
+        modelName:
+          type: string
+          description: Configuration model name the runner serves.
+        state:
+          $ref: "#/components/schemas/RunnerProcessState"
+        host:
+          type: string
+          description: |
+            Hostname or IP where the live runner is listening. Present only when
+            `state` is `READY`.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: Management port of the live runner. Present only when `state` is `READY`.
+        enginePort:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: Inference port of the live runner. Present only when `state` is `READY`.
+
+    RunnerListResponse:
+      type: object
+      description: |
+        The worker's runner registry at the moment of the call. Control-plane
+        reconciliation uses it for the runner→instance direction (issue #286): a
+        listed runner whose `instanceId` has no control-plane record is
+        unclaimed.
+      required:
+        - runners
+      properties:
+        runners:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunnerSummary"
 
     # -------------------------------------------------------------------------
     # Self-registration schemas (Redis data, not HTTP payloads)
@@ -696,6 +886,18 @@ components:
             ISO-8601 timestamp of when the worker generated this report. Used
             by the control plane to determine staleness. When absent, the
             control plane falls back to the time it read the report.
+        source:
+          type: string
+          enum:
+            - nvml
+            - simulated
+          description: |
+            Where this report's device and instance figures came from. `nvml` — read from
+            NVML (`memoryUsedBytes` and the attributed `instances`); `simulated` — derived
+            from the worker's runner allocation ledger on a host without NVML (the fallback
+            described on `memoryUsedBytes` and `instances`). Optional and additive: absent
+            means unknown, and consumers must treat unknown — and any unrecognised value —
+            as not measured rather than rejecting the report.
 
     WorkerDeviceMemory:
       type: object
@@ -750,10 +952,16 @@ components:
             Measured state of the kvcached elastic KV-cache pool on this
             device, relayed verbatim from this device's runner's
             `GET /memory-report` `kvCache` block (engine-runner contract).
-            Telemetry only — never feeds placement math. Absent when no
-            runner on this device reports a kvcached pool (kvcached disabled,
-            CPU-only host, or the runner query failed); absent means absent,
-            not zero.
+            Since Phase 5, two placement consumers read it: the elastic
+            co-location branch reads `freeBytes`/`preallocBytes` as bounded
+            headroom (see `allowCoLocation` on ModelDeploymentRequest in the
+            control-plane contract), and the shared-pool pressure evaluator
+            reads `usedBytes`/`totalBytes` to decide when a device's pool
+            must be relieved; every other consumer — and all non-elastic
+            placement math — treats it as telemetry only.
+            Absent when no runner on this device reports a kvcached pool
+            (kvcached disabled, CPU-only host, or the runner query failed);
+            absent means absent, not zero.
           required:
             - totalBytes
             - usedBytes
@@ -796,7 +1004,9 @@ components:
         device, from the device's NVML process list. Under kvcached elastic
         sharing the pooled allocation is attributed to the process that owns
         it, so co-located instances' figures are honest per-process numbers,
-        not a split of the shared pool.
+        not a split of the shared pool. Rows may also originate from the
+        worker's no-NVML ledger fallback, in which case `attribution` states
+        the source row's scope.
       required:
         - instanceId
         - modelName
@@ -818,8 +1028,29 @@ components:
           format: int64
           minimum: 0
           description: |
-            Measured bytes used by this instance's process tree on this
-            device (stub-simulated on hosts without NVML).
+            Measured bytes used on this device, as scoped by `attribution`:
+            `runner` means this instance's own usage on the device (its
+            process tree, process-attributed from NVML; on hosts without
+            NVML, the stub's own-ledger share); `device` means the whole
+            device's used memory as observed by the reporting runner,
+            co-located instances included — a device observation, not a
+            per-instance delta, which double-counts if summed across
+            instances.
+        attribution:
+          type: string
+          enum:
+            - runner
+            - device
+          description: |
+            What the `memoryUsedBytes` figure on this row covers.
+            `runner` — this instance's own usage on the device
+            (process-attributed or the stub's own-ledger share; safe to sum
+            across instances sharing a device). `device` — the whole device's
+            used memory as observed by the reporting runner, co-located
+            instances included; such rows MUST NOT be summed across instances
+            or treated as a per-instance delta. Optional for compatibility
+            with workers that do not declare a scope; consumers treat an
+            absent value as unknown (conservatively, like `device`).
 
     # -------------------------------------------------------------------------
     # Common

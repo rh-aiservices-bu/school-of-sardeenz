@@ -41,6 +41,13 @@ export interface DevWorkerConfig {
   apptainer: ApptainerConfig;
   workerToken: string;
   catalogUrl: string;
+  /**
+   * PEM bundle trusted for platform Service TLS. Declared for #371 (I3, the Redis client);
+   * **no consumer in I1**.
+   */
+  serviceCaPath: string;
+  /** Opt-in for a plaintext http:// catalog (SARDEENZ_ALLOW_INSECURE_CATALOG, default false). */
+  allowInsecureCatalog: boolean;
 }
 
 function envInt(key: string, fallback: number): number {
@@ -90,6 +97,13 @@ function resolveMode(argv: string[] = process.argv.slice(2)): WorkerMode {
 
 const GIB = 1024 * 1024 * 1024;
 
+// Same source the control plane defaults to (control-plane/src/config.ts, DEFAULT_CATALOG_URL).
+// The literal is duplicated on purpose: packages/utils is type-only by design, so there is no
+// shared runtime constant to import. A stock deployment/ apply then gives the worker a catalog
+// with no extra env (Phase 5 co-location needs the catalog's kvCacheElasticSharing flag, #289).
+const DEFAULT_CATALOG_URL =
+  'https://raw.githubusercontent.com/rh-aiservices-bu/school-of-sardeenz/refs/heads/main/runners.yaml';
+
 export function loadConfig(): DevWorkerConfig {
   // The apptainer bind mounts, cache dir, and HOME all live under the weights/scratch dirs, so
   // derive their defaults from these rather than hard-coding /weights,/scratch. That way overriding
@@ -99,6 +113,31 @@ export function loadConfig(): DevWorkerConfig {
   const scratchDir = envStr('SARDEENZ_SCRATCH_DIR', '/scratch');
   const legacyRunnerType = envStr('SARDEENZ_RUNNER_TYPE', 'vllm');
   const runnerTypes = [...new Set(envList('SARDEENZ_RUNNER_TYPES', [legacyRunnerType]))];
+
+  // Same fail-closed gate as the control plane: the worker's routes gate on this token
+  // (server.ts), so an empty value means the bearer hook never registers. Whitespace-only counts
+  // as missing; the stored value is not trimmed, so the bearer comparison stays byte-exact.
+  const workerToken = envStr('SARDEENZ_WORKER_TOKEN', '');
+  if (!workerToken.trim() && !envBool('SARDEENZ_ALLOW_UNAUTHENTICATED_API', false)) {
+    throw new Error(
+      'SARDEENZ_WORKER_TOKEN must be set. ' +
+        'Set SARDEENZ_ALLOW_UNAUTHENTICATED_API=true to run without authentication (dev only).',
+    );
+  }
+  // Seeds the POST /runners entrypoint allowlist (#238) in every launch mode, so an unusable
+  // (empty) vector must fail startup loudly instead of turning every start request into a 400.
+  const runnerEntrypoint = envList('SARDEENZ_RUNNER_ENTRYPOINT', [
+    'python3',
+    '-m',
+    'sardeenz_vllm_runner',
+  ]);
+  if (runnerEntrypoint.length === 0) {
+    throw new Error(
+      'SARDEENZ_RUNNER_ENTRYPOINT must resolve to a non-empty argv — it seeds the entrypoint ' +
+        'allowlist that validates POST /runners ' +
+        '(e.g. SARDEENZ_RUNNER_ENTRYPOINT="python3,-m,sardeenz_vllm_runner").',
+    );
+  }
   return {
     mode: resolveMode(),
     redisUrl: envStr('SARDEENZ_REDIS_URL', 'redis://localhost:6379'),
@@ -127,11 +166,7 @@ export function loadConfig(): DevWorkerConfig {
       weightsDir,
       scratchDir,
       binds: envList('SARDEENZ_APPTAINER_BINDS', [weightsDir, scratchDir]),
-      runnerEntrypoint: envList('SARDEENZ_RUNNER_ENTRYPOINT', [
-        'python3',
-        '-m',
-        'sardeenz_vllm_runner',
-      ]),
+      runnerEntrypoint,
       home: envStr('SARDEENZ_APPTAINER_HOME', `${scratchDir}/home`),
       verifySif: envBool('SARDEENZ_VERIFY_SIF', true),
       // 15 min by default — a large model's weight load + KV-cache alloc can take several minutes;
@@ -146,7 +181,9 @@ export function loadConfig(): DevWorkerConfig {
       // inference pool also crashes under Python 3.12 + uvloop before it can load the model.
       mlserverParallelWorkers: envInt('SARDEENZ_MLSERVER_PARALLEL_WORKERS', 0),
     },
-    workerToken: envStr('SARDEENZ_WORKER_TOKEN', ''),
-    catalogUrl: envStr('SARDEENZ_RUNNER_CATALOG_URL', ''),
+    workerToken,
+    catalogUrl: envStr('SARDEENZ_RUNNER_CATALOG_URL', DEFAULT_CATALOG_URL),
+    serviceCaPath: envStr('SARDEENZ_SERVICE_CA_PATH', ''),
+    allowInsecureCatalog: envBool('SARDEENZ_ALLOW_INSECURE_CATALOG', false),
   };
 }

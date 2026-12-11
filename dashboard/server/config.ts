@@ -5,6 +5,11 @@ export interface Config {
   readonly listenPort: number;
   readonly logLevel: string;
   readonly controlPlaneUrl: string;
+  /**
+   * PEM bundle trusted for the control-plane API's TLS certificate (ADR-041). Required when
+   * `controlPlaneUrl` is `https://`; ignored for `http://`.
+   */
+  readonly serviceCaPath: string;
   readonly redisUrl: string;
   readonly redisKeyPrefix: string;
   readonly prometheusUrl: string;
@@ -18,6 +23,15 @@ export interface Config {
   /** GitHub repo API URL for sidebar star/fork counts. Empty string disables the lookup. */
   readonly repoStatsUrl: string;
   readonly maxConcurrentInferenceRequestsPerUser: number;
+  /** Timeout (ms) for the BFF's buffered JSON upstream calls (control plane, Prometheus,
+   *  inference health probe). Streaming routes are exempt.
+   *
+   *  Invariant: this value must exceed the longest bounded upstream operation it drives — the
+   *  control plane's own catalog-source fetch bound (15 s, `FETCH_TIMEOUT_MS` in
+   *  `control-plane/src/services/catalog-service.ts`), which `POST /api/v1/catalog/refresh`
+   *  awaits before replying. A caller timeout equal to the operation it drives aborts every
+   *  slow-but-valid run at the boundary: the control plane finishes, the BFF has already 504'd. */
+  readonly upstreamTimeoutMs: number;
   readonly authMode: AuthMode;
   readonly adminUsername: string;
   readonly adminPassword: string;
@@ -33,6 +47,15 @@ export interface Config {
   readonly serviceAccountTokenPath?: string;
   readonly namespace: string;
   readonly controlPlaneApiToken: string;
+  /** ADR-042/D10: the weights placement writer credential (`SARDEENZ_WEIGHTS_API_TOKEN`).
+   *  Held server-side only and sent **only** on the placement write calls; the shared
+   *  `SARDEENZ_API_TOKEN` keeps read-only access to the weights routes. */
+  readonly weightsApiToken: string;
+  /** Optional static inference API key for the proxy (`SARDEENZ_INFERENCE_API_KEY`, #332).
+   *  Held server-side only; never sent to the browser. Raw Secret value — it may be the proxy's
+   *  comma-separated rotation list, from which `InferenceClient` presents the first key. Empty =
+   *  proxy key disabled. */
+  readonly inferenceApiKey?: string;
   readonly publicUrl: string;
 }
 
@@ -66,11 +89,24 @@ export function loadConfig(): Config {
     throw new Error(`Invalid AUTH_MODE: ${authMode}. Must be none, simple, or oauth.`);
   }
 
+  // TLS is chosen by the URL scheme, and there is no silent downgrade (ADR-041): an https URL
+  // without a CA bundle would otherwise verify against system roots and fail at the first
+  // request, so it is a boot error instead. A plaintext URL ignores the knob entirely.
+  const controlPlaneUrl = optionalEnv('SARDEENZ_CONTROL_PLANE_URL', 'http://localhost:3000');
+  const serviceCaPath = optionalEnv('SARDEENZ_SERVICE_CA_PATH', '');
+  if (controlPlaneUrl.startsWith('https://') && !serviceCaPath.trim()) {
+    throw new Error(
+      'SARDEENZ_CONTROL_PLANE_URL is https:// but SARDEENZ_SERVICE_CA_PATH is not set: refusing ' +
+        'to start without a CA bundle (there is no plaintext or system-root fallback; ADR-041)',
+    );
+  }
+
   return {
     listenAddr: host ?? '0.0.0.0',
     listenPort: parseInt(portStr ?? '4000', 10),
     logLevel: optionalEnv('SARDEENZ_LOG_LEVEL', 'info'),
-    controlPlaneUrl: optionalEnv('SARDEENZ_CONTROL_PLANE_URL', 'http://localhost:3000'),
+    controlPlaneUrl,
+    serviceCaPath,
     redisUrl: optionalEnv('SARDEENZ_REDIS_URL', 'redis://localhost:6379'),
     redisKeyPrefix: optionalEnv('SARDEENZ_REDIS_KEY_PREFIX', 'sardeenz'),
     prometheusUrl: optionalEnv('SARDEENZ_PROMETHEUS_URL', 'http://localhost:9090'),
@@ -86,6 +122,7 @@ export function loadConfig(): Config {
       'SARDEENZ_BFF_MAX_CONCURRENT_INFERENCE_REQUESTS_PER_USER',
       4,
     ),
+    upstreamTimeoutMs: positiveSafeIntegerEnv('SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS', 20_000),
     authMode,
     adminUsername: optionalEnv('ADMIN_USERNAME', 'admin'),
     adminPassword: optionalEnv('ADMIN_PASSWORD', ''),
@@ -102,8 +139,15 @@ export function loadConfig(): Config {
     ),
     namespace: optionalEnv('NAMESPACE', 'sardeenz'),
     controlPlaneApiToken: optionalEnv('SARDEENZ_API_TOKEN', ''),
+    weightsApiToken: optionalEnv('SARDEENZ_WEIGHTS_API_TOKEN', ''),
+    inferenceApiKey: optionalEnv('SARDEENZ_INFERENCE_API_KEY', ''),
     publicUrl: optionalEnv('SARDEENZ_PUBLIC_URL', ''),
   };
+}
+
+/** TLS is chosen by the URL scheme, never by a flag (ADR-041). */
+export function controlPlaneUsesTls(config: Pick<Config, 'controlPlaneUrl'>): boolean {
+  return config.controlPlaneUrl.startsWith('https://');
 }
 
 export interface AuthConfigLogger {
@@ -141,6 +185,13 @@ export function validateAuthConfig(config: Config, logger?: AuthConfigLogger): v
     throw new Error(
       'ADMIN_PASSWORD must be explicitly set and non-empty when AUTH_MODE=simple. ' +
         'An empty password would allow unauthenticated admin access.',
+    );
+  }
+
+  if (config.authMode !== 'none' && !config.weightsApiToken.trim()) {
+    throw new Error(
+      'SARDEENZ_WEIGHTS_API_TOKEN must be explicitly set and non-empty when AUTH_MODE is not ' +
+        '"none"; an empty value makes every weights placement fail with 503.',
     );
   }
 

@@ -1,18 +1,25 @@
 import { Redis } from 'ioredis';
 import pg from 'pg';
+import type { FastifyInstance } from 'fastify';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type { WorkerAgentComponents } from '@sardeenz/types';
-import { ModelType, SleepLevel } from '@sardeenz/types';
+import type { ControlPlaneComponents, WorkerAgentComponents } from '@sardeenz/types';
+import { ModelType, Protocol, RebalancingMode, SleepLevel } from '@sardeenz/types';
 
 import { loadRootEnv } from '../../../load-env.js';
 
+import { buildServer } from '../../../server.js';
+import type { Config } from '../../../config.js';
+import type { RouteDeps } from '../../../routes/deps.js';
 import { redisKey } from '../../../clients/redis.js';
 import { runMigrations } from '../../../clients/migrations.js';
 import { ModelRepository } from '../../../services/model-repository.js';
 import { InstanceRepository } from '../../../services/instance-repository.js';
 import { ModelLifecycleService } from '../../../services/model-lifecycle.js';
+import { RebalancingSettingsService } from '../../../services/rebalancing-settings.js';
+import { SettingsRepository } from '../../../services/settings-repository.js';
+import { ClusterEventPublisher } from '../../../services/cluster-events.js';
 import { MemoryBudgetService } from '../../../services/memory-budget.js';
 import { WorkerPoolService } from '../../../services/worker-pool.js';
 import { RoutingMapService } from '../../../services/routing-map.js';
@@ -20,6 +27,15 @@ import { PlacementPipeline } from '../../../services/placement.js';
 import { EvictionEngine } from '../../../services/eviction.js';
 import { SleepWakeService } from '../../../services/sleep-wake.js';
 import { DeployOrchestrationService } from '../../../services/deploy-orchestration.js';
+import {
+  MoveOrchestrationService,
+  type MoveOrchestrationLogger,
+} from '../../../services/move-orchestration.js';
+import { MoveInitiationService } from '../../../services/move-initiation.js';
+import { RebalancingLedger } from '../../../services/rebalancing-ledger.js';
+import { Rebalancer } from '../../../services/rebalancer.js';
+import type { ClusterEventSink } from '../../../services/cluster-events.js';
+import type { NotificationService } from '../../../services/notification.js';
 import { RunnerClient } from '../../../clients/runner.js';
 import { WorkerClient } from '../../../clients/worker.js';
 
@@ -125,6 +141,11 @@ export interface TestHarness {
   redis: Redis;
   db: pg.Pool;
   keyPrefix: string;
+  /**
+   * This graph's leader verdict. Flip `value` to model a Lease handover (#329): every service in
+   * the graph reads it fresh, exactly as production reads its live election object.
+   */
+  leader: LeaderCell;
   modelRepository: ModelRepository;
   instanceRepository: InstanceRepository;
   lifecycle: ModelLifecycleService;
@@ -135,7 +156,21 @@ export interface TestHarness {
   eviction: EvictionEngine;
   sleepWake: SleepWakeService;
   deployOrchestration: DeployOrchestrationService;
+  /**
+   * The resumable move executor (#329). Wired the way `src/index.ts` wires it so a reconciliation
+   * tick really runs its `resumeMoves` step, and so a standby graph can resume a durable
+   * `MoveOperation` the leader left behind.
+   */
+  moveOrchestration: MoveOrchestrationService;
   registerWorker(opts: RegisterWorkerOpts): Promise<void>;
+  /**
+   * Subscribe to this harness's `{prefix}:cluster-events` channel (the one the BFF relays to the
+   * dashboard). Resolves to an unsubscribe function. Used by the #286 reconciliation test to see the
+   * RUNNER_ORPHANED events the sweep publishes for real rather than through a spy.
+   */
+  subscribeClusterEvents(
+    handler: (event: ControlPlaneComponents['schemas']['ClusterEvent']) => void,
+  ): Promise<() => Promise<void>>;
   setup(): Promise<void>;
   teardown(): Promise<void>;
 }
@@ -158,6 +193,31 @@ export interface RegisterWorkerOpts {
 
 let prefixCounter = 0;
 
+/**
+ * A leader verdict a test can flip, backed by a getter so a `readonly isLeader` dependency reads
+ * the current value on every access — the shape every service and route takes.
+ */
+export interface LeaderCell {
+  value: boolean;
+}
+
+/** Adapt a cell to the `{ readonly isLeader }` dependency services and route deps expect. */
+export function leaderDependency(cell: LeaderCell): { readonly isLeader: boolean } {
+  return {
+    get isLeader() {
+      return cell.value;
+    },
+  };
+}
+
+/** The move executor's logger in the harness: nothing asserts on it, so it stays silent. */
+const SILENT_MOVE_LOGGER: MoveOrchestrationLogger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
 export async function canConnect(): Promise<boolean> {
   let redis: Redis | undefined;
   let db: pg.Pool | undefined;
@@ -177,20 +237,32 @@ export async function canConnect(): Promise<boolean> {
   }
 }
 
-export function createHarness(): TestHarness {
-  const keyPrefix = `test-${++prefixCounter}-${Date.now()}`;
-
-  const redis = new Redis(REDIS_URL, { lazyConnect: true });
-  const db = new pg.Pool({
-    connectionString: DATABASE_URL,
-    max: 5,
-    connectionTimeoutMillis: 5000,
-  });
-
+/**
+ * Build the service graph over an existing Redis connection and Postgres pool. Extracted from
+ * {@link createHarness} so {@link rebuildHarnessGraph} can mint a *fresh* graph (new service
+ * objects, same durable state) — the in-process model of a control-plane restart (D10) — and
+ * {@link createReplicaHarness} can mint a second, concurrently live graph over the same stores
+ * (the in-process model of the standby replica, #329).
+ *
+ * `leader` is a mutable cell the graph reads through a getter, so a test can hand leadership over
+ * mid-operation exactly as a Lease change does in production.
+ */
+function buildGraph(
+  redis: Redis,
+  db: pg.Pool,
+  keyPrefix: string,
+  leader: LeaderCell = { value: true },
+): Omit<TestHarness, 'setup' | 'teardown'> {
   const modelRepository = new ModelRepository(db);
   const instanceRepository = new InstanceRepository(db);
-  const lifecycle = new ModelLifecycleService(redis, keyPrefix);
-  const memoryBudget = new MemoryBudgetService(redis, keyPrefix, 30);
+  // Same wiring as production (control-plane/src/index.ts): one publisher on this harness's
+  // `{prefix}:cluster-events` channel, so the record-dropped events `removeInstance` publishes are
+  // observable here through `subscribeClusterEvents` rather than invisible to the suite.
+  const clusterEvents = new ClusterEventPublisher(redis, keyPrefix);
+  const lifecycle = new ModelLifecycleService(redis, keyPrefix, clusterEvents);
+  // #405: the budget service reads the graph's live leader verdict (same wiring as src/index.ts),
+  // so a replica graph loads the shared hold projection and only a leader publishes it.
+  const memoryBudget = new MemoryBudgetService(redis, keyPrefix, 30, () => leader.value, 3 * 30);
   const workerPool = new WorkerPoolService(redis, keyPrefix, 300);
   const routingMap = new RoutingMapService(redis, keyPrefix);
   const placement = new PlacementPipeline();
@@ -201,15 +273,33 @@ export function createHarness(): TestHarness {
     circuitBreakerWindowSecs: 60,
   });
   const sleepWake = new SleepWakeService(lifecycle, routingMap, memoryBudget, 3000, 3000, 100);
+  // Same shape as src/index.ts: the route's request id reaches the wire when one is supplied.
+  const createWorkerClient = (baseUrl: string, requestId?: string) =>
+    new WorkerClient({ baseUrl, timeoutMs: 5000, ...(requestId ? { requestId } : {}) });
+  const createRunnerClient = (host: string, port: number, requestId?: string) =>
+    new RunnerClient({ host, port, timeoutMs: 5000, ...(requestId ? { requestId } : {}) });
   const deployOrchestration = new DeployOrchestrationService(
     lifecycle,
     routingMap,
     workerPool,
     memoryBudget,
-    (baseUrl) => new WorkerClient({ baseUrl, timeoutMs: 5000 }),
-    (host, port) => new RunnerClient({ host, port, timeoutMs: 5000 }),
+    createWorkerClient,
+    createRunnerClient,
     5000,
     100,
+  );
+  const moveOrchestration = new MoveOrchestrationService(
+    lifecycle,
+    routingMap,
+    sleepWake,
+    workerPool,
+    memoryBudget,
+    instanceRepository,
+    leaderDependency(leader),
+    createRunnerClient,
+    createWorkerClient,
+    5000,
+    SILENT_MOVE_LOGGER,
   );
 
   async function registerWorker(opts: RegisterWorkerOpts): Promise<void> {
@@ -258,6 +348,53 @@ export function createHarness(): TestHarness {
     await memoryBudget.refreshAll();
   }
 
+  async function subscribeClusterEvents(
+    handler: (event: ControlPlaneComponents['schemas']['ClusterEvent']) => void,
+  ): Promise<() => Promise<void>> {
+    const sub = new Redis(REDIS_URL, { lazyConnect: true });
+    await sub.connect();
+    await sub.subscribe(redisKey(keyPrefix, 'cluster-events'));
+    sub.on('message', (_chan: string, message: string) => {
+      handler(JSON.parse(message) as ControlPlaneComponents['schemas']['ClusterEvent']);
+    });
+    return async () => {
+      await sub.unsubscribe();
+      sub.disconnect();
+    };
+  }
+
+  return {
+    redis,
+    db,
+    keyPrefix,
+    leader,
+    modelRepository,
+    instanceRepository,
+    lifecycle,
+    memoryBudget,
+    workerPool,
+    routingMap,
+    placement,
+    eviction,
+    sleepWake,
+    deployOrchestration,
+    moveOrchestration,
+    registerWorker,
+    subscribeClusterEvents,
+  };
+}
+
+export function createHarness(): TestHarness {
+  const keyPrefix = `test-${++prefixCounter}-${Date.now()}`;
+
+  const redis = new Redis(REDIS_URL, { lazyConnect: true });
+  const db = new pg.Pool({
+    connectionString: DATABASE_URL,
+    max: 5,
+    connectionTimeoutMillis: 5000,
+  });
+  const graph = buildGraph(redis, db, keyPrefix);
+
   async function setup(): Promise<void> {
     // Last line of defence: the truncation below must only ever hit a dedicated test DB.
     if (!ALLOW_NON_TEST_DB && !isTestDatabase(DATABASE_URL)) {
@@ -292,22 +429,222 @@ export function createHarness(): TestHarness {
     await db.end();
   }
 
+  return { ...graph, setup, teardown };
+}
+
+/**
+ * The in-process model of a control-plane restart (D10): a fresh service graph over the **same**
+ * Redis connection, Postgres pool and key prefix, so every durable fact survives while every
+ * in-memory structure (confirmation windows, episode sets, discovered workers, budgets) does not.
+ * `setup()`/`teardown()` are no-ops on purpose — re-running `setup()` would TRUNCATE the state the
+ * scenario asserts on, and the owning harness keeps store lifecycle (the scenario tears down once).
+ * The abandoned in-process task keeps running, but it is parked on a runner socket and therefore
+ * writes nothing to Redis while the scenario runs.
+ */
+export function rebuildHarnessGraph(harness: TestHarness): TestHarness {
   return {
-    redis,
-    db,
-    keyPrefix,
-    modelRepository,
-    instanceRepository,
-    lifecycle,
-    memoryBudget,
-    workerPool,
-    routingMap,
-    placement,
-    eviction,
-    sleepWake,
-    deployOrchestration,
-    registerWorker,
-    setup,
-    teardown,
+    ...buildGraph(harness.redis, harness.db, harness.keyPrefix, harness.leader),
+    setup: async () => {},
+    teardown: async () => {},
   };
+}
+
+/**
+ * The in-process model of the **standby replica** (#329): a second, concurrently live service
+ * graph over the **same** Redis and Postgres state, with its own connections and its own leader
+ * verdict. Independent connections are the production shape — pub/sub duplicates a connection and
+ * two live graphs must never share one client — and the shared `keyPrefix` is what makes both
+ * graphs see one cluster.
+ *
+ * Like {@link rebuildHarnessGraph} it never TRUNCATEs: the owning harness owns store lifecycle, so
+ * both `setup()` and this harness's `teardown()` only close what this graph opened.
+ */
+export async function createReplicaHarness(
+  harness: TestHarness,
+  leader: LeaderCell = { value: false },
+): Promise<TestHarness> {
+  const redis = new Redis(REDIS_URL, { lazyConnect: true });
+  await redis.connect();
+  const db = new pg.Pool({
+    connectionString: DATABASE_URL,
+    max: 5,
+    connectionTimeoutMillis: 5000,
+  });
+  return {
+    ...buildGraph(redis, db, harness.keyPrefix, leader),
+    setup: async () => {},
+    teardown: async () => {
+      redis.disconnect();
+      await db.end();
+    },
+  };
+}
+
+/**
+ * Config for an API app built over a harness (#342). Only `weightsDir` (the deploy path's
+ * containment check) and `apiToken` (empty — no auth hook, so the tests can drive routes directly)
+ * matter to the model routes these hop tests exercise.
+ */
+const HARNESS_API_CONFIG: Config = {
+  listenAddr: '127.0.0.1',
+  listenPort: 3000,
+  adminListenAddr: '127.0.0.1',
+  adminListenPort: 3001,
+  logLevel: 'silent',
+  redisUrl: REDIS_URL,
+  databaseUrl: DATABASE_URL,
+  redisKeyPrefix: 'test',
+  leaseName: 'test-lease',
+  leaseNamespace: 'default',
+  workerHeartbeatTimeoutSecs: 30,
+  evictionMaxPerCycle: 3,
+  colocationMaxPoolHeadroomPercent: 50,
+  poolPressureEnabled: false,
+  poolPressureThresholdPercent: 90,
+  poolPressureReleaseTargetPercent: 75,
+  poolPressureDebounceTicks: 3,
+  rebalanceDefaultMode: RebalancingMode.off,
+  rebalanceMemoryThresholdPercent: 80,
+  rebalanceMemoryReleaseTargetPercent: 70,
+  rebalancePoolThresholdPercent: 80,
+  rebalancePoolReleaseTargetPercent: 70,
+  rebalanceDebounceTicks: 3,
+  rebalanceMinActiveSecs: 300,
+  rebalanceAllowSimulatedTelemetry: false,
+  rebalanceModelCooldownSecs: 900,
+  rebalanceFailureCooldownSecs: 1800,
+  rebalanceBreakerThreshold: 3,
+  rebalanceBreakerWindowSecs: 1800,
+  sleepTimeoutSecs: 3000,
+  wakeTimeoutSecs: 3000,
+  healthCheckIntervalSecs: 100,
+  deployTimeoutSecs: 5000,
+  reconciliationIntervalSecs: 30,
+  recoveryStalledAfterTicks: 10,
+  workerVanishedAfterTicks: 3,
+  modelImportMaxModels: 50,
+  modelImportMaxDocumentBytes: 1048576,
+  runnerCatalogUrl: 'http://catalog.test/runners.yaml',
+  allowInsecureCatalog: true,
+  modulesDir: '/modules',
+  weightsDir: '/models',
+  weightsApiToken: '',
+  weightsPlacementTimeoutSecs: 3600,
+  sifImporter: 'stub',
+  apptainerBin: 'apptainer',
+  verifySif: false,
+  apiToken: '',
+  workerToken: '',
+  tlsCertPath: '',
+  tlsKeyPath: '',
+  serviceCaPath: '',
+};
+
+/**
+ * A real `Rebalancer` (#421) over this harness's services and a ledger on its Redis keyspace. The
+ * ledger's write authority follows `opts.leader` (default: the harness's own cell), so two replicas
+ * over one store can be modelled with two cells. Pass the same `moveInitiation` the API app binds.
+ */
+export function buildRebalancer(
+  harness: TestHarness,
+  opts: {
+    moveInitiation?: MoveInitiationService;
+    config?: Partial<Config>;
+    notifications?: Pick<NotificationService, 'createNotification'>;
+    clusterEvents?: ClusterEventSink;
+    leader?: LeaderCell;
+  } = {},
+): Rebalancer {
+  const cfg: Config = { ...HARNESS_API_CONFIG, ...opts.config };
+  const logger = {
+    debug: () => undefined,
+    info: () => undefined,
+    warn: () => undefined,
+    error: () => undefined,
+  };
+  const cell = opts.leader ?? harness.leader;
+  const ledger = new RebalancingLedger(
+    harness.redis,
+    harness.keyPrefix,
+    () => cell.value,
+    cfg,
+    logger,
+  );
+  return new Rebalancer({
+    config: cfg,
+    ledger,
+    lifecycle: harness.lifecycle,
+    memoryBudget: harness.memoryBudget,
+    workerPool: harness.workerPool,
+    modelRepository: harness.modelRepository,
+    moveInitiation: opts.moveInitiation ?? new MoveInitiationService(),
+    ...(opts.notifications ? { notifications: opts.notifications } : {}),
+    ...(opts.clusterEvents ? { clusterEvents: opts.clusterEvents } : {}),
+    placement: harness.placement,
+    logger,
+  });
+}
+
+/**
+ * Build the **real** control-plane API app over this harness's live services (#342, blueprint hop
+ * 11). Deliberately `buildServer`, not a bare `Fastify`: the `x-request-id` adoption edge
+ * (`genReqId`), its response echo (`onSend`) and the route table are the very wiring a composed
+ * CP → worker / CP → runner hop test has to see. The two client factories mirror `src/index.ts`,
+ * so the `request.id` a route threads through is what lands on the wire.
+ *
+ * Services the exercised model routes never call (catalog, modules, weights, protocols, moves) are
+ * inert stubs — `buildServer` only registers their routes. Anything a test needs for real (e.g. a
+ * `sleepWake` spy) comes in through `overrides`.
+ */
+export async function buildApiApp(
+  harness: TestHarness,
+  overrides: Partial<RouteDeps> = {},
+  configOverrides: Partial<Config> = {},
+): Promise<FastifyInstance> {
+  // `configOverrides` lets one test opt into e.g. `apiToken` (service-token auth, so the
+  // `x-sardeenz-actor` header is honoured) without changing the shared no-auth default.
+  const config: Config = { ...HARNESS_API_CONFIG, ...configOverrides };
+  const deps = {
+    config,
+    modelRepository: harness.modelRepository,
+    instanceRepository: harness.instanceRepository,
+    lifecycle: harness.lifecycle,
+    memoryBudget: harness.memoryBudget,
+    workerPool: harness.workerPool,
+    routingMap: harness.routingMap,
+    placement: harness.placement,
+    eviction: harness.eviction,
+    sleepWake: harness.sleepWake,
+    deployOrchestration: harness.deployOrchestration,
+    leaderElection: { isLeader: true, consecutiveLeaseFailures: 0 },
+    notifications: { createNotification: () => Promise.resolve() },
+    catalogService: {
+      resolveRunnerMetadata: () => Promise.resolve({ protocol: Protocol.openai }),
+    },
+    moduleStore: {},
+    weightsBrowser: {},
+    weightsPolicy: {},
+    proxyProtocols: {},
+    moveOrchestration: {},
+    rebalancingSettings: new RebalancingSettingsService(
+      new SettingsRepository(harness.db),
+      config.rebalanceDefaultMode,
+      { warn: () => undefined, error: () => undefined },
+    ),
+    rebalancer: buildRebalancer(harness),
+    createRunnerClient: (host: string, port: number, requestId?: string) =>
+      new RunnerClient({ host, port, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
+    createWorkerClient: (baseUrl: string, requestId?: string) =>
+      new WorkerClient({ baseUrl, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
+    ...overrides,
+  } as unknown as RouteDeps;
+
+  const app = await buildServer({
+    config,
+    redis: harness.redis,
+    db: harness.db,
+    routes: deps,
+  });
+  await app.ready();
+  return app;
 }

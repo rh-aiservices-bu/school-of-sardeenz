@@ -4,8 +4,9 @@ import Fastify from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import type { FastifyInstance } from 'fastify';
 import { authPlugin } from '../../plugins/auth.js';
-import { registerAuthRoutes, _resetRateLimiter } from '../../routes/auth.js';
+import { registerAuthRoutes, _resetRateLimiter, _resetExchangeCodes } from '../../routes/auth.js';
 import { registerModelRoutes } from '../../routes/models.js';
+import { registerModelLogRoutes } from '../../routes/model-logs.js';
 import { BffError } from '../../errors.js';
 import type { RouteDeps } from '../../routes/deps.js';
 import type { Config } from '../../config.js';
@@ -16,6 +17,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     listenPort: 4000,
     logLevel: 'silent',
     controlPlaneUrl: 'http://cp.test',
+    serviceCaPath: '',
     redisUrl: 'redis://localhost:6379',
     redisKeyPrefix: 'sardeenz',
     prometheusUrl: 'http://prom.test',
@@ -24,6 +26,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     prometheusTenantNamespace: '',
     inferenceUrl: 'http://inference.test',
     maxConcurrentInferenceRequestsPerUser: 4,
+    upstreamTimeoutMs: 15_000,
     authMode: 'none',
     adminUsername: 'admin',
     adminPassword: 'secret123',
@@ -35,17 +38,20 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     k8sApiUrl: '',
     namespace: 'sardeenz',
     controlPlaneApiToken: '',
+    weightsApiToken: '',
     publicUrl: '',
     repoStatsUrl: '',
     ...overrides,
   };
 }
 
+const proxyRequestFn = vi.fn();
+
 function buildDeps(config: Config): RouteDeps {
   return {
     config,
     controlPlane: {
-      proxyRequest: vi.fn(),
+      proxyRequest: proxyRequestFn,
       listModels: vi.fn().mockResolvedValue({ status: 200, data: { models: [] } }),
       getModel: vi.fn(),
       deployModel: vi.fn(),
@@ -85,7 +91,10 @@ function buildDeps(config: Config): RouteDeps {
   };
 }
 
-async function buildApp(config: Config): Promise<FastifyInstance> {
+async function buildApp(
+  config: Config,
+  decorate?: (app: FastifyInstance) => void,
+): Promise<FastifyInstance> {
   const app = Fastify({ logger: false, trustProxy: true });
   app.setErrorHandler((error, _req, reply) => {
     if (error instanceof BffError) {
@@ -100,6 +109,8 @@ async function buildApp(config: Config): Promise<FastifyInstance> {
   const deps = buildDeps(config);
   registerAuthRoutes(app, config);
   registerModelRoutes(app, deps);
+  registerModelLogRoutes(app, deps);
+  decorate?.(app);
   await app.ready();
   return app;
 }
@@ -112,6 +123,20 @@ function parseJson<T>(res: { json: () => unknown }): T {
 /** Extract token from a login response. */
 function extractToken(res: { json: () => unknown }): string {
   return parseJson<{ token: string }>(res).token;
+}
+
+/** Builds a fake upstream `Response` whose body streams the given SSE-frame strings. */
+function makeUpstreamResponse(chunks: string[]): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(encoder.encode(chunk));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream);
 }
 
 /* ------------------------------------------------------------------ */
@@ -184,6 +209,343 @@ describe('OpenShift OAuth login', () => {
       'https://kubernetes.default.svc/apis/user.openshift.io/v1/users/~',
     );
     expect(fetchMock.mock.calls[2]?.[0]).toContain('/localsubjectaccessreviews');
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* POST /api/auth/exchange — single-use code handoff (issue #136)      */
+/* ------------------------------------------------------------------ */
+describe('POST /api/auth/exchange (oauth mode)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    _resetRateLimiter();
+    _resetExchangeCodes();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const oauthConfig = () =>
+    makeConfig({
+      authMode: 'oauth',
+      oauthClientSecret: 'oauth-secret',
+      oauthIssuerUrl: 'https://oauth.example.com/oauth',
+      k8sApiUrl: 'https://kubernetes.default.svc',
+      serviceAccountToken: 'reviewer-token',
+      publicUrl: 'https://dashboard.example.com',
+    });
+
+  /** Answer the callback's upstream calls: token, OpenShift user, two marker-role reviews. */
+  function stubOauthFetch(): void {
+    const fetchMock = vi.fn((input: string, init?: RequestInit): Promise<Response> => {
+      if (input.endsWith('/token')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ access_token: 'oauth-access-token' })),
+        );
+      }
+      if (input.includes('/apis/user.openshift.io/v1/users/~')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ metadata: { name: 'alice' }, groups: ['platform-admins'] }),
+          ),
+        );
+      }
+      // LocalSubjectAccessReview — only the `admin` marker role is granted.
+      const rawBody = init?.body;
+      const request = JSON.parse(typeof rawBody === 'string' ? rawBody : '{}') as {
+        spec?: { resourceAttributes?: { resource?: string } };
+      };
+      const allowed = request.spec?.resourceAttributes?.resource === 'admin';
+      return Promise.resolve(new Response(JSON.stringify({ status: { allowed } })));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+  }
+
+  /** Runs the login redirect + callback and returns the callback response. */
+  async function runCallback(app: FastifyInstance) {
+    const login = await app.inject({ method: 'GET', url: '/api/auth/login' });
+    const state = new URL(login.headers.location ?? '').searchParams.get('state');
+    return app.inject({
+      method: 'GET',
+      url: `/api/auth/callback?code=authorization-code&state=${state}`,
+    });
+  }
+
+  /** Mints a fresh exchange code through the callback and returns it. */
+  async function mintCode(app: FastifyInstance): Promise<string> {
+    const callback = await runCallback(app);
+    expect(callback.statusCode).toBe(302);
+    const location = callback.headers.location ?? '';
+    return new URL(location, 'https://dashboard.example.com').searchParams.get('code') ?? '';
+  }
+
+  it('redirects to a single opaque exchange code, never the token', async () => {
+    stubOauthFetch();
+    const app = await buildApp(oauthConfig());
+
+    const callback = await runCallback(app);
+    await app.close();
+
+    expect(callback.statusCode).toBe(302);
+    const location = callback.headers.location ?? '';
+    expect(location).toMatch(/^\/oauth\/callback\?code=[0-9a-f]{64}$/);
+    const params = new URL(location, 'https://dashboard.example.com').searchParams;
+    expect([...params.keys()]).toEqual(['code']);
+    expect(location).not.toContain('token=');
+    expect(location).not.toContain('eyJ');
+  });
+
+  it('exchanges the code for the callback-issued JWT', async () => {
+    stubOauthFetch();
+    const app = await buildApp(oauthConfig());
+
+    const code = await mintCode(app);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const body = parseJson<{ token: string; expiresIn: number }>(res);
+    expect(body.expiresIn).toBe(8 * 3600);
+    const verified = app.jwt.verify<{ username: string; roles: string[] }>(body.token);
+    await app.close();
+
+    expect(verified.username).toBe('alice');
+    expect(verified.roles).toEqual(['admin']);
+  });
+
+  it('invalidates the code on first use', async () => {
+    stubOauthFetch();
+    const app = await buildApp(oauthConfig());
+
+    const code = await mintCode(app);
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code },
+    });
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code },
+    });
+    await app.close();
+
+    expect(first.statusCode).toBe(200);
+    expect(second.statusCode).toBe(400);
+    expect(parseJson(second)).toMatchObject({ code: 'INVALID_REQUEST' });
+  });
+
+  it('issues no token when a consumed code is replayed', async () => {
+    stubOauthFetch();
+    const app = await buildApp(oauthConfig());
+
+    const code = await mintCode(app);
+    await app.inject({ method: 'POST', url: '/api/auth/exchange', payload: { code } });
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code },
+    });
+    const third = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code },
+    });
+    await app.close();
+
+    expect(second.statusCode).toBe(400);
+    expect('token' in parseJson<Record<string, unknown>>(second)).toBe(false);
+    expect(third.statusCode).toBe(400);
+    expect('token' in parseJson<Record<string, unknown>>(third)).toBe(false);
+  });
+
+  it('rejects a code past its TTL', async () => {
+    stubOauthFetch();
+    const app = await buildApp(oauthConfig());
+
+    const code = await mintCode(app);
+    const now = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(now + 61_000);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(400);
+    expect(parseJson(res)).toMatchObject({ code: 'INVALID_REQUEST' });
+  });
+
+  it('rejects an unknown code', async () => {
+    const app = await buildApp(oauthConfig());
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code: 'a'.repeat(64) },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(400);
+    expect(parseJson(res)).toMatchObject({ code: 'INVALID_REQUEST' });
+  });
+
+  it('rejects a missing or non-string code with 400, never 500', async () => {
+    const app = await buildApp(oauthConfig());
+
+    const noBody = await app.inject({ method: 'POST', url: '/api/auth/exchange' });
+    const emptyBody = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: {},
+    });
+    const nonString = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code: 42 },
+    });
+    await app.close();
+
+    for (const res of [noBody, emptyBody, nonString]) {
+      expect(res.statusCode).toBe(400);
+      expect(parseJson(res)).toMatchObject({ code: 'INVALID_REQUEST' });
+    }
+  });
+
+  it('rate-limits a broken IP but not other clients', async () => {
+    stubOauthFetch();
+    const app = await buildApp(oauthConfig());
+
+    const badCode = { code: 'a'.repeat(64) };
+    for (let i = 0; i < 10; i++) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/auth/exchange',
+        payload: badCode,
+        headers: { 'x-forwarded-for': '10.0.0.1' },
+      });
+      expect(res.statusCode).toBe(400);
+    }
+    const blocked = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: badCode,
+      headers: { 'x-forwarded-for': '10.0.0.1' },
+    });
+    const otherIp = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: badCode,
+      headers: { 'x-forwarded-for': '10.0.0.2' },
+    });
+    await app.close();
+
+    expect(blocked.statusCode).toBe(429);
+    expect(parseJson(blocked)).toMatchObject({ code: 'RATE_LIMITED' });
+    expect(otherIp.statusCode).toBe(400);
+  });
+
+  it('clears the rate-limit bucket on a successful exchange', async () => {
+    stubOauthFetch();
+    const app = await buildApp(oauthConfig());
+
+    for (let i = 0; i < 9; i++) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/auth/exchange',
+        payload: { code: 'a'.repeat(64) },
+        headers: { 'x-forwarded-for': '10.0.0.3' },
+      });
+      expect(res.statusCode).toBe(400);
+    }
+
+    const code = await mintCode(app);
+    const valid = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code },
+      headers: { 'x-forwarded-for': '10.0.0.3' },
+    });
+    // A rate-limited request must never burn the code, so a second minted code is needed.
+    const nextCode = await mintCode(app);
+    const next = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code: nextCode },
+      headers: { 'x-forwarded-for': '10.0.0.3' },
+    });
+    await app.close();
+
+    expect(valid.statusCode).toBe(200);
+    expect(next.statusCode).toBe(200);
+  });
+
+  it('is reachable without an Authorization header (public allowlist entry)', async () => {
+    const app = await buildApp(oauthConfig());
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code: 'a'.repeat(64) },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(400);
+    expect(parseJson(res)).toMatchObject({ code: 'INVALID_REQUEST' });
+  });
+
+  it('does not exist outside oauth mode', async () => {
+    const noneApp = await buildApp(makeConfig({ authMode: 'none' }));
+    const simpleApp = await buildApp(makeConfig({ authMode: 'simple' }));
+
+    const noneRes = await noneApp.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code: 'a'.repeat(64) },
+    });
+    const simpleRes = await simpleApp.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code: 'a'.repeat(64) },
+    });
+    await noneApp.close();
+    await simpleApp.close();
+
+    expect(noneRes.statusCode).toBe(404);
+    expect(simpleRes.statusCode).toBe(404);
+  });
+
+  it('sets the SSE cookie on the callback but no cookie on the exchange', async () => {
+    stubOauthFetch();
+    const app = await buildApp(oauthConfig());
+
+    const callback = await runCallback(app);
+    const callbackCookies = callback.headers['set-cookie'];
+    const callbackCookieStr = Array.isArray(callbackCookies)
+      ? callbackCookies.join('; ')
+      : (callbackCookies ?? '');
+    const code = new URL(
+      callback.headers.location ?? '',
+      'https://dashboard.example.com',
+    ).searchParams.get('code');
+
+    const exchange = await app.inject({
+      method: 'POST',
+      url: '/api/auth/exchange',
+      payload: { code },
+    });
+    await app.close();
+
+    expect(callbackCookieStr).toContain('sardeenz_sse=');
+    expect(exchange.statusCode).toBe(200);
+    expect(exchange.headers['set-cookie']).toBeUndefined();
   });
 });
 
@@ -494,7 +856,7 @@ describe('Route protection', () => {
     expect(res.statusCode).toBe(200);
   });
 
-  it('accepts token via query parameter (deprecated SSE fallback)', async () => {
+  it('rejects token via query parameter on non-SSE routes (fallback is SSE-only, #237)', async () => {
     const config = makeConfig({ authMode: 'simple' });
     const app = await buildApp(config);
 
@@ -511,7 +873,28 @@ describe('Route protection', () => {
     });
     await app.close();
 
-    expect(res.statusCode).toBe(200);
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('rejects token via query parameter on a protected non-SSE POST (#237)', async () => {
+    const config = makeConfig({ authMode: 'simple' });
+    const app = await buildApp(config);
+
+    const loginRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username: 'admin', password: 'secret123' },
+    });
+    const token = extractToken(loginRes);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/models?token=${token}`,
+      payload: { modelName: 'test-model' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(401);
   });
 
   it('accepts token via sardeenz_sse cookie', async () => {
@@ -555,6 +938,151 @@ describe('Route protection', () => {
     expect(cookieStr).toContain('HttpOnly');
     expect(cookieStr).toContain('Path=/api');
     expect(cookieStr).toContain('SameSite=Strict');
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Query-token fallback restricted to SSE routes (issue #237)          */
+/* ------------------------------------------------------------------ */
+describe('Query-token fallback restricted to SSE routes (issue #237)', () => {
+  /**
+   * Hijack-and-end twin of the real /api/events route. The real handler
+   * (routes/events.ts:112,153-156) hijacks the socket and awaits client
+   * close, so `app.inject` never resolves while the stream is open. The
+   * unit under test is the plugin's extractToken gate, not the SSE
+   * plumbing, so the twin keeps the real route's preHandler shape
+   * ([authenticate, requireRole('admin-readonly')]) and ends immediately.
+   * NEVER register this twin alongside `registerEventRoutes` on the same
+   * app — Fastify throws on duplicate method+path.
+   * Keep in sync with the real registration at server/routes/events.ts:64-66.
+   */
+  const withEventsTwin = (app: FastifyInstance): void => {
+    app.get(
+      '/api/events',
+      { preHandler: [app.authenticate, app.requireRole('admin-readonly')] },
+      async (_request, reply) => {
+        reply.hijack();
+        reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        reply.raw.end('event: end\ndata: {}\n\n');
+      },
+    );
+  };
+
+  /** Sign directly (pattern: model-logs.test.ts:236-239) — no login round-trip, no rate limiter. */
+  const signAdminToken = (app: FastifyInstance): string =>
+    app.jwt.sign({ username: 'admin', roles: ['admin'], authMode: 'simple' }, { expiresIn: 3600 });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it('accepts ?token=<valid> on GET /api/models/:name/logs (SSE)', async () => {
+    proxyRequestFn.mockResolvedValue(makeUpstreamResponse(['event: end\ndata: {}\n\n']));
+    const app = await buildApp(makeConfig({ authMode: 'simple' }));
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/models/llama-3/logs?token=${signAdminToken(app)}`,
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toBe('text/event-stream');
+    expect(res.payload).toContain('event: end');
+    expect(proxyRequestFn).toHaveBeenCalledWith('GET', '/api/v1/models/llama-3/logs');
+  });
+
+  it('accepts ?token=<valid> on GET /api/models/:name/instances/:instanceId/startup-logs (SSE)', async () => {
+    proxyRequestFn.mockResolvedValue(
+      makeUpstreamResponse(['event: log\ndata: {"content":"boot"}\n\n']),
+    );
+    const app = await buildApp(makeConfig({ authMode: 'simple' }));
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/models/llama-3/instances/inst-b/startup-logs?token=${signAdminToken(app)}`,
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    expect(res.payload).toContain('boot');
+  });
+
+  it('accepts ?token=<valid> with percent-encoded parametric ids (segment count stable)', async () => {
+    proxyRequestFn.mockResolvedValue(makeUpstreamResponse(['event: end\ndata: {}\n\n']));
+    const app = await buildApp(makeConfig({ authMode: 'simple' }));
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/models/my%2Fmodel/instances/inst%2Fb/startup-logs?token=${signAdminToken(app)}`,
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    expect(proxyRequestFn).toHaveBeenCalledWith(
+      'GET',
+      '/api/v1/models/my%2Fmodel/instances/inst%2Fb/startup-logs',
+    );
+  });
+
+  it('accepts ?token=<valid> on GET /api/events (route-level double)', async () => {
+    const app = await buildApp(makeConfig({ authMode: 'simple' }), withEventsTwin);
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/events?token=${signAdminToken(app)}`,
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toContain('event: end');
+  });
+
+  it('returns 401 for an invalid token on GET /api/events (gate admits, signature rejects)', async () => {
+    const app = await buildApp(makeConfig({ authMode: 'simple' }), withEventsTwin);
+
+    const res = await app.inject({ method: 'GET', url: '/api/events?token=not-a-jwt' });
+    await app.close();
+
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('returns 401 when no token is present on GET /api/events (fallback is opt-in per request)', async () => {
+    const app = await buildApp(makeConfig({ authMode: 'simple' }), withEventsTwin);
+
+    const res = await app.inject({ method: 'GET', url: '/api/events' });
+    await app.close();
+
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('returns 401 for an invalid token on a parametric SSE route', async () => {
+    const app = await buildApp(makeConfig({ authMode: 'simple' }));
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/models/llama-3/logs?token=not-a-jwt',
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(401);
+    expect(proxyRequestFn).not.toHaveBeenCalled();
+  });
+
+  it('returns 401 for a valid token on the near-miss non-SSE route /api/models/:name/startup-logs', async () => {
+    // Pins the matcher's last-segment invariant: this 4-segment JSON route
+    // (server/routes/models.ts:61) differs from the SSE `logs` pattern only in
+    // its final literal; a suffix-style widening of SSE_TOKEN_PATHS must not
+    // silently open the query fallback to it.
+    const app = await buildApp(makeConfig({ authMode: 'simple' }));
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/models/llama-3/startup-logs?token=${signAdminToken(app)}`,
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(401);
   });
 });
 

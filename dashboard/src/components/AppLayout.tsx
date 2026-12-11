@@ -1,5 +1,5 @@
 import { ReactNode, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   Page,
   Masthead,
@@ -11,7 +11,7 @@ import {
   PageSidebar,
   PageSidebarBody,
   Nav,
-  NavList,
+  NavGroup,
   NavItem,
   Toolbar,
   ToolbarContent,
@@ -23,12 +23,8 @@ import {
   DropdownItem,
   DropdownList,
   MenuToggle,
-  Brand,
   Button,
-  Content,
-  ContentVariants,
-  Flex,
-  FlexItem,
+  SkipToContent,
 } from '@patternfly/react-core';
 import { BarsIcon, SunIcon, MoonIcon, UserIcon } from '@patternfly/react-icons';
 import { useTranslation } from 'react-i18next';
@@ -38,7 +34,6 @@ import { useAuth } from '../contexts/AuthContext';
 import { useRepoStats } from '../hooks/useRepoStats';
 import {
   sardeenzIcon,
-  sardeenzLogo,
   githubLogo,
   githubLogoWhite,
   starLogo,
@@ -48,6 +43,12 @@ import {
 } from '../assets';
 import { NotificationDrawer, NotificationBadgeButton } from './NotificationDrawer';
 import { AlertToastGroup } from './AlertToastGroup';
+
+/**
+ * Group titles sit flush left; the clickable items are indented (on the link itself, so the
+ * active marker stays at the sidebar edge) to show they belong to the group above them.
+ */
+const NAV_ITEM_STYLE = { paddingLeft: 'var(--pf-t--global--spacer--md)' } as const;
 
 interface AppLayoutProps {
   children: ReactNode;
@@ -165,9 +166,33 @@ export function AppLayout({ children }: AppLayoutProps) {
           </Button>
         </MastheadToggle>
         <MastheadBrand>
-          <MastheadLogo style={{ display: 'flex', alignItems: 'center' }}>
-            <img src={sardeenzIcon} alt="" style={{ height: '36px', marginRight: '0.5rem' }} />
-            <Brand src={sardeenzLogo} alt="Sardeenz" heights={{ default: '36px' }} />
+          <MastheadLogo>
+            <Link
+              to="/"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                color: 'inherit',
+                textDecoration: 'none',
+              }}
+            >
+              <img src={sardeenzIcon} alt="" style={{ height: '34px' }} />
+              {/* Wordmark set in the heading face, matching the design reference (dark navy/light
+                  by theme); the fish icon stays the unchanged brand mark. */}
+              <span
+                style={{
+                  fontFamily: 'var(--pf-t--global--font--family--heading)',
+                  fontSize: '25px',
+                  fontWeight: 'var(--pf-t--global--font--weight--bold)',
+                  letterSpacing: '-0.01em',
+                  lineHeight: 1,
+                  color: 'var(--sdz-text)',
+                }}
+              >
+                Sardeenz
+              </span>
+            </Link>
           </MastheadLogo>
         </MastheadBrand>
       </MastheadMain>
@@ -182,117 +207,170 @@ export function AppLayout({ children }: AppLayoutProps) {
         style={{ display: 'flex', flexDirection: 'column', height: '100%' }}
       >
         <Nav>
-          <NavList>
-            <NavItem itemId="/" isActive={location.pathname === '/'} onClick={() => navigate('/')}>
+          <NavGroup title={t('nav.groups.runtime')}>
+            <NavItem
+              style={NAV_ITEM_STYLE}
+              itemId="/"
+              isActive={location.pathname === '/'}
+              onClick={() => void navigate('/')}
+            >
               {t('nav.clusterOverview')}
             </NavItem>
             <NavItem
+              style={NAV_ITEM_STYLE}
               itemId="/models"
               isActive={location.pathname.startsWith('/models')}
-              onClick={() => navigate('/models')}
+              onClick={() => void navigate('/models')}
             >
               {t('nav.models')}
             </NavItem>
             <NavItem
+              style={NAV_ITEM_STYLE}
+              itemId="/playground"
+              isActive={location.pathname.startsWith('/playground')}
+              onClick={() => void navigate('/playground')}
+            >
+              {t('nav.playground')}
+            </NavItem>
+          </NavGroup>
+          <NavGroup title={t('nav.groups.fleet')}>
+            <NavItem
+              style={NAV_ITEM_STYLE}
               itemId="/workers"
-              isActive={location.pathname.startsWith('/workers')}
-              onClick={() => navigate('/workers')}
+              isActive={
+                location.pathname.startsWith('/workers') ||
+                location.pathname.startsWith('/gpu-memory')
+              }
+              onClick={() => void navigate('/workers')}
             >
               {t('nav.workers')}
             </NavItem>
             <NavItem
-              itemId="/gpu-memory"
-              isActive={location.pathname.startsWith('/gpu-memory')}
-              onClick={() => navigate('/gpu-memory')}
+              style={NAV_ITEM_STYLE}
+              itemId="/rebalancing"
+              isActive={location.pathname.startsWith('/rebalancing')}
+              onClick={() => void navigate('/rebalancing')}
             >
-              {t('nav.gpuMemory')}
+              {t('nav.rebalancing')}
             </NavItem>
+          </NavGroup>
+          <NavGroup title={t('nav.groups.insight')}>
             <NavItem
-              itemId="/catalog"
-              isActive={location.pathname.startsWith('/catalog')}
-              onClick={() => navigate('/catalog')}
-            >
-              {t('nav.catalog')}
-            </NavItem>
-            <NavItem
+              style={NAV_ITEM_STYLE}
               itemId="/metrics"
               isActive={location.pathname.startsWith('/metrics')}
-              onClick={() => navigate('/metrics')}
+              onClick={() => void navigate('/metrics')}
             >
               {t('nav.metrics')}
             </NavItem>
-            <NavItem
-              itemId="/playground"
-              isActive={location.pathname.startsWith('/playground')}
-              onClick={() => navigate('/playground')}
-            >
-              {t('nav.playground')}
-            </NavItem>
-          </NavList>
+          </NavGroup>
+          {(authMode === 'none' ||
+            user?.roles.includes('admin') ||
+            user?.roles.includes('admin-readonly')) && (
+            <NavGroup title={t('nav.groups.admin')}>
+              <NavItem
+                style={NAV_ITEM_STYLE}
+                itemId="/catalog"
+                isActive={location.pathname.startsWith('/catalog')}
+                onClick={() => void navigate('/catalog')}
+              >
+                {t('nav.catalog')}
+              </NavItem>
+              <NavItem
+                style={NAV_ITEM_STYLE}
+                itemId="/weights"
+                isActive={location.pathname.startsWith('/weights')}
+                onClick={() => void navigate('/weights')}
+              >
+                {t('nav.weights')}
+              </NavItem>
+            </NavGroup>
+          )}
         </Nav>
         <aside
           role="complementary"
-          style={{ marginTop: 'auto', padding: '1rem', textAlign: 'center' }}
+          aria-label={t('sidebar.about')}
+          style={{
+            marginTop: 'auto',
+            padding: '1rem',
+            width: '100%',
+            boxSizing: 'border-box',
+            textAlign: 'center',
+            color: 'var(--sdz-text-muted)',
+            fontSize: 'var(--pf-t--global--font--size--sm)',
+            lineHeight: 1.4,
+          }}
         >
-          <Content component={ContentVariants.small}>
-            {'App by '}
-            <a href="http://red.ht/cai-team" target="_blank" rel="noreferrer">
-              red.ht/cai team
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: '0.5rem',
+              maxWidth: '100%',
+            }}
+          >
+            <p style={{ margin: 0, maxWidth: '100%' }}>
+              {'App by '}
+              <a href="http://red.ht/cai-team" target="_blank" rel="noreferrer">
+                red.ht/cai team
+              </a>
+            </p>
+            <p style={{ margin: 0 }}>Version {__APP_VERSION__}</p>
+            <a
+              href="https://github.com/rh-aiservices-bu/school-of-sardeenz"
+              target="_blank"
+              rel="noreferrer"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.5rem',
+                maxWidth: '100%',
+                fontSize: 'var(--pf-t--global--font--size--xs)',
+                lineHeight: 1.25,
+              }}
+            >
+              <img
+                src={isDarkTheme ? githubLogoWhite : githubLogo}
+                alt="GitHub logo"
+                style={{ height: '20px', flex: 'none' }}
+              />
+              <span style={{ minWidth: 0 }}>{t('sidebar.sourceOnGitHub')}</span>
             </a>
-            <br />
-            <FlexItem style={{ marginTop: '0.5rem' }}>Version {__APP_VERSION__}</FlexItem>
-            <Flex direction={{ default: 'column' }} style={{ width: '100%', alignItems: 'center' }}>
-              <FlexItem style={{ marginBottom: '0rem' }}>
-                <Flex direction={{ default: 'row' }} alignItems={{ default: 'alignItemsCenter' }}>
-                  <FlexItem>
-                    <Content
-                      component={ContentVariants.a}
-                      href="https://github.com/rh-aiservices-bu/school-of-sardeenz"
-                      target="_blank"
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        marginTop: '0.5rem',
-                        fontSize: 'var(--pf-t--global--font--size--xs)',
-                      }}
-                    >
-                      <img
-                        src={isDarkTheme ? githubLogoWhite : githubLogo}
-                        alt="GitHub logo"
-                        style={{ height: '20px', marginRight: '0.5rem' }}
-                      />
-                      {t('sidebar.sourceOnGitHub')}
-                    </Content>
-                  </FlexItem>
-                </Flex>
-              </FlexItem>
-              <FlexItem>
-                <Flex direction={{ default: 'row' }}>
-                  <FlexItem style={{ alignmentBaseline: 'middle' }}>
-                    <img
-                      src={isDarkTheme ? starLogoWhite : starLogo}
-                      alt=""
-                      style={{ height: '15px', marginRight: '0.5rem', verticalAlign: 'text-top' }}
-                      aria-hidden="true"
-                    />
-                    <span className="pf-v6-screen-reader">Stars</span>
-                    {repoStars !== null ? `${repoStars}` : '-'}
-                  </FlexItem>
-                  <FlexItem>
-                    <img
-                      src={isDarkTheme ? forkLogoWhite : forkLogo}
-                      alt=""
-                      style={{ height: '15px', marginRight: '0.5rem', verticalAlign: 'text-top' }}
-                      aria-hidden="true"
-                    />
-                    <span className="pf-v6-screen-reader">Forks</span>
-                    {repoForks !== null ? `${repoForks}` : '-'}
-                  </FlexItem>
-                </Flex>
-              </FlexItem>
-            </Flex>
-          </Content>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '0.25rem 1rem',
+                maxWidth: '100%',
+                fontSize: 'var(--pf-t--global--font--size--xs)',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                <img
+                  src={isDarkTheme ? starLogoWhite : starLogo}
+                  alt=""
+                  style={{ height: '15px', flex: 'none' }}
+                  aria-hidden="true"
+                />
+                <span className="pf-v6-screen-reader">Stars</span>
+                <span>{repoStars !== null ? `${repoStars}` : '-'}</span>
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                <img
+                  src={isDarkTheme ? forkLogoWhite : forkLogo}
+                  alt=""
+                  style={{ height: '15px', flex: 'none' }}
+                  aria-hidden="true"
+                />
+                <span className="pf-v6-screen-reader">Forks</span>
+                <span>{repoForks !== null ? `${repoForks}` : '-'}</span>
+              </span>
+            </div>
+          </div>
         </aside>
       </PageSidebarBody>
     </PageSidebar>
@@ -304,6 +382,8 @@ export function AppLayout({ children }: AppLayoutProps) {
       <Page
         masthead={masthead}
         sidebar={sidebar}
+        skipToContent={<SkipToContent href="#main-content">{t('skipToContent')}</SkipToContent>}
+        mainContainerId="main-content"
         notificationDrawer={<NotificationDrawer />}
         isNotificationDrawerExpanded={isDrawerOpen}
         isContentFilled

@@ -1,4 +1,4 @@
-import { type ControlPlaneComponents } from '@sardeenz/types';
+import { type ControlPlaneComponents, type RebalancingMode } from '@sardeenz/types';
 import type {
   ChatCompletionBody,
   ChatCompletionResponse,
@@ -26,6 +26,17 @@ type CatalogItem = ControlPlaneComponents['schemas']['CatalogItem'];
 type CatalogItemStatus = ControlPlaneComponents['schemas']['CatalogItemStatus'];
 type WeightsListing = ControlPlaneComponents['schemas']['WeightsListing'];
 type WeightsEntry = ControlPlaneComponents['schemas']['WeightsEntry'];
+type WeightsPlacementRequest = ControlPlaneComponents['schemas']['WeightsPlacementRequest'];
+type WeightsPlacementStatus = ControlPlaneComponents['schemas']['WeightsPlacementStatus'];
+type WeightsProvenance = ControlPlaneComponents['schemas']['WeightsProvenance'];
+type ModelExportDocument = ControlPlaneComponents['schemas']['ModelExportDocument'];
+type ModelImportRequest = ControlPlaneComponents['schemas']['ModelImportRequest'];
+type ModelImportStatus = ControlPlaneComponents['schemas']['ModelImportStatus'];
+type ModelImportListResponse = { imports: ModelImportStatus[] };
+type RebalancingStatus = ControlPlaneComponents['schemas']['RebalancingStatus'];
+type RebalancingSettings = ControlPlaneComponents['schemas']['RebalancingSettings'];
+type RebalanceRecommendation = ControlPlaneComponents['schemas']['RebalanceRecommendation'];
+type PressuredDevice = ControlPlaneComponents['schemas']['PressuredDevice'];
 
 export {
   type ModelInfo,
@@ -46,6 +57,17 @@ export {
   type CatalogItemStatus,
   type WeightsListing,
   type WeightsEntry,
+  type WeightsPlacementRequest,
+  type WeightsPlacementStatus,
+  type WeightsProvenance,
+  type ModelExportDocument,
+  type RebalancingStatus,
+  type RebalancingSettings,
+  type RebalanceRecommendation,
+  type PressuredDevice,
+  type ModelImportRequest,
+  type ModelImportStatus,
+  type ModelImportListResponse,
 };
 
 export const BASE_URL = import.meta.env.VITE_API_URL ?? '/api';
@@ -119,6 +141,58 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   if (res.status === 204 || res.status === 205) return undefined as T;
 
   return res.json() as T;
+}
+
+export type ExportFormat = 'yaml' | 'json';
+
+export interface ExportText {
+  text: string;
+  contentType: string;
+}
+
+/**
+ * Buffered text fetch for the export document. Mirrors `request()`'s auth, 401 and error
+ * envelope handling, but hands the body back as text (the control plane owns the format).
+ */
+async function requestText(path: string, options?: RequestInit): Promise<ExportText> {
+  const url = `${BASE_URL}${path}`;
+  const headers: Record<string, string> = { ...(options?.headers as Record<string, string>) };
+
+  const token = getToken();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const res = await fetch(url, { ...options, headers });
+
+  if (res.status === 401) {
+    try {
+      sessionStorage.removeItem(SESSION_KEY);
+    } catch {
+      /* ignore */
+    }
+    window.dispatchEvent(new Event('auth:unauthorized'));
+  }
+
+  if (!res.ok) {
+    let errorMessage = `HTTP ${res.status}`;
+    let code: string | undefined;
+    let details: Record<string, unknown> | undefined;
+    try {
+      const body = (await res.json()) as ErrorResponse;
+      errorMessage = body.error ?? errorMessage;
+      code = body.code;
+      details = body.details;
+    } catch {
+      // Ignore parse errors
+    }
+    throw new ApiError(res.status, errorMessage, code, details);
+  }
+
+  return {
+    text: await res.text(),
+    contentType: res.headers.get('content-type') ?? '',
+  };
 }
 
 export interface ChatStreamCallbacks {
@@ -320,6 +394,17 @@ export const api = {
         `/models/${encodeURIComponent(name)}/instances/${encodeURIComponent(instanceId)}/move`,
         { method: 'POST', body: JSON.stringify(body) },
       ),
+    /** Configuration-only export document as text (YAML or JSON). */
+    exportDocument: (format: ExportFormat) => requestText(`/model-export?format=${format}`),
+    startImport: (body: ModelImportRequest) =>
+      request<ModelImportStatus>('/model-imports', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    listImports: (signal?: AbortSignal) =>
+      request<ModelImportListResponse>('/model-imports', { signal }),
+    getImport: (id: string, signal?: AbortSignal) =>
+      request<ModelImportStatus>(`/model-imports/${encodeURIComponent(id)}`, { signal }),
   },
   workers: {
     list: (signal?: AbortSignal) => request<{ workers: WorkerInfo[] }>('/workers', { signal }),
@@ -355,6 +440,42 @@ export const api = {
       const qs = path ? `?path=${encodeURIComponent(path)}` : '';
       return request<WeightsListing>(`/weights${qs}`, { signal });
     },
+    // 404 is a state here, not a failure: the directory has no `.sardeenz-weights.json` sidecar.
+    provenance: (path: string, signal?: AbortSignal) =>
+      request<WeightsProvenance>(`/weights/provenance?path=${encodeURIComponent(path)}`, {
+        signal,
+      }),
+    placements: {
+      list: (signal?: AbortSignal) =>
+        request<WeightsPlacementStatus[]>('/weights/placements', { signal }),
+      start: (body: WeightsPlacementRequest) =>
+        request<WeightsPlacementStatus>('/weights/placements', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }),
+      cancel: (id: string) =>
+        request<WeightsPlacementStatus>(`/weights/placements/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }),
+    },
+  },
+  rebalancing: {
+    get: (signal?: AbortSignal) => request<RebalancingStatus>('/rebalancing', { signal }),
+    setMode: (mode: RebalancingMode) =>
+      request<RebalancingSettings>('/rebalancing/mode', {
+        method: 'PUT',
+        body: JSON.stringify({ mode }),
+      }),
+    apply: (id: string) =>
+      request<RebalanceRecommendation>(
+        `/rebalancing/recommendations/${encodeURIComponent(id)}/apply`,
+        { method: 'POST' },
+      ),
+    dismiss: (id: string) =>
+      request<RebalanceRecommendation>(
+        `/rebalancing/recommendations/${encodeURIComponent(id)}/dismiss`,
+        { method: 'POST' },
+      ),
   },
   catalog: {
     list: (signal?: AbortSignal) => request<RunnerCatalogView>('/catalog', { signal }),

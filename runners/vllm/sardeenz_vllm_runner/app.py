@@ -4,16 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
+import logging
+import re
+import uuid
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.requests import ClientDisconnect
 
 from . import state as st
 from .cli import RunnerArgs
 from .engine import VllmEngine
 from .memory import memory_report
+from .metrics import sum_metric
+from .weights import check_weights
+
+log = logging.getLogger("sardeenz_vllm_runner")
+
+# The same adoption rule as every other service (#342): 1..=128 characters of
+# [A-Za-z0-9._:-]. Anything else is replaced by a generated id, never truncated.
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
 def _engine_version() -> str:
@@ -41,14 +54,11 @@ async def _scrape_active_requests(client: httpx.AsyncClient, engine_base_url: st
         resp = await client.get(f"{engine_base_url}/metrics", timeout=2.0)
         if resp.status_code != 200:
             return None
-        running = 0
-        waiting = 0
-        for line in resp.text.splitlines():
-            if line.startswith("vllm:num_requests_running "):
-                running = int(float(line.split()[-1]))
-            elif line.startswith("vllm:num_requests_waiting "):
-                waiting = int(float(line.split()[-1]))
-        return running + waiting
+        running = sum_metric(resp.text, "vllm:num_requests_running")
+        waiting = sum_metric(resp.text, "vllm:num_requests_waiting")
+        if running is None or waiting is None:
+            return None  # half-parsed scrape is not a drain signal
+        return int(running + waiting)  # non-finite samples already excluded above
     except Exception:
         return None
 
@@ -83,6 +93,7 @@ async def _health_poller(app: FastAPI) -> None:
 def create_app(args: RunnerArgs) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):  # type: ignore[no-untyped-def]
+        check_weights(args.model)  # env-read default; no allow_unsafe argument here (#336)
         app.state.status = st.RunnerStatus()
         app.state.engine = VllmEngine(args)
         app.state.client = httpx.AsyncClient()
@@ -98,6 +109,42 @@ def create_app(args: RunnerArgs) -> FastAPI:
             await app.state.client.aclose()
 
     app = FastAPI(title="Sardeenz vLLM Runner", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def _request_id(request: Request, call_next):
+        """Adopt-or-generate the correlation id and echo it, logging only correlated calls (#342).
+
+        The control plane sends `x-request-id` on its lifecycle calls; engine polling
+        (`/health`) has no client request behind it, so it stays silent — otherwise every poll
+        would add a log line. The printf-style message keeps the id greppable next to the line.
+        An unhandled exception is rendered here as a 500 that keeps the id and logs one
+        correlated traceback line (#388).
+        """
+        raw = request.headers.get("x-request-id")
+        inbound = raw if raw and _REQUEST_ID_RE.fullmatch(raw) else None
+        rid = inbound or str(uuid.uuid4())
+        request.state.request_id = rid
+        try:
+            response = await call_next(request)
+        except ClientDisconnect:
+            # Peer abort, not a server fault: let the server layer close the connection (#388).
+            raise
+        except Exception:
+            log.exception(
+                "%s %s failed request_id=%s", request.method, request.url.path, rid
+            )
+            response = _error(500, "INTERNAL_ERROR", "Internal Server Error")
+        else:
+            if inbound:
+                log.info(
+                    "%s %s -> %d request_id=%s",
+                    request.method,
+                    request.url.path,
+                    response.status_code,
+                    rid,
+                )
+        response.headers["x-request-id"] = rid
+        return response
 
     def status() -> st.RunnerStatus:
         return app.state.status
@@ -122,7 +169,10 @@ def create_app(args: RunnerArgs) -> FastAPI:
     async def get_memory_report() -> JSONResponse:
         if status().state == st.STARTING:
             return _error(409, "MEMORY_UNAVAILABLE", "Runner is still starting")
-        report = memory_report(args.device_type)
+        # Blocking torch/kvcached reads must not stall the event loop that serves /health.
+        report = await asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(memory_report, args.device_type)
+        )
         # MemoryReport.devices is minItems:1 — if no device could be introspected, fail closed
         # rather than emit a contract-invalid empty array.
         if not report["devices"]:
@@ -149,7 +199,11 @@ def create_app(args: RunnerArgs) -> FastAPI:
         if active is not None and active > 0:
             return _error(409, "NOT_READY", "Runner has active requests")
 
-        freed = sum(d["memoryUsedBytes"] for d in memory_report(args.device_type)["devices"])
+        # Blocking torch/kvcached reads must not stall the event loop that serves /health.
+        report = await asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(memory_report, args.device_type)
+        )
+        freed = sum(d["memoryUsedBytes"] for d in report["devices"])
         try:
             await app.state.engine.sleep(app.state.client, st.vllm_sleep_level(level))
         except httpx.HTTPError as exc:

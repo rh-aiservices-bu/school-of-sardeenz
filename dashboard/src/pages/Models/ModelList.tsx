@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useNavigate, useSearchParams, Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   PageSection,
   Content,
@@ -31,6 +32,7 @@ import {
   DropdownList,
   Pagination,
   Checkbox,
+  SearchInput,
 } from '@patternfly/react-core';
 import { Table, Thead, Tbody, Tr, Th, Td, type ThProps } from '@patternfly/react-table';
 import { EllipsisVIcon, LockIcon, CubesIcon } from '@patternfly/react-icons';
@@ -50,6 +52,8 @@ import { StateLabel } from '../../components/StateLabel';
 import { formatBytes, formatRelativeTime } from '../../utils/format';
 import { useAuth } from '../../contexts/AuthContext';
 import { canDeleteModelRow } from './deleteGating';
+import { ModelExportMenu } from './ModelExportMenu';
+import { ModelImportModal } from './ModelImportModal';
 
 type SortField = 'modelName' | 'state' | 'currentMemory' | 'lastInferenceAt';
 type SortDirection = 'asc' | 'desc';
@@ -105,6 +109,7 @@ export function ModelList() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { isAdmin } = useAuth();
+  const queryClient = useQueryClient();
   const { data: models, isLoading, error } = useModels();
   const sleepModel = useSleepModel();
   const wakeModel = useWakeModel();
@@ -130,6 +135,9 @@ export function ModelList() {
   const [runnerFilterOpen, setRunnerFilterOpen] = useState(false);
   const [selectedRunners, setSelectedRunners] = useState<string[]>([]);
 
+  // Name search — local-only; the URL-backed filter stays `?state=`.
+  const [searchTerm, setSearchTerm] = useState('');
+
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
@@ -151,6 +159,7 @@ export function ModelList() {
 
   // Mutation error
   const [mutationError, setMutationError] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -187,12 +196,25 @@ export function ModelList() {
     setCurrentPage(1);
   };
 
+  const onSearchChange = (value: string) => {
+    setSearchTerm(value);
+    setCurrentPage(1);
+  };
+
   // Unique runner types from all models
   const allRunnerTypes = [...new Set((models ?? []).map((m) => m.runnerType))].sort();
+
+  const normalizedSearch = searchTerm.trim().toLowerCase();
 
   const filteredAndSorted = (models ?? [])
     .filter((m) => selectedStates.length === 0 || selectedStates.includes(m.state))
     .filter((m) => selectedRunners.length === 0 || selectedRunners.includes(m.runnerType))
+    .filter(
+      (m) =>
+        normalizedSearch === '' ||
+        m.modelName.toLowerCase().includes(normalizedSearch) ||
+        (m.displayName ?? '').toLowerCase().includes(normalizedSearch),
+    )
     .sort((a, b) => {
       let cmp = 0;
       switch (sortField) {
@@ -400,13 +422,9 @@ export function ModelList() {
     );
   }
 
-  const isEmpty =
-    filteredAndSorted.length === 0 &&
-    selectedStates.length === 0 &&
-    selectedRunners.length === 0 &&
-    (models ?? []).length === 0;
-
-  const isFiltered = selectedStates.length > 0 || selectedRunners.length > 0;
+  const isFiltered =
+    selectedStates.length > 0 || selectedRunners.length > 0 || normalizedSearch !== '';
+  const isEmpty = (models ?? []).length === 0 && !isFiltered;
   const hasNoResults = filteredAndSorted.length === 0 && isFiltered;
 
   const paginationComponent = (variant: 'top' | 'bottom') => (
@@ -508,6 +526,18 @@ export function ModelList() {
             </ToolbarGroup>
           )}
 
+          {/* Search by model name / display name */}
+          <ToolbarItem style={{ minWidth: '16rem' }}>
+            <SearchInput
+              aria-label={t('list.search.ariaLabel')}
+              placeholder={t('list.search.placeholder')}
+              value={searchTerm}
+              onChange={(_ev, value) => onSearchChange(value)}
+              onClear={() => onSearchChange('')}
+              resetButtonLabel={t('list.search.clear')}
+            />
+          </ToolbarItem>
+
           {/* State filter */}
           <ToolbarItem>
             <ToolbarFilter
@@ -603,6 +633,20 @@ export function ModelList() {
             </ToolbarItem>
           )}
 
+          {!isEmpty && (
+            <ToolbarItem align={{ default: 'alignEnd' }}>
+              <ModelExportMenu onError={setMutationError} />
+            </ToolbarItem>
+          )}
+
+          {isAdmin && (
+            <ToolbarItem align={{ default: 'alignEnd' }}>
+              <Button variant="secondary" onClick={() => setImportOpen(true)}>
+                {t('import.openButton')}
+              </Button>
+            </ToolbarItem>
+          )}
+
           {isAdmin && (
             <ToolbarItem align={{ default: 'alignEnd' }}>
               <Button variant="primary" onClick={() => void navigate('/models/deploy')}>
@@ -627,6 +671,7 @@ export function ModelList() {
                 <Button variant="primary" onClick={() => void navigate('/models/deploy')}>
                   {t('deploy.title')}
                 </Button>
+                <ModelExportMenu onError={setMutationError} />
               </EmptyStateActions>
             </EmptyStateFooter>
           )}
@@ -641,6 +686,7 @@ export function ModelList() {
                 onClick={() => {
                   setSelectedStates([]);
                   setSelectedRunners([]);
+                  setSearchTerm('');
                 }}
               >
                 {tCommon('actions.clearFilters')}
@@ -650,215 +696,237 @@ export function ModelList() {
         </EmptyState>
       ) : (
         <>
-          <Table aria-label={t('list.heading')} variant="compact">
-            <Thead>
-              <Tr>
-                {isAdmin && (
+          <div style={{ overflowX: 'auto' }}>
+            <Table aria-label={t('list.heading')} variant="compact">
+              <Thead>
+                <Tr>
+                  {isAdmin && (
+                    <Th
+                      select={{
+                        onSelect: toggleSelectAll,
+                        isSelected: allPageSelected,
+                        isHeaderSelectDisabled: paginatedModels.length === 0,
+                      }}
+                      aria-label={tCommon('actions.selectAll')}
+                    />
+                  )}
+                  <Th sort={getSortParams('modelName')}>{t('list.table.modelName')}</Th>
+                  <Th sort={getSortParams('state')}>{t('list.table.state')}</Th>
+                  <Th>{t('list.table.runner')}</Th>
+                  <Th>{t('list.table.worker')}</Th>
+                  <Th>{t('list.instances.columnHeader')}</Th>
                   <Th
-                    select={{
-                      onSelect: toggleSelectAll,
-                      isSelected: allPageSelected,
-                      isHeaderSelectDisabled: paginatedModels.length === 0,
-                    }}
-                    aria-label={tCommon('actions.selectAll')}
-                  />
-                )}
-                <Th sort={getSortParams('modelName')}>{t('list.table.modelName')}</Th>
-                <Th sort={getSortParams('state')}>{t('list.table.state')}</Th>
-                <Th>{t('list.table.runner')}</Th>
-                <Th>{t('list.table.worker')}</Th>
-                <Th>{t('list.instances.columnHeader')}</Th>
-                <Th sort={getSortParams('currentMemory')}>{t('list.table.memory')}</Th>
-                <Th sort={getSortParams('lastInferenceAt')}>{t('list.table.lastInference')}</Th>
-                <Th>{t('list.table.pinned')}</Th>
-                {isAdmin && (
-                  <Th aria-label={t('list.table.actions')}>
-                    <span className="pf-v6-screen-reader">{t('list.table.actions')}</span>
+                    modifier="nowrap"
+                    style={{ minWidth: '10ch' }}
+                    sort={getSortParams('currentMemory')}
+                  >
+                    {t('list.table.memory')}
                   </Th>
-                )}
-              </Tr>
-            </Thead>
-            <Tbody>
-              {paginatedModels.map((model) => {
-                const current = model.currentMemory;
-                const workerIds = model.workerIds ?? (model.workerId ? [model.workerId] : []);
+                  <Th
+                    modifier="nowrap"
+                    style={{ minWidth: '16ch' }}
+                    sort={getSortParams('lastInferenceAt')}
+                  >
+                    {t('list.table.lastInference')}
+                  </Th>
+                  <Th>{t('list.table.pinned')}</Th>
+                  {isAdmin && (
+                    <Th aria-label={t('list.table.actions')}>
+                      <span className="pf-v6-screen-reader">{t('list.table.actions')}</span>
+                    </Th>
+                  )}
+                </Tr>
+              </Thead>
+              <Tbody>
+                {paginatedModels.map((model) => {
+                  const current = model.currentMemory;
+                  const workerIds = model.workerIds ?? (model.workerId ? [model.workerId] : []);
 
-                return (
-                  <Tr key={model.modelName}>
-                    {isAdmin && (
-                      <Td
-                        select={{
-                          rowIndex: paginatedModels.indexOf(model),
-                          onSelect: () => toggleSelectModel(model.modelName),
-                          isSelected: selectedModelNames.has(model.modelName),
-                        }}
-                      />
-                    )}
-                    <Td dataLabel={t('list.table.modelName')}>
-                      <Link to={`/models/${encodeURIComponent(model.modelName)}`}>
-                        {model.displayName ?? model.modelName}
-                      </Link>
-                      {model.displayName && (
-                        <div
-                          style={{
-                            fontSize: 'var(--pf-t--global--font--size--xs)',
-                            color: 'var(--pf-t--global--text--color--subtle)',
+                  return (
+                    <Tr key={model.modelName}>
+                      {isAdmin && (
+                        <Td
+                          select={{
+                            rowIndex: paginatedModels.indexOf(model),
+                            onSelect: () => toggleSelectModel(model.modelName),
+                            isSelected: selectedModelNames.has(model.modelName),
                           }}
-                        >
-                          {model.modelName}
-                        </div>
+                        />
                       )}
-                    </Td>
-                    <Td dataLabel={t('list.table.state')}>
-                      <StateLabel state={model.state} />
-                    </Td>
-                    <Td dataLabel={t('list.table.runner')}>{model.runtimeModule ?? '—'}</Td>
-                    <Td dataLabel={t('list.table.worker')}>
-                      {workerIds.length > 0
-                        ? workerIds.map((workerId) => (
-                            <div key={workerId}>
-                              <Link to={`/workers/${encodeURIComponent(workerId)}`}>
-                                {workerId}
-                              </Link>
-                            </div>
-                          ))
-                        : '—'}
-                    </Td>
-                    <Td dataLabel={t('list.instances.columnHeader')}>
-                      <Link to={`/models/${encodeURIComponent(model.modelName)}`}>
-                        {t('list.instances.count', { count: model.instanceCount })}
-                      </Link>
-                    </Td>
-                    <Td dataLabel={t('list.table.memory')}>
-                      {current != null ? formatBytes(current) : '—'}
-                    </Td>
-                    <Td dataLabel={t('list.table.lastInference')}>
-                      {formatRelativeTime(model.lastInferenceAt)}
-                    </Td>
-                    <Td dataLabel={t('list.table.pinned')}>
-                      {model.pinned ? <LockIcon aria-label={t('list.table.pinned')} /> : null}
-                    </Td>
-                    {isAdmin && (
-                      <Td dataLabel={t('list.table.actions')} isActionCell>
-                        <Dropdown
-                          isOpen={openMenuId === model.modelName}
-                          onSelect={() => setOpenMenuId(null)}
-                          onOpenChange={(isOpen) => {
-                            if (!isOpen) setOpenMenuId(null);
-                          }}
-                          toggle={(toggleRef) => (
-                            <MenuToggle
-                              ref={toggleRef}
-                              variant="plain"
-                              onClick={() =>
-                                setOpenMenuId(
-                                  openMenuId === model.modelName ? null : model.modelName,
-                                )
-                              }
-                              isExpanded={openMenuId === model.modelName}
-                              aria-label={`Actions for ${model.modelName}`}
-                            >
-                              <EllipsisVIcon />
-                            </MenuToggle>
-                          )}
-                          popperProps={{ position: 'right' }}
-                        >
-                          <DropdownList>
-                            {model.state !== ModelLifecycleState.STOPPED && (
-                              <DropdownItem
-                                key="add-instance"
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  handleAddInstance(model);
-                                }}
-                              >
-                                {t('list.addInstance.menuItem')}
-                              </DropdownItem>
-                            )}
-                            {model.state === ModelLifecycleState.ACTIVE && (
-                              <DropdownItem
-                                key="sleep"
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  setSleepConfirmModel(model);
-                                }}
-                              >
-                                {t('list.sleep.menuItem')}
-                              </DropdownItem>
-                            )}
-                            {model.state === ModelLifecycleState.SLEEPING && (
-                              <DropdownItem
-                                key="wake"
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  handleWake(model);
-                                }}
-                              >
-                                {t('list.wake.menuItem')}
-                              </DropdownItem>
-                            )}
-                            <DropdownItem
-                              key="modify"
-                              isDisabled={model.state !== ModelLifecycleState.STOPPED}
-                              onClick={() => {
-                                if (model.state !== ModelLifecycleState.STOPPED) return;
-                                setOpenMenuId(null);
-                                void navigate(
-                                  `/models/${encodeURIComponent(model.modelName)}/edit`,
-                                );
-                              }}
-                            >
-                              {t('list.edit.menuItem')}
-                            </DropdownItem>
-                            {model.state === ModelLifecycleState.STOPPED && (
-                              <DropdownItem
-                                key="start"
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  handleStart(model);
-                                }}
-                              >
-                                {t('list.start.menuItem')}
-                              </DropdownItem>
-                            )}
-                            {(model.state === ModelLifecycleState.ACTIVE ||
-                              model.state === ModelLifecycleState.STARTING ||
-                              model.state === ModelLifecycleState.SLEEPING ||
-                              model.state === ModelLifecycleState.ERROR) && (
-                              <DropdownItem
-                                key="stop"
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  setStopConfirmModel(model);
-                                }}
-                              >
-                                {t('list.stop.menuItem')}
-                              </DropdownItem>
-                            )}
-                            {canDeleteModelRow(model.state) && (
-                              <DropdownItem
-                                key="delete"
-                                isDanger
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  setDeleteConfirmModel(model);
-                                }}
-                              >
-                                {t('list.delete.menuItem')}
-                              </DropdownItem>
-                            )}
-                          </DropdownList>
-                        </Dropdown>
+                      <Td dataLabel={t('list.table.modelName')}>
+                        <Link to={`/models/${encodeURIComponent(model.modelName)}`}>
+                          {model.displayName ?? model.modelName}
+                        </Link>
+                        {model.displayName && (
+                          <div
+                            style={{
+                              fontSize: 'var(--pf-t--global--font--size--xs)',
+                              color: 'var(--pf-t--global--text--color--subtle)',
+                            }}
+                          >
+                            {model.modelName}
+                          </div>
+                        )}
                       </Td>
-                    )}
-                  </Tr>
-                );
-              })}
-            </Tbody>
-          </Table>
+                      <Td dataLabel={t('list.table.state')}>
+                        <StateLabel state={model.state} />
+                      </Td>
+                      <Td dataLabel={t('list.table.runner')}>{model.runtimeModule ?? '—'}</Td>
+                      <Td dataLabel={t('list.table.worker')}>
+                        {workerIds.length > 0
+                          ? workerIds.map((workerId) => (
+                              <div key={workerId}>
+                                <Link to={`/workers/${encodeURIComponent(workerId)}`}>
+                                  {workerId}
+                                </Link>
+                              </div>
+                            ))
+                          : '—'}
+                      </Td>
+                      <Td dataLabel={t('list.instances.columnHeader')}>
+                        <Link to={`/models/${encodeURIComponent(model.modelName)}`}>
+                          {t('list.instances.count', { count: model.instanceCount })}
+                        </Link>
+                      </Td>
+                      <Td
+                        dataLabel={t('list.table.memory')}
+                        modifier="nowrap"
+                        style={{ minWidth: '10ch' }}
+                      >
+                        {current != null ? formatBytes(current) : '—'}
+                      </Td>
+                      <Td
+                        dataLabel={t('list.table.lastInference')}
+                        modifier="nowrap"
+                        style={{ minWidth: '16ch' }}
+                      >
+                        {formatRelativeTime(model.lastInferenceAt)}
+                      </Td>
+                      <Td dataLabel={t('list.table.pinned')}>
+                        {model.pinned ? <LockIcon aria-label={t('list.table.pinned')} /> : null}
+                      </Td>
+                      {isAdmin && (
+                        <Td dataLabel={t('list.table.actions')} isActionCell>
+                          <Dropdown
+                            isOpen={openMenuId === model.modelName}
+                            onSelect={() => setOpenMenuId(null)}
+                            onOpenChange={(isOpen) => {
+                              if (!isOpen) setOpenMenuId(null);
+                            }}
+                            toggle={(toggleRef) => (
+                              <MenuToggle
+                                ref={toggleRef}
+                                variant="plain"
+                                onClick={() =>
+                                  setOpenMenuId(
+                                    openMenuId === model.modelName ? null : model.modelName,
+                                  )
+                                }
+                                isExpanded={openMenuId === model.modelName}
+                                aria-label={`Actions for ${model.modelName}`}
+                              >
+                                <EllipsisVIcon />
+                              </MenuToggle>
+                            )}
+                            popperProps={{ position: 'right' }}
+                          >
+                            <DropdownList>
+                              {model.state !== ModelLifecycleState.STOPPED && (
+                                <DropdownItem
+                                  key="add-instance"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    handleAddInstance(model);
+                                  }}
+                                >
+                                  {t('list.addInstance.menuItem')}
+                                </DropdownItem>
+                              )}
+                              {model.state === ModelLifecycleState.ACTIVE && (
+                                <DropdownItem
+                                  key="sleep"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    setSleepConfirmModel(model);
+                                  }}
+                                >
+                                  {t('list.sleep.menuItem')}
+                                </DropdownItem>
+                              )}
+                              {model.state === ModelLifecycleState.SLEEPING && (
+                                <DropdownItem
+                                  key="wake"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    handleWake(model);
+                                  }}
+                                >
+                                  {t('list.wake.menuItem')}
+                                </DropdownItem>
+                              )}
+                              <DropdownItem
+                                key="modify"
+                                isDisabled={model.state !== ModelLifecycleState.STOPPED}
+                                onClick={() => {
+                                  if (model.state !== ModelLifecycleState.STOPPED) return;
+                                  setOpenMenuId(null);
+                                  void navigate(
+                                    `/models/${encodeURIComponent(model.modelName)}/edit`,
+                                  );
+                                }}
+                              >
+                                {t('list.edit.menuItem')}
+                              </DropdownItem>
+                              {model.state === ModelLifecycleState.STOPPED && (
+                                <DropdownItem
+                                  key="start"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    handleStart(model);
+                                  }}
+                                >
+                                  {t('list.start.menuItem')}
+                                </DropdownItem>
+                              )}
+                              {(model.state === ModelLifecycleState.ACTIVE ||
+                                model.state === ModelLifecycleState.STARTING ||
+                                model.state === ModelLifecycleState.SLEEPING ||
+                                model.state === ModelLifecycleState.ERROR) && (
+                                <DropdownItem
+                                  key="stop"
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    setStopConfirmModel(model);
+                                  }}
+                                >
+                                  {t('list.stop.menuItem')}
+                                </DropdownItem>
+                              )}
+                              {canDeleteModelRow(model.state) && (
+                                <DropdownItem
+                                  key="delete"
+                                  isDanger
+                                  onClick={() => {
+                                    setOpenMenuId(null);
+                                    setDeleteConfirmModel(model);
+                                  }}
+                                >
+                                  {t('list.delete.menuItem')}
+                                </DropdownItem>
+                              )}
+                            </DropdownList>
+                          </Dropdown>
+                        </Td>
+                      )}
+                    </Tr>
+                  );
+                })}
+              </Tbody>
+            </Table>
+          </div>
 
-          {/* Pagination bottom */}
-          {paginationComponent('bottom')}
+          {/* Pagination bottom — only when the results span more than one page */}
+          {totalItems > pageSize && paginationComponent('bottom')}
         </>
       )}
 
@@ -961,6 +1029,12 @@ export function ModelList() {
           </Button>
         </ModalFooter>
       </Modal>
+
+      <ModelImportModal
+        isOpen={importOpen}
+        onClose={() => setImportOpen(false)}
+        onFinished={() => void queryClient.invalidateQueries({ queryKey: ['models'] })}
+      />
 
       {/* Bulk delete confirmation modal */}
       <Modal

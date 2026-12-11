@@ -7,6 +7,8 @@ resources:
   - service.yaml
   - admin-service.yaml
   - deployment.yaml
+  - poddisruptionbudget.yaml
+  - networkpolicy.yaml
 
 labels:
   - pairs:

@@ -8,6 +8,23 @@
       "title": "No workers registered",
       "body": "Workers appear here once they connect and register with the control plane."
     },
+    "emptyFiltered": {
+      "title": "No workers match the filters",
+      "body": "Try adjusting or clearing the search and status filter."
+    },
+    "search": {
+      "ariaLabel": "Search workers by ID",
+      "placeholder": "Search by worker ID"
+    },
+    "filter": {
+      "ariaLabel": "Filter workers by status",
+      "allStatuses": "All statuses",
+      "status": {
+        "ONLINE": "Online",
+        "DEGRADED": "Degraded",
+        "OFFLINE": "Offline"
+      }
+    },
     "table": {
       "workerId": "Worker ID",
       "status": "Status",
@@ -18,7 +35,8 @@
       "lastHeartbeat": "Last Heartbeat"
     },
     "deviceCount": "{{count}} GPU",
-    "deviceCount_plural": "{{count}} GPUs"
+    "deviceCount_one": "{{count}} GPU",
+    "deviceCount_other": "{{count}} GPUs"
   },
   "detail": {
     "errors": {
@@ -63,6 +81,13 @@
     "deviceModels": {
       "title": "Models on this device",
       "none": "No models assigned"
+    }
+  },
+  "fleet": {
+    "title": "Workers & GPUs",
+    "tabs": {
+      "workers": "Workers",
+      "placement": "Placement"
     }
   }
 }

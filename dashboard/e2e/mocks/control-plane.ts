@@ -8,6 +8,17 @@
 
 import Fastify, { type FastifyInstance } from 'fastify';
 import { EventEmitter } from 'node:events';
+import {
+  ModelImportAction,
+  ModelImportOperationState,
+  ModelImportState,
+  RebalanceRecommendationStatus,
+  RebalancingMode,
+  RebalancingSettingsSource,
+  RebalancingStatusPolicy,
+  PressuredDeviceRemedy,
+  WeightsPlacementState,
+} from '@sardeenz/types';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 
 // ---------------------------------------------------------------------------
@@ -118,6 +129,7 @@ export interface MockClusterMemory {
     workerId: string;
     devices: MockDeviceInfo[];
     models?: MockWorkerModelInfo[];
+    memorySource?: 'nvml' | 'simulated';
   }>;
   summary?: {
     totalBytes: number;
@@ -141,6 +153,9 @@ export interface MockCatalogItem {
   };
   status: { id: string; state: 'NOT_IMPORTED' | 'IMPORTING' | 'IMPORTED' | 'FAILED' };
   updateAvailable: boolean;
+  updateReason?: 'digest-changed' | 'shim-source-advanced' | 'unprovenanced';
+  catalogShimSource?: string;
+  importedShimSource?: string;
 }
 
 export interface MockRunnerCatalog {
@@ -161,6 +176,20 @@ export interface MockSseEvent {
 
 type MockNotification = ControlPlaneComponents['schemas']['Notification'];
 
+/** One weights placement (#373). */
+export type MockWeightsPlacement = ControlPlaneComponents['schemas']['WeightsPlacementStatus'];
+
+/** One directory's recorded placement provenance (#373). */
+export type MockWeightsProvenance = ControlPlaneComponents['schemas']['WeightsProvenance'];
+
+/** Rebalancing status and recommendation records (M29, ADR-045). */
+export type MockRebalancingStatus = ControlPlaneComponents['schemas']['RebalancingStatus'];
+export type MockRebalanceRecommendation =
+  ControlPlaneComponents['schemas']['RebalanceRecommendation'];
+
+/** One model import job, mirroring ModelImportStatus. */
+export type MockModelImport = ControlPlaneComponents['schemas']['ModelImportStatus'];
+
 // ---------------------------------------------------------------------------
 // State store
 // ---------------------------------------------------------------------------
@@ -175,6 +204,18 @@ interface MockState {
   clusterStatus: MockClusterStatus;
   clusterMemory: MockClusterMemory;
   catalog: MockRunnerCatalog;
+  /** Weights listing keyed by root-relative path (`''` is the root) — #370. */
+  weights: Record<string, ControlPlaneComponents['schemas']['WeightsListing']>;
+  /** Weights placements, newest first — #373. */
+  placements: MockWeightsPlacement[];
+  /** Provenance sidecars keyed by root-relative directory path — #373. */
+  provenance: Record<string, MockWeightsProvenance>;
+  /** Rebalancing status (M29). */
+  rebalancing: MockRebalancingStatus;
+  /** One-shot failure injected into the next apply/dismiss call. */
+  rebalancingFailNext: { status: number; body: unknown } | null;
+  imports: MockModelImport[];
+  importRequests: unknown[];
   notifications: MockNotification[];
   healthy: boolean;
   apiError: boolean;
@@ -189,6 +230,8 @@ export class MockControlPlane {
   private sseEmitter = new EventEmitter();
   private state: MockState;
   private _port = 0;
+  private placementSeq = 0;
+  private importSeq = 0;
 
   constructor() {
     this.app = Fastify({ logger: false });
@@ -210,6 +253,29 @@ export class MockControlPlane {
       },
       clusterMemory: { workers: [] },
       catalog: MockControlPlane.defaultCatalog(),
+      weights: {},
+      placements: [],
+      provenance: {},
+      rebalancing: {
+        settings: {
+          mode: RebalancingMode.off,
+          source: RebalancingSettingsSource.default,
+        },
+        policy: RebalancingStatusPolicy.pressure_relief,
+        thresholds: {
+          memoryThresholdPercent: 80,
+          memoryReleaseTargetPercent: 70,
+          poolThresholdPercent: 80,
+          poolReleaseTargetPercent: 70,
+          debounceTicks: 3,
+        },
+        breaker: { open: false, consecutiveFailures: 0 },
+        pressuredDevices: [],
+        recommendations: [],
+      },
+      rebalancingFailNext: null,
+      imports: [],
+      importRequests: [],
       notifications: [],
       healthy: true,
       apiError: false,
@@ -246,6 +312,42 @@ export class MockControlPlane {
   // Route registration
   // ---------------------------------------------------------------------------
 
+  private toExportYaml(doc: Record<string, unknown>): string {
+    const lines: string[] = [
+      `kind: ${String(doc.kind)}`,
+      `version: ${String(doc.version)}`,
+      `exportedAt: ${JSON.stringify(doc.exportedAt)}`,
+      'models:',
+    ];
+    for (const entry of (doc.models as Record<string, unknown>[]) ?? []) {
+      lines.push(`  - modelName: ${JSON.stringify(entry.modelName)}`);
+      for (const key of [
+        'displayName',
+        'servedModelName',
+        'runnerType',
+        'modelPath',
+        'requiredMemory',
+        'deviceType',
+        'tensorParallel',
+        'engineArgs',
+        'runtimeModule',
+        'pinned',
+        'allowCoLocation',
+        'allowUnsafeWeights',
+        'allowAutoMove',
+        'engineConfig',
+      ] as const) {
+        if (entry[key] !== undefined) {
+          const v = entry[key];
+          lines.push(
+            `    ${key}: ${typeof v === 'object' ? JSON.stringify(v) : JSON.stringify(v)}`,
+          );
+        }
+      }
+    }
+    return lines.join('\n') + '\n';
+  }
+
   private registerRoutes(): void {
     const app = this.app;
 
@@ -281,6 +383,14 @@ export class MockControlPlane {
       return reply.send({ ...model, instances });
     });
 
+    // Model-level startup-log sessions (#386). The real route validates the model name and
+    // answers 400 on a malformed one (control-plane/src/routes/model-logs.ts:31–45); the mock
+    // answers 200 for any name because every fixture name is valid — a deliberate divergence.
+    app.get<{ Params: { name: string } }>(
+      '/api/v1/models/:name/startup-logs',
+      async (_req, reply) => reply.send({ sessions: [] }),
+    );
+
     app.post('/api/v1/models', async (req, reply) => {
       const body = req.body as MockModelInfo;
       const existing = this.state.models.find((m) => m.modelName === body.modelName);
@@ -289,7 +399,7 @@ export class MockControlPlane {
         modelName: body.modelName,
         displayName: body.displayName,
         servedModelName: body.servedModelName,
-        state: 'PENDING',
+        state: ModelImportOperationState.PENDING,
         runnerType: body.runnerType ?? 'vllm',
         requiredMemory: body.requiredMemory ?? 0,
         // currentMemory intentionally absent (not 0) — mirrors the real contract, where it's
@@ -480,8 +590,279 @@ export class MockControlPlane {
       if (!runner) return reply.code(404).send({ error: 'not found' });
       runner.status = { id: runner.entry.id, state: 'NOT_IMPORTED' };
       runner.updateAvailable = false;
+      // Deleting drops the module's provenance too; a NOT_IMPORTED card must not keep a stale
+      // reason label or `Shim source:` line.
+      delete runner.updateReason;
+      delete runner.catalogShimSource;
+      delete runner.importedShimSource;
       return reply.code(204).send();
     });
+
+    // Weights browser (#370) — the standalone Weights page and the deploy-form folder picker.
+    app.get<{ Querystring: { path?: string } }>('/api/v1/weights', async (req, reply) => {
+      const path = req.query.path ?? '';
+      const listing = this.state.weights[path];
+      if (listing) return reply.send(listing);
+      return reply.send({
+        root: '/weights',
+        path: path ? `/weights/${path}` : '/weights',
+        relativePath: path,
+        entries: [],
+      });
+    });
+
+    // Weights placements (#373) — the Weights page's placement surface.
+    app.get('/api/v1/weights/placements', async (_req, reply) => {
+      return reply.send(this.state.placements);
+    });
+
+    app.post<{ Body: { reference: string; name: string } }>(
+      '/api/v1/weights/placements',
+      async (req, reply) => {
+        const placement: MockWeightsPlacement = {
+          id: `placement-${++this.placementSeq}`,
+          name: req.body.name,
+          reference: req.body.reference,
+          state: WeightsPlacementState.PULLING,
+          percentComplete: 0,
+          startedAt: new Date().toISOString(),
+        };
+        this.state.placements = [placement, ...this.state.placements];
+        return reply.code(202).send(placement);
+      },
+    );
+
+    app.delete<{ Params: { id: string } }>('/api/v1/weights/placements/:id', async (req, reply) => {
+      const placement = this.state.placements.find((row) => row.id === req.params.id);
+      if (!placement) return reply.code(404).send({ error: 'not found' });
+      placement.state = WeightsPlacementState.CANCELLED;
+      placement.finishedAt = new Date().toISOString();
+      return reply.send(placement);
+    });
+
+    // Rebalancing (M29, ADR-045) — the Rebalancing page.
+    app.get('/api/v1/rebalancing', async (_req, reply) => {
+      return reply.send(this.state.rebalancing);
+    });
+
+    app.put<{ Body: { mode?: unknown } | undefined }>(
+      '/api/v1/rebalancing/mode',
+      async (req, reply) => {
+        const mode = req.body?.mode;
+        if (
+          typeof mode !== 'string' ||
+          !(Object.values(RebalancingMode) as string[]).includes(mode)
+        ) {
+          return reply.code(400).send({ error: 'invalid mode', code: 'INVALID_REQUEST' });
+        }
+        const settings = {
+          mode: mode as RebalancingMode,
+          source: RebalancingSettingsSource.stored,
+          updatedAt: new Date().toISOString(),
+          updatedBy: (req.headers['x-sardeenz-actor'] as string | undefined) ?? 'service',
+        };
+        this.state.rebalancing = { ...this.state.rebalancing, settings };
+        return reply.send(settings);
+      },
+    );
+
+    for (const action of ['apply', 'dismiss'] as const) {
+      app.post<{ Params: { id: string } }>(
+        `/api/v1/rebalancing/recommendations/:id/${action}`,
+        async (req, reply) => {
+          const injected = this.state.rebalancingFailNext;
+          if (injected) {
+            this.state.rebalancingFailNext = null;
+            return reply.code(injected.status).send(injected.body);
+          }
+          const record = this.state.rebalancing.recommendations.find((r) => r.id === req.params.id);
+          if (!record) {
+            return reply.code(404).send({
+              error: 'recommendation not found',
+              code: 'REBALANCE_RECOMMENDATION_NOT_FOUND',
+            });
+          }
+          if (record.status !== RebalanceRecommendationStatus.PROPOSED) {
+            return reply.code(409).send({
+              error: 'recommendation is not proposed',
+              code: 'INVALID_STATE',
+              details: { reason: 'recommendation-not-proposed' },
+            });
+          }
+          record.updatedAt = new Date().toISOString();
+          const device = this.state.rebalancing.pressuredDevices.find(
+            (d) => d.recommendationId === record.id,
+          );
+          if (action === 'apply') {
+            record.status = RebalanceRecommendationStatus.APPLYING;
+            record.initiatedBy =
+              (req.headers['x-sardeenz-actor'] as string | undefined) ?? 'service';
+            if (device) device.remedy = PressuredDeviceRemedy.moving;
+            return reply.code(202).send(record);
+          }
+          record.status = RebalanceRecommendationStatus.DISMISSED;
+          if (device) device.remedy = PressuredDeviceRemedy.dismissed;
+          return reply.send(record);
+        },
+      );
+    }
+
+    // Model export / import (config-only; placement/metrics omitted)
+    app.get<{ Querystring: { format?: string | string[] } }>(
+      '/api/v1/model-export',
+      async (req, reply) => {
+        const format = req.query.format === 'yaml' ? 'yaml' : 'json';
+        const doc: Record<string, unknown> = {
+          kind: 'SardeenzModelList',
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          models: this.state.models.map((m) => ({
+            modelName: m.modelName,
+            displayName: m.displayName,
+            servedModelName: m.servedModelName,
+            runnerType: m.runnerType,
+            modelPath: `/weights/${m.modelName}`,
+            requiredMemory: m.requiredMemory,
+            tensorParallel: 1,
+            runtimeModule: 'vllm-0.21',
+            pinned: false,
+            allowCoLocation: false,
+            allowUnsafeWeights: false,
+          })),
+        };
+        return format === 'yaml'
+          ? reply.type('application/yaml; charset=utf-8').send(this.toExportYaml(doc))
+          : reply.send(doc);
+      },
+    );
+
+    app.post('/api/v1/model-imports', async (req, reply) => {
+      const body = req.body as { mode?: string; onExisting?: string; document?: string };
+      const doc = String(body?.document ?? '');
+      this.state.importRequests.push(body);
+      const kindOk = /\bkind:\s*SardeenzModelList\b/.test(doc) || doc.includes('"kind"');
+      if (!kindOk) {
+        return reply.code(400).send({
+          error: 'Import document is invalid',
+          code: 'IMPORT_DOCUMENT_INVALID',
+          details: {
+            reason: 'invalid',
+            errors: [{ index: -1, field: 'kind', message: 'kind must be SardeenzModelList' }],
+          },
+        });
+      }
+      let entries: { modelName: string }[] = [];
+      try {
+        const json: unknown = JSON.parse(doc);
+        if (
+          json !== null &&
+          typeof json === 'object' &&
+          'models' in json &&
+          Array.isArray(json.models)
+        ) {
+          entries = json.models as { modelName: string }[];
+        }
+      } catch {
+        for (const m of doc.matchAll(/^\s*-\s*modelName:\s*"?([^"\n]+)"?\s*$/gm))
+          entries.push({ modelName: m[1].trim() });
+      }
+      const inventory = new Set(this.state.models.map((m) => m.modelName));
+      const ops: MockModelImport['operations'] = [];
+      const mode = body?.mode ?? 'MERGE';
+      const onExisting = body?.onExisting ?? 'KEEP';
+      if (mode === 'REPLACE_ALL') {
+        for (const name of inventory)
+          ops.push({
+            modelName: name,
+            action: ModelImportAction.DELETE,
+            state: ModelImportOperationState.PENDING,
+          });
+        for (const e of entries)
+          ops.push({
+            modelName: e.modelName,
+            action: ModelImportAction.CREATE,
+            state: ModelImportOperationState.PENDING,
+          });
+      } else if (onExisting === 'KEEP') {
+        // CREATEs first in document order, then SKIPs in document order (spec §2).
+        for (const e of entries)
+          if (!inventory.has(e.modelName))
+            ops.push({
+              modelName: e.modelName,
+              action: ModelImportAction.CREATE,
+              state: ModelImportOperationState.PENDING,
+            });
+        for (const e of entries)
+          if (inventory.has(e.modelName))
+            ops.push({
+              modelName: e.modelName,
+              action: ModelImportAction.SKIP,
+              state: ModelImportOperationState.PENDING,
+            });
+      } else {
+        for (const name of inventory)
+          if (entries.some((e) => e.modelName === name))
+            ops.push({
+              modelName: name,
+              action: ModelImportAction.DELETE,
+              state: ModelImportOperationState.PENDING,
+            });
+        for (const e of entries)
+          ops.push({
+            modelName: e.modelName,
+            action: ModelImportAction.CREATE,
+            state: ModelImportOperationState.PENDING,
+          });
+      }
+      const deletes = ops.filter((op) => op.action === ModelImportAction.DELETE).length;
+      const creates = ops.filter((op) => op.action === ModelImportAction.CREATE).length;
+      const skips = ops.filter((op) => op.action === ModelImportAction.SKIP).length;
+      const rec: MockModelImport = {
+        importId: `import-${++this.importSeq}`,
+        state: ModelImportState.RUNNING,
+        mode: mode as never,
+        onExisting: onExisting as never,
+        startedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        operations: ops.map((op) =>
+          op.action === ModelImportAction.SKIP ? { ...op, state: 'SKIPPED' as never } : op,
+        ),
+        summary: {
+          delete: { planned: deletes, succeeded: 0, failed: 0 },
+          create: { planned: creates, succeeded: 0, failed: 0 },
+          skip: skips,
+        },
+      };
+      this.state.imports = [rec, ...this.state.imports];
+      return reply.code(202).send(rec);
+    });
+
+    app.get('/api/v1/model-imports', async (_req, reply) => {
+      return reply.send({ imports: this.state.imports });
+    });
+
+    app.get<{ Params: { importId: string } }>(
+      '/api/v1/model-imports/:importId',
+      async (req, reply) => {
+        const found = this.state.imports.find((row) => row.importId === req.params.importId);
+        if (!found)
+          return reply.code(404).send({
+            error: 'not found',
+            code: 'MODEL_IMPORT_NOT_FOUND',
+            details: { importId: req.params.importId },
+          });
+        return reply.send(found);
+      },
+    );
+
+    app.get<{ Querystring: { path?: string } }>(
+      '/api/v1/weights/provenance',
+      async (req, reply) => {
+        const provenance = this.state.provenance[req.query.path ?? ''];
+        if (!provenance) return reply.code(404).send({ error: 'no provenance recorded' });
+        return reply.send(provenance);
+      },
+    );
 
     // Notifications
     app.get('/api/v1/notifications', async (req, reply) => {
@@ -651,6 +1032,46 @@ export class MockControlPlane {
     this.state.catalog = catalog;
   }
 
+  /** Replace the weights listings returned by the control plane (#370), keyed by relativePath. */
+  setWeights(listings: Record<string, ControlPlaneComponents['schemas']['WeightsListing']>): void {
+    this.state.weights = listings;
+  }
+
+  /** Replace the placements list returned by the control plane (#373), newest first. */
+  setPlacements(placements: MockWeightsPlacement[]): void {
+    this.state.placements = placements;
+  }
+
+  /** Replace the provenance sidecars returned by the control plane (#373), keyed by relativePath. */
+  setProvenance(provenance: Record<string, MockWeightsProvenance>): void {
+    this.state.provenance = provenance;
+  }
+
+  /** Shallow-merge into the rebalancing status returned by the control plane (M29). */
+  setRebalancing(status: Partial<MockRebalancingStatus>): void {
+    this.state.rebalancing = { ...this.state.rebalancing, ...status };
+  }
+
+  /** Move one recommendation to another status (M29), as the control plane would on an event. */
+  setRecommendationStatus(
+    id: string,
+    status: RebalanceRecommendationStatus,
+    extra: Partial<MockRebalanceRecommendation> = {},
+  ): void {
+    const record = this.state.rebalancing.recommendations.find((r) => r.id === id);
+    if (!record) throw new Error(`no mock recommendation ${id}`);
+    Object.assign(record, extra, { status, updatedAt: new Date().toISOString() });
+  }
+
+  /** Fail the next apply/dismiss call once with this status and body (M29). */
+  failNextRebalancingAction(status: number, body: unknown): void {
+    this.state.rebalancingFailNext = { status, body };
+  }
+
+  getRebalancing(): Readonly<MockRebalancingStatus> {
+    return this.state.rebalancing;
+  }
+
   /** Replace the notification history returned by the control plane. */
   setNotifications(notifications: MockNotification[]): void {
     this.state.notifications = notifications;
@@ -669,6 +1090,83 @@ export class MockControlPlane {
   /** Push an SSE event to all connected clients. */
   pushEvent(event: MockSseEvent): void {
     this.sseEmitter.emit('event', event);
+  }
+
+  completeImport(failures: string[] = []): MockModelImport | undefined {
+    const rec = this.state.imports.find((row) => row.state === ModelImportState.RUNNING);
+    if (!rec) return undefined;
+    const now = new Date().toISOString();
+    for (const op of rec.operations) {
+      if (
+        op.state !== ModelImportOperationState.PENDING &&
+        op.state !== ModelImportOperationState.RUNNING
+      )
+        continue;
+      op.state = (failures.includes(op.modelName) ? 'FAILED' : 'SUCCEEDED') as never;
+      if (op.state === 'FAILED') (op as { message?: string }).message = 'failed';
+    }
+    const d = rec.operations.filter((op) => op.action === ModelImportAction.DELETE);
+    const c = rec.operations.filter((op) => op.action === ModelImportAction.CREATE);
+    rec.summary = {
+      delete: {
+        planned: d.length,
+        succeeded: d.filter((op) => op.state === ModelImportOperationState.SUCCEEDED).length,
+        failed: d.filter((op) => op.state === ModelImportOperationState.FAILED).length,
+      },
+      create: {
+        planned: c.length,
+        succeeded: c.filter((op) => op.state === ModelImportOperationState.SUCCEEDED).length,
+        failed: c.filter((op) => op.state === ModelImportOperationState.FAILED).length,
+      },
+      skip: rec.operations.filter((op) => op.action === ModelImportAction.SKIP).length,
+    };
+    rec.state =
+      rec.summary.delete.failed + rec.summary.create.failed > 0
+        ? ('PARTIAL' as never)
+        : ('SUCCEEDED' as never);
+    (rec as { finishedAt?: string; message?: string }).finishedAt = now;
+    rec.updatedAt = now;
+    (rec as { message?: string }).message = rec.state === 'SUCCEEDED' ? 'succeeded' : 'partial';
+    // apply model mutations
+    for (const op of rec.operations) {
+      if (op.state !== ModelImportOperationState.SUCCEEDED) continue;
+      if (op.action === ModelImportAction.DELETE) {
+        this.state.models = this.state.models.filter((m) => m.modelName !== op.modelName);
+        delete this.state.modelInstances[op.modelName];
+      } else if (op.action === ModelImportAction.CREATE) {
+        if (!this.state.models.some((m) => m.modelName === op.modelName)) {
+          const info = {
+            modelName: op.modelName,
+            state: 'STOPPED',
+            displayName: op.modelName,
+            runnerType: 'vllm',
+            requiredMemory: 1 << 30,
+            createdAt: now,
+          } as never;
+          this.state.models.push(info);
+          this.state.modelInstances[op.modelName] = [];
+        }
+      }
+    }
+    this.syncClusterStatus();
+    return rec;
+  }
+
+  importRequestCount(): number {
+    return this.state.importRequests.length;
+  }
+
+  /** Current model inventory held by the mock control plane (test inspection, read-only). */
+  getModels(): readonly MockModelInfo[] {
+    return this.state.models;
+  }
+
+  /**
+   * Most recently submitted import job, including the plan the mock derived from the request
+   * body (test inspection, read-only). `undefined` before the first submission.
+   */
+  lastImport(): MockModelImport | undefined {
+    return this.state.imports[0];
   }
 
   /** Reset to default empty state. */

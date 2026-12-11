@@ -1,90 +1,40 @@
 // @vitest-environment node
-import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Headers, Response, type BodyInit, type RequestInit } from 'undici';
+import { Headers, Response, type RequestInit } from 'undici';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CatalogEntry } from '../catalog-service.js';
 import { OrasImporter, type FetchFn, type RunFn } from '../sif-importer.js';
+import { registryFixture } from './fake-registry.js';
 
 const SIF_MEDIA_TYPE = 'application/vnd.sylabs.sif.layer.v1.sif';
-
-function sha256(contents: Uint8Array): string {
-  return `sha256:${createHash('sha256').update(contents).digest('hex')}`;
-}
 
 function fixture(contents = Buffer.from('a sufficiently interesting fake SIF payload')): {
   blob: Buffer;
   manifest: Buffer;
+  fetch: (chunked?: boolean) => FetchFn;
   entry: CatalogEntry;
 } {
-  const manifest = Buffer.from(
-    JSON.stringify({
-      schemaVersion: 2,
-      mediaType: 'application/vnd.oci.image.manifest.v1+json',
-      config: {
-        mediaType: 'application/vnd.sylabs.sif.config.v1+json',
-        size: 2,
-        digest: sha256(Buffer.from('{}')),
-      },
-      layers: [
-        {
-          mediaType: SIF_MEDIA_TYPE,
-          size: contents.length,
-          digest: sha256(contents),
-        },
-      ],
-    }),
-  );
-  const manifestDigest = sha256(manifest);
+  const base = registryFixture({ layer: contents, mediaType: SIF_MEDIA_TYPE });
   return {
-    blob: contents,
-    manifest,
+    blob: base.blob,
+    manifest: base.manifest,
+    fetch: (chunked = false) =>
+      registryFixture({ layer: contents, mediaType: SIF_MEDIA_TYPE, chunked }).fetchFn,
     entry: {
       id: 'vllm-test',
       title: 'vLLM test',
       description: 'test',
       runnerType: 'vllm',
       version: 'test',
-      image: `oras://registry.example/repository/vllm:test@${manifestDigest}`,
+      image: base.reference,
       sifName: 'vllm-test',
       protocol: 'openai' as CatalogEntry['protocol'],
       maxTensorParallelism: 1,
       kvCacheElasticSharing: false,
     },
   };
-}
-
-function successfulFetch(f: ReturnType<typeof fixture>, chunked = false): FetchFn {
-  return vi.fn((url: string) => {
-    if (url.includes('/manifests/')) {
-      return Promise.resolve(
-        new Response(f.manifest, {
-          status: 200,
-          headers: { 'content-type': 'application/vnd.oci.image.manifest.v1+json' },
-        }),
-      );
-    }
-    if (url.includes('/blobs/')) {
-      const body: BodyInit = chunked
-        ? (async function* () {
-            await Promise.resolve();
-            yield f.blob.subarray(0, f.blob.length / 4);
-            yield f.blob.subarray(f.blob.length / 4, f.blob.length / 2);
-            yield f.blob.subarray(f.blob.length / 2, (f.blob.length * 3) / 4);
-            yield f.blob.subarray((f.blob.length * 3) / 4);
-          })()
-        : f.blob;
-      return Promise.resolve(
-        new Response(body, {
-          status: 200,
-          headers: { 'content-length': String(f.blob.length) },
-        }),
-      );
-    }
-    throw new Error(`Unexpected URL: ${url}`);
-  });
 }
 
 describe('OrasImporter', () => {
@@ -103,7 +53,7 @@ describe('OrasImporter', () => {
   it('streams the SIF layer, reports byte progress, and verifies the completed file', async () => {
     const f = fixture(Buffer.alloc(256 * 1024, 0x5a));
     const run = vi.fn<RunFn>(() => Promise.resolve({ code: 0, stderr: '' }));
-    const fetchFn = successfulFetch(f, true);
+    const fetchFn = f.fetch(true);
     const progress: number[] = [];
     const importer = new OrasImporter({ apptainerBin: 'apptainer', verifySif: true }, run, fetchFn);
 
@@ -126,7 +76,7 @@ describe('OrasImporter', () => {
     const importer = new OrasImporter(
       { apptainerBin: 'apptainer', verifySif: false },
       run,
-      successfulFetch(f),
+      f.fetch(),
     );
 
     await importer.import(f.entry, { tmpPath, onProgress: () => {} });
@@ -248,7 +198,7 @@ describe('OrasImporter', () => {
     const importer = new OrasImporter(
       { apptainerBin: 'apptainer', verifySif: true },
       run,
-      successfulFetch(f),
+      f.fetch(),
     );
 
     await expect(importer.import(f.entry, { tmpPath, onProgress: () => {} })).rejects.toThrow(
@@ -258,7 +208,7 @@ describe('OrasImporter', () => {
 
   it('rejects non-ORAS and unpinned references before making a request', async () => {
     const f = fixture();
-    const fetchFn = successfulFetch(f);
+    const fetchFn = f.fetch();
     const importer = new OrasImporter(
       { apptainerBin: 'apptainer', verifySif: false },
       vi.fn(),

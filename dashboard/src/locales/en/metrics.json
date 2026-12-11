@@ -48,5 +48,8 @@
   "customRangeStartTime": "Start time",
   "customRangeEnd": "End",
   "customRangeEndTime": "End time",
-  "customRangeInvalid": "End must be after start"
+  "customRangeInvalid": "End must be after start",
+  "series": {
+    "failedRequests": "failed requests"
+  }
 }
