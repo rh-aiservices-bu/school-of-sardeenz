@@ -24,7 +24,7 @@ or a workstation if the original environment is lost. It is refreshed as work pr
 | #418  | integrated, accepted                                                   | `d38c6a2`            |
 | #420  | integrated (3 review rounds); verification + acceptance pending        | `5cab1d7`            |
 | #422  | integrated; verification pending                                       | `a1d5b59`            |
-| #421  | integrated, verified PASS; acceptance pending                          | `aaffa95`            |
+| #421  | integrated, accepted (lead to ratify O27)                              | `aaffa95`            |
 | #423  | blueprint in progress (local worktree off `aaffa95`)                   | —                    |
 | #424  | blueprint in progress (local worktree off `aaffa95`); part 3 owner-run | —                    |
 
