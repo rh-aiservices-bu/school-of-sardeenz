@@ -1,8 +1,8 @@
 From 3629221af99d703c39619cde2e5f54deec3efc94 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 11 Dec 2026 03:59:06 +0000
-Subject: [PATCH] test(control-plane): rebalancing failover gate and dev recipe
- (#424)
+Subject: [PATCH 1/2] test(control-plane): rebalancing failover gate and dev
+ recipe (#424)
 
 Add rebalancing-failover.integration.test.ts: five scenarios over two
 control-plane graphs (real ReconciliationService ticks) covering leader
