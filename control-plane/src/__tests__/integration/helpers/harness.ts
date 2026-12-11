@@ -538,8 +538,11 @@ const HARNESS_API_CONFIG: Config = {
 export async function buildApiApp(
   harness: TestHarness,
   overrides: Partial<RouteDeps> = {},
+  configOverrides: Partial<Config> = {},
 ): Promise<FastifyInstance> {
-  const config = HARNESS_API_CONFIG;
+  // `configOverrides` lets one test opt into e.g. `apiToken` (service-token auth, so the
+  // `x-sardeenz-actor` header is honoured) without changing the shared no-auth default.
+  const config: Config = { ...HARNESS_API_CONFIG, ...configOverrides };
   const deps = {
     config,
     modelRepository: harness.modelRepository,

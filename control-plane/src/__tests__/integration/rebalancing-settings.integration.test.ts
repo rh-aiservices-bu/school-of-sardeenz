@@ -15,6 +15,11 @@ const AVAILABLE = await canConnect();
 
 type ClusterEvent = ControlPlaneComponents['schemas']['ClusterEvent'];
 
+// Service token for the attribution test: x-sardeenz-actor is honoured only on a
+// service-token-authenticated request (utils/audit-log.ts, ADR-035).
+const API_TOKEN = 'integration-test-service-token';
+const AUTH = { authorization: `Bearer ${API_TOKEN}` };
+
 const silentLogger = { warn: () => undefined, error: () => undefined };
 
 async function waitFor(pred: () => boolean, timeoutMs = 5000): Promise<void> {
@@ -41,7 +46,7 @@ describe.skipIf(!AVAILABLE)(
     });
 
     const get = async (app: FastifyInstance): Promise<{ status: number; body: unknown }> => {
-      const res = await app.inject({ method: 'GET', url: '/api/v1/rebalancing' });
+      const res = await app.inject({ method: 'GET', url: '/api/v1/rebalancing', headers: AUTH });
       return { status: res.statusCode, body: res.json() };
     };
 
@@ -87,22 +92,30 @@ describe.skipIf(!AVAILABLE)(
       const publisherA = new ClusterEventPublisher(harness.redis, harness.keyPrefix);
       const publisherB = new ClusterEventPublisher(replica.redis, harness.keyPrefix);
       const createNotification = vi.fn(() => Promise.resolve());
-      const appA = await buildApiApp(harness, {
-        clusterEvents: publisherA,
-        notifications: { createNotification } as unknown as RouteDeps['notifications'],
-      });
-      const appB = await buildApiApp(replica, {
-        clusterEvents: publisherB,
-        leaderElection: {
-          isLeader: false,
-          consecutiveLeaseFailures: 0,
-        } as unknown as RouteDeps['leaderElection'],
-      });
+      const appA = await buildApiApp(
+        harness,
+        {
+          clusterEvents: publisherA,
+          notifications: { createNotification } as unknown as RouteDeps['notifications'],
+        },
+        { apiToken: API_TOKEN },
+      );
+      const appB = await buildApiApp(
+        replica,
+        {
+          clusterEvents: publisherB,
+          leaderElection: {
+            isLeader: false,
+            consecutiveLeaseFailures: 0,
+          } as unknown as RouteDeps['leaderElection'],
+        },
+        { apiToken: API_TOKEN },
+      );
       try {
         const put = await appA.inject({
           method: 'PUT',
           url: '/api/v1/rebalancing/mode',
-          headers: { 'x-sardeenz-actor': 'alice' },
+          headers: { ...AUTH, 'x-sardeenz-actor': 'alice' },
           payload: { mode: 'automatic' },
         });
         expect(put.statusCode).toBe(200);
@@ -119,6 +132,7 @@ describe.skipIf(!AVAILABLE)(
         const putB = await appB.inject({
           method: 'PUT',
           url: '/api/v1/rebalancing/mode',
+          headers: AUTH,
           payload: { mode: 'off' },
         });
         expect(putB.statusCode).toBe(200);
