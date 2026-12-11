@@ -1,0 +1,16 @@
+- From #415: L1 remove duplicated RebalanceStateChangedData comment in packages/contracts/.redocly.lint-ignore.yaml header (→ #423); L2 add format: uuid to RebalanceStateChangedData.recommendationId (→ #421). PR text: generated ModelDeploymentRequest.allowAutoMove required in TS (optional on wire); policy single-value enum vs issue "const"; identical-source-placement is 400 not 409 on apply.
+- Flaky test: weights-extract.test.ts "entry-count-bound refuses more than 10 000 entries" ~4.5s vs 5s default under load → file backlog issue.
+- From #416: system:* k8s usernames forwarded by BFF logged as service (documented); cross-script homoglyphs not folded (out of scope).
+- From #418 blueprint: docs/usage/operations.md migration table ('The nine files') needs rows for 010 and 011 (→ #423).
+- From #417 blueprint: settings table already exists in 001 (no updated_by); 010 adds the column via ALTER. INTEGRATION ORDER: #417 must be squash-merged BEFORE #418 (migrations apply only versions > max applied). PR text: report the issue-vs-code difference.
+- #421: read allowAutoMove via repository or COALESCE(allow_auto_move,true) in SQL; consider auditing flag changes (deployment param source).
+- Project-wide: control-plane server.ts setErrorHandler maps Fastify FST_ERR_CTP_* 4xx (malformed/empty JSON, **proto**) to 500 INTERNAL_ERROR — file backlog issue.
+- #422 BFF: PUT mode requireRole('admin'); GET admin-readonly; actor only from verified session; pass through 400/503; SSE no change.
+- From #419 acceptance: stale doc comments in runners/dev-worker/src/registration.ts:241-242,252-255 and **tests**/response-types.ts:66 omit the fleet-detected condition (→ #423); ADR/issue text should note configured fleet never nvml, partial read → simulated (→ #423). #420/#421 acceptance: consumers must check isMeasured(b) && !b.stale.
+- Filed #426 (FST_ERR_CTP → 500) and #427 (weights-extract flake) in Backlog.
+- (#422 blueprint) #423: add "Rebalancing" to dashboard/AGENTS.md src/pages/ row; i18n.md namespace table also lacks the existing `weights` row.
+- (#422) PR note: e2e cannot cover the read-only role (harness runs AUTH_MODE=none); covered by BFF route + component tests.
+- (#420 blueprint → #421) pass shared `placement` (index.ts:115) into policy; populate lastInferenceAt like reconciliation.ts:619-627; holdsByDevice from getReservationHolders; wrap MoveInitiationService.isBusy (throws when unbound); detector.reset() on leadership change.
+- (#420 → #423) .env.example + deployment + docs for the 7 SARDEENZ_REBALANCE_* vars (and #417's mode var).
+- Integration suite CAN run locally: private postgres16 + redis-server (see fix-417-v1.md for commands). Use it in every verification.
+- (#418 accept) ModelDetail RTL test for both allowAutoMove branches + e2e mock echoing false (→ #423 or later); fallback-data flags show defaults (LOW, sibling flags too); audit log lacks boolean flag changes (pre-existing).
