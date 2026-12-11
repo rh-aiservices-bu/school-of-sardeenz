@@ -358,6 +358,34 @@ export function sumInstanceMeasurementsByInstance(
 }
 
 /**
+ * Runner-scope measured bytes of ONE instance on ONE device (ADR-045 D3, M29 decision 2): the sum of
+ * that instance's `attribution: 'runner'` rows with measuredUsedBytes > 0 for `deviceIndex`.
+ * `undefined` when there is no such row. Device- and unknown-scope rows are never used - not even the
+ * sole-resident promotion `sumInstanceMeasurementsByInstance` applies - because a whole-device
+ * observation is not a footprint (ADR-027 double-count trap). Input must be one worker's report.
+ */
+export function runnerScopeBytesOnDevice(
+  measurements: readonly InstanceMeasurement[] | undefined,
+  instanceId: string,
+  deviceIndex: number,
+): number | undefined {
+  let sum = 0;
+  let found = false;
+  for (const m of measurements ?? []) {
+    if (
+      m.instanceId === instanceId &&
+      m.deviceIndex === deviceIndex &&
+      m.attribution === 'runner' &&
+      m.measuredUsedBytes > 0
+    ) {
+      sum += m.measuredUsedBytes;
+      found = true;
+    }
+  }
+  return found ? sum : undefined;
+}
+
+/**
  * The single "is this worker's telemetry a real measurement?" decision (ADR-045 Decision 1,
  * #419). True only for an NVML-sourced report; `simulated`, unknown (absent) and a missing
  * budget are all "not measured". Every consumer (#420 policy, #421 rebalancer, status route)

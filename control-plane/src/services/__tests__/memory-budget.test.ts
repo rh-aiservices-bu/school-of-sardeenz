@@ -9,6 +9,7 @@ import {
   PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED,
   SET_PROJECTION_AND_SNAPSHOT,
   sumInstanceMeasurementsByInstance,
+  runnerScopeBytesOnDevice,
 } from '../memory-budget.js';
 import type { Redis } from '../../clients/redis.js';
 
@@ -2912,6 +2913,54 @@ describe('MemoryBudgetService — memory report source (#419)', () => {
     const w2 = snapshot.workers.find((w) => w.workerId === 'w2')!;
     expect((w1 as Record<string, unknown>).memorySource).toBe('simulated');
     expect('memorySource' in w2).toBe(false);
+  });
+});
+
+describe('runnerScopeBytesOnDevice (#420, decision 2)', () => {
+  const m = (
+    instanceId: string,
+    deviceIndex: number,
+    measuredUsedBytes: number,
+    attribution?: 'runner' | 'device',
+  ) => ({
+    instanceId,
+    modelName: `model-${instanceId}`,
+    deviceIndex,
+    measuredUsedBytes,
+    attribution,
+  });
+
+  it('sums the runner rows of the instance on the device', () => {
+    expect(
+      runnerScopeBytesOnDevice([m('a', 0, 4e9, 'runner'), m('a', 0, 1e9, 'runner')], 'a', 0),
+    ).toBe(5e9);
+  });
+
+  it('ignores other devices and other instances', () => {
+    expect(
+      runnerScopeBytesOnDevice(
+        [m('a', 1, 9e9, 'runner'), m('b', 0, 7e9, 'runner'), m('a', 0, 2e9, 'runner')],
+        'a',
+        0,
+      ),
+    ).toBe(2e9);
+  });
+
+  it('ignores device-scope and unknown-scope rows, also as sole resident', () => {
+    expect(runnerScopeBytesOnDevice([m('a', 0, 4e9, 'device')], 'a', 0)).toBeUndefined();
+    expect(runnerScopeBytesOnDevice([m('a', 0, 4e9)], 'a', 0)).toBeUndefined();
+    expect(
+      runnerScopeBytesOnDevice([m('a', 0, 4e9, 'device'), m('a', 0, 1e9, 'runner')], 'a', 0),
+    ).toBe(1e9);
+  });
+
+  it('ignores 0-byte rows', () => {
+    expect(runnerScopeBytesOnDevice([m('a', 0, 0, 'runner')], 'a', 0)).toBeUndefined();
+  });
+
+  it('returns undefined for undefined input or no matching row', () => {
+    expect(runnerScopeBytesOnDevice(undefined, 'a', 0)).toBeUndefined();
+    expect(runnerScopeBytesOnDevice([], 'a', 0)).toBeUndefined();
   });
 });
 

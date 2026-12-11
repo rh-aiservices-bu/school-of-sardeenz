@@ -19,6 +19,13 @@ describe('loadConfig', () => {
     'SARDEENZ_POOL_PRESSURE_RELEASE_TARGET_PERCENT',
     'SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS',
     'SARDEENZ_REBALANCE_DEFAULT_MODE',
+    'SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT',
+    'SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT',
+    'SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT',
+    'SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT',
+    'SARDEENZ_REBALANCE_DEBOUNCE_TICKS',
+    'SARDEENZ_REBALANCE_MIN_ACTIVE_SECS',
+    'SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY',
     'SARDEENZ_WORKER_VANISHED_AFTER_TICKS',
     'SARDEENZ_MODEL_IMPORT_MAX_MODELS',
     'SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES',
@@ -200,6 +207,9 @@ describe('loadConfig', () => {
     process.env['SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT'] = '80';
     process.env['SARDEENZ_POOL_PRESSURE_RELEASE_TARGET_PERCENT'] = '50';
     process.env['SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS'] = '5';
+    // The rebalance pool threshold (default 80) must sit below the enabled pool-pressure threshold.
+    process.env['SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT'] = '70';
+    process.env['SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT'] = '60';
     const config = loadConfig();
     expect(config.poolPressureEnabled).toBe(true);
     expect(config.poolPressureThresholdPercent).toBe(80);
@@ -258,6 +268,114 @@ describe('loadConfig', () => {
       );
     },
   );
+
+  // ADR-045 (#420) rebalance policy knobs.
+  it('defaults the rebalance policy knobs (#420)', () => {
+    const config = loadConfig();
+    expect(config.rebalanceMemoryThresholdPercent).toBe(80);
+    expect(config.rebalanceMemoryReleaseTargetPercent).toBe(70);
+    expect(config.rebalancePoolThresholdPercent).toBe(80);
+    expect(config.rebalancePoolReleaseTargetPercent).toBe(70);
+    expect(config.rebalanceDebounceTicks).toBe(3);
+    expect(config.rebalanceMinActiveSecs).toBe(300);
+    expect(config.rebalanceAllowSimulatedTelemetry).toBe(false);
+  });
+
+  it('reads the rebalance policy knobs from env (#420)', () => {
+    process.env['SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT'] = '90';
+    process.env['SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT'] = '60';
+    process.env['SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT'] = '85';
+    process.env['SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT'] = '55';
+    process.env['SARDEENZ_REBALANCE_DEBOUNCE_TICKS'] = '5';
+    process.env['SARDEENZ_REBALANCE_MIN_ACTIVE_SECS'] = '0';
+    process.env['SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY'] = 'true';
+    const config = loadConfig();
+    expect(config.rebalanceMemoryThresholdPercent).toBe(90);
+    expect(config.rebalanceMemoryReleaseTargetPercent).toBe(60);
+    expect(config.rebalancePoolThresholdPercent).toBe(85);
+    expect(config.rebalancePoolReleaseTargetPercent).toBe(55);
+    expect(config.rebalanceDebounceTicks).toBe(5);
+    expect(config.rebalanceMinActiveSecs).toBe(0);
+    expect(config.rebalanceAllowSimulatedTelemetry).toBe(true);
+  });
+
+  describe.each([
+    'SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT',
+    'SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT',
+    'SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT',
+    'SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT',
+  ])('%s (#420)', (name) => {
+    it.each(['0', '101', '0.5', 'fifty', ''])('rejects %j', (raw) => {
+      process.env[name] = raw;
+      expect(() => loadConfig()).toThrow(`${name} must be an integer percent between 1 and 100`);
+    });
+  });
+
+  it.each(['0', '61', '-1', '1.5', 'x'])(
+    'rejects SARDEENZ_REBALANCE_DEBOUNCE_TICKS=%s (#420)',
+    (raw) => {
+      process.env['SARDEENZ_REBALANCE_DEBOUNCE_TICKS'] = raw;
+      expect(() => loadConfig()).toThrow(
+        'SARDEENZ_REBALANCE_DEBOUNCE_TICKS must be an integer between 1 and 60',
+      );
+    },
+  );
+
+  it.each(['-1', '0.5', 'x', '86401'])(
+    'rejects SARDEENZ_REBALANCE_MIN_ACTIVE_SECS=%s (#420)',
+    (raw) => {
+      process.env['SARDEENZ_REBALANCE_MIN_ACTIVE_SECS'] = raw;
+      expect(() => loadConfig()).toThrow(
+        'SARDEENZ_REBALANCE_MIN_ACTIVE_SECS must be an integer number of seconds between 0 and 86400',
+      );
+    },
+  );
+
+  it.each([
+    ['MEMORY', '70', '70'],
+    ['MEMORY', '70', '75'],
+    ['POOL', '70', '70'],
+    ['POOL', '70', '75'],
+  ])(
+    'rejects a %s release target at or above its threshold (%s/%s) (#420)',
+    (kind, release, threshold) => {
+      process.env[`SARDEENZ_REBALANCE_${kind}_RELEASE_TARGET_PERCENT`] = release;
+      process.env[`SARDEENZ_REBALANCE_${kind}_THRESHOLD_PERCENT`] =
+        threshold === '75' ? '65' : threshold;
+      expect(() => loadConfig()).toThrow(
+        `SARDEENZ_REBALANCE_${kind}_RELEASE_TARGET_PERCENT (${release}) must be below SARDEENZ_REBALANCE_${kind}_THRESHOLD_PERCENT`,
+      );
+    },
+  );
+
+  it('rejects a lone threshold below the DEFAULT release target (#420 cross-check order)', () => {
+    process.env['SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT'] = '65';
+    expect(() => loadConfig()).toThrow(
+      'SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT (70) must be below SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT (65)',
+    );
+  });
+
+  it('rejects the rebalance pool threshold at or above the pool-pressure threshold while the stop is enabled (#420)', () => {
+    process.env['SARDEENZ_POOL_PRESSURE_ENABLED'] = 'true';
+    process.env['SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT'] = '80';
+    process.env['SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT'] = '80';
+    expect(() => loadConfig()).toThrow(
+      'SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT (80) must be below SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT (80) while SARDEENZ_POOL_PRESSURE_ENABLED is on',
+    );
+  });
+
+  it('boots with equal pool thresholds when the pool-pressure stop is disabled (#420)', () => {
+    process.env['SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT'] = '80';
+    process.env['SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT'] = '80';
+    expect(() => loadConfig()).not.toThrow();
+  });
+
+  it('boots when the rebalance pool threshold is below the enabled pool-pressure threshold (#420)', () => {
+    process.env['SARDEENZ_POOL_PRESSURE_ENABLED'] = 'true';
+    process.env['SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT'] = '90';
+    process.env['SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT'] = '80';
+    expect(() => loadConfig()).not.toThrow();
+  });
 
   it('defaults SARDEENZ_REBALANCE_DEFAULT_MODE to off (#417)', () => {
     expect(loadConfig().rebalanceDefaultMode).toBe('off');

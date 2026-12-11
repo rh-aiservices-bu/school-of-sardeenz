@@ -8,6 +8,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Rebalancing policy: pressure detection and move selection (M29, #420).** New pure module
+  `control-plane/src/services/rebalance-policy.ts` (ADR-045 Decisions 1–4). Nothing calls it yet
+  (#421).
+  - `PressureDetector` opens a device episode after `SARDEENZ_REBALANCE_DEBOUNCE_TICKS` consecutive
+    ticks at or above the device-memory or kvcached-pool threshold. The device must be fresh,
+    NVML-measured, and shared by at least two instances.
+  - An episode closes at the release target, on lost telemetry, or when the device no longer has two
+    tenants. An open `kv-pool` episode escalates to `device-memory` when the device crosses the memory
+    threshold, keeping its start time. Duplicate ledger rows for a device are reported separately.
+  - `PressureReliefPolicy` picks the smallest sufficient candidate (ties within 10% go to the least
+    recently used), sized by its runner-scope measured bytes only.
+  - The target goes through `PlacementPipeline` by plain byte-fit. Two new optional `PlacementOptions`
+    hooks (`deviceFilter`, `deviceOrder`) are used only by the rebalancer, so other callers are
+    unchanged. The emptiest device wins.
+  - The target filter excludes source devices, pressured devices, and non-measured or stale workers. It
+    also excludes devices whose committed bytes (used plus in-flight holds) plus the footprint would
+    exceed the release target.
+  - ADR-045 D1/D4 are amended to match.
+  - New boot-validated variables:
+    - `SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT` (80)
+    - `_MEMORY_RELEASE_TARGET_PERCENT` (70)
+    - `_POOL_THRESHOLD_PERCENT` (80). When the pool-pressure stop is enabled, it must be below
+      `SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT`. An install with that stop enabled at a threshold of
+      80 or less now fails to boot.
+    - `_POOL_RELEASE_TARGET_PERCENT` (70)
+    - `_DEBOUNCE_TICKS` (3)
+    - `_MIN_ACTIVE_SECS` (300, capped at 86400)
+    - the dev-only `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY` (false)
 - **Per-model `allowAutoMove` flag (M29, #418).** Migration `011-add-allow-auto-move.sql` adds
   `models.allow_auto_move` (default true; existing rows read true). Deploy accepts it (non-boolean →
   400), `GET /api/v1/models/{name}` returns it, a configuration update takes it optionally (absent

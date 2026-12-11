@@ -31,6 +31,22 @@ export interface PlacementResult {
   coLocated?: boolean;
 }
 
+/** Optional, per-call narrowing of the devices `place` may consider (ADR-045 D4: the balancer adds
+ *  target rules on top of the pipeline's own filters). A rejected device is treated exactly like one
+ *  that fails the capacity predicate. Absent => behaviour unchanged. */
+export interface PlacementOptions {
+  deviceFilter?: (workerId: string, device: DeviceBudget) => boolean;
+  /** Optional per-device ordering (ADR-045 D4: the balancer wants the emptiest device first). When
+   *  given, a worker's eligible devices are sorted by it (stable) before devices are taken, and the
+   *  worker's `availableMemory` is the summed availability of the `tensorParallel` devices that
+   *  would be taken - so the strategy ranks workers by the devices a move would actually use, not by
+   *  the sum over all of them. Absent => today's behaviour (index order, summed over all eligible).
+   *  The comparator sees raw `DeviceBudget.availableBytes`, whereas worker ranking otherwise uses
+   *  `effectiveAvailability` (elastic headroom is added only when a co-location context is passed;
+   *  the rebalancer passes none, so the two agree there). */
+  deviceOrder?: (a: DeviceBudget, b: DeviceBudget) => number;
+}
+
 export interface PlacementStrategy {
   select(candidates: PlacementCandidate[]): PlacementCandidate;
 }
@@ -115,6 +131,7 @@ export class PlacementPipeline {
     workers: WorkerRecord[],
     budgets: Map<string, WorkerBudget>,
     context?: CoLocationContext,
+    options?: PlacementOptions,
   ): PlacementResult | null {
     const end = placementDuration.startTimer();
     try {
@@ -127,7 +144,7 @@ export class PlacementPipeline {
       const afterHardware = this.filterByHardware(request, afterRunnerType);
       if (afterHardware.length === 0) return null;
 
-      const candidates = this.filterByCapacity(request, afterHardware, budgets, context);
+      const candidates = this.filterByCapacity(request, afterHardware, budgets, context, options);
       if (candidates.length === 0) return null;
 
       const selected = this.strategy.select(candidates);
@@ -262,6 +279,7 @@ export class PlacementPipeline {
     candidates: { worker: WorkerRecord; capability: WorkerCapability }[],
     budgets: Map<string, WorkerBudget>,
     context?: CoLocationContext,
+    options?: PlacementOptions,
   ): PlacementCandidate[] {
     const results: PlacementCandidate[] = [];
 
@@ -272,15 +290,23 @@ export class PlacementPipeline {
       let eligibleDevices = budget.devices.filter(
         (d) =>
           this.effectiveAvailability(request, capability, d, worker, context) !== null &&
-          capability.supportedDeviceTypes.includes(d.deviceType as DeviceType),
+          capability.supportedDeviceTypes.includes(d.deviceType as DeviceType) &&
+          (options?.deviceFilter?.(worker.workerId, d) ?? true),
       );
 
       if (request.deviceType) {
         eligibleDevices = eligibleDevices.filter((d) => d.deviceType === request.deviceType);
       }
 
+      if (options?.deviceOrder) {
+        eligibleDevices = [...eligibleDevices].sort(options.deviceOrder);
+      }
+
       if (eligibleDevices.length >= request.tensorParallel) {
-        const totalAvailable = eligibleDevices.reduce(
+        const ranked = options?.deviceOrder
+          ? eligibleDevices.slice(0, request.tensorParallel)
+          : eligibleDevices;
+        const totalAvailable = ranked.reduce(
           (sum, d) =>
             sum + (this.effectiveAvailability(request, capability, d, worker, context) ?? 0),
           0,

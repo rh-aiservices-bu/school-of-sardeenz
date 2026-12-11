@@ -1044,3 +1044,122 @@ describe('PlacementPipeline co-location policy (#276)', () => {
     });
   });
 });
+
+describe('PlacementPipeline deviceFilter (#420)', () => {
+  const pipeline = new PlacementPipeline();
+  const workers = ['w1', 'w2'].map((id) =>
+    makeWorker(
+      id,
+      [{ runnerType: 'vllm', supportedDeviceTypes: [DeviceType.CUDA] }],
+      [{ deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16e9 }],
+    ),
+  );
+  const budgets = new Map([
+    [
+      'w1',
+      makeBudget('w1', [
+        { deviceIndex: 0, deviceType: DeviceType.CUDA, totalBytes: 16e9, usedBytes: 0 },
+      ]),
+    ],
+    [
+      'w2',
+      makeBudget('w2', [
+        { deviceIndex: 0, deviceType: DeviceType.CUDA, totalBytes: 16e9, usedBytes: 8e9 },
+      ]),
+    ],
+  ]);
+  const request = { modelName: 'm', runnerType: 'vllm', requiredMemory: 4e9, tensorParallel: 1 };
+
+  it('absent filter leaves behaviour unchanged', () => {
+    expect(pipeline.place(request, workers, budgets)!.workerId).toBe('w1');
+  });
+
+  it('a filter rejecting the best device falls to the next worker', () => {
+    const r = pipeline.place(request, workers, budgets, undefined, {
+      deviceFilter: (workerId) => workerId !== 'w1',
+    });
+    expect(r!.workerId).toBe('w2');
+  });
+
+  it('a filter rejecting everything yields null', () => {
+    expect(
+      pipeline.place(request, workers, budgets, undefined, { deviceFilter: () => false }),
+    ).toBeNull();
+  });
+
+  it('the filter receives (workerId, device)', () => {
+    const seen: string[] = [];
+    pipeline.place(request, workers, budgets, undefined, {
+      deviceFilter: (workerId, d) => {
+        seen.push(`${workerId}:${d.deviceIndex}`);
+        return true;
+      },
+    });
+    expect(seen.sort()).toEqual(['w1:0', 'w2:0']);
+  });
+});
+
+describe('PlacementPipeline deviceOrder (#420, ADR-045 D4)', () => {
+  const pipeline = new PlacementPipeline();
+  const cuda = (deviceIndex: number, usedBytes: number) => ({
+    deviceIndex,
+    deviceType: DeviceType.CUDA,
+    totalBytes: 100e9,
+    usedBytes,
+  });
+  const mk = (id: string, used: number[]) =>
+    makeWorker(
+      id,
+      [{ runnerType: 'vllm', supportedDeviceTypes: [DeviceType.CUDA], maxTensorParallelism: 2 }],
+      used.map((_, i) => ({
+        deviceIndex: i,
+        deviceType: DeviceType.CUDA,
+        memoryTotalBytes: 100e9,
+      })),
+    );
+  const request = { modelName: 'm', runnerType: 'vllm', requiredMemory: 4e9, tensorParallel: 1 };
+  const emptiest = (a: { availableBytes: number }, b: { availableBytes: number }) =>
+    b.availableBytes - a.availableBytes;
+
+  it('without the hook, workers rank by summed availability and devices by index (unchanged)', () => {
+    const workers = [mk('w1', [40e9, 5e9]), mk('w2', [10e9])];
+    const budgets = new Map([
+      ['w1', makeBudget('w1', [cuda(0, 40e9), cuda(1, 5e9)])],
+      ['w2', makeBudget('w2', [cuda(0, 10e9)])],
+    ]);
+    const r = pipeline.place(request, workers, budgets);
+    expect(r!.workerId).toBe('w1');
+    expect(r!.devices.map((d) => d.deviceIndex)).toEqual([0]);
+  });
+
+  it('with the hook, the emptiest device wins across workers and within a worker', () => {
+    const workers = [mk('w1', [40e9, 5e9]), mk('w2', [10e9])];
+    const budgets = new Map([
+      ['w1', makeBudget('w1', [cuda(0, 40e9), cuda(1, 5e9)])],
+      ['w2', makeBudget('w2', [cuda(0, 10e9)])],
+    ]);
+    const r = pipeline.place(request, workers, budgets, undefined, { deviceOrder: emptiest });
+    expect(r!.workerId).toBe('w1');
+    expect(r!.devices.map((d) => d.deviceIndex)).toEqual([1]);
+    const budgets2 = new Map([
+      ['w1', makeBudget('w1', [cuda(0, 40e9), cuda(1, 40e9)])],
+      ['w2', makeBudget('w2', [cuda(0, 5e9)])],
+    ]);
+    const r2 = pipeline.place(request, workers, budgets2, undefined, { deviceOrder: emptiest });
+    expect(r2!.workerId).toBe('w2');
+  });
+
+  it('tensorParallel 2 with the hook: workers rank by the sum of their 2 emptiest devices', () => {
+    const workers = [mk('w1', [40e9, 40e9, 40e9]), mk('w2', [35e9, 10e9])];
+    const budgets = new Map([
+      ['w1', makeBudget('w1', [cuda(0, 40e9), cuda(1, 40e9), cuda(2, 40e9)])],
+      ['w2', makeBudget('w2', [cuda(0, 35e9), cuda(1, 10e9)])],
+    ]);
+    const tp2 = { ...request, tensorParallel: 2 };
+    // Summed over all eligible devices w1 (180e9) would beat w2 (155e9); over the 2 emptiest
+    // devices it is 120e9 vs 155e9, so w2 wins and returns its two emptiest devices.
+    const r = pipeline.place(tp2, workers, budgets, undefined, { deviceOrder: emptiest });
+    expect(r!.workerId).toBe('w2');
+    expect(r!.devices.map((d) => d.deviceIndex)).toEqual([1, 0]);
+  });
+});

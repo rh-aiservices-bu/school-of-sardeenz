@@ -20,7 +20,7 @@ import { describe, expect, it } from 'vitest';
  */
 const SRC_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
-/** A conflict reason ends in `-in-progress`, `-lost` or `-cancelled`; no production module uses that shape for another meaning. */
+/** A conflict reason ends in `-in-progress`, `-lost` or `-cancelled`; no production module uses that shape for another meaning, except the documented exemptions in FREE_FORM_REASONS (e.g. the detector's `telemetry-lost` episode close reason, which is not a 409). */
 const REASON_LITERAL = /['"`]([a-z][a-z-]*-(?:in-progress|lost|cancelled))['"`]/g;
 
 interface ReasonLiteral {
@@ -69,6 +69,9 @@ function collectReasonLiterals(): ReasonLiteral[] {
  * - model imports: `import-in-progress` (the sibling `import-blocked` does not match the walk's
  *   reason shape). Their 409 is documented as free-form on `POST /api/v1/model-imports`.
  *
+ * - rebalance episode close reason `telemetry-lost` (ADR-045, #420): an internal detector outcome
+ *   (services/rebalance-policy.ts), never a `details.reason` on a 409.
+ *
  * Each exemption is scoped to the exact value *and* the modules that own it, so the same literal
  * anywhere else still fails the guard.
  */
@@ -80,6 +83,10 @@ const FREE_FORM_REASONS: ReadonlyArray<{ value: string; where: RegExp }> = [
   {
     value: 'import-in-progress',
     where: /^errors\.ts$/,
+  },
+  {
+    value: 'telemetry-lost',
+    where: /^services\/rebalance-policy\.ts$/,
   },
 ];
 

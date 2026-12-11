@@ -42,7 +42,9 @@ place to add further operator-selectable policies.
 1. **Pressure is measured physical memory on a shared device; the kvcached pool ratio is a
    secondary trigger.** The primary signal is the device's NVML `usedBytes/totalBytes`, for every
    runner type. Where a device reports a kvcached pool, `kvCache.usedBytes/kvCache.totalBytes` is
-   evaluated as well, and either signal can open an episode. A signal is acted on only when
+   evaluated as well, and either signal can open an episode. When both trigger, device memory is the
+   episode's signal; an open pool episode escalates to device memory (keeping its `since`) when the
+   device later crosses the memory threshold. A signal is acted on only when
    - the worker's report is fresh (a stale budget is absent telemetry, as in ADR-029),
    - the figure is a real measurement — the worker memory report gains a `source` marker, and a
      ledger-simulated report (no NVML) never triggers outside an explicit dev opt-in,
@@ -77,14 +79,19 @@ place to add further operator-selectable policies.
    This is the "minimization of migrations" selection of the VM-consolidation literature. Pinned
    models are **not** exempt: pinning forbids eviction, and a move keeps the model serving.
 
-4. **The target is chosen by the placement pipeline, most free memory first.** Targets pass
+4. **The target is chosen by the placement pipeline, emptiest device first.** Targets pass
    `PlacementPipeline`'s existing health, runner-type, hardware and capacity filters, by plain
    byte-fit only — an automatic move never consumes elastic co-location headroom. In addition a
    target device must not be one of the source's devices, must report fresh, real telemetry, must
-   not be in an open episode, and its projected physical usage
-   (`usedBytes + footprint`) must stay at or below the release target. Among survivors the existing
-   `MostAvailableCapacityStrategy` decides. Weights impose no constraint: they sit on one shared
-   claim every worker mounts (ADR-042).
+   not be in an open episode, and its projected committed usage
+   (measured use plus in-flight reservation holds, i.e. `totalBytes − availableBytes`, plus
+   `footprint`) must stay at or below the release target. Survivors are ordered per device by
+   available bytes, emptiest first, across workers and within a worker (an optional placement
+   ordering hook used only by the balancer; other placement callers are unchanged). For
+   tensor-parallel moves, workers are ranked by the free bytes of the N emptiest eligible devices
+   (N = tensor-parallel degree); each chosen device must still pass the release-target
+   projection. Weights impose no constraint: they sit on one shared claim every worker mounts
+   (ADR-042).
 
 5. **An automatic move is the existing move transaction, initiated by the control plane.** The
    move-initiation steps that live in the HTTP route (admission checks, durable `MoveOperation`,
