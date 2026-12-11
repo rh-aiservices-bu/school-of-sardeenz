@@ -653,6 +653,46 @@ export class ControlPlaneClient {
     return this.request('GET', '/api/v1/cluster/memory', undefined, signal);
   }
 
+  /** ADR-045: rebalancing status. A read: any replica answers. */
+  async getRebalancing(signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request('GET', '/api/v1/rebalancing', undefined, signal);
+  }
+
+  /**
+   * Not leader-gated upstream. Idempotent, so the shared retry (timeout/502/504 and 503 NOT_LEADER)
+   * is harmless; a 503 DATABASE_ERROR is returned as-is (not retried) — nothing was stored.
+   */
+  async setRebalancingMode(
+    mode: ControlPlaneComponents['schemas']['RebalancingMode'],
+    signal?: AbortSignal,
+  ): Promise<ProxyResult> {
+    const body: ControlPlaneComponents['schemas']['RebalancingModeUpdateRequest'] = { mode };
+    return this.request('PUT', '/api/v1/rebalancing/mode', body, signal);
+  }
+
+  /**
+   * Leader-gated upstream, bodyless. `request()` retries a 503 NOT_LEADER (ADR-037) and also
+   * transport timeouts and 502/504; a retry after a committed first attempt surfaces as a 409
+   * recommendation-not-proposed (same as moveInstance), corrected by the SPA's refetch.
+   */
+  async applyRecommendation(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      `/api/v1/rebalancing/recommendations/${encodeURIComponent(id)}/apply`,
+      undefined,
+      signal,
+    );
+  }
+
+  async dismissRecommendation(id: string, signal?: AbortSignal): Promise<ProxyResult> {
+    return this.request(
+      'POST',
+      `/api/v1/rebalancing/recommendations/${encodeURIComponent(id)}/dismiss`,
+      undefined,
+      signal,
+    );
+  }
+
   // Health probes are server-initiated (no browser client to disconnect), so they only need
   // the timeout — a hung control plane must not stall /readyz for undici's ~300 s default.
   async isHealthy(): Promise<boolean> {

@@ -148,6 +148,10 @@ export function useEventStreamConnection(): EventStreamState {
             void queryClient.invalidateQueries({ queryKey: ['weights'] });
             void queryClient.invalidateQueries({ queryKey: ['weights', 'provenance'] });
             break;
+          case ClusterEventType.REBALANCE_STATE_CHANGED:
+            // ADR-045: a change signal only (data is RebalanceStateChangedData); refetch the status.
+            void queryClient.invalidateQueries({ queryKey: ['rebalancing'] });
+            break;
           case ClusterEventType.NOTIFICATION:
             // Notification events are handled by NotificationContext
             // Fire a custom event that NotificationContext listens for

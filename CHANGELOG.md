@@ -8,6 +8,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Dashboard Rebalancing page (M29, #422).**
+  - **BFF routes:**
+    - `GET /api/rebalancing` requires `admin-readonly`.
+    - `PUT /api/rebalancing/mode` and `POST /api/rebalancing/recommendations/:id/{apply,dismiss}`
+      require `admin`.
+    - The BFF validates the mode and the recommendation UUID and builds the upstream body itself. The
+      upstream status and `details.reason` pass through, and the actor comes only from the verified
+      session.
+  - **`/rebalancing` page**, in the Fleet nav:
+    - an Off/Advisory/Automatic switch, with a confirmation step for Automatic;
+    - read-only thresholds, a breaker alert, devices under pressure with their remedy, and
+      recommendations with Apply (confirmed) and Dismiss plus their history;
+    - a notice for workers whose memory is not NVML-measured.
+  - Confirm buttons are disabled while a request is pending. The page refetches on
+    `REBALANCE_STATE_CHANGED`.
+  - New `rebalancing` i18n namespace.
+  - e2e specs for the page, navigation and an axe scan. The read-only role is covered by BFF and
+    component tests, because the e2e harness runs `AUTH_MODE=none`.
+
 - **Rebalancer: recommendation ledger, tick step, apply/dismiss and breaker (M29, #421).** Wires the
   #420 policy into the leader's reconciliation tick (ADR-045 Decisions 5–7).
   - New services `rebalancing-ledger.ts` and `rebalancer.ts`. The ledger is one shared Redis value

@@ -245,6 +245,14 @@ export function AppLayout({ children }: AppLayoutProps) {
             >
               {t('nav.workers')}
             </NavItem>
+            <NavItem
+              style={NAV_ITEM_STYLE}
+              itemId="/rebalancing"
+              isActive={location.pathname.startsWith('/rebalancing')}
+              onClick={() => void navigate('/rebalancing')}
+            >
+              {t('nav.rebalancing')}
+            </NavItem>
           </NavGroup>
           <NavGroup title={t('nav.groups.insight')}>
             <NavItem

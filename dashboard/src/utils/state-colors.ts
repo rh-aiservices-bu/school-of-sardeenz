@@ -1,4 +1,9 @@
-import { ModelLifecycleState, WorkerStatus } from '@sardeenz/types';
+import {
+  ModelLifecycleState,
+  PressuredDeviceRemedy,
+  RebalanceRecommendationStatus,
+  WorkerStatus,
+} from '@sardeenz/types';
 
 export function getModelStateColor(
   state: ModelLifecycleState,
@@ -34,5 +39,42 @@ export function getWorkerStatusColor(status: WorkerStatus): 'green' | 'orange' |
       return 'red';
     default:
       return 'red';
+  }
+}
+
+export function getRecommendationStatusColor(
+  status: RebalanceRecommendationStatus,
+): 'blue' | 'teal' | 'green' | 'red' | 'grey' {
+  switch (status) {
+    case RebalanceRecommendationStatus.PROPOSED:
+      return 'blue';
+    case RebalanceRecommendationStatus.APPLYING:
+      return 'teal';
+    case RebalanceRecommendationStatus.APPLIED:
+      return 'green';
+    case RebalanceRecommendationStatus.FAILED:
+      return 'red';
+    case RebalanceRecommendationStatus.DISMISSED:
+    case RebalanceRecommendationStatus.EXPIRED:
+      return 'grey';
+    default:
+      return 'grey';
+  }
+}
+
+export function getRemedyColor(remedy: PressuredDeviceRemedy): 'grey' | 'blue' | 'teal' | 'orange' {
+  switch (remedy) {
+    case PressuredDeviceRemedy.pending:
+      return 'grey';
+    case PressuredDeviceRemedy.recommended:
+      return 'blue';
+    case PressuredDeviceRemedy.moving:
+      return 'teal';
+    case PressuredDeviceRemedy.dismissed:
+      return 'grey';
+    case PressuredDeviceRemedy.no_target:
+      return 'orange';
+    default:
+      return 'grey';
   }
 }

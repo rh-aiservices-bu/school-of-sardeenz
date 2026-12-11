@@ -12,6 +12,11 @@ import {
   ModelImportAction,
   ModelImportOperationState,
   ModelImportState,
+  RebalanceRecommendationStatus,
+  RebalancingMode,
+  RebalancingSettingsSource,
+  RebalancingStatusPolicy,
+  PressuredDeviceRemedy,
   WeightsPlacementState,
 } from '@sardeenz/types';
 import type { ControlPlaneComponents } from '@sardeenz/types';
@@ -124,6 +129,7 @@ export interface MockClusterMemory {
     workerId: string;
     devices: MockDeviceInfo[];
     models?: MockWorkerModelInfo[];
+    memorySource?: 'nvml' | 'simulated';
   }>;
   summary?: {
     totalBytes: number;
@@ -176,6 +182,11 @@ export type MockWeightsPlacement = ControlPlaneComponents['schemas']['WeightsPla
 /** One directory's recorded placement provenance (#373). */
 export type MockWeightsProvenance = ControlPlaneComponents['schemas']['WeightsProvenance'];
 
+/** Rebalancing status and recommendation records (M29, ADR-045). */
+export type MockRebalancingStatus = ControlPlaneComponents['schemas']['RebalancingStatus'];
+export type MockRebalanceRecommendation =
+  ControlPlaneComponents['schemas']['RebalanceRecommendation'];
+
 /** One model import job, mirroring ModelImportStatus. */
 export type MockModelImport = ControlPlaneComponents['schemas']['ModelImportStatus'];
 
@@ -199,6 +210,10 @@ interface MockState {
   placements: MockWeightsPlacement[];
   /** Provenance sidecars keyed by root-relative directory path — #373. */
   provenance: Record<string, MockWeightsProvenance>;
+  /** Rebalancing status (M29). */
+  rebalancing: MockRebalancingStatus;
+  /** One-shot failure injected into the next apply/dismiss call. */
+  rebalancingFailNext: { status: number; body: unknown } | null;
   imports: MockModelImport[];
   importRequests: unknown[];
   notifications: MockNotification[];
@@ -241,6 +256,24 @@ export class MockControlPlane {
       weights: {},
       placements: [],
       provenance: {},
+      rebalancing: {
+        settings: {
+          mode: RebalancingMode.off,
+          source: RebalancingSettingsSource.default,
+        },
+        policy: RebalancingStatusPolicy.pressure_relief,
+        thresholds: {
+          memoryThresholdPercent: 80,
+          memoryReleaseTargetPercent: 70,
+          poolThresholdPercent: 80,
+          poolReleaseTargetPercent: 70,
+          debounceTicks: 3,
+        },
+        breaker: { open: false, consecutiveFailures: 0 },
+        pressuredDevices: [],
+        recommendations: [],
+      },
+      rebalancingFailNext: null,
       imports: [],
       importRequests: [],
       notifications: [],
@@ -607,6 +640,73 @@ export class MockControlPlane {
       return reply.send(placement);
     });
 
+    // Rebalancing (M29, ADR-045) — the Rebalancing page.
+    app.get('/api/v1/rebalancing', async (_req, reply) => {
+      return reply.send(this.state.rebalancing);
+    });
+
+    app.put<{ Body: { mode?: unknown } | undefined }>(
+      '/api/v1/rebalancing/mode',
+      async (req, reply) => {
+        const mode = req.body?.mode;
+        if (
+          typeof mode !== 'string' ||
+          !(Object.values(RebalancingMode) as string[]).includes(mode)
+        ) {
+          return reply.code(400).send({ error: 'invalid mode', code: 'INVALID_REQUEST' });
+        }
+        const settings = {
+          mode: mode as RebalancingMode,
+          source: RebalancingSettingsSource.stored,
+          updatedAt: new Date().toISOString(),
+          updatedBy: (req.headers['x-sardeenz-actor'] as string | undefined) ?? 'service',
+        };
+        this.state.rebalancing = { ...this.state.rebalancing, settings };
+        return reply.send(settings);
+      },
+    );
+
+    for (const action of ['apply', 'dismiss'] as const) {
+      app.post<{ Params: { id: string } }>(
+        `/api/v1/rebalancing/recommendations/:id/${action}`,
+        async (req, reply) => {
+          const injected = this.state.rebalancingFailNext;
+          if (injected) {
+            this.state.rebalancingFailNext = null;
+            return reply.code(injected.status).send(injected.body);
+          }
+          const record = this.state.rebalancing.recommendations.find((r) => r.id === req.params.id);
+          if (!record) {
+            return reply.code(404).send({
+              error: 'recommendation not found',
+              code: 'REBALANCE_RECOMMENDATION_NOT_FOUND',
+            });
+          }
+          if (record.status !== RebalanceRecommendationStatus.PROPOSED) {
+            return reply.code(409).send({
+              error: 'recommendation is not proposed',
+              code: 'INVALID_STATE',
+              details: { reason: 'recommendation-not-proposed' },
+            });
+          }
+          record.updatedAt = new Date().toISOString();
+          const device = this.state.rebalancing.pressuredDevices.find(
+            (d) => d.recommendationId === record.id,
+          );
+          if (action === 'apply') {
+            record.status = RebalanceRecommendationStatus.APPLYING;
+            record.initiatedBy =
+              (req.headers['x-sardeenz-actor'] as string | undefined) ?? 'service';
+            if (device) device.remedy = PressuredDeviceRemedy.moving;
+            return reply.code(202).send(record);
+          }
+          record.status = RebalanceRecommendationStatus.DISMISSED;
+          if (device) device.remedy = PressuredDeviceRemedy.dismissed;
+          return reply.send(record);
+        },
+      );
+    }
+
     // Model export / import (config-only; placement/metrics omitted)
     app.get<{ Querystring: { format?: string | string[] } }>(
       '/api/v1/model-export',
@@ -945,6 +1045,31 @@ export class MockControlPlane {
   /** Replace the provenance sidecars returned by the control plane (#373), keyed by relativePath. */
   setProvenance(provenance: Record<string, MockWeightsProvenance>): void {
     this.state.provenance = provenance;
+  }
+
+  /** Shallow-merge into the rebalancing status returned by the control plane (M29). */
+  setRebalancing(status: Partial<MockRebalancingStatus>): void {
+    this.state.rebalancing = { ...this.state.rebalancing, ...status };
+  }
+
+  /** Move one recommendation to another status (M29), as the control plane would on an event. */
+  setRecommendationStatus(
+    id: string,
+    status: RebalanceRecommendationStatus,
+    extra: Partial<MockRebalanceRecommendation> = {},
+  ): void {
+    const record = this.state.rebalancing.recommendations.find((r) => r.id === id);
+    if (!record) throw new Error(`no mock recommendation ${id}`);
+    Object.assign(record, extra, { status, updatedAt: new Date().toISOString() });
+  }
+
+  /** Fail the next apply/dismiss call once with this status and body (M29). */
+  failNextRebalancingAction(status: number, body: unknown): void {
+    this.state.rebalancingFailNext = { status, body };
+  }
+
+  getRebalancing(): Readonly<MockRebalancingStatus> {
+    return this.state.rebalancing;
   }
 
   /** Replace the notification history returned by the control plane. */

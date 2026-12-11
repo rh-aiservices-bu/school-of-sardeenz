@@ -43,6 +43,7 @@ test.describe('Navigation', () => {
     await expect(page.locator('nav').getByText('Models', { exact: true })).toBeVisible();
     await expect(page.locator('nav').getByText('Workers & GPUs')).toBeVisible();
     await expect(page.locator('nav').getByText('Weights')).toBeVisible();
+    await expect(page.locator('nav').getByText('Rebalancing')).toBeVisible();
     await expect(page.locator('nav').getByText('Metrics')).toBeVisible();
   });
 
@@ -68,6 +69,13 @@ test.describe('Navigation', () => {
     await page.goto(bffUrl(bffPort, '/'));
     await page.locator('nav').getByText('Weights').click();
     await expect(page).toHaveURL(/\/weights$/);
+  });
+
+  test('navigates to rebalancing page via sidebar', async ({ page, bffPort }) => {
+    await page.goto(bffUrl(bffPort, '/'));
+    await page.locator('nav').getByText('Rebalancing').click();
+    await expect(page).toHaveURL(/\/rebalancing$/);
+    await expect(page.getByRole('heading', { name: 'Rebalancing', level: 1 })).toBeVisible();
   });
 
   test('navigates to metrics page via sidebar', async ({ page, bffPort }) => {

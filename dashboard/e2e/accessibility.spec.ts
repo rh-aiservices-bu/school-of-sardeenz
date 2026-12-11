@@ -14,6 +14,7 @@ import {
   type ControlPlaneComponents,
 } from '@sardeenz/types';
 import { test, expect, bffUrl } from './fixtures.js';
+import { rebalancingFixture } from './helpers/rebalancing.js';
 
 // ---------------------------------------------------------------------------
 // Shared mock data
@@ -331,6 +332,20 @@ test.describe('Accessibility — WCAG 2.1 AA scanning', () => {
     await page.goto(bffUrl(bffPort, '/weights'));
 
     await expect(page.getByRole('grid', { name: 'Weights' })).toBeVisible();
+
+    await runA11yCheck(page);
+  });
+
+  test('Rebalancing (/rebalancing) has no accessibility violations', async ({
+    page,
+    bffPort,
+    mockControlPlane,
+  }) => {
+    mockControlPlane.setRebalancing(rebalancingFixture());
+
+    await page.goto(bffUrl(bffPort, '/rebalancing'));
+
+    await expect(page.getByRole('grid', { name: 'Rebalancing recommendations' })).toBeVisible();
 
     await runA11yCheck(page);
   });

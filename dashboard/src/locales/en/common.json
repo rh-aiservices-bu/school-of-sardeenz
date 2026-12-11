@@ -5,6 +5,7 @@
     "workers": "Workers & GPUs",
     "catalog": "Runner Catalog",
     "weights": "Weights",
+    "rebalancing": "Rebalancing",
     "metrics": "Metrics",
     "playground": "Playground",
     "groups": {

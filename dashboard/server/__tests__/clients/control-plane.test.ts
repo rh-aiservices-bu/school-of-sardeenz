@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unnecessary-type-assertion */
 // @vitest-environment node
 import { Headers } from 'undici';
+import { RebalancingMode } from '@sardeenz/types';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   CONTROL_PLANE_RETRY_DELAYS_MS,
@@ -188,6 +189,58 @@ describe('ControlPlaneClient', () => {
       expect(firstCallInit().body).toBe(
         JSON.stringify({ targetWorkerId: 'worker-2', targetDeviceIndices: [1] }),
       );
+    });
+  });
+
+  describe('rebalancing (ADR-045)', () => {
+    it('getRebalancing GETs /api/v1/rebalancing', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+      await client.getRebalancing();
+      expect(firstCallUrl()).toBe('http://cp.test/api/v1/rebalancing');
+      expect(firstCallInit().method).toBe('GET');
+    });
+
+    it('setRebalancingMode PUTs { mode } with a JSON content type', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+      await client.setRebalancingMode(RebalancingMode.advisory);
+      expect(firstCallUrl()).toBe('http://cp.test/api/v1/rebalancing/mode');
+      expect(firstCallInit().method).toBe('PUT');
+      expect(firstCallInit().body).toBe(JSON.stringify({ mode: 'advisory' }));
+      expect((firstCallInit().headers as Record<string, string>)['Content-Type']).toBe(
+        'application/json',
+      );
+    });
+
+    it('applyRecommendation/dismissRecommendation POST the encoded path with no body', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(200, {}));
+      await client.applyRecommendation('a/b');
+      await client.dismissRecommendation('c d');
+      const calls = fetchSpy.mock.calls as Array<[string, RequestInit]>;
+      expect(calls[0]?.[0]).toBe('http://cp.test/api/v1/rebalancing/recommendations/a%2Fb/apply');
+      expect(calls[1]?.[0]).toBe('http://cp.test/api/v1/rebalancing/recommendations/c%20d/dismiss');
+      for (const [, init] of calls) {
+        expect(init.method).toBe('POST');
+        expect(init.body).toBeUndefined();
+        expect(
+          (init.headers as Record<string, string> | undefined)?.['Content-Type'],
+        ).toBeUndefined();
+      }
+    });
+
+    it('setRebalancingMode returns 503 DATABASE_ERROR without retrying', async () => {
+      fetchSpy.mockResolvedValue(makeFetchResponse(503, { error: 'db', code: 'DATABASE_ERROR' }));
+      const result = await client.setRebalancingMode(RebalancingMode.off);
+      expect(result.status).toBe(503);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('applyRecommendation retries 503 NOT_LEADER', async () => {
+      fetchSpy
+        .mockResolvedValueOnce(makeFetchResponse(503, { error: 'x', code: 'NOT_LEADER' }))
+        .mockResolvedValueOnce(makeFetchResponse(202, {}));
+      const result = await client.applyRecommendation('11111111-1111-4111-8111-111111111111');
+      expect(result.status).toBe(202);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
     });
   });
 
