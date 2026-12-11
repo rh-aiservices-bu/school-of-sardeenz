@@ -39,3 +39,10 @@
 - L-b: step 2 failed-request rule fails any non-2xx outside the move window (load-induced 400s/timeouts before a move would FAIL); the issue only asks to record cutover failures. Owner to settle when running Gate 3.
 - L-c: step 2 "early episode recorded as no-target" wording — say to keep load on; a proposal follows once models are ACTIVE 300 s.
 - L-d: Gate 2 env table describes SARDEENZ_REBALANCE_MIN_ACTIVE_SECS as "no minimum episode age" (it filters candidates).
+
+## #424 acceptance notes (2026-12-11)
+
+- N1: gate doc Caveats sentence garbled (~:647-648). N2: scenario 5 FAILED branch treats only ERROR as terminal (never runs). N3: scenario 1 does not show B (not A) finished the move (optional, skipped).
+- Fix before PR: L-b (failed-request rule), N1, and the "verified by #424" overstatement in AGENTS.md:102 and ADR-045 Status.
+- CHANGELOG "covers 92" — confirm against the PR's CI line.
+- Lesson: blueprints that prescribe a recipe should dry-run it and define pass criteria when asking for verdicts.

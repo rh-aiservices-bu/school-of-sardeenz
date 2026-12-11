@@ -26,7 +26,7 @@ or a workstation if the original environment is lost. It is refreshed as work pr
 | #422  | integrated, accepted (live end-to-end verified)                                                                             | `a1d5b59`            |
 | #421  | integrated, accepted (lead to ratify O27)                                                                                   | `aaffa95`            |
 | #423  | ACCEPTED (r1: deploy PASS; conformance M1 = process-only O27 PR blocker, lows fixed in `39e341f`, no r2 run); verified PASS | `e49cc16`            |
-| #424  | integrated (review r3 PASS after 2 fix rounds; lows L-a..L-d deferred); verifying; part 3 owner-run                         | `da4b14f`            |
+| #424  | ACCEPTED parts 1–2 (r3 PASS; verify PASS 92/92); part 3 owner-run; CI evidence pending PR                                   | `da4b14f`            |
 
 ## Running the integration suite locally
 
