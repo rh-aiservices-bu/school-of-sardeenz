@@ -1,0 +1,4339 @@
+diff --git a/control-plane/src/__tests__/admin-listener.test.ts b/control-plane/src/__tests__/admin-listener.test.ts
+index 6c6b22b..9ee6e26 100644
+--- a/control-plane/src/__tests__/admin-listener.test.ts
++++ b/control-plane/src/__tests__/admin-listener.test.ts
+@@ -37,6 +37,10 @@ function makeConfig(apiToken: string): Config {
+     rebalanceDebounceTicks: 3,
+     rebalanceMinActiveSecs: 300,
+     rebalanceAllowSimulatedTelemetry: false,
++    rebalanceModelCooldownSecs: 900,
++    rebalanceFailureCooldownSecs: 1800,
++    rebalanceBreakerThreshold: 3,
++    rebalanceBreakerWindowSecs: 1800,
+     sleepTimeoutSecs: 300,
+     wakeTimeoutSecs: 300,
+     healthCheckIntervalSecs: 10,
+diff --git a/control-plane/src/__tests__/audit-log.test.ts b/control-plane/src/__tests__/audit-log.test.ts
+index 787146e..09a5306 100644
+--- a/control-plane/src/__tests__/audit-log.test.ts
++++ b/control-plane/src/__tests__/audit-log.test.ts
+@@ -46,6 +46,10 @@ function makeConfig(apiToken: string): Config {
+     rebalanceDebounceTicks: 3,
+     rebalanceMinActiveSecs: 300,
+     rebalanceAllowSimulatedTelemetry: false,
++    rebalanceModelCooldownSecs: 900,
++    rebalanceFailureCooldownSecs: 1800,
++    rebalanceBreakerThreshold: 3,
++    rebalanceBreakerWindowSecs: 1800,
+     sleepTimeoutSecs: 300,
+     wakeTimeoutSecs: 300,
+     healthCheckIntervalSecs: 10,
+@@ -137,6 +141,11 @@ function makeRouteDeps(config: Config): RouteDeps {
+         }),
+       ),
+     },
++    rebalancer: {
++      readShared: vi.fn(() => Promise.resolve({ episodes: [], recommendations: [] })),
++      applyRecommendation: vi.fn((id: string) => Promise.resolve({ id, status: 'APPLYING' })),
++      dismissRecommendation: vi.fn((id: string) => Promise.resolve({ id, status: 'DISMISSED' })),
++    },
+   } as unknown as RouteDeps;
+ }
+ 
+@@ -643,3 +652,63 @@ describe('control plane audit log — rebalancing mode (#417)', () => {
+     });
+   });
+ });
++
++describe('control plane audit log — rebalancing recommendations (#421)', () => {
++  const ID = '11111111-2222-4333-8444-555555555555';
++
++  it.each([
++    ['apply', 'applyRebalanceRecommendation', 202],
++    ['dismiss', 'dismissRebalanceRecommendation', 200],
++  ] as const)(
++    'audits %s with the action, target.recommendationId and the asserted actor',
++    async (verb, action, status) => {
++      const { app } = await buildApp('secret-token');
++      const infoSpy = spyOnAudit(app);
++
++      const res = await app.inject({
++        method: 'POST',
++        url: `/api/v1/rebalancing/recommendations/${ID}/${verb}`,
++        headers: { authorization: 'Bearer secret-token', 'x-sardeenz-actor': 'alice' },
++      });
++      await app.close();
++
++      expect(res.statusCode).toBe(status);
++      const lines = auditLines(infoSpy);
++      expect(lines).toHaveLength(1);
++      expect(lines[0]).toMatchObject({
++        action,
++        actor: 'alice',
++        target: { recommendationId: ID },
++        params: {},
++        outcome: { status },
++      });
++    },
++  );
++
++  it('records allowAutoMove in deployModel params only when it is a boolean', async () => {
++    const run = async (allowAutoMove: unknown): Promise<unknown> => {
++      const { app } = await buildApp('secret-token');
++      const infoSpy = spyOnAudit(app);
++      await app.inject({
++        method: 'POST',
++        url: '/api/v1/models',
++        headers: { authorization: 'Bearer secret-token' },
++        payload: {
++          modelName: 'llama-3',
++          runnerType: 'vllm',
++          modelPath: '/weights/llama-3',
++          requiredMemory: 4096,
++          allowAutoMove,
++        },
++      });
++      await app.close();
++      return auditLines(infoSpy)[0]?.['params'];
++    };
++    expect(await run(false)).toEqual({
++      runnerType: 'vllm',
++      requiredMemory: 4096,
++      allowAutoMove: false,
++    });
++    expect(await run('false')).toEqual({ runnerType: 'vllm', requiredMemory: 4096 });
++  });
++});
+diff --git a/control-plane/src/__tests__/auth-hook.test.ts b/control-plane/src/__tests__/auth-hook.test.ts
+index f8e9f56..ebbca75 100644
+--- a/control-plane/src/__tests__/auth-hook.test.ts
++++ b/control-plane/src/__tests__/auth-hook.test.ts
+@@ -35,6 +35,10 @@ function makeConfig(apiToken: string, weightsApiToken = ''): Config {
+     rebalanceDebounceTicks: 3,
+     rebalanceMinActiveSecs: 300,
+     rebalanceAllowSimulatedTelemetry: false,
++    rebalanceModelCooldownSecs: 900,
++    rebalanceFailureCooldownSecs: 1800,
++    rebalanceBreakerThreshold: 3,
++    rebalanceBreakerWindowSecs: 1800,
+     sleepTimeoutSecs: 300,
+     wakeTimeoutSecs: 300,
+     healthCheckIntervalSecs: 10,
+diff --git a/control-plane/src/__tests__/config.test.ts b/control-plane/src/__tests__/config.test.ts
+index 2b1efc0..546c707 100644
+--- a/control-plane/src/__tests__/config.test.ts
++++ b/control-plane/src/__tests__/config.test.ts
+@@ -25,6 +25,10 @@ describe('loadConfig', () => {
+     'SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT',
+     'SARDEENZ_REBALANCE_DEBOUNCE_TICKS',
+     'SARDEENZ_REBALANCE_MIN_ACTIVE_SECS',
++    'SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS',
++    'SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS',
++    'SARDEENZ_REBALANCE_BREAKER_THRESHOLD',
++    'SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS',
+     'SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY',
+     'SARDEENZ_WORKER_VANISHED_AFTER_TICKS',
+     'SARDEENZ_MODEL_IMPORT_MAX_MODELS',
+@@ -299,6 +303,38 @@ describe('loadConfig', () => {
+     expect(config.rebalanceAllowSimulatedTelemetry).toBe(true);
+   });
+ 
++  it('defaults the cooldown/breaker knobs (#421)', () => {
++    const config = loadConfig();
++    expect(config.rebalanceModelCooldownSecs).toBe(900);
++    expect(config.rebalanceFailureCooldownSecs).toBe(1800);
++    expect(config.rebalanceBreakerThreshold).toBe(3);
++    expect(config.rebalanceBreakerWindowSecs).toBe(1800);
++  });
++
++  it('reads the cooldown/breaker knobs from env (#421)', () => {
++    process.env['SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS'] = '0';
++    process.env['SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS'] = '86400';
++    process.env['SARDEENZ_REBALANCE_BREAKER_THRESHOLD'] = '100';
++    process.env['SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS'] = '1';
++    const config = loadConfig();
++    expect(config.rebalanceModelCooldownSecs).toBe(0);
++    expect(config.rebalanceFailureCooldownSecs).toBe(86400);
++    expect(config.rebalanceBreakerThreshold).toBe(100);
++    expect(config.rebalanceBreakerWindowSecs).toBe(1);
++  });
++
++  describe.each([
++    ['SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS', ['-1', '86401', '0.5', 'abc']],
++    ['SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS', ['-1', '86401', '1.5', 'abc']],
++    ['SARDEENZ_REBALANCE_BREAKER_THRESHOLD', ['0', '101', '-1', 'abc']],
++    ['SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS', ['0', '86401', '-1', 'abc']],
++  ] as const)('%s (#421)', (name, bad) => {
++    it.each(bad)('rejects %j', (raw) => {
++      process.env[name] = raw;
++      expect(() => loadConfig()).toThrow(`${name} must be`);
++    });
++  });
++
+   describe.each([
+     'SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT',
+     'SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT',
+diff --git a/control-plane/src/__tests__/integration/helpers/harness.ts b/control-plane/src/__tests__/integration/helpers/harness.ts
+index 600294c..cf4c2ae 100644
+--- a/control-plane/src/__tests__/integration/helpers/harness.ts
++++ b/control-plane/src/__tests__/integration/helpers/harness.ts
+@@ -31,6 +31,11 @@ import {
+   MoveOrchestrationService,
+   type MoveOrchestrationLogger,
+ } from '../../../services/move-orchestration.js';
++import { MoveInitiationService } from '../../../services/move-initiation.js';
++import { RebalancingLedger } from '../../../services/rebalancing-ledger.js';
++import { Rebalancer } from '../../../services/rebalancer.js';
++import type { ClusterEventSink } from '../../../services/cluster-events.js';
++import type { NotificationService } from '../../../services/notification.js';
+ import { RunnerClient } from '../../../clients/runner.js';
+ import { WorkerClient } from '../../../clients/worker.js';
+ 
+@@ -506,6 +511,10 @@ const HARNESS_API_CONFIG: Config = {
+   rebalanceDebounceTicks: 3,
+   rebalanceMinActiveSecs: 300,
+   rebalanceAllowSimulatedTelemetry: false,
++  rebalanceModelCooldownSecs: 900,
++  rebalanceFailureCooldownSecs: 1800,
++  rebalanceBreakerThreshold: 3,
++  rebalanceBreakerWindowSecs: 1800,
+   sleepTimeoutSecs: 3000,
+   wakeTimeoutSecs: 3000,
+   healthCheckIntervalSecs: 100,
+@@ -531,6 +540,51 @@ const HARNESS_API_CONFIG: Config = {
+   serviceCaPath: '',
+ };
+ 
++/**
++ * A real `Rebalancer` (#421) over this harness's services and a ledger on its Redis keyspace. The
++ * ledger's write authority follows `opts.leader` (default: the harness's own cell), so two replicas
++ * over one store can be modelled with two cells. Pass the same `moveInitiation` the API app binds.
++ */
++export function buildRebalancer(
++  harness: TestHarness,
++  opts: {
++    moveInitiation?: MoveInitiationService;
++    config?: Partial<Config>;
++    notifications?: Pick<NotificationService, 'createNotification'>;
++    clusterEvents?: ClusterEventSink;
++    leader?: LeaderCell;
++  } = {},
++): Rebalancer {
++  const cfg: Config = { ...HARNESS_API_CONFIG, ...opts.config };
++  const logger = {
++    debug: () => undefined,
++    info: () => undefined,
++    warn: () => undefined,
++    error: () => undefined,
++  };
++  const cell = opts.leader ?? harness.leader;
++  const ledger = new RebalancingLedger(
++    harness.redis,
++    harness.keyPrefix,
++    () => cell.value,
++    cfg,
++    logger,
++  );
++  return new Rebalancer({
++    config: cfg,
++    ledger,
++    lifecycle: harness.lifecycle,
++    memoryBudget: harness.memoryBudget,
++    workerPool: harness.workerPool,
++    modelRepository: harness.modelRepository,
++    moveInitiation: opts.moveInitiation ?? new MoveInitiationService(),
++    ...(opts.notifications ? { notifications: opts.notifications } : {}),
++    ...(opts.clusterEvents ? { clusterEvents: opts.clusterEvents } : {}),
++    placement: harness.placement,
++    logger,
++  });
++}
++
+ /**
+  * Build the **real** control-plane API app over this harness's live services (#342, blueprint hop
+  * 11). Deliberately `buildServer`, not a bare `Fastify`: the `x-request-id` adoption edge
+@@ -577,6 +631,7 @@ export async function buildApiApp(
+       config.rebalanceDefaultMode,
+       { warn: () => undefined, error: () => undefined },
+     ),
++    rebalancer: buildRebalancer(harness),
+     createRunnerClient: (host: string, port: number, requestId?: string) =>
+       new RunnerClient({ host, port, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
+     createWorkerClient: (baseUrl: string, requestId?: string) =>
+diff --git a/control-plane/src/__tests__/integration/rebalancer.integration.test.ts b/control-plane/src/__tests__/integration/rebalancer.integration.test.ts
+new file mode 100644
+index 0000000..c6dab68
+--- /dev/null
++++ b/control-plane/src/__tests__/integration/rebalancer.integration.test.ts
+@@ -0,0 +1,369 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++import type { FastifyInstance } from 'fastify';
++import {
++  DeviceType,
++  ModelLifecycleState,
++  Protocol,
++  RebalancingMode,
++  RunnerState,
++} from '@sardeenz/types';
++import type { ControlPlaneComponents } from '@sardeenz/types';
++
++import { redisKey } from '../../clients/redis.js';
++import { MoveInitiationService } from '../../services/move-initiation.js';
++import { RebalancingLedger } from '../../services/rebalancing-ledger.js';
++import type { Rebalancer } from '../../services/rebalancer.js';
++import {
++  buildApiApp,
++  buildRebalancer,
++  canConnect,
++  createHarness,
++  createReplicaHarness,
++} from './helpers/harness.js';
++import type { LeaderCell, TestHarness } from './helpers/harness.js';
++import { createMockRunner, type MockRunnerServer } from './helpers/mock-runner.js';
++import { createMockWorker, type MockWorkerServer } from './helpers/mock-worker.js';
++
++const AVAILABLE = await canConnect();
++
++type Status = ControlPlaneComponents['schemas']['RebalancingStatus'];
++
++const GB = 1_000_000_000;
++const SRC = 'w-src';
++const TGT = 'w-tgt';
++const SMALL = { model: 'small', instanceId: 'inst-small', bytes: 4 * GB };
++const BIG = { model: 'big', instanceId: 'inst-big', bytes: 6 * GB };
++
++async function until(
++  what: string,
++  predicate: () => boolean | Promise<boolean>,
++  timeoutMs = 8000,
++): Promise<void> {
++  const deadline = Date.now() + timeoutMs;
++  for (;;) {
++    if (await predicate()) return;
++    if (Date.now() >= deadline)
++      throw new Error(`timed out after ${timeoutMs}ms waiting for ${what}`);
++    await new Promise((resolve) => setTimeout(resolve, 50));
++  }
++}
++
++describe.skipIf(!AVAILABLE)(
++  'Rebalancer integration (#421: ledger, tick step, apply/dismiss)',
++  () => {
++    let harness: TestHarness;
++    let runners: MockRunnerServer[] = [];
++    let workers: MockWorkerServer[] = [];
++    let apps: FastifyInstance[] = [];
++    let replicas: TestHarness[] = [];
++    let src: MockWorkerServer;
++    let tgt: MockWorkerServer;
++    let moveInitiation: MoveInitiationService;
++    let rebalancer: Rebalancer;
++    let app: FastifyInstance;
++
++    beforeEach(async () => {
++      harness = createHarness();
++      await harness.setup();
++      const [ra, rb, rc] = await Promise.all([
++        createMockRunner(),
++        createMockRunner(),
++        createMockRunner(),
++      ]);
++      runners = [ra, rb, rc];
++      for (const r of runners) r.setHealthState(RunnerState.READY);
++      src = await createMockWorker([ra, rb]);
++      tgt = await createMockWorker(rc);
++      workers = [src, tgt];
++      for (const [workerId, url] of [
++        [SRC, src.url],
++        [TGT, tgt.url],
++      ] as const) {
++        await harness.registerWorker({
++          workerId,
++          managementUrl: url,
++          devices: [{ deviceIndex: 0, deviceType: DeviceType.CUDA, memoryTotalBytes: 16 * GB }],
++        });
++      }
++      for (const m of [SMALL, BIG]) {
++        await harness.modelRepository.create({
++          name: m.model,
++          runnerType: 'vllm',
++          modelPath: `/models/${m.model}`,
++          requiredMemory: m.bytes,
++          deviceType: 'CUDA',
++        });
++        await harness.lifecycle.createInstance(m.model, m.instanceId, SRC);
++        await harness.lifecycle.transition(m.model, m.instanceId, ModelLifecycleState.STARTING, {
++          workerId: SRC,
++          deviceIndices: [0],
++        });
++        await harness.deployOrchestration.deployModel({
++          protocol: Protocol.openai,
++          modelName: m.model,
++          instanceId: m.instanceId,
++          workerId: SRC,
++          runnerType: 'vllm',
++          modelPath: `/models/${m.model}`,
++          requiredMemory: m.bytes,
++          tensorParallel: 1,
++          devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
++        });
++      }
++      await setMemory(14 * GB);
++
++      moveInitiation = new MoveInitiationService();
++      rebalancer = buildRebalancer(harness, {
++        moveInitiation,
++        config: {
++          rebalanceDebounceTicks: 1,
++          rebalanceMinActiveSecs: 0,
++          rebalanceBreakerThreshold: 3,
++        },
++      });
++      harness.moveOrchestration.addFinishListener((e) => rebalancer.recordMoveFinish(e));
++      app = await buildApiApp(harness, {
++        moveOrchestration: harness.moveOrchestration,
++        moveInitiation,
++        rebalancer,
++      });
++      apps = [app];
++    });
++
++    afterEach(async () => {
++      for (const a of apps) await a.close();
++      for (const r of replicas) await r.teardown();
++      for (const w of workers) await w.close();
++      for (const r of runners) await r.close();
++      apps = [];
++      replicas = [];
++      await harness?.teardown();
++    });
++
++    /** Overwrite the source/target NVML reports and refresh the budgets (the tick does this each pass). */
++    async function setMemory(srcUsed: number): Promise<void> {
++      const report = (
++        used: number,
++        instances: Array<{ instanceId: string; model: string; bytes: number }>,
++      ) =>
++        JSON.stringify({
++          devices: [
++            {
++              deviceIndex: 0,
++              deviceType: DeviceType.CUDA,
++              memoryUsedBytes: used,
++              memoryTotalBytes: 16 * GB,
++            },
++          ],
++          instances: instances.map((i) => ({
++            instanceId: i.instanceId,
++            modelName: i.model,
++            deviceIndex: 0,
++            memoryUsedBytes: i.bytes,
++            attribution: 'runner',
++          })),
++          reportedAt: new Date().toISOString(),
++          source: 'nvml',
++        });
++      await harness.redis.set(
++        redisKey(harness.keyPrefix, 'workers', SRC, 'memory'),
++        report(srcUsed, [SMALL, BIG]),
++      );
++      await harness.redis.set(
++        redisKey(harness.keyPrefix, 'workers', TGT, 'memory'),
++        report(1 * GB, []),
++      );
++      await harness.memoryBudget.refreshAll();
++    }
++
++    const ledgerKey = (): string => redisKey(harness.keyPrefix, 'rebalancing', 'state');
++    const status = async (a: FastifyInstance): Promise<Status> =>
++      (await a.inject({ method: 'GET', url: '/api/v1/rebalancing' })).json<Status>();
++
++    it('mode off (upgrade): evaluate twice writes no ledger key and starts nothing', async () => {
++      await rebalancer.evaluate(RebalancingMode.off);
++      await rebalancer.evaluate(RebalancingMode.off);
++      expect(await harness.redis.get(ledgerKey())).toBeNull();
++      expect(tgt.startRequests).toHaveLength(0);
++    });
++
++    it('advisory: a sustained pressured shared device yields exactly one PROPOSED record, visible from a follower GET', async () => {
++      await rebalancer.evaluate(RebalancingMode.advisory);
++      await setMemory(14 * GB);
++      await rebalancer.evaluate(RebalancingMode.advisory);
++
++      const follower = await createReplicaHarness(harness, { value: false } satisfies LeaderCell);
++      replicas.push(follower);
++      const followerApp = await buildApiApp(follower);
++      apps.push(followerApp);
++      const body = await status(followerApp);
++      expect(body.recommendations).toHaveLength(1);
++      expect(body.recommendations[0]).toMatchObject({
++        status: 'PROPOSED',
++        modelName: 'small',
++        target: { workerId: TGT, deviceIndices: [0] },
++      });
++      expect(body.pressuredDevices).toHaveLength(1);
++      expect(body.pressuredDevices[0]).toMatchObject({
++        workerId: SRC,
++        deviceIndex: 0,
++        remedy: 'recommended',
++      });
++      expect(tgt.startRequests).toHaveLength(0);
++
++      // A follower cannot apply (leader gate first).
++      const followerApply = await followerApp.inject({
++        method: 'POST',
++        url: `/api/v1/rebalancing/recommendations/${body.recommendations[0].id}/apply`,
++      });
++      expect(followerApply.statusCode).toBe(503);
++    });
++
++    it('advisory: apply moves the model through the ordinary transaction and settles APPLIED', async () => {
++      await rebalancer.evaluate(RebalancingMode.advisory);
++      const proposed = (await status(app)).recommendations[0];
++
++      const res = await app.inject({
++        method: 'POST',
++        url: `/api/v1/rebalancing/recommendations/${proposed.id}/apply`,
++      });
++      expect(res.statusCode).toBe(202);
++      expect(res.json()).toMatchObject({
++        id: proposed.id,
++        status: 'APPLYING',
++        initiatedBy: 'service',
++      });
++
++      await until(
++        'the move to finish',
++        async () => (await harness.lifecycle.getMoveOperation('small')) === null,
++      );
++      await setMemory(14 * GB);
++      await rebalancer.evaluate(RebalancingMode.advisory);
++
++      const settled = (await status(app)).recommendations.find((r) => r.id === proposed.id);
++      expect(settled?.status).toBe('APPLIED');
++      const replacement = await harness.lifecycle.getInstance(
++        'small',
++        settled!.replacementInstanceId!,
++      );
++      expect(replacement?.state).toBe(ModelLifecycleState.ACTIVE);
++      expect(replacement?.workerId).toBe(TGT);
++      expect(tgt.startRequests).toHaveLength(1);
++    });
++
++    it('advisory: dismiss suppresses new proposals until the episode closes', async () => {
++      await rebalancer.evaluate(RebalancingMode.advisory);
++      const proposed = (await status(app)).recommendations[0];
++      const res = await app.inject({
++        method: 'POST',
++        url: `/api/v1/rebalancing/recommendations/${proposed.id}/dismiss`,
++      });
++      expect(res.statusCode).toBe(200);
++
++      await rebalancer.evaluate(RebalancingMode.advisory);
++      await rebalancer.evaluate(RebalancingMode.advisory);
++      let body = await status(app);
++      expect(body.recommendations).toHaveLength(1);
++      expect(body.recommendations[0]?.status).toBe('DISMISSED');
++      expect(body.pressuredDevices[0]?.remedy).toBe('dismissed');
++
++      await setMemory(8 * GB); // 50%: released
++      await rebalancer.evaluate(RebalancingMode.advisory);
++      body = await status(app);
++      expect(body.pressuredDevices).toHaveLength(0);
++      expect(body.recommendations[0]?.status).toBe('EXPIRED');
++
++      await setMemory(14 * GB);
++      await rebalancer.evaluate(RebalancingMode.advisory);
++      body = await status(app);
++      expect(body.recommendations.filter((r) => (r.status as string) === 'PROPOSED')).toHaveLength(
++        1,
++      );
++    });
++
++    it('automatic: one move with actor system:rebalancer, never two in flight, settles APPLIED', async () => {
++      const infoSpy = vi.spyOn(app.log, 'info');
++      tgt.setHangStart(true);
++      await rebalancer.evaluate(RebalancingMode.automatic);
++
++      const audit = infoSpy.mock.calls
++        .map((c) => c[0] as Record<string, unknown>)
++        .filter((l) => l['audit'] === true);
++      expect(audit).toHaveLength(1);
++      expect(audit[0]).toMatchObject({ actor: 'system:rebalancer', action: 'moveModelInstance' });
++
++      const rec = (await status(app)).recommendations[0];
++      expect(rec).toMatchObject({
++        status: 'APPLYING',
++        initiatedBy: 'system:rebalancer',
++        modelName: 'small',
++      });
++
++      await until(
++        'the replacement start to reach the target',
++        () => tgt.startRequests.length === 1,
++      );
++      await setMemory(14 * GB);
++      await rebalancer.evaluate(RebalancingMode.automatic);
++      expect(tgt.startRequests).toHaveLength(1);
++      expect(
++        (await status(app)).recommendations.filter((r) => (r.status as string) === 'APPLYING'),
++      ).toHaveLength(1);
++
++      tgt.releaseStart();
++      await until(
++        'the move to finish',
++        async () => (await harness.lifecycle.getMoveOperation('small')) === null,
++      );
++      await setMemory(14 * GB);
++      await rebalancer.evaluate(RebalancingMode.automatic);
++      expect((await status(app)).recommendations.find((r) => r.id === rec.id)?.status).toBe(
++        'APPLIED',
++      );
++      expect(tgt.startRequests).toHaveLength(1);
++    });
++
++    it('ledger CAS (real Lua): a stale writer is fenced', async () => {
++      const logger = { warn: () => undefined, error: () => undefined };
++      const cfg = {
++        rebalanceModelCooldownSecs: 900,
++        rebalanceFailureCooldownSecs: 1800,
++        rebalanceBreakerThreshold: 3,
++        rebalanceBreakerWindowSecs: 1800,
++      };
++      const a = new RebalancingLedger(harness.redis, harness.keyPrefix, () => true, cfg, logger);
++      const b = new RebalancingLedger(harness.redis, harness.keyPrefix, () => true, cfg, logger);
++      const episode = (deviceIndex: number) => ({
++        workerId: 'w',
++        deviceIndex,
++        signal: 'device-memory' as never,
++        usedBytes: 9,
++        totalBytes: 10,
++        since: new Date().toISOString(),
++        remedy: 'pending' as const,
++        noTargetNotified: false,
++      });
++      const now = new Date();
++      await b.mutate(() => undefined, now); // B loads the empty ledger
++      await a.mutate((d) => void d.episodes.push(episode(0)), now); // A writes rev 1
++      await expect(b.mutate((d) => void d.episodes.push(episode(1)), now)).rejects.toMatchObject({
++        statusCode: 500,
++        code: 'INTERNAL_ERROR',
++      });
++      const stored = JSON.parse((await harness.redis.get(ledgerKey())) as string) as {
++        rev: number;
++        episodes: unknown[];
++      };
++      expect(stored.rev).toBe(1);
++      expect(stored.episodes).toHaveLength(1);
++      await b.mutate((d) => void d.episodes.push(episode(2)), now);
++      const after = JSON.parse((await harness.redis.get(ledgerKey())) as string) as {
++        rev: number;
++        episodes: unknown[];
++      };
++      expect(after.rev).toBe(2);
++      expect(after.episodes).toHaveLength(2);
++    });
++  },
++);
+diff --git a/control-plane/src/__tests__/server.test.ts b/control-plane/src/__tests__/server.test.ts
+index 14436d7..2a29669 100644
+--- a/control-plane/src/__tests__/server.test.ts
++++ b/control-plane/src/__tests__/server.test.ts
+@@ -35,6 +35,10 @@ function makeConfig(): Config {
+     rebalanceDebounceTicks: 3,
+     rebalanceMinActiveSecs: 300,
+     rebalanceAllowSimulatedTelemetry: false,
++    rebalanceModelCooldownSecs: 900,
++    rebalanceFailureCooldownSecs: 1800,
++    rebalanceBreakerThreshold: 3,
++    rebalanceBreakerWindowSecs: 1800,
+     sleepTimeoutSecs: 300,
+     wakeTimeoutSecs: 300,
+     healthCheckIntervalSecs: 10,
+diff --git a/control-plane/src/__tests__/tls-listener.test.ts b/control-plane/src/__tests__/tls-listener.test.ts
+index 51c0638..32ad6fd 100644
+--- a/control-plane/src/__tests__/tls-listener.test.ts
++++ b/control-plane/src/__tests__/tls-listener.test.ts
+@@ -48,6 +48,10 @@ function makeConfig(): Config {
+     rebalanceDebounceTicks: 3,
+     rebalanceMinActiveSecs: 300,
+     rebalanceAllowSimulatedTelemetry: false,
++    rebalanceModelCooldownSecs: 900,
++    rebalanceFailureCooldownSecs: 1800,
++    rebalanceBreakerThreshold: 3,
++    rebalanceBreakerWindowSecs: 1800,
+     sleepTimeoutSecs: 300,
+     wakeTimeoutSecs: 300,
+     healthCheckIntervalSecs: 10,
+diff --git a/control-plane/src/__tests__/wake-request-id.test.ts b/control-plane/src/__tests__/wake-request-id.test.ts
+index d75a274..9e7180c 100644
+--- a/control-plane/src/__tests__/wake-request-id.test.ts
++++ b/control-plane/src/__tests__/wake-request-id.test.ts
+@@ -47,6 +47,10 @@ function makeConfig(apiToken = ''): Config {
+     rebalanceDebounceTicks: 3,
+     rebalanceMinActiveSecs: 300,
+     rebalanceAllowSimulatedTelemetry: false,
++    rebalanceModelCooldownSecs: 900,
++    rebalanceFailureCooldownSecs: 1800,
++    rebalanceBreakerThreshold: 3,
++    rebalanceBreakerWindowSecs: 1800,
+     sleepTimeoutSecs: 300,
+     wakeTimeoutSecs: 300,
+     healthCheckIntervalSecs: 10,
+diff --git a/control-plane/src/config.ts b/control-plane/src/config.ts
+index fa19e00..54f90e3 100644
+--- a/control-plane/src/config.ts
++++ b/control-plane/src/config.ts
+@@ -42,7 +42,7 @@ export interface Config {
+   readonly poolPressureDebounceTicks: number;
+   // Automatic GPU rebalancing (ADR-045, M29). Only the default mode is boot-time here; the
+   // effective mode is the runtime setting (`rebalancing.mode` in Postgres). #420/#421 add the
+-  // policy thresholds below; #421 adds cooldowns and breaker to this block.
++  // policy thresholds, cooldowns and breaker knobs below.
+   /** `SARDEENZ_REBALANCE_DEFAULT_MODE`: the mode used while no stored row exists. Default `off`. */
+   readonly rebalanceDefaultMode: RebalancingMode;
+   /** `SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT`: device-memory move threshold, integer 1-100 (default 80). */
+@@ -61,6 +61,14 @@ export interface Config {
+   /** `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY`: dev only - lets a non-NVML (simulated/unknown) report
+    *  count as observable. Default false; never set in deployment/**. */
+   readonly rebalanceAllowSimulatedTelemetry: boolean;
++  /** `SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS`: after a balancer move of a model reaches APPLIED, the model is not a candidate for this long. Integer 0-86400 (default 900; 0 disables). */
++  readonly rebalanceModelCooldownSecs: number;
++  /** `SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS`: after a balancer move FAILED, its (model, target device) pairs are excluded for this long (decision 3). Integer 0-86400 (default 1800; 0 disables). */
++  readonly rebalanceFailureCooldownSecs: number;
++  /** `SARDEENZ_REBALANCE_BREAKER_THRESHOLD`: consecutive FAILED system-initiated moves that open the breaker. Integer 1-100 (default 3). */
++  readonly rebalanceBreakerThreshold: number;
++  /** `SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS`: the breaker stays open this long after the last such failure. Integer 1-86400 (default 1800). */
++  readonly rebalanceBreakerWindowSecs: number;
+   readonly sleepTimeoutSecs: number;
+   readonly wakeTimeoutSecs: number;
+   readonly healthCheckIntervalSecs: number;
+@@ -518,6 +526,35 @@ export function loadConfig(): Config {
+     86400,
+     'an integer number of seconds between 0 and 86400',
+   );
++  const secsDomain = 'an integer number of seconds between 0 and 86400';
++  const rebalanceModelCooldownSecs = boundedIntEnv(
++    'SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS',
++    900,
++    0,
++    86400,
++    secsDomain,
++  );
++  const rebalanceFailureCooldownSecs = boundedIntEnv(
++    'SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS',
++    1800,
++    0,
++    86400,
++    secsDomain,
++  );
++  const rebalanceBreakerThreshold = boundedIntEnv(
++    'SARDEENZ_REBALANCE_BREAKER_THRESHOLD',
++    3,
++    1,
++    100,
++    'an integer between 1 and 100',
++  );
++  const rebalanceBreakerWindowSecs = boundedIntEnv(
++    'SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS',
++    1800,
++    1,
++    86400,
++    'an integer number of seconds between 1 and 86400',
++  );
+   if (rebalanceMemoryReleaseTargetPercent >= rebalanceMemoryThresholdPercent) {
+     throw new Error(
+       `SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT (${rebalanceMemoryReleaseTargetPercent}) must be below SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT (${rebalanceMemoryThresholdPercent})`,
+@@ -575,6 +612,10 @@ export function loadConfig(): Config {
+       'SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY',
+       false,
+     ), // dev only - never in deployment/**
++    rebalanceModelCooldownSecs,
++    rebalanceFailureCooldownSecs,
++    rebalanceBreakerThreshold,
++    rebalanceBreakerWindowSecs,
+     sleepTimeoutSecs: intEnv('SARDEENZ_SLEEP_TIMEOUT_SECS', 300),
+     wakeTimeoutSecs: intEnv('SARDEENZ_WAKE_TIMEOUT_SECS', 300),
+     healthCheckIntervalSecs: intEnv('SARDEENZ_HEALTH_CHECK_INTERVAL_SECS', 10),
+diff --git a/control-plane/src/errors.ts b/control-plane/src/errors.ts
+index bea2eaa..1c679a6 100644
+--- a/control-plane/src/errors.ts
++++ b/control-plane/src/errors.ts
+@@ -20,6 +20,7 @@ export type ErrorCode =
+   | 'WEIGHTS_PLACEMENT_NOT_FOUND'
+   | 'WEIGHTS_PROVENANCE_NOT_FOUND'
+   | 'MODEL_IMPORT_NOT_FOUND'
++  | 'REBALANCE_RECOMMENDATION_NOT_FOUND'
+   | 'MODEL_IMPORT_FAILED'
+   | 'IMPORT_DOCUMENT_INVALID'
+   | 'UNAUTHORIZED'
+@@ -324,6 +325,38 @@ export class ControlPlaneError extends Error {
+     );
+   }
+ 
++  static rebalanceRecommendationNotFound(recommendationId: string): ControlPlaneError {
++    return new ControlPlaneError(
++      404,
++      'REBALANCE_RECOMMENDATION_NOT_FOUND',
++      `Rebalance recommendation not found: ${recommendationId}`,
++      { recommendationId },
++    );
++  }
++
++  /**
++   * Apply/dismiss of a recommendation that is no longer PROPOSED. Free-form `details.reason` (the
++   * contract's `RebalanceConflictReason.recommendation_not_proposed`), deliberately not
++   * `operationInProgress`, whose reason parameter is the closed lifecycle `ConflictReason` enum.
++   */
++  static recommendationNotProposed(recommendationId: string, status: string): ControlPlaneError {
++    return new ControlPlaneError(
++      409,
++      'INVALID_STATE',
++      `Recommendation ${recommendationId} is ${status}, not PROPOSED`,
++      { recommendationId, status, reason: 'recommendation-not-proposed' },
++    );
++  }
++
++  /** The shared rebalancing ledger changed under this leader (a stale-writer fence tripped). */
++  static rebalancingLedgerConflict(): ControlPlaneError {
++    return new ControlPlaneError(
++      500,
++      'INTERNAL_ERROR',
++      'The shared rebalancing ledger was changed by another writer; reloaded, retry',
++    );
++  }
++
+   /**
+    * A second import was submitted while one is RUNNING. Free-form `details.reason` like the
+    * weights 409s — deliberately not `operationInProgress`, whose reason parameter is the
+diff --git a/control-plane/src/health/metrics.ts b/control-plane/src/health/metrics.ts
+index 526eceb..89cf41a 100644
+--- a/control-plane/src/health/metrics.ts
++++ b/control-plane/src/health/metrics.ts
+@@ -1,6 +1,6 @@
+ import { Registry, Gauge, Counter, Histogram, collectDefaultMetrics } from 'prom-client';
+ import type { FastifyInstance } from 'fastify';
+-import { RebalancingMode } from '@sardeenz/types';
++import { RebalanceSignal, RebalancingMode } from '@sardeenz/types';
+ 
+ export const registry = new Registry();
+ 
+@@ -222,6 +222,51 @@ export function recordRebalanceMode(mode: RebalancingMode): void {
+   }
+ }
+ 
++/** Devices in an open rebalancing pressure episode (ADR-045). Leader-only in practice; 0 on followers and in mode off. */
++export const rebalancePressuredDevices = new Gauge({
++  name: 'sardeenz_control_plane_rebalance_pressured_devices',
++  help: 'Devices in an open rebalancing pressure episode (0 on followers and in mode off)',
++  registers: [registry],
++});
++
++/** Closed outcome label set of `rebalanceRecommendationsTotal`. */
++export const REBALANCE_OUTCOMES = [
++  'proposed',
++  'applied',
++  'failed',
++  'dismissed',
++  'expired',
++  'no_target',
++] as const;
++export type RebalanceOutcome = (typeof REBALANCE_OUTCOMES)[number];
++
++export const rebalanceRecommendationsTotal = new Counter({
++  name: 'sardeenz_control_plane_rebalance_recommendations_total',
++  help: 'Rebalancing recommendation outcomes by signal',
++  labelNames: ['signal', 'outcome'] as const,
++  registers: [registry],
++});
++
++/** 1 while the failure breaker pauses automatic rebalancing moves, 0 otherwise (leader-only in practice). */
++export const rebalanceBreakerOpen = new Gauge({
++  name: 'sardeenz_control_plane_rebalance_breaker_open',
++  help: '1 while the rebalancing breaker pauses automatic moves, 0 otherwise',
++  registers: [registry],
++});
++
++// Zero-initialise so a feature-off cluster exports stable series.
++for (const signal of Object.values(RebalanceSignal)) {
++  for (const outcome of REBALANCE_OUTCOMES) {
++    rebalanceRecommendationsTotal.inc({ signal, outcome }, 0);
++  }
++}
++rebalancePressuredDevices.set(0);
++rebalanceBreakerOpen.set(0);
++
++export function recordRebalanceOutcome(signal: RebalanceSignal, outcome: RebalanceOutcome): void {
++  rebalanceRecommendationsTotal.inc({ signal, outcome });
++}
++
+ export const reconciliationErrors = new Counter({
+   name: 'sardeenz_control_plane_reconciliation_errors_total',
+   help: 'Reconciliation step errors',
+diff --git a/control-plane/src/index.ts b/control-plane/src/index.ts
+index 278d484..30f9594 100644
+--- a/control-plane/src/index.ts
++++ b/control-plane/src/index.ts
+@@ -34,6 +34,8 @@ import { RegistryClient } from './services/oci-registry.js';
+ import { ProxyProtocolsService } from './services/proxy-protocols.js';
+ import { MoveOrchestrationService } from './services/move-orchestration.js';
+ import { MoveInitiationService } from './services/move-initiation.js';
++import { RebalancingLedger } from './services/rebalancing-ledger.js';
++import { Rebalancer } from './services/rebalancer.js';
+ import { StubImporter, OrasImporter, type SifImporter } from './services/sif-importer.js';
+ import { WorkerClient } from './clients/worker.js';
+ import type { ControlPlaneComponents } from '@sardeenz/types';
+@@ -242,6 +244,29 @@ async function main(): Promise<void> {
+   // Bound by registerModelRoutes inside buildServer; the reconciliation tick starts moves
+   // through it (#421).
+   const moveInitiation = new MoveInitiationService();
++  // #421 (ADR-045 D5-D7): one leader-written ledger + one rebalancer shared by the routes and the
++  // reconciliation tick. The ledger loads on the first leader use; followers only read it.
++  const rebalancingLedger = new RebalancingLedger(
++    redis,
++    config.redisKeyPrefix,
++    () => leaderElection.isLeader,
++    config,
++    notificationLogger,
++  );
++  const rebalancer = new Rebalancer({
++    config,
++    ledger: rebalancingLedger,
++    lifecycle,
++    memoryBudget,
++    workerPool,
++    modelRepository,
++    moveInitiation,
++    notifications,
++    clusterEvents,
++    placement,
++    logger: notificationLogger,
++  });
++  moveOrchestration.addFinishListener((event) => rebalancer.recordMoveFinish(event));
+ 
+   const tls = config.tlsCertPath ? readTlsMaterial(config) : undefined;
+ 
+@@ -279,6 +304,7 @@ async function main(): Promise<void> {
+       startupLogRepository,
+       clusterEvents,
+       rebalancingSettings,
++      rebalancer,
+     },
+   });
+ 
+@@ -347,10 +373,12 @@ async function main(): Promise<void> {
+     weightsPlacement,
+     // Import ledger adoption/abort on leadership change (same pattern).
+     modelImport,
+-    // #416: move-initiation seam, unused until #421.
++    // #416: move-initiation seam (the rebalancer starts its moves through it).
+     moveInitiation,
+-    // #417: mode gauge every tick; #421's rebalancer reads the mode here.
++    // #417: mode gauge every tick; the same read feeds the rebalancer step.
+     rebalancingSettings,
++    // #421: the leader-only rebalancer step (same instance the routes use).
++    rebalancer,
+   );
+ 
+   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects
+diff --git a/control-plane/src/routes/__tests__/internal.test.ts b/control-plane/src/routes/__tests__/internal.test.ts
+index 237563c..227463c 100644
+--- a/control-plane/src/routes/__tests__/internal.test.ts
++++ b/control-plane/src/routes/__tests__/internal.test.ts
+@@ -114,6 +114,7 @@ function toDeps(mocks: Mocks): RouteDeps {
+     weightsBrowser: {} as RouteDeps['weightsBrowser'],
+     weightsPolicy: {} as RouteDeps['weightsPolicy'],
+     rebalancingSettings: {} as RouteDeps['rebalancingSettings'],
++    rebalancer: {} as RouteDeps['rebalancer'],
+     weightsPlacement: {} as RouteDeps['weightsPlacement'],
+     modelImport: {} as RouteDeps['modelImport'],
+     proxyProtocols: {} as RouteDeps['proxyProtocols'],
+diff --git a/control-plane/src/routes/__tests__/model-logs.test.ts b/control-plane/src/routes/__tests__/model-logs.test.ts
+index 12bd0b5..06e6eb4 100644
+--- a/control-plane/src/routes/__tests__/model-logs.test.ts
++++ b/control-plane/src/routes/__tests__/model-logs.test.ts
+@@ -106,6 +106,7 @@ function toDeps(mocks: Mocks, deployTimeoutSecs = 5): RouteDeps {
+     weightsBrowser: {} as RouteDeps['weightsBrowser'],
+     weightsPolicy: {} as RouteDeps['weightsPolicy'],
+     rebalancingSettings: {} as RouteDeps['rebalancingSettings'],
++    rebalancer: {} as RouteDeps['rebalancer'],
+     weightsPlacement: {} as RouteDeps['weightsPlacement'],
+     modelImport: {} as RouteDeps['modelImport'],
+     proxyProtocols: {} as RouteDeps['proxyProtocols'],
+diff --git a/control-plane/src/routes/__tests__/notifications.test.ts b/control-plane/src/routes/__tests__/notifications.test.ts
+index 4bbdd91..107d7be 100644
+--- a/control-plane/src/routes/__tests__/notifications.test.ts
++++ b/control-plane/src/routes/__tests__/notifications.test.ts
+@@ -45,6 +45,7 @@ function toDeps(mockNotifications: MockNotifications): RouteDeps {
+     weightsBrowser: {} as RouteDeps['weightsBrowser'],
+     weightsPolicy: {} as RouteDeps['weightsPolicy'],
+     rebalancingSettings: {} as RouteDeps['rebalancingSettings'],
++    rebalancer: {} as RouteDeps['rebalancer'],
+     weightsPlacement: {} as RouteDeps['weightsPlacement'],
+     modelImport: {} as RouteDeps['modelImport'],
+     proxyProtocols: {} as RouteDeps['proxyProtocols'],
+diff --git a/control-plane/src/routes/__tests__/rebalancing.test.ts b/control-plane/src/routes/__tests__/rebalancing.test.ts
+index 35c0b57..e2ba704 100644
+--- a/control-plane/src/routes/__tests__/rebalancing.test.ts
++++ b/control-plane/src/routes/__tests__/rebalancing.test.ts
+@@ -5,7 +5,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
+ import { ControlPlaneError } from '../../errors.js';
+ import type { RebalancingSettingsService } from '../../services/rebalancing-settings.js';
+ import type { RouteDeps } from '../deps.js';
+-import { DEFAULT_REBALANCE_THRESHOLDS, registerRebalancingRoutes } from '../rebalancing.js';
++import { registerRebalancingRoutes } from '../rebalancing.js';
+ 
+ const STORED = {
+   mode: 'advisory',
+@@ -14,8 +14,32 @@ const STORED = {
+   updatedBy: 'service',
+ };
+ 
++const CONFIG = {
++  rebalanceMemoryThresholdPercent: 85,
++  rebalanceMemoryReleaseTargetPercent: 65,
++  rebalancePoolThresholdPercent: 90,
++  rebalancePoolReleaseTargetPercent: 60,
++  rebalanceDebounceTicks: 5,
++  rebalanceModelCooldownSecs: 900,
++  rebalanceFailureCooldownSecs: 1800,
++  rebalanceBreakerThreshold: 3,
++  rebalanceBreakerWindowSecs: 1800,
++};
++const THRESHOLDS = {
++  memoryThresholdPercent: 85,
++  memoryReleaseTargetPercent: 65,
++  poolThresholdPercent: 90,
++  poolReleaseTargetPercent: 60,
++  debounceTicks: 5,
++};
++const ID = '11111111-2222-4333-8444-555555555555';
++const RECORD = { id: ID, status: 'APPLYING', initiatedBy: 'service' };
++
+ interface Harness {
+   app: FastifyInstance;
++  readShared: ReturnType<typeof vi.fn>;
++  applyRecommendation: ReturnType<typeof vi.fn>;
++  dismissRecommendation: ReturnType<typeof vi.fn>;
+   getSettings: ReturnType<typeof vi.fn>;
+   setMode: ReturnType<typeof vi.fn>;
+   publish: ReturnType<typeof vi.fn>;
+@@ -29,7 +53,14 @@ async function build(
+   const setMode = vi.fn(() => Promise.resolve(STORED));
+   const publish = vi.fn();
+   const createNotification = vi.fn(() => Promise.resolve({}));
++  const readShared = vi.fn(
++    () => Promise.resolve({ episodes: [], recommendations: [] }) as Promise<unknown>,
++  );
++  const applyRecommendation = vi.fn(() => Promise.resolve(RECORD));
++  const dismissRecommendation = vi.fn(() => Promise.resolve({ ...RECORD, status: 'DISMISSED' }));
+   const deps = {
++    config: CONFIG,
++    rebalancer: { readShared, applyRecommendation, dismissRecommendation },
+     leaderElection: { isLeader: options.isLeader ?? true },
+     notifications: { createNotification },
+     ...(options.clusterEvents === false ? {} : { clusterEvents: { publish } }),
+@@ -48,7 +79,16 @@ async function build(
+     setMode,
+   } as unknown as RebalancingSettingsService);
+   await app.ready();
+-  return { app, getSettings, setMode, publish, createNotification };
++  return {
++    app,
++    readShared,
++    applyRecommendation,
++    dismissRecommendation,
++    getSettings,
++    setMode,
++    publish,
++    createNotification,
++  };
+ }
+ 
+ describe('rebalancing routes', () => {
+@@ -59,14 +99,14 @@ describe('rebalancing routes', () => {
+   });
+ 
+   describe('GET /api/v1/rebalancing', () => {
+-    it('returns the full status body', async () => {
++    it('returns thresholds from config and an empty ledger view', async () => {
+       h = await build();
+       const res = await h.app.inject({ method: 'GET', url: '/api/v1/rebalancing' });
+       expect(res.statusCode).toBe(200);
+       expect(res.json()).toEqual({
+         settings: { mode: 'off', source: 'default' },
+         policy: 'pressure-relief',
+-        thresholds: DEFAULT_REBALANCE_THRESHOLDS,
++        thresholds: THRESHOLDS,
+         breaker: { open: false, consecutiveFailures: 0 },
+         pressuredDevices: [],
+         recommendations: [],
+@@ -88,6 +128,137 @@ describe('rebalancing routes', () => {
+     });
+   });
+ 
++  describe('GET /api/v1/rebalancing (ledger)', () => {
++    it('serves breaker, pressuredDevices and recommendations from the ledger (contract fields only)', async () => {
++      h = await build({ isLeader: false });
++      const rec = (id: string, status: string, over: Record<string, unknown> = {}) => ({
++        id,
++        status,
++        createdAt: '2026-12-11T10:00:00.000Z',
++        updatedAt: '2026-12-11T10:00:00.000Z',
++        mode: 'automatic',
++        trigger: { signal: 'device-memory', workerId: 'w1', deviceIndex: 0 },
++        modelName: 'm',
++        sourceInstanceId: 'i1',
++        footprintBytes: 1,
++        sufficient: true,
++        target: { workerId: 'w2', deviceIndices: [0] },
++        ...over,
++      });
++      const now = Date.now();
++      const failed = (n: number) =>
++        rec(`00000000-0000-4000-8000-00000000000${n}`, 'FAILED', {
++          initiatedBy: 'system:rebalancer',
++          updatedAt: new Date(now - n * 1000).toISOString(),
++          createdAt: new Date(now - n * 1000).toISOString(),
++        });
++      h.readShared.mockResolvedValue({
++        episodes: [
++          {
++            workerId: 'w1',
++            deviceIndex: 0,
++            signal: 'device-memory',
++            usedBytes: 9,
++            totalBytes: 10,
++            since: '2026-12-11T10:00:00.000Z',
++            remedy: 'pending',
++            noTargetNotified: true,
++          },
++        ],
++        recommendations: [rec(ID, 'PROPOSED'), failed(1), failed(2), failed(3)],
++      });
++      const res = await h.app.inject({ method: 'GET', url: '/api/v1/rebalancing' });
++      expect(res.statusCode).toBe(200);
++      const body = res.json<{
++        pressuredDevices: unknown;
++        breaker: { open: boolean; consecutiveFailures: number; openUntil?: string };
++        recommendations: unknown[];
++      }>();
++      expect(body.pressuredDevices).toEqual([
++        {
++          workerId: 'w1',
++          deviceIndex: 0,
++          signal: 'device-memory',
++          usedBytes: 9,
++          totalBytes: 10,
++          since: '2026-12-11T10:00:00.000Z',
++          remedy: 'recommended',
++          recommendationId: ID,
++        },
++      ]);
++      expect(body.breaker.open).toBe(true);
++      expect(body.breaker.consecutiveFailures).toBe(3);
++      expect(typeof body.breaker.openUntil).toBe('string');
++      expect(body.recommendations).toHaveLength(4);
++    });
++
++    it('answers 500 when the ledger read fails', async () => {
++      h = await build();
++      h.readShared.mockRejectedValue(new Error('redis down'));
++      const res = await h.app.inject({ method: 'GET', url: '/api/v1/rebalancing' });
++      expect(res.statusCode).toBe(500);
++    });
++  });
++
++  describe.each(['apply', 'dismiss'] as const)('POST recommendations/:id/%s', (action) => {
++    const url = (id: string) => `/api/v1/rebalancing/recommendations/${id}/${action}`;
++    const call = (h: Harness) =>
++      action === 'apply' ? h.applyRecommendation : h.dismissRecommendation;
++
++    it('answers 503 NOT_LEADER before validating the id or touching the rebalancer', async () => {
++      h = await build({ isLeader: false });
++      const res = await h.app.inject({ method: 'POST', url: url('not-a-uuid') });
++      expect(res.statusCode).toBe(503);
++      expect(res.json()).toMatchObject({ code: 'NOT_LEADER' });
++      expect(call(h)).not.toHaveBeenCalled();
++      expect(h.readShared).not.toHaveBeenCalled();
++    });
++
++    it('answers 400 for a non-UUID id with no rebalancer call', async () => {
++      h = await build();
++      const res = await h.app.inject({ method: 'POST', url: url('abc') });
++      expect(res.statusCode).toBe(400);
++      expect(res.json()).toMatchObject({ code: 'INVALID_REQUEST' });
++      expect(call(h)).not.toHaveBeenCalled();
++    });
++
++    it(`answers ${action === 'apply' ? 202 : 200} with the record`, async () => {
++      h = await build();
++      const res = await h.app.inject({
++        method: 'POST',
++        url: url(ID),
++        headers: { 'x-sardeenz-actor': 'alice' },
++      });
++      expect(res.statusCode).toBe(action === 'apply' ? 202 : 200);
++      expect(res.json()).toMatchObject({ id: ID });
++      expect(call(h)).toHaveBeenCalledTimes(1);
++      if (action === 'apply') {
++        // No token configured on this bare app: the asserted actor is ignored (`service`), and
++        // the request id is threaded through.
++        const args = h.applyRecommendation.mock.calls[0] as unknown[];
++        expect(args[0]).toBe(ID);
++        expect(typeof args[1]).toBe('string');
++        expect(typeof args[2]).toBe('string');
++      } else {
++        expect(h.dismissRecommendation).toHaveBeenCalledWith(ID);
++      }
++    });
++
++    it('passes 404, 409 and move refusals through unchanged', async () => {
++      h = await build();
++      for (const err of [
++        ControlPlaneError.rebalanceRecommendationNotFound(ID),
++        ControlPlaneError.recommendationNotProposed(ID, 'DISMISSED'),
++        ControlPlaneError.placementFailed('m', 'no capacity'),
++      ]) {
++        call(h).mockRejectedValueOnce(err);
++        const res = await h.app.inject({ method: 'POST', url: url(ID) });
++        expect(res.statusCode).toBe(err.statusCode);
++        expect(res.json()).toMatchObject({ code: err.code });
++      }
++    });
++  });
++
+   describe('PUT /api/v1/rebalancing/mode', () => {
+     const put = (app: FastifyInstance, payload?: unknown, headers: Record<string, string> = {}) =>
+       app.inject({
+diff --git a/control-plane/src/routes/deps.ts b/control-plane/src/routes/deps.ts
+index 9edb6d4..e5449ab 100644
+--- a/control-plane/src/routes/deps.ts
++++ b/control-plane/src/routes/deps.ts
+@@ -25,6 +25,7 @@ import type { WorkerClient } from '../clients/worker.js';
+ import type { StartupLogRepository } from '../services/startup-log-repository.js';
+ import type { ClusterEventSink } from '../services/cluster-events.js';
+ import type { RebalancingSettingsService } from '../services/rebalancing-settings.js';
++import type { Rebalancer } from '../services/rebalancer.js';
+ 
+ export interface RouteDeps {
+   config: Config;
+@@ -57,4 +58,6 @@ export interface RouteDeps {
+   clusterEvents?: ClusterEventSink;
+   /** #417: runtime rebalancing settings; one instance shared with the reconciliation tick. */
+   rebalancingSettings: RebalancingSettingsService;
++  /** #421: rebalancer (shared ledger, apply/dismiss); same instance as the reconciliation tick. */
++  rebalancer: Rebalancer;
+ }
+diff --git a/control-plane/src/routes/rebalancing.ts b/control-plane/src/routes/rebalancing.ts
+index c7081bc..bb53051 100644
+--- a/control-plane/src/routes/rebalancing.ts
++++ b/control-plane/src/routes/rebalancing.ts
+@@ -7,29 +7,40 @@ import {
+ } from '@sardeenz/types';
+ 
+ import type { RouteDeps } from './deps.js';
+-import { isRebalancingMode } from '../config.js';
++import { isRebalancingMode, type Config } from '../config.js';
+ import { ControlPlaneError } from '../errors.js';
+ import { assertedActor } from '../utils/audit-log.js';
++import { assertValidRecommendationId } from '../utils/recommendation-id.js';
++import { deriveBreaker, listView, toPressuredDevice } from '../services/rebalancing-ledger.js';
+ import type { RebalancingSettingsService } from '../services/rebalancing-settings.js';
+ 
+ type RebalancingStatus = ControlPlaneComponents['schemas']['RebalancingStatus'];
+ 
+-/**
+- * Boot-time policy thresholds served by GET until #421 reads them from config (M29 decision 11).
+- * Values are #420's documented defaults for SARDEENZ_REBALANCE_*.
+- */
+-export const DEFAULT_REBALANCE_THRESHOLDS: RebalancingStatus['thresholds'] = {
+-  memoryThresholdPercent: 80,
+-  memoryReleaseTargetPercent: 70,
+-  poolThresholdPercent: 80,
+-  poolReleaseTargetPercent: 70,
+-  debounceTicks: 3,
+-};
++/** The boot-time policy thresholds GET serves (SARDEENZ_REBALANCE_*). */
++export function rebalanceThresholds(
++  config: Pick<
++    Config,
++    | 'rebalanceMemoryThresholdPercent'
++    | 'rebalanceMemoryReleaseTargetPercent'
++    | 'rebalancePoolThresholdPercent'
++    | 'rebalancePoolReleaseTargetPercent'
++    | 'rebalanceDebounceTicks'
++  >,
++): RebalancingStatus['thresholds'] {
++  return {
++    memoryThresholdPercent: config.rebalanceMemoryThresholdPercent,
++    memoryReleaseTargetPercent: config.rebalanceMemoryReleaseTargetPercent,
++    poolThresholdPercent: config.rebalancePoolThresholdPercent,
++    poolReleaseTargetPercent: config.rebalancePoolReleaseTargetPercent,
++    debounceTicks: config.rebalanceDebounceTicks,
++  };
++}
+ 
+ /**
+- * Rebalancing mode API (ADR-045 Decision 7). Neither route is leader-gated: GET is a read and PUT
+- * is a Postgres write any replica can serve (ADR-037 reserves the gate for leader-only work).
+- * Apply/dismiss routes and the live episode/recommendation lists arrive with #421.
++ * Rebalancing API (ADR-045 Decision 7, #421). GET is served on any replica from the shared ledger,
++ * the settings store and config; PUT is a Postgres write any replica can serve. Apply and dismiss
++ * mutate the leader-written ledger, so they are leader-gated (ADR-037): the gate is the first
++ * statement, then the id is validated before any ledger access.
+  */
+ export function registerRebalancingRoutes(
+   app: FastifyInstance,
+@@ -37,17 +48,52 @@ export function registerRebalancingRoutes(
+   settings: RebalancingSettingsService,
+ ): void {
+   app.get('/api/v1/rebalancing', async (_request, reply) => {
++    const [settingsValue, state] = await Promise.all([
++      settings.getSettings(),
++      deps.rebalancer.readShared(),
++    ]);
++    const { open, consecutiveFailures, openUntil } = deriveBreaker(
++      state.recommendations,
++      new Date(),
++      deps.config,
++    );
+     const status: RebalancingStatus = {
+-      settings: await settings.getSettings(),
++      settings: settingsValue,
+       policy: RebalancingStatusPolicy.pressure_relief,
+-      thresholds: DEFAULT_REBALANCE_THRESHOLDS,
+-      breaker: { open: false, consecutiveFailures: 0 },
+-      pressuredDevices: [],
+-      recommendations: [],
++      thresholds: rebalanceThresholds(deps.config),
++      breaker: { open, consecutiveFailures, ...(openUntil ? { openUntil } : {}) },
++      pressuredDevices: state.episodes.map((e) => toPressuredDevice(e, state.recommendations)),
++      recommendations: listView(state.recommendations),
+     };
+     return reply.code(200).send(status);
+   });
+ 
++  app.post<{ Params: { recommendationId: string } }>(
++    '/api/v1/rebalancing/recommendations/:recommendationId/apply',
++    async (request, reply) => {
++      if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
++      const { recommendationId } = request.params;
++      assertValidRecommendationId(recommendationId);
++      const updated = await deps.rebalancer.applyRecommendation(
++        recommendationId,
++        assertedActor(request),
++        request.id,
++      );
++      return reply.code(202).send(updated);
++    },
++  );
++
++  app.post<{ Params: { recommendationId: string } }>(
++    '/api/v1/rebalancing/recommendations/:recommendationId/dismiss',
++    async (request, reply) => {
++      if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
++      const { recommendationId } = request.params;
++      assertValidRecommendationId(recommendationId);
++      const updated = await deps.rebalancer.dismissRecommendation(recommendationId);
++      return reply.code(200).send(updated);
++    },
++  );
++
+   app.put('/api/v1/rebalancing/mode', async (request, reply) => {
+     const body = request.body as { mode?: unknown } | null | undefined;
+     if (!body || typeof body !== 'object' || !isRebalancingMode(body.mode)) {
+diff --git a/control-plane/src/services/__tests__/move-orchestration.test.ts b/control-plane/src/services/__tests__/move-orchestration.test.ts
+index d4984a3..92c7d04 100644
+--- a/control-plane/src/services/__tests__/move-orchestration.test.ts
++++ b/control-plane/src/services/__tests__/move-orchestration.test.ts
+@@ -164,6 +164,39 @@ function build(over: { barrier?: () => Promise<boolean>; op?: MoveOperation } =
+ }
+ 
+ describe('MoveOrchestrationService', () => {
++  it('finish listeners get one success event and one failure event; a throwing listener is logged and does not break finish (#421)', async () => {
++    const ok = build();
++    const events: Array<{ success: boolean; failureMessage?: string; operationId: string }> = [];
++    ok.service.addFinishListener(() => {
++      throw new Error('listener bug');
++    });
++    ok.service.addFinishListener((e) =>
++      events.push({
++        success: e.success,
++        operationId: e.operation.operationId,
++        ...(e.failureMessage ? { failureMessage: e.failureMessage } : {}),
++      }),
++    );
++    await ok.service.resume('m1');
++    expect(events).toEqual([{ success: true, operationId: 'move-1' }]);
++    expect(ok.lifecycle.removeMoveOperation).toHaveBeenCalledTimes(1);
++
++    const op = { ...operation, phase: 'CUTTING_OVER' as const };
++    const bad = build({ op });
++    bad.instances.delete('inst-replacement');
++    const failures: Array<{ success: boolean; failureMessage?: string }> = [];
++    bad.service.addFinishListener((e) =>
++      failures.push({
++        success: e.success,
++        ...(e.failureMessage ? { failureMessage: e.failureMessage } : {}),
++      }),
++    );
++    await bad.service.resume('m1');
++    expect(failures).toHaveLength(1);
++    expect(failures[0]?.success).toBe(false);
++    expect(typeof failures[0]?.failureMessage).toBe('string');
++  });
++
+   it('waits for the proxy barrier before draining and removing the source', async () => {
+     const { service, lifecycle, order } = build();
+ 
+diff --git a/control-plane/src/services/__tests__/rebalancer.test.ts b/control-plane/src/services/__tests__/rebalancer.test.ts
+new file mode 100644
+index 0000000..25234b3
+--- /dev/null
++++ b/control-plane/src/services/__tests__/rebalancer.test.ts
+@@ -0,0 +1,956 @@
++// @vitest-environment node
++import { readFileSync } from 'node:fs';
++import { describe, expect, it, vi } from 'vitest';
++import {
++  ClusterEventType,
++  ModelLifecycleState,
++  RebalanceRecommendationMode,
++  RebalanceRecommendationStatus as S,
++  RebalanceSignal,
++  RebalancingMode,
++} from '@sardeenz/types';
++
++import type { Redis } from '../../clients/redis.js';
++import { ControlPlaneError } from '../../errors.js';
++import { registry } from '../../health/metrics.js';
++import { REBALANCER_ACTOR } from '../move-initiation.js';
++import type {
++  NoTarget,
++  PolicySnapshot,
++  PressureDetector,
++  PressureEpisode,
++  RebalanceDecision,
++  RebalancePolicy,
++} from '../rebalance-policy.js';
++import { RebalancingLedger, type RebalanceRecommendation } from '../rebalancing-ledger.js';
++import { Rebalancer, type RebalancerConfig, type RebalancerDeps } from '../rebalancer.js';
++
++const CONFIG = {
++  rebalanceMemoryThresholdPercent: 80,
++  rebalanceMemoryReleaseTargetPercent: 70,
++  rebalancePoolThresholdPercent: 80,
++  rebalancePoolReleaseTargetPercent: 70,
++  rebalanceDebounceTicks: 3,
++  rebalanceMinActiveSecs: 300,
++  rebalanceAllowSimulatedTelemetry: false,
++  rebalanceModelCooldownSecs: 900,
++  rebalanceFailureCooldownSecs: 1800,
++  rebalanceBreakerThreshold: 3,
++  rebalanceBreakerWindowSecs: 1800,
++} as RebalancerConfig;
++
++const { off, advisory, automatic } = RebalancingMode;
++const KEY = 'p:rebalancing:state';
++let clock = new Date('2026-12-11T12:00:00.000Z');
++const tick = (secs: number): void => {
++  clock = new Date(clock.getTime() + secs * 1000);
++};
++const dk = (w: string, i: number): string => `${w}:${i}`;
++
++function fakeRedis() {
++  const store = new Map<string, string>();
++  const get = vi.fn((k: string) => Promise.resolve(store.get(k) ?? null));
++  const evalFn = vi.fn((_s: string, _n: number, k: string, expected: string, value: string) => {
++    const cur = store.get(k);
++    if (cur !== undefined && (JSON.parse(cur) as { rev: number }).rev !== Number(expected)) {
++      return Promise.resolve(0);
++    }
++    store.set(k, value);
++    return Promise.resolve(1);
++  });
++  return { redis: { get, eval: evalFn } as unknown as Redis, store, get, evalFn };
++}
++
++const ep = (w: string, i: number, sinceSecsAgo = 600): PressureEpisode => ({
++  workerId: w,
++  deviceIndex: i,
++  signal: RebalanceSignal.device_memory,
++  usedBytes: 9,
++  totalBytes: 10,
++  since: new Date(clock.getTime() - sinceSecsAgo * 1000).toISOString(),
++});
++
++function move(
++  modelName: string,
++  w: string,
++  i: number,
++  target = { workerId: 'w9', deviceIndices: [0] },
++): RebalanceDecision {
++  return {
++    kind: 'move',
++    modelName,
++    sourceInstanceId: `${modelName}-i`,
++    footprintBytes: 5,
++    sufficient: true,
++    target,
++    trigger: {
++      signal: RebalanceSignal.device_memory,
++      workerId: w,
++      deviceIndex: i,
++      usedBytes: 9,
++      totalBytes: 10,
++      thresholdPercent: 80,
++      releaseTargetPercent: 70,
++    },
++  };
++}
++function noTarget(w: string, i: number): NoTarget {
++  const d = move('x', w, i);
++  return { kind: 'no-target', reason: 'no-candidate', candidateCount: 0, trigger: d.trigger };
++}
++
++function setup(opts: { leader?: () => boolean; deps?: Partial<RebalancerDeps> } = {}) {
++  const f = fakeRedis();
++  const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
++  const ledger = new RebalancingLedger(f.redis, 'p', opts.leader ?? (() => true), CONFIG, logger);
++
++  /** What the stub detector reports as pressured; everything else closes. */
++  const truth: PressureEpisode[] = [];
++  const detEvaluate = vi.fn((input: { openEpisodes: readonly PressureEpisode[] }) => {
++    const byKey = new Map<string, PressureEpisode>();
++    for (const e of input.openEpisodes) {
++      const k = dk(e.workerId, e.deviceIndex);
++      if (!byKey.has(k)) byKey.set(k, e);
++    }
++    const open: PressureEpisode[] = [];
++    const opened: PressureEpisode[] = [];
++    const closed: Array<{ episode: PressureEpisode; reason: 'released' }> = [];
++    for (const t of truth) {
++      const prior = byKey.get(dk(t.workerId, t.deviceIndex));
++      if (prior)
++        open.push({ ...prior, usedBytes: t.usedBytes, totalBytes: t.totalBytes, signal: t.signal });
++      else {
++        opened.push(t);
++        open.push(t);
++      }
++    }
++    for (const [k, e] of byKey) {
++      if (!truth.some((t) => dk(t.workerId, t.deviceIndex) === k))
++        closed.push({ episode: e, reason: 'released' });
++    }
++    return { opened, closed, duplicates: [], open, escalated: [] };
++  });
++  const detReset = vi.fn();
++  const detector = { evaluate: detEvaluate, reset: detReset } as unknown as PressureDetector;
++
++  /** Decisions per device key; default: no-target. */
++  const decisions = new Map<string, RebalanceDecision | NoTarget>();
++  const snapshots: Array<{ key: string; snap: PolicySnapshot }> = [];
++  const decide = vi.fn((e: PressureEpisode, snap: PolicySnapshot) => {
++    const k = dk(e.workerId, e.deviceIndex);
++    snapshots.push({ key: k, snap });
++    return decisions.get(k) ?? noTarget(e.workerId, e.deviceIndex);
++  });
++  const policy = { name: 'pressure-relief', decide } as unknown as RebalancePolicy;
++
++  const moveOps: Array<{ modelName: string; replacementInstanceId: string }> = [];
++  const instances = new Map<string, { state: ModelLifecycleState; errorMessage: string | null }>();
++  let started = 0;
++  const start = vi.fn((input: { modelName: string }) => {
++    started += 1;
++    const replacementInstanceId = `repl-${started}`;
++    moveOps.push({ modelName: input.modelName, replacementInstanceId });
++    return Promise.resolve({
++      operationId: `op-${started}`,
++      sourceInstanceId: 's',
++      replacementInstanceId,
++    });
++  });
++  const isBusy = vi.fn(() => false);
++  const createNotification = vi.fn((...args: unknown[]) => {
++    void args;
++    return Promise.resolve({});
++  });
++  const publish = vi.fn();
++  const lifecycle = {
++    getAllInstances: vi.fn(() => Promise.resolve([])),
++    getInstance: vi.fn((_m: string, id: string) => Promise.resolve(instances.get(id) ?? null)),
++    getMoveOperation: vi.fn((m: string) =>
++      Promise.resolve(moveOps.find((o) => o.modelName === m) ?? null),
++    ),
++    getAllMoveOperations: vi.fn(() => Promise.resolve(moveOps)),
++    getLastInferenceTimestamps: vi.fn(() => Promise.resolve(new Map())),
++  };
++  const deps = {
++    config: CONFIG,
++    ledger,
++    lifecycle,
++    memoryBudget: { getAllBudgets: vi.fn(() => []), getReservationHolders: vi.fn(() => new Map()) },
++    workerPool: { getAllWorkers: vi.fn(() => []) },
++    modelRepository: { findAll: vi.fn(() => Promise.resolve([])) },
++    moveInitiation: { start, isBusy },
++    notifications: { createNotification },
++    clusterEvents: { publish },
++    logger,
++    policy,
++    detector,
++    now: () => clock,
++    ...opts.deps,
++  } as unknown as RebalancerDeps;
++  const rebalancer = new Rebalancer(deps);
++
++  const recs = async (): Promise<RebalanceRecommendation[]> =>
++    (await rebalancer.readShared()).recommendations;
++  const finishMove = (modelName: string, active: boolean): void => {
++    const op = moveOps.splice(
++      moveOps.findIndex((o) => o.modelName === modelName),
++      1,
++    )[0];
++    if (op)
++      instances.set(op.replacementInstanceId, {
++        state: active ? ModelLifecycleState.ACTIVE : ModelLifecycleState.ERROR,
++        errorMessage: active ? null : 'inst err',
++      });
++  };
++  const events = (reason: string) =>
++    publish.mock.calls.filter((c) => (c[0] as { data: { reason: string } }).data.reason === reason);
++  const titles = () => createNotification.mock.calls.map((c) => (c[0] as { title: string }).title);
++  return {
++    ...f,
++    rebalancer,
++    truth,
++    decisions,
++    decide,
++    snapshots,
++    start,
++    isBusy,
++    createNotification,
++    publish,
++    lifecycle,
++    detector,
++    detEvaluate,
++    detReset,
++    moveOps,
++    instances,
++    recs,
++    finishMove,
++    events,
++    titles,
++    logger,
++    ledger,
++    deps,
++  };
++}
++
++const counter = async (signal: string, outcome: string): Promise<number> => {
++  const m = (await registry.getMetricsAsJSON()).find(
++    (x) => x.name === 'sardeenz_control_plane_rebalance_recommendations_total',
++  );
++  const v = (m?.values as Array<{ labels: Record<string, string>; value: number }>).find(
++    (x) => x.labels['signal'] === signal && x.labels['outcome'] === outcome,
++  );
++  return v?.value ?? 0;
++};
++const gauge = async (name: string): Promise<number> => {
++  const m = (await registry.getMetricsAsJSON()).find((x) => x.name === name);
++  return (m?.values as Array<{ value: number }>)[0]?.value ?? NaN;
++};
++
++describe('mode off', () => {
++  it('no key, no episodes: zero writes, start never called (upgrade changes nothing)', async () => {
++    const s = setup();
++    await s.rebalancer.evaluate(off);
++    await s.rebalancer.evaluate(off);
++    expect(s.evalFn).not.toHaveBeenCalled();
++    expect(s.start).not.toHaveBeenCalled();
++    expect(s.detEvaluate).not.toHaveBeenCalled();
++    expect(s.store.has(KEY)).toBe(false);
++  });
++
++  it('transition expires PROPOSED and DISMISSED, drops episodes, resets detector: exactly one write, then none', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0), ep('w1', 1));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    s.decisions.set('w1:1', move('b', 'w1', 1));
++    await s.rebalancer.evaluate(advisory);
++    const [first] = await s.recs();
++    await s.rebalancer.dismissRecommendation((await s.recs()).find((r) => r.modelName === 'b')!.id);
++    expect(first).toBeDefined();
++    s.evalFn.mockClear();
++    await s.rebalancer.evaluate(off);
++    expect(s.evalFn).toHaveBeenCalledTimes(1);
++    const state = await s.rebalancer.readShared();
++    expect(state.episodes).toEqual([]);
++    expect(state.recommendations.every((r) => r.status === S.EXPIRED)).toBe(true);
++    await s.rebalancer.evaluate(off);
++    expect(s.evalFn).toHaveBeenCalledTimes(1);
++    expect(await gauge('sardeenz_control_plane_rebalance_pressured_devices')).toBe(0);
++  });
++
++  it('an APPLYING record is still settled to APPLIED when its operation is gone and the replacement is ACTIVE', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(automatic);
++    expect((await s.recs())[0]?.status).toBe(S.APPLYING);
++    s.finishMove('a', true);
++    tick(30);
++    await s.rebalancer.evaluate(off);
++    const r = (await s.recs())[0];
++    expect(r?.status).toBe(S.APPLIED);
++  });
++});
++
++describe('step 2 settle', () => {
++  async function applying() {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(automatic);
++    return s;
++  }
++
++  it('operation still present with the same replacement id: stays APPLYING', async () => {
++    const s = await applying();
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    expect((await s.recs())[0]?.status).toBe(S.APPLYING);
++  });
++
++  it('gone + ACTIVE -> APPLIED (metric, one recommendation-updated event, no moved/failed notification)', async () => {
++    const s = await applying();
++    s.finishMove('a', true);
++    s.publish.mockClear();
++    s.createNotification.mockClear();
++    const before = await counter('device-memory', 'applied');
++    s.truth.length = 0; // pressure relieved (the stub policy ignores cooldowns)
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    expect((await s.recs())[0]?.status).toBe(S.APPLIED);
++    expect(await counter('device-memory', 'applied')).toBe(before + 1);
++    expect(s.events('recommendation-updated')).toHaveLength(1);
++    expect(s.titles().some((t) => /Model move/.test(t))).toBe(false);
++  });
++
++  it('gone + not ACTIVE -> FAILED with the cached finish message, else instance error, else default; capped', async () => {
++    let s = await applying();
++    s.rebalancer.recordMoveFinish({
++      operation: { replacementInstanceId: 'repl-1' } as never,
++      success: false,
++      failureMessage: 'x'.repeat(900),
++    });
++    s.finishMove('a', false);
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    let r = (await s.recs()).find((x) => x.status === S.FAILED);
++    expect(r?.failureReason).toHaveLength(512);
++
++    s = await applying();
++    s.finishMove('a', false);
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    expect((await s.recs()).find((x) => x.status === S.FAILED)?.failureReason).toBe('inst err');
++
++    s = await applying();
++    s.moveOps.length = 0; // gone, replacement never existed
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    r = (await s.recs()).find((x) => x.status === S.FAILED);
++    expect(r?.failureReason).toBe('move did not complete');
++  });
++
++  it('recordMoveFinish bounds its cache at 64 entries (oldest dropped)', () => {
++    const s = setup();
++    for (let i = 0; i < 70; i += 1) {
++      s.rebalancer.recordMoveFinish({
++        operation: { replacementInstanceId: `r${i}` } as never,
++        success: false,
++        failureMessage: `m${i}`,
++      });
++    }
++    s.rebalancer.recordMoveFinish({
++      operation: { replacementInstanceId: 'ok' } as never,
++      success: true,
++    });
++    const cache = (s.rebalancer as unknown as { failureMessages: Map<string, string> })
++      .failureMessages;
++    expect(cache.size).toBe(64);
++    expect(cache.has('r0')).toBe(false);
++    expect(cache.has('r69')).toBe(true);
++  });
++});
++
++describe('step 3 detect', () => {
++  it('closing an episode expires its PROPOSED and DISMISSED records', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0), ep('w1', 1));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    s.decisions.set('w1:1', move('b', 'w1', 1));
++    await s.rebalancer.evaluate(advisory);
++    await s.rebalancer.dismissRecommendation((await s.recs()).find((r) => r.modelName === 'b')!.id);
++    s.truth.length = 0;
++    s.publish.mockClear();
++    tick(30);
++    await s.rebalancer.evaluate(advisory);
++    const state = await s.rebalancer.readShared();
++    expect(state.recommendations.every((r) => r.status === S.EXPIRED)).toBe(true);
++    expect(state.episodes).toEqual([]);
++    expect(s.events('episode-closed')).toHaveLength(1);
++  });
++
++  it('passes the ledger episodes oldest-first; a promoted leader seeds the detector and keeps DISMISSED suppression', async () => {
++    const f = setup();
++    f.truth.push(ep('w1', 0, 100), ep('w1', 1, 900));
++    f.decisions.set('w1:0', move('a', 'w1', 0));
++    f.decisions.set('w1:1', move('b', 'w1', 1));
++    await f.rebalancer.evaluate(advisory);
++    const dismissedId = (await f.recs()).find((r) => r.modelName === 'a')!.id;
++    await f.rebalancer.dismissRecommendation(dismissedId);
++
++    // New leader process over the same store.
++    const g = setup({
++      deps: { ledger: new RebalancingLedger(f.redis, 'p', () => true, CONFIG, f.logger) },
++    });
++    g.truth.push(ep('w1', 0, 100), ep('w1', 1, 900));
++    g.decisions.set('w1:0', move('a', 'w1', 0));
++    g.decisions.set('w1:1', move('b', 'w1', 1));
++    g.rebalancer.resetForLeadershipChange();
++    tick(30);
++    await g.rebalancer.evaluate(advisory);
++    const input = g.detEvaluate.mock.calls[0][0].openEpisodes;
++    expect(input.map((e) => e.deviceIndex)).toEqual([1, 0]); // oldest first
++    const recs = await g.recs();
++    expect(recs.filter((r) => r.status === S.PROPOSED)).toHaveLength(1);
++    expect(recs.find((r) => r.id === dismissedId)?.status).toBe(S.DISMISSED);
++    expect(recs).toHaveLength(2);
++  });
++
++  it('escalation keeps since, remedy and a DISMISSED record (O2)', async () => {
++    const s = setup();
++    const e0 = { ...ep('w1', 0), signal: RebalanceSignal.kv_pool };
++    s.truth.push(e0);
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    const id = (await s.recs())[0].id;
++    await s.rebalancer.dismissRecommendation(id);
++    s.truth[0] = { ...e0, signal: RebalanceSignal.device_memory };
++    tick(30);
++    await s.rebalancer.evaluate(advisory);
++    const state = await s.rebalancer.readShared();
++    expect(state.episodes[0]).toMatchObject({ signal: 'device-memory', since: e0.since });
++    expect(state.recommendations.find((r) => r.id === id)?.status).toBe(S.DISMISSED);
++  });
++});
++
++describe('step 4 revalidate', () => {
++  it('keeps a PROPOSED record when the decision still matches', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    const id = (await s.recs())[0].id;
++    tick(30);
++    await s.rebalancer.evaluate(advisory);
++    const recs = await s.recs();
++    expect(recs).toHaveLength(1);
++    expect(recs[0]).toMatchObject({ id, status: S.PROPOSED });
++  });
++
++  it('expires and re-proposes in the same tick when the target changed', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    s.decisions.set('w1:0', move('a', 'w1', 0, { workerId: 'w8', deviceIndices: [1] }));
++    tick(30);
++    await s.rebalancer.evaluate(advisory);
++    const recs = await s.recs();
++    expect(recs.map((r) => r.status).sort()).toEqual([S.EXPIRED, S.PROPOSED]);
++    expect(recs.find((r) => r.status === S.PROPOSED)?.target.workerId).toBe('w8');
++  });
++
++  it('expires the record when the decision becomes no-target (and flags the episode)', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    s.decisions.delete('w1:0');
++    tick(30);
++    await s.rebalancer.evaluate(advisory);
++    const state = await s.rebalancer.readShared();
++    expect(state.recommendations[0]?.status).toBe(S.EXPIRED);
++    expect(state.episodes[0]?.remedy).toBe('no-target');
++  });
++});
++
++describe('step 5 advisory / no-target', () => {
++  it('sustained pressure yields exactly one PROPOSED record and one info notification across N ticks', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    const before = await counter('device-memory', 'proposed');
++    for (let i = 0; i < 5; i += 1) {
++      await s.rebalancer.evaluate(advisory);
++      tick(30);
++    }
++    const recs = await s.recs();
++    expect(recs).toHaveLength(1);
++    expect(recs[0]).toMatchObject({
++      status: S.PROPOSED,
++      mode: RebalanceRecommendationMode.advisory,
++    });
++    expect(recs[0]?.initiatedBy).toBeUndefined();
++    expect(s.titles().filter((t) => t === 'Rebalancing recommendation')).toHaveLength(1);
++    expect(await counter('device-memory', 'proposed')).toBe(before + 1);
++    expect(s.start).not.toHaveBeenCalled();
++    expect(s.events('recommendation-updated')).toHaveLength(1);
++    expect(s.events('episode-opened')).toHaveLength(1);
++  });
++
++  it('no-target: warning, event and metric exactly once per episode; silent re-evaluation; a later decision proposes', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    const before = await counter('device-memory', 'no_target');
++    await s.rebalancer.evaluate(advisory);
++    await s.rebalancer.evaluate(advisory);
++    await s.rebalancer.evaluate(advisory);
++    expect(s.titles().filter((t) => /no model could be relocated/.test(t))).toHaveLength(1);
++    expect(s.createNotification.mock.calls[0]?.[0]).toMatchObject({
++      variant: 'warning',
++      source: { type: 'worker', name: 'w1' },
++    });
++    expect(s.events('no-target')).toHaveLength(1);
++    expect(await counter('device-memory', 'no_target')).toBe(before + 1);
++    expect(s.decide).toHaveBeenCalledTimes(3);
++    expect((await s.rebalancer.readShared()).episodes[0]?.remedy).toBe('no-target');
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    expect((await s.recs())[0]?.status).toBe(S.PROPOSED);
++    expect((await s.rebalancer.readShared()).episodes[0]?.remedy).toBe('pending');
++  });
++});
++
++describe('step 5 automatic', () => {
++  it('starts with actor system:rebalancer and requestId = record id; APPLYING with replacementInstanceId', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(automatic);
++    expect(s.start).toHaveBeenCalledTimes(1);
++    const rec = (await s.recs())[0];
++    expect(s.start).toHaveBeenCalledWith({
++      modelName: 'a',
++      instanceId: 'a-i',
++      targetWorkerId: 'w9',
++      targetDeviceIndices: [0],
++      actor: REBALANCER_ACTOR,
++      requestId: rec.id,
++    });
++    expect(rec).toMatchObject({
++      status: S.APPLYING,
++      initiatedBy: REBALANCER_ACTOR,
++      replacementInstanceId: 'repl-1',
++      mode: 'automatic',
++    });
++    expect(s.titles()).toContain('Automatic move started: a → w9');
++    // proposed counted for automatic too, and no separate proposal notification
++    expect(s.titles()).not.toContain('Rebalancing recommendation');
++  });
++
++  it('a start refusal leaves no record, no breaker effect, and is retried next tick', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    s.start.mockRejectedValueOnce(
++      new ControlPlaneError(409, 'INVALID_STATE', 'busy', { reason: 'move-in-progress' }),
++    );
++    await s.rebalancer.evaluate(automatic);
++    expect(await s.recs()).toEqual([]);
++    expect(s.logger.info).toHaveBeenCalled();
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    expect((await s.recs())[0]?.status).toBe(S.APPLYING);
++    expect(s.start).toHaveBeenCalledTimes(2);
++  });
++
++  it('one at a time: two pressured devices, one start; the second episode is PROPOSED', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0, 900), ep('w2', 0, 600));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    s.decisions.set('w2:0', move('b', 'w2', 0));
++    await s.rebalancer.evaluate(automatic);
++    expect(s.start).toHaveBeenCalledTimes(1);
++    const recs = await s.recs();
++    expect(recs.find((r) => r.modelName === 'a')?.status).toBe(S.APPLYING); // oldest first
++    expect(recs.find((r) => r.modelName === 'b')?.status).toBe(S.PROPOSED);
++    // Still one in flight on later ticks.
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    expect(s.start).toHaveBeenCalledTimes(1);
++  });
++
++  it('another record APPLYING (incl. a manual apply) keeps automatic at PROPOSED', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0, 900), ep('w2', 0, 600));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    s.decisions.set('w2:0', move('b', 'w2', 0));
++    await s.rebalancer.evaluate(advisory);
++    const a = (await s.recs()).find((r) => r.modelName === 'a')!;
++    await s.rebalancer.applyRecommendation(a.id, 'alice', 'req-1');
++    s.start.mockClear();
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    expect(s.start).not.toHaveBeenCalled();
++    expect((await s.recs()).find((r) => r.modelName === 'b')?.status).toBe(S.PROPOSED);
++  });
++});
++
++describe('mode switches', () => {
++  it('advisory -> automatic: the standing PROPOSED is executed next tick (initiatedBy system:rebalancer, mode stays advisory)', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    const id = (await s.recs())[0].id;
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    const r = (await s.recs())[0];
++    expect(r).toMatchObject({
++      id,
++      status: S.APPLYING,
++      initiatedBy: REBALANCER_ACTOR,
++      mode: 'advisory',
++    });
++    expect(s.start).toHaveBeenCalledTimes(1);
++    expect(s.titles()).toContain('Automatic move started: a → w9');
++  });
++
++  it('advisory -> automatic: a DISMISSED record is not executed', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    await s.rebalancer.dismissRecommendation((await s.recs())[0].id);
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    expect(s.start).not.toHaveBeenCalled();
++    expect((await s.recs())[0]?.status).toBe(S.DISMISSED);
++  });
++
++  it('automatic -> off: proposals expire, the in-flight move is still settled', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0, 900), ep('w2', 0, 600));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    s.decisions.set('w2:0', move('b', 'w2', 0));
++    await s.rebalancer.evaluate(automatic);
++    s.finishMove('a', true);
++    tick(30);
++    await s.rebalancer.evaluate(off);
++    const recs = await s.recs();
++    expect(recs.find((r) => r.modelName === 'a')?.status).toBe(S.APPLIED);
++    expect(recs.find((r) => r.modelName === 'b')?.status).toBe(S.EXPIRED);
++  });
++});
++
++describe('breaker', () => {
++  function failedSystem(s: ReturnType<typeof setup>, n: number, secsAgo: number) {
++    return s.ledger.mutate((d) => {
++      for (let i = 0; i < n; i += 1) {
++        const t = new Date(clock.getTime() - (secsAgo + i) * 1000).toISOString();
++        const base = move(`f${i}`, 'wx', 0);
++        d.recommendations.push({
++          id: `00000000-0000-4000-8000-0000000000${10 + i}`,
++          status: S.FAILED,
++          createdAt: t,
++          updatedAt: t,
++          mode: RebalanceRecommendationMode.automatic,
++          trigger: base.trigger,
++          modelName: `f${i}`,
++          sourceInstanceId: 'x',
++          footprintBytes: 1,
++          sufficient: true,
++          target: { workerId: 'wz', deviceIndices: [0] },
++          initiatedBy: REBALANCER_ACTOR,
++          failureReason: 'boom',
++        });
++      }
++    }, clock);
++  }
++
++  it('threshold FAILED system moves open it: danger notification + event once; automatic creates PROPOSED only; closes after the window with info + event', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory); // derive baseline: closed
++    await s.rebalancer.readShared();
++    await failedSystem(s, 3, 10);
++    tick(1);
++    await s.rebalancer.evaluate(automatic);
++    expect(s.start).not.toHaveBeenCalled();
++    expect((await s.recs()).find((r) => r.modelName === 'a')?.status).toBe(S.PROPOSED);
++    expect(s.titles().filter((t) => t === 'Automatic rebalancing paused')).toHaveLength(1);
++    expect(s.events('breaker-changed')).toHaveLength(1);
++    expect(await gauge('sardeenz_control_plane_rebalance_breaker_open')).toBe(1);
++    await s.rebalancer.evaluate(automatic);
++    expect(s.titles().filter((t) => t === 'Automatic rebalancing paused')).toHaveLength(1);
++
++    tick(1900);
++    s.truth.length = 0;
++    s.truth.push(ep('w1', 0));
++    await s.rebalancer.evaluate(automatic);
++    expect(s.titles()).toContain('Automatic rebalancing resumed');
++    expect(s.events('breaker-changed')).toHaveLength(2);
++    expect(await gauge('sardeenz_control_plane_rebalance_breaker_open')).toBe(0);
++    tick(30);
++    await s.rebalancer.evaluate(automatic);
++    expect(s.start).toHaveBeenCalledTimes(1);
++  });
++
++  it('an APPLIED system move resets the run (breaker stays closed)', async () => {
++    const s = setup();
++    await s.rebalancer.evaluate(advisory);
++    await failedSystem(s, 3, 100);
++    await s.ledger.mutate((d) => {
++      const t = new Date(clock.getTime() - 5000).toISOString();
++      d.recommendations.unshift({
++        ...d.recommendations[0],
++        id: '00000000-0000-4000-8000-000000000099',
++        status: S.APPLIED,
++        createdAt: t,
++        updatedAt: t,
++      });
++    }, clock);
++    s.createNotification.mockClear();
++    await s.rebalancer.evaluate(automatic);
++    expect(s.titles()).not.toContain('Automatic rebalancing paused');
++  });
++
++  it('mode off suppresses the breaker notification but keeps the gauge', async () => {
++    const s = setup();
++    await s.rebalancer.evaluate(advisory);
++    await failedSystem(s, 3, 10);
++    s.createNotification.mockClear();
++    s.publish.mockClear();
++    await s.rebalancer.evaluate(off);
++    expect(s.createNotification).not.toHaveBeenCalled();
++    expect(s.events('breaker-changed')).toHaveLength(0);
++    expect(await gauge('sardeenz_control_plane_rebalance_breaker_open')).toBe(1);
++  });
++});
++
++describe('cooldowns and exclusions', () => {
++  it('feeds cooldown-derived exclusions into the policy snapshot (APPLIED model-wide, FAILED (model,target) pair)', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    await s.ledger.mutate((d) => {
++      const base = move('a', 'wq', 0);
++      const mk = (status: S, modelName: string, id: string) => ({
++        id,
++        status,
++        createdAt: clock.toISOString(),
++        updatedAt: new Date(clock.getTime() - 10_000).toISOString(),
++        mode: RebalanceRecommendationMode.advisory,
++        trigger: base.trigger,
++        modelName,
++        sourceInstanceId: 'x',
++        footprintBytes: 1,
++        sufficient: true,
++        target: { workerId: 'w7', deviceIndices: [2] },
++      });
++      d.recommendations.push(
++        mk(S.APPLIED, 'applied', '00000000-0000-4000-8000-000000000001'),
++        mk(S.FAILED, 'failed', '00000000-0000-4000-8000-000000000002'),
++      );
++    }, clock);
++    await s.rebalancer.evaluate(advisory);
++    const snap = s.snapshots[0].snap;
++    expect(snap.excludedModels.has('applied')).toBe(true);
++    expect(snap.excludedModels.has('failed')).toBe(false);
++    expect([...(snap.excludedTargets.get('failed') ?? [])]).toEqual(['w7:2']);
++  });
++
++  it('excludes models with a durable MoveOperation; an isBusy that throws counts as busy', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.moveOps.push({ modelName: 'moving', replacementInstanceId: 'r' });
++    await s.rebalancer.evaluate(advisory);
++    const snap = s.snapshots[0].snap;
++    expect(snap.excludedModels.has('moving')).toBe(true);
++    s.isBusy.mockImplementation(() => {
++      throw new Error('unbound');
++    });
++    expect(snap.isBusy('anything')).toBe(true);
++  });
++
++  it('a model PROPOSED for device A is excluded from device B in the same tick', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0, 900), ep('w2', 0, 600));
++    s.decisions.set('w1:0', move('shared', 'w1', 0));
++    s.decisions.set('w2:0', move('other', 'w2', 0));
++    await s.rebalancer.evaluate(advisory);
++    const forB = s.snapshots.find((x) => x.key === 'w2:0')!.snap;
++    expect(forB.excludedModels.has('shared')).toBe(true);
++    const forA = s.snapshots.find((x) => x.key === 'w1:0')!.snap;
++    expect(forA.excludedModels.has('shared')).toBe(false);
++  });
++});
++
++describe('dismiss / apply', () => {
++  it('dismiss suppresses proposals until the episode closes; a new episode proposes again', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    const before = await counter('device-memory', 'dismissed');
++    const dismissed = await s.rebalancer.dismissRecommendation((await s.recs())[0].id);
++    expect(dismissed.status).toBe(S.DISMISSED);
++    expect(await counter('device-memory', 'dismissed')).toBe(before + 1);
++    for (let i = 0; i < 3; i += 1) {
++      tick(30);
++      await s.rebalancer.evaluate(advisory);
++    }
++    expect(await s.recs()).toHaveLength(1);
++    s.truth.length = 0;
++    tick(30);
++    await s.rebalancer.evaluate(advisory);
++    expect((await s.recs())[0]?.status).toBe(S.EXPIRED);
++    s.truth.push(ep('w1', 0, 1));
++    tick(30);
++    await s.rebalancer.evaluate(advisory);
++    expect((await s.recs()).filter((r) => r.status === S.PROPOSED)).toHaveLength(1);
++  });
++
++  it('apply: start without actor, requestId passed, APPLYING with initiatedBy = actor; event published', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    const id = (await s.recs())[0].id;
++    s.publish.mockClear();
++    const out = await s.rebalancer.applyRecommendation(id, 'alice', 'req-7');
++    expect(s.start).toHaveBeenCalledWith({
++      modelName: 'a',
++      instanceId: 'a-i',
++      targetWorkerId: 'w9',
++      targetDeviceIndices: [0],
++      requestId: 'req-7',
++    });
++    expect(s.start.mock.calls[0][0]).not.toHaveProperty('actor');
++    expect(out).toMatchObject({
++      status: S.APPLYING,
++      initiatedBy: 'alice',
++      replacementInstanceId: 'repl-1',
++    });
++    expect(s.events('recommendation-updated')).toHaveLength(1);
++    expect((s.publish.mock.calls[0][0] as { type: string }).type).toBe(
++      ClusterEventType.REBALANCE_STATE_CHANGED,
++    );
++    expect(s.publish.mock.calls[0][0]).not.toHaveProperty('workerId');
++  });
++
++  it('apply: 404 for an unknown id; 409 recommendation-not-proposed for APPLYING/DISMISSED/EXPIRED', async () => {
++    const s = setup();
++    await expect(
++      s.rebalancer.applyRecommendation('00000000-0000-4000-8000-0000000000aa', 'a', 'r'),
++    ).rejects.toMatchObject({
++      statusCode: 404,
++      code: 'REBALANCE_RECOMMENDATION_NOT_FOUND',
++    });
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    const id = (await s.recs())[0].id;
++    await s.rebalancer.dismissRecommendation(id);
++    await expect(s.rebalancer.applyRecommendation(id, 'a', 'r')).rejects.toMatchObject({
++      statusCode: 409,
++      code: 'INVALID_STATE',
++      details: { reason: 'recommendation-not-proposed', status: 'DISMISSED' },
++    });
++    await expect(s.rebalancer.dismissRecommendation(id)).rejects.toMatchObject({ statusCode: 409 });
++  });
++
++  it('apply: a start refusal passes through unchanged and the record stays PROPOSED', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    const id = (await s.recs())[0].id;
++    const err = ControlPlaneError.placementFailed('a', 'no capacity');
++    s.start.mockRejectedValueOnce(err);
++    await expect(s.rebalancer.applyRecommendation(id, 'a', 'r')).rejects.toBe(err);
++    expect((await s.recs())[0]?.status).toBe(S.PROPOSED);
++  });
++
++  it('apply/tick race: a tick queued behind an apply sees APPLYING and starts nothing; an apply queued behind a tick that expired the record answers 409', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    const id = (await s.recs())[0].id;
++    // Apply then a concurrent automatic tick.
++    await Promise.all([
++      s.rebalancer.applyRecommendation(id, 'alice', 'r1'),
++      s.rebalancer.evaluate(automatic),
++    ]);
++    expect(s.start).toHaveBeenCalledTimes(1);
++    // Fresh: a tick that expires the record wins over a queued apply.
++    const t = setup();
++    t.truth.push(ep('w1', 0));
++    t.decisions.set('w1:0', move('a', 'w1', 0));
++    await t.rebalancer.evaluate(advisory);
++    const id2 = (await t.recs())[0].id;
++    t.truth.length = 0;
++    tick(30);
++    const results = await Promise.allSettled([
++      t.rebalancer.evaluate(advisory),
++      t.rebalancer.applyRecommendation(id2, 'alice', 'r2'),
++    ]);
++    expect(results[1]).toMatchObject({ status: 'rejected', reason: { statusCode: 409 } });
++    expect(t.start).not.toHaveBeenCalled();
++  });
++
++  it('dismiss/apply race: the second caller gets 409', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0));
++    s.decisions.set('w1:0', move('a', 'w1', 0));
++    await s.rebalancer.evaluate(advisory);
++    const id = (await s.recs())[0].id;
++    const res = await Promise.allSettled([
++      s.rebalancer.dismissRecommendation(id),
++      s.rebalancer.applyRecommendation(id, 'alice', 'r'),
++    ]);
++    expect(res[0].status).toBe('fulfilled');
++    expect(res[1]).toMatchObject({ status: 'rejected', reason: { statusCode: 409 } });
++    expect(s.start).not.toHaveBeenCalled();
++  });
++});
++
++describe('follower / reset / gauges / source guard', () => {
++  it('a follower never writes: mutate refuses and evaluate throws NOT_LEADER', async () => {
++    const s = setup({ leader: () => false });
++    await expect(s.rebalancer.evaluate(advisory)).rejects.toMatchObject({ code: 'NOT_LEADER' });
++    await expect(
++      s.rebalancer.applyRecommendation('00000000-0000-4000-8000-0000000000aa', 'a', 'r'),
++    ).rejects.toMatchObject({ code: 'NOT_LEADER' });
++    expect(s.evalFn).not.toHaveBeenCalled();
++    expect(s.start).not.toHaveBeenCalled();
++  });
++
++  it('gauges: pressured_devices = episode count (0 in off and after reset); recommendations_total zero-initialised', async () => {
++    const s = setup();
++    s.truth.push(ep('w1', 0), ep('w2', 0));
++    await s.rebalancer.evaluate(advisory);
++    expect(await gauge('sardeenz_control_plane_rebalance_pressured_devices')).toBe(2);
++    s.rebalancer.resetForLeadershipChange();
++    expect(await gauge('sardeenz_control_plane_rebalance_pressured_devices')).toBe(0);
++    expect(await gauge('sardeenz_control_plane_rebalance_breaker_open')).toBe(0);
++    expect(s.detReset).toHaveBeenCalled();
++    expect(s.ledger.isLoaded).toBe(false);
++    for (const signal of Object.values(RebalanceSignal)) {
++      for (const o of ['proposed', 'applied', 'failed', 'dismissed', 'expired', 'no_target']) {
++        expect(await counter(signal, o)).toBeGreaterThanOrEqual(0);
++      }
++    }
++  });
++
++  it('never stops, sleeps or removes a model: no such deps, no such source references', () => {
++    const s = setup();
++    expect(Object.keys(s.deps)).not.toEqual(expect.arrayContaining(['sleepWake', 'eviction']));
++    for (const file of ['../rebalancer.ts', '../rebalancing-ledger.ts']) {
++      const src = readFileSync(new URL(file, import.meta.url), 'utf8');
++      expect(src).not.toMatch(
++        /stopModel|sleepModel|EvictionEngine|sleep-wake|evaluatePoolPressure/,
++      );
++    }
++  });
++});
+diff --git a/control-plane/src/services/__tests__/rebalancing-ledger.test.ts b/control-plane/src/services/__tests__/rebalancing-ledger.test.ts
+new file mode 100644
+index 0000000..12194ba
+--- /dev/null
++++ b/control-plane/src/services/__tests__/rebalancing-ledger.test.ts
+@@ -0,0 +1,440 @@
++// @vitest-environment node
++import { describe, expect, it, vi } from 'vitest';
++import {
++  RebalanceRecommendationMode,
++  RebalanceRecommendationStatus as S,
++  RebalanceSignal,
++} from '@sardeenz/types';
++
++import type { Redis } from '../../clients/redis.js';
++import {
++  applyRetention,
++  deriveBreaker,
++  deriveCooldowns,
++  listView,
++  parseLedger,
++  RebalancingLedger,
++  toPressuredDevice,
++  type LedgerEpisode,
++  type RebalanceRecommendation,
++  type RebalancingLedgerConfig,
++} from '../rebalancing-ledger.js';
++
++const CONFIG: RebalancingLedgerConfig = {
++  rebalanceModelCooldownSecs: 900,
++  rebalanceFailureCooldownSecs: 1800,
++  rebalanceBreakerThreshold: 3,
++  rebalanceBreakerWindowSecs: 1800,
++};
++const KEY = 'p:rebalancing:state';
++const NOW = new Date('2026-12-11T12:00:00.000Z');
++const ago = (secs: number): string => new Date(NOW.getTime() - secs * 1000).toISOString();
++
++let seq = 0;
++function rec(over: Partial<RebalanceRecommendation> = {}): RebalanceRecommendation {
++  seq += 1;
++  const t = over.createdAt ?? ago(100 - seq);
++  return {
++    id: `00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`,
++    status: S.PROPOSED,
++    createdAt: t,
++    updatedAt: t,
++    mode: RebalanceRecommendationMode.advisory,
++    trigger: {
++      signal: RebalanceSignal.device_memory,
++      workerId: 'w1',
++      deviceIndex: 0,
++      usedBytes: 9,
++      totalBytes: 10,
++      thresholdPercent: 80,
++      releaseTargetPercent: 70,
++    },
++    modelName: 'm',
++    sourceInstanceId: 'i1',
++    footprintBytes: 1,
++    sufficient: true,
++    target: { workerId: 'w2', deviceIndices: [0] },
++    ...over,
++  };
++}
++const episode = (over: Partial<LedgerEpisode> = {}): LedgerEpisode => ({
++  workerId: 'w1',
++  deviceIndex: 0,
++  signal: RebalanceSignal.device_memory,
++  usedBytes: 9,
++  totalBytes: 10,
++  since: ago(500),
++  remedy: 'pending',
++  noTargetNotified: false,
++  ...over,
++});
++
++/** Fake ioredis with the CAS semantics of LEDGER_CAS_SCRIPT. */
++function fakeRedis() {
++  const store = new Map<string, string>();
++  const state = { failSet: false, failGet: false };
++  const get = vi.fn((k: string) => {
++    if (state.failGet) return Promise.reject(new Error('get down'));
++    return Promise.resolve(store.get(k) ?? null);
++  });
++  const evalFn = vi.fn(
++    (_script: string, _n: number, k: string, expected: string, value: string) => {
++      if (state.failSet) return Promise.reject(new Error('set down'));
++      const cur = store.get(k);
++      if (cur !== undefined) {
++        let rev = 0;
++        try {
++          const doc = JSON.parse(cur) as { rev?: unknown };
++          if (typeof doc.rev === 'number') rev = doc.rev;
++        } catch {
++          rev = 0;
++        }
++        if (rev !== Number(expected)) return Promise.resolve(0);
++      }
++      store.set(k, value);
++      return Promise.resolve(1);
++    },
++  );
++  return { redis: { get, eval: evalFn } as unknown as Redis, store, state, get, evalFn };
++}
++
++function build(isLeader: () => boolean = () => true) {
++  const f = fakeRedis();
++  const logger = { warn: vi.fn(), error: vi.fn() };
++  const ledger = new RebalancingLedger(f.redis, 'p', isLeader, CONFIG, logger);
++  return { ...f, ledger, logger };
++}
++
++describe('readShared', () => {
++  it('absent key reads empty; malformed JSON reads empty; invalid rows dropped, valid kept', async () => {
++    const { ledger, store } = build();
++    expect(await ledger.readShared()).toEqual({ episodes: [], recommendations: [] });
++    store.set(KEY, '{not json');
++    expect(await ledger.readShared()).toEqual({ episodes: [], recommendations: [] });
++    const good = rec();
++    store.set(
++      KEY,
++      JSON.stringify({
++        v: 1,
++        rev: 4,
++        episodes: [episode(), { workerId: 'w', deviceIndex: -1 }, 'x'],
++        recommendations: [
++          good,
++          { id: 'x' },
++          { ...good, target: { workerId: 'w', deviceIndices: [] } },
++        ],
++      }),
++    );
++    const s = await ledger.readShared();
++    expect(s.episodes).toHaveLength(1);
++    expect(s.recommendations).toEqual([good]);
++  });
++
++  it('a Redis error propagates', async () => {
++    const { ledger, state } = build();
++    state.failGet = true;
++    await expect(ledger.readShared()).rejects.toThrow('get down');
++  });
++});
++
++describe('mutate', () => {
++  it('a follower throws NOT_LEADER and never touches Redis writes', async () => {
++    const { ledger, evalFn } = build(() => false);
++    await expect(ledger.mutate((d) => d.episodes.push(episode()), NOW)).rejects.toMatchObject({
++      code: 'NOT_LEADER',
++    });
++    expect(evalFn).not.toHaveBeenCalled();
++  });
++
++  it('loads once per epoch then serves from the local copy', async () => {
++    const { ledger, get } = build();
++    await ledger.mutate(() => undefined, NOW);
++    await ledger.mutate(() => undefined, NOW);
++    expect(get).toHaveBeenCalledTimes(1);
++    ledger.invalidate();
++    await ledger.mutate(() => undefined, NOW);
++    expect(get).toHaveBeenCalledTimes(2);
++  });
++
++  it('no change -> no eval (zero writes)', async () => {
++    const { ledger, evalFn } = build();
++    const r = await ledger.mutate(() => 7, NOW);
++    expect(r).toEqual({ result: 7, changed: false });
++    expect(evalFn).not.toHaveBeenCalled();
++  });
++
++  it('change -> one eval with the expected rev; rev increments', async () => {
++    const { ledger, evalFn, store } = build();
++    await ledger.mutate((d) => d.recommendations.push(rec()), NOW);
++    expect(evalFn).toHaveBeenCalledTimes(1);
++    expect(evalFn.mock.calls[0]?.[3]).toBe('0');
++    expect(JSON.parse(store.get(KEY) as string)).toMatchObject({ v: 1, rev: 1 });
++    await ledger.mutate((d) => d.episodes.push(episode()), NOW);
++    expect(evalFn.mock.calls[1]?.[3]).toBe('1');
++    expect(JSON.parse(store.get(KEY) as string)).toMatchObject({ rev: 2 });
++  });
++
++  it('a throwing callback discards the draft and rethrows', async () => {
++    const { ledger, evalFn } = build();
++    await expect(
++      ledger.mutate((d) => {
++        d.episodes.push(episode());
++        throw new Error('boom');
++      }, NOW),
++    ).rejects.toThrow('boom');
++    expect(evalFn).not.toHaveBeenCalled();
++    expect(ledger.snapshot().episodes).toEqual([]);
++  });
++
++  it('CAS mismatch (another writer bumped rev) -> INTERNAL_ERROR, invalidated, next mutate reloads', async () => {
++    const { ledger, store, get, logger } = build();
++    await ledger.mutate((d) => d.episodes.push(episode()), NOW);
++    const other = { v: 1, rev: 9, episodes: [], recommendations: [rec()] };
++    store.set(KEY, JSON.stringify(other));
++    await expect(
++      ledger.mutate((d) => d.episodes.push(episode({ deviceIndex: 1 })), NOW),
++    ).rejects.toMatchObject({
++      statusCode: 500,
++      code: 'INTERNAL_ERROR',
++    });
++    expect(logger.error).toHaveBeenCalled();
++    expect(ledger.isLoaded).toBe(false);
++    expect((JSON.parse(store.get(KEY) as string) as { rev: number }).rev).toBe(9);
++    const before = get.mock.calls.length;
++    await ledger.mutate((d) => d.episodes.push(episode({ deviceIndex: 2 })), NOW);
++    expect(get.mock.calls.length).toBe(before + 1);
++    expect((JSON.parse(store.get(KEY) as string) as { rev: number }).rev).toBe(10);
++  });
++
++  it('an absent key after a write (Redis flushed) is writable from the local copy', async () => {
++    const { ledger, store } = build();
++    await ledger.mutate((d) => d.episodes.push(episode()), NOW);
++    store.clear();
++    await ledger.mutate((d) => d.episodes.push(episode({ deviceIndex: 1 })), NOW);
++    const stored = JSON.parse(store.get(KEY) as string) as { episodes: unknown[] };
++    expect(stored.episodes).toHaveLength(2);
++  });
++
++  it('a Redis error on write keeps the local copy, marks dirty, and the next mutate re-persists', async () => {
++    const { ledger, state, store, evalFn, logger } = build();
++    state.failSet = true;
++    await ledger.mutate((d) => d.episodes.push(episode()), NOW);
++    expect(logger.warn).toHaveBeenCalled();
++    expect(ledger.snapshot().episodes).toHaveLength(1);
++    expect(store.has(KEY)).toBe(false);
++    state.failSet = false;
++    await ledger.mutate(() => undefined, NOW); // no change, but dirty
++    expect(evalFn).toHaveBeenCalledTimes(2);
++    expect((JSON.parse(store.get(KEY) as string) as { episodes: unknown[] }).episodes).toHaveLength(
++      1,
++    );
++  });
++
++  it('serialises concurrent callers (the second sees the first commit)', async () => {
++    const { ledger } = build();
++    const seen: number[] = [];
++    const a = ledger.mutate(async (d) => {
++      await new Promise((r) => setTimeout(r, 10));
++      d.episodes.push(episode());
++    }, NOW);
++    const b = ledger.mutate((d) => {
++      seen.push(d.episodes.length);
++    }, NOW);
++    await Promise.all([a, b]);
++    expect(seen).toEqual([1]);
++  });
++
++  it('leadership lost between the callback and SET -> NOT_LEADER, nothing written', async () => {
++    let leader = true;
++    const { ledger, evalFn } = build(() => leader);
++    await expect(
++      ledger.mutate((d) => {
++        d.episodes.push(episode());
++        leader = false;
++      }, NOW),
++    ).rejects.toMatchObject({ code: 'NOT_LEADER' });
++    expect(evalFn).not.toHaveBeenCalled();
++    expect(ledger.snapshot().episodes).toEqual([]);
++  });
++});
++
++describe('retention', () => {
++  const state = (recommendations: RebalanceRecommendation[]) => ({ episodes: [], recommendations });
++
++  it('keeps non-terminal, 50 newest terminal, in-window APPLIED/FAILED and the threshold newest system records', () => {
++    const live = rec({ status: S.PROPOSED });
++    const expired = Array.from({ length: 60 }, (_, i) =>
++      rec({ status: S.EXPIRED, createdAt: ago(100000 + i), updatedAt: ago(100000 + i) }),
++    );
++    // Old (outside every window) system outcomes: only the newest `threshold` (3) survive.
++    const oldSystem = Array.from({ length: 5 }, (_, i) =>
++      rec({
++        status: S.FAILED,
++        initiatedBy: 'system:rebalancer',
++        createdAt: ago(200000 + i),
++        updatedAt: ago(200000 + i),
++      }),
++    );
++    // A recent APPLIED (in the cooldown window) must survive EXPIRED churn.
++    const recent = rec({
++      status: S.APPLIED,
++      createdAt: ago(60),
++      updatedAt: ago(30),
++      initiatedBy: 'alice',
++    });
++    const s = state([live, recent, ...expired, ...oldSystem]);
++    applyRetention(s, NOW, CONFIG);
++    const ids = new Set(s.recommendations.map((r) => r.id));
++    expect(ids.has(live.id)).toBe(true);
++    expect(ids.has(recent.id)).toBe(true);
++    // 50 newest terminal by updatedAt = the recent APPLIED + the 49 newest EXPIRED.
++    expect(expired.filter((r) => ids.has(r.id))).toHaveLength(49);
++    expect(oldSystem.filter((r) => ids.has(r.id))).toHaveLength(3);
++    // Newest first by createdAt.
++    const created = s.recommendations.map((r) => Date.parse(r.createdAt));
++    expect([...created].sort((a, b) => b - a)).toEqual(created);
++  });
++
++  it('keeps a DISMISSED record whose device still has an open episode, however much terminal churn', () => {
++    const dismissed = rec({ status: S.DISMISSED, createdAt: ago(900000), updatedAt: ago(900000) });
++    const churn = Array.from({ length: 60 }, (_, i) =>
++      rec({ status: S.EXPIRED, createdAt: ago(1000 + i), updatedAt: ago(1000 + i) }),
++    );
++    const open = { episodes: [episode()], recommendations: [dismissed, ...churn] };
++    applyRetention(open, NOW, CONFIG);
++    expect(open.recommendations.some((r) => r.id === dismissed.id)).toBe(true);
++    const closed = { episodes: [], recommendations: [dismissed, ...churn] };
++    applyRetention(closed, NOW, CONFIG);
++    expect(closed.recommendations.some((r) => r.id === dismissed.id)).toBe(false);
++  });
++
++  it('is not applied when the callback changed nothing', async () => {
++    const f = fakeRedis();
++    const many = Array.from({ length: 70 }, (_, i) =>
++      rec({ status: S.EXPIRED, createdAt: ago(1000 + i), updatedAt: ago(1000 + i) }),
++    );
++    f.store.set(KEY, JSON.stringify({ v: 1, rev: 3, episodes: [], recommendations: many }));
++    const ledger = new RebalancingLedger(f.redis, 'p', () => true, CONFIG, {
++      warn: vi.fn(),
++      error: vi.fn(),
++    });
++    await ledger.mutate(() => undefined, NOW);
++    expect(f.evalFn).not.toHaveBeenCalled();
++    expect(ledger.snapshot().recommendations).toHaveLength(70);
++  });
++});
++
++describe('deriveBreaker', () => {
++  const sys = (status: S, secsAgo: number) =>
++    rec({
++      status,
++      initiatedBy: 'system:rebalancer',
++      createdAt: ago(secsAgo),
++      updatedAt: ago(secsAgo),
++    });
++
++  it('trailing system FAILED run >= threshold within the window opens with openUntil', () => {
++    const b = deriveBreaker([sys(S.FAILED, 10), sys(S.FAILED, 20), sys(S.FAILED, 30)], NOW, CONFIG);
++    expect(b).toEqual({
++      open: true,
++      consecutiveFailures: 3,
++      openUntil: new Date(NOW.getTime() - 10_000 + 1_800_000).toISOString(),
++    });
++  });
++
++  it('closes after the window; a later failure reopens immediately', () => {
++    const old = [sys(S.FAILED, 2000), sys(S.FAILED, 2100), sys(S.FAILED, 2200)];
++    expect(deriveBreaker(old, NOW, CONFIG)).toEqual({ open: false, consecutiveFailures: 3 });
++    expect(deriveBreaker([sys(S.FAILED, 1), ...old], NOW, CONFIG).open).toBe(true);
++  });
++
++  it('an APPLIED system move resets the run; manual records are ignored', () => {
++    const manual = rec({
++      status: S.FAILED,
++      initiatedBy: 'alice',
++      updatedAt: ago(5),
++      createdAt: ago(5),
++    });
++    const b = deriveBreaker(
++      [sys(S.FAILED, 10), sys(S.APPLIED, 20), sys(S.FAILED, 30), sys(S.FAILED, 40), manual],
++      NOW,
++      CONFIG,
++    );
++    expect(b).toEqual({ open: false, consecutiveFailures: 1 });
++    expect(deriveBreaker([manual], NOW, CONFIG)).toEqual({ open: false, consecutiveFailures: 0 });
++  });
++});
++
++describe('deriveCooldowns', () => {
++  it('APPLIED is model-wide within the window; FAILED covers (model, each target device); 0 disables', () => {
++    const records = [
++      rec({ status: S.APPLIED, modelName: 'a', updatedAt: ago(100) }),
++      rec({ status: S.APPLIED, modelName: 'old', updatedAt: ago(1000) }),
++      rec({
++        status: S.FAILED,
++        modelName: 'b',
++        updatedAt: ago(100),
++        target: { workerId: 'w2', deviceIndices: [0, 1] },
++      }),
++    ];
++    const c = deriveCooldowns(records, NOW, CONFIG);
++    expect([...c.excludedModels]).toEqual(['a']);
++    expect([...(c.excludedTargets.get('b') ?? [])].sort()).toEqual(['w2:0', 'w2:1']);
++    const off = deriveCooldowns(records, NOW, {
++      ...CONFIG,
++      rebalanceModelCooldownSecs: 0,
++      rebalanceFailureCooldownSecs: 0,
++    });
++    expect(off.excludedModels.size).toBe(0);
++    expect(off.excludedTargets.size).toBe(0);
++  });
++});
++
++describe('listView / toPressuredDevice / parse', () => {
++  it('listView: non-terminal plus the 50 newest terminal, newest-created first', () => {
++    const live = rec({ status: S.PROPOSED, createdAt: ago(5) });
++    const terminal = Array.from({ length: 55 }, (_, i) =>
++      rec({ status: S.EXPIRED, createdAt: ago(1000 + i), updatedAt: ago(1000 + i) }),
++    );
++    const v = listView([...terminal, live]);
++    expect(v).toHaveLength(51);
++    expect(v[0]).toBe(live);
++  });
++
++  it('toPressuredDevice: remedy from APPLYING/PROPOSED/DISMISSED, else stored; no internal fields', () => {
++    const ep = episode({ remedy: 'no-target', noTargetNotified: true });
++    const none = toPressuredDevice(ep, []);
++    expect(none.remedy).toBe('no-target');
++    expect(none).not.toHaveProperty('recommendationId');
++    expect(none).not.toHaveProperty('noTargetNotified');
++    expect(toPressuredDevice({ ...ep, remedy: 'pending' }, []).remedy).toBe('pending');
++    const dismissed = rec({ status: S.DISMISSED });
++    const proposed = rec({ status: S.PROPOSED });
++    const applying = rec({ status: S.APPLYING });
++    expect(toPressuredDevice(ep, [dismissed])).toMatchObject({
++      remedy: 'dismissed',
++      recommendationId: dismissed.id,
++    });
++    expect(toPressuredDevice(ep, [dismissed, proposed])).toMatchObject({
++      remedy: 'recommended',
++      recommendationId: proposed.id,
++    });
++    expect(toPressuredDevice(ep, [dismissed, proposed, applying])).toMatchObject({
++      remedy: 'moving',
++      recommendationId: applying.id,
++    });
++    // A record on another device is not this episode's.
++    const other = rec({ trigger: { ...proposed.trigger, deviceIndex: 3 } });
++    expect(toPressuredDevice(ep, [other]).remedy).toBe('no-target');
++  });
++
++  it('parseLedger defaults the internal episode fields', () => {
++    const bare: Partial<LedgerEpisode> = episode();
++    delete bare.remedy;
++    delete bare.noTargetNotified;
++    const { state } = parseLedger(
++      JSON.stringify({ rev: 2, episodes: [bare], recommendations: [] }),
++    );
++    expect(state.episodes[0]).toMatchObject({ remedy: 'pending', noTargetNotified: false });
++  });
++});
+diff --git a/control-plane/src/services/__tests__/reconciliation.test.ts b/control-plane/src/services/__tests__/reconciliation.test.ts
+index 20e5270..8d8efec 100644
+--- a/control-plane/src/services/__tests__/reconciliation.test.ts
++++ b/control-plane/src/services/__tests__/reconciliation.test.ts
+@@ -7,6 +7,7 @@ import {
+   WorkerStatus,
+ } from '@sardeenz/types';
+ import type { ControlPlaneComponents, RebalancingMode } from '@sardeenz/types';
++import type { RebalancerTickStep } from '../rebalancer.js';
+ import type { RebalancingModeSource } from '../rebalancing-settings.js';
+ 
+ import { ReconciliationService } from '../reconciliation.js';
+@@ -380,6 +381,8 @@ function createService(
+     withModelImport?: boolean;
+     /** #417: the effective-mode source for the gauge step. Unwired (undefined) by default. */
+     rebalancingSettings?: RebalancingModeSource;
++    /** #421: the leader-only rebalancer step. Unwired (undefined) by default. */
++    rebalancer?: RebalancerTickStep;
+   } = {},
+ ): ReconciliationService {
+   return new ReconciliationService(
+@@ -430,6 +433,7 @@ function createService(
+     // moveInitiation slot (#416): not exercised in this file.
+     undefined,
+     options.rebalancingSettings,
++    options.rebalancer,
+   );
+ }
+ 
+@@ -531,6 +535,102 @@ describe('ReconciliationService', () => {
+     });
+   });
+ 
++  describe('tick — rebalancer step (#421)', () => {
++    function step() {
++      const evaluate = vi.fn(() => Promise.resolve());
++      const resetForLeadershipChange = vi.fn();
++      return { evaluate, resetForLeadershipChange } satisfies RebalancerTickStep;
++    }
++    const modes = (mode: RebalancingMode | Error): RebalancingModeSource => ({
++      getEffectiveMode: vi.fn(() =>
++        mode instanceof Error ? Promise.reject(mode) : Promise.resolve(mode),
++      ),
++    });
++
++    it('a leader tick calls evaluate once with the mode read this tick', async () => {
++      const rebalancer = step();
++      mocks.leaderElection.isLeader = true;
++      await createService(mocks, {
++        rebalancer,
++        rebalancingSettings: modes('automatic' as RebalancingMode),
++      }).tick();
++      expect(rebalancer.evaluate).toHaveBeenCalledTimes(1);
++      expect(rebalancer.evaluate).toHaveBeenCalledWith('automatic');
++    });
++
++    it('a failed mode read evaluates as off', async () => {
++      const rebalancer = step();
++      mocks.leaderElection.isLeader = true;
++      await createService(mocks, {
++        rebalancer,
++        rebalancingSettings: modes(new Error('db')),
++      }).tick();
++      expect(rebalancer.evaluate).toHaveBeenCalledWith('off');
++    });
++
++    it('unwired settings evaluate as off', async () => {
++      const rebalancer = step();
++      mocks.leaderElection.isLeader = true;
++      await createService(mocks, { rebalancer }).tick();
++      expect(rebalancer.evaluate).toHaveBeenCalledWith('off');
++    });
++
++    it('runs after publishMemoryHolds and before evaluatePoolPressure', async () => {
++      const rebalancer = step();
++      mocks.leaderElection.isLeader = true;
++      const svc = createService(mocks, { rebalancer });
++      const pool = vi
++        .spyOn(svc as unknown as { evaluatePoolPressure(): Promise<void> }, 'evaluatePoolPressure')
++        .mockResolvedValue(undefined);
++      await svc.tick();
++      const holds = mocks.memoryBudget.publishHolds.mock.invocationCallOrder;
++      const lastHolds = holds[holds.length - 1];
++      const evalOrder = rebalancer.evaluate.mock.invocationCallOrder[0];
++      expect(evalOrder).toBeGreaterThan(lastHolds);
++      expect(evalOrder).toBeLessThan(pool.mock.invocationCallOrder[0]);
++    });
++
++    it('a follower tick resets and never evaluates', async () => {
++      const rebalancer = step();
++      mocks.leaderElection.isLeader = false;
++      await createService(mocks, { rebalancer }).tick();
++      expect(rebalancer.resetForLeadershipChange).toHaveBeenCalledTimes(1);
++      expect(rebalancer.evaluate).not.toHaveBeenCalled();
++    });
++
++    it('a promotion tick resets before evaluating', async () => {
++      const rebalancer = step();
++      mocks.leaderElection.isLeader = true;
++      await createService(mocks, { rebalancer }).tick();
++      expect(rebalancer.resetForLeadershipChange).toHaveBeenCalledTimes(1);
++      expect(rebalancer.resetForLeadershipChange.mock.invocationCallOrder[0]).toBeLessThan(
++        rebalancer.evaluate.mock.invocationCallOrder[0],
++      );
++    });
++
++    it('a throwing evaluate is isolated and later steps still run', async () => {
++      const rebalancer = step();
++      rebalancer.evaluate.mockRejectedValue(new Error('ledger down'));
++      mocks.leaderElection.isLeader = true;
++      const svc = createService(mocks, { rebalancer });
++      const pool = vi
++        .spyOn(svc as unknown as { evaluatePoolPressure(): Promise<void> }, 'evaluatePoolPressure')
++        .mockResolvedValue(undefined);
++      await expect(svc.tick()).resolves.toBeUndefined();
++      expect(mocks.logger.error).toHaveBeenCalledWith(
++        expect.objectContaining({ step: 'evaluateRebalancing' }),
++        'Reconciliation step failed',
++      );
++      expect(pool).toHaveBeenCalled();
++    });
++
++    it('an unwired rebalancer leaves the tick unaffected', async () => {
++      mocks.leaderElection.isLeader = true;
++      await expect(service.tick()).resolves.toBeUndefined();
++      expect(mocks.logger.error).not.toHaveBeenCalled();
++    });
++  });
++
+   describe('tick — leader guard', () => {
+     it('refreshes the read models when not leader', async () => {
+       mocks.leaderElection.isLeader = false;
+diff --git a/control-plane/src/services/move-orchestration.ts b/control-plane/src/services/move-orchestration.ts
+index 37f1a84..b76433f 100644
+--- a/control-plane/src/services/move-orchestration.ts
++++ b/control-plane/src/services/move-orchestration.ts
+@@ -19,12 +19,20 @@ export interface MoveOrchestrationLogger {
+   error(obj: Record<string, unknown>, msg: string): void;
+ }
+ 
++/** Delivered once per finished move (#421), after its durable operation was removed. */
++export interface MoveFinishEvent {
++  operation: MoveOperation;
++  success: boolean;
++  failureMessage?: string;
++}
++
+ /**
+  * Resumable move transaction executor. The durable MoveOperation is both the distributed
+  * admission fence and the recovery cursor; process-local state is only a duplicate-work guard.
+  */
+ export class MoveOrchestrationService {
+   private readonly running = new Set<string>();
++  private readonly finishListeners: Array<(event: MoveFinishEvent) => void> = [];
+ 
+   constructor(
+     private readonly lifecycle: ModelLifecycleService,
+@@ -461,6 +469,14 @@ export class MoveOrchestrationService {
+     if (!restored) throw new Error('source routing endpoint was not found during rollback');
+   }
+ 
++  /**
++   * Observe move completions (the rebalancer caches failure reasons, #421). Additive: listeners
++   * cannot affect the transaction, and a throwing listener is logged and ignored.
++   */
++  addFinishListener(listener: (event: MoveFinishEvent) => void): void {
++    this.finishListeners.push(listener);
++  }
++
+   private async finish(
+     operation: MoveOperation,
+     success: boolean,
+@@ -472,6 +488,22 @@ export class MoveOrchestrationService {
+     );
+     if (!removed) return;
+ 
++    const event: MoveFinishEvent = {
++      operation,
++      success,
++      ...(failureMessage !== undefined ? { failureMessage } : {}),
++    };
++    for (const listener of this.finishListeners) {
++      try {
++        listener(event);
++      } catch (err) {
++        this.logger.warn(
++          { err: err instanceof Error ? err.message : String(err) },
++          'Move finish listener failed',
++        );
++      }
++    }
++
+     if (success) {
+       this.logger.info(
+         {
+diff --git a/control-plane/src/services/rebalance-policy.ts b/control-plane/src/services/rebalance-policy.ts
+index 5f8dff5..3647ab5 100644
+--- a/control-plane/src/services/rebalance-policy.ts
++++ b/control-plane/src/services/rebalance-policy.ts
+@@ -77,9 +77,11 @@ export interface DetectorInput {
+ export interface DetectorResult {
+   opened: PressureEpisode[];
+   closed: ClosedEpisode[];
+-  /** Extra ledger rows for a device that already has an open episode. Retire only that row (match
+-   *  by workerId+deviceIndex AND since+signal); do not touch recommendation records; the surviving
+-   *  episode is in `open`. Every `closed` entry has no surviving `open` episode on the same key. */
++  /** Extra ledger rows for a device that already has an open episode: the FIRST row per device in
++   *  input order survives, later rows are duplicates. Drop only the duplicate rows; do not touch
++   *  recommendation records. The surviving episode is normally in `open`, but it may instead be in
++   *  `closed` on the same tick (then no row for that device remains open). Rebuild the stored list
++   *  from `open` rather than deleting rows by match. */
+   duplicates: PressureEpisode[];
+   /** Still-open input episodes (figures refreshed, `since` kept) followed by `opened`. A still-open
+    *  episode may carry a different `signal` than its input row (see `escalated`). */
+diff --git a/control-plane/src/services/rebalancer.ts b/control-plane/src/services/rebalancer.ts
+new file mode 100644
+index 0000000..3d8f0d0
+--- /dev/null
++++ b/control-plane/src/services/rebalancer.ts
+@@ -0,0 +1,662 @@
++import { randomUUID } from 'node:crypto';
++import {
++  ClusterEventType,
++  ModelLifecycleState,
++  RebalanceRecommendationMode,
++  RebalanceRecommendationStatus,
++  RebalanceStateChangedReason,
++  RebalancingMode,
++  type ControlPlaneComponents,
++} from '@sardeenz/types';
++
++import { ControlPlaneError } from '../errors.js';
++import {
++  rebalanceBreakerOpen,
++  rebalancePressuredDevices,
++  recordRebalanceOutcome,
++  type RebalanceOutcome,
++} from '../health/metrics.js';
++import type { ClusterEventSink } from './cluster-events.js';
++import type { MemoryBudgetService } from './memory-budget.js';
++import type { ModelLifecycleService, MoveOperation } from './model-lifecycle.js';
++import type { MoveFinishEvent } from './move-orchestration.js';
++import { REBALANCER_ACTOR, type MoveInitiationService } from './move-initiation.js';
++import type { ModelRepository } from './model-repository.js';
++import type { NotificationService } from './notification.js';
++import type { PlacementPipeline } from './placement.js';
++import {
++  deviceKey,
++  PressureDetector,
++  PressureReliefPolicy,
++  type NoTarget,
++  type PolicySnapshot,
++  type RebalanceDecision,
++  type RebalancePolicy,
++  type RebalancePolicyConfig,
++} from './rebalance-policy.js';
++import {
++  currentRecordFor,
++  deriveBreaker,
++  deriveCooldowns,
++  MAX_FAILURE_REASON_LENGTH,
++  recordDeviceKey,
++  type LedgerEpisode,
++  type RebalanceRecommendation,
++  type RebalancingLedger,
++  type RebalancingLedgerConfig,
++  type RebalancingLedgerState,
++} from './rebalancing-ledger.js';
++import type { WorkerPoolService } from './worker-pool.js';
++
++// The rebalancer (ADR-045 D5-D7, M29 #421): the leader-only tick step that turns pressure episodes
++// into recommendation records, executes them in automatic mode through the ordinary move
++// transaction (`MoveInitiationService.start`), settles in-flight moves, and serves the apply and
++// dismiss actions. All ledger changes go through `RebalancingLedger.mutate` (one write per tick).
++//
++// This module only ever *starts moves*. It never stops, sleeps or removes a model, and it does not
++// touch the ADR-029 pool-pressure response.
++
++export type RebalancerConfig = RebalancePolicyConfig & RebalancingLedgerConfig;
++
++export interface RebalancerLogger {
++  debug(obj: Record<string, unknown>, msg: string): void;
++  info(obj: Record<string, unknown>, msg: string): void;
++  warn(obj: Record<string, unknown>, msg: string): void;
++  error(obj: Record<string, unknown>, msg: string): void;
++}
++
++export interface RebalancerDeps {
++  config: RebalancerConfig;
++  ledger: RebalancingLedger;
++  lifecycle: Pick<
++    ModelLifecycleService,
++    | 'getAllInstances'
++    | 'getInstance'
++    | 'getMoveOperation'
++    | 'getAllMoveOperations'
++    | 'getLastInferenceTimestamps'
++  >;
++  memoryBudget: Pick<MemoryBudgetService, 'getAllBudgets' | 'getReservationHolders'>;
++  workerPool: Pick<WorkerPoolService, 'getAllWorkers'>;
++  modelRepository: Pick<ModelRepository, 'findAll'>;
++  moveInitiation: Pick<MoveInitiationService, 'start' | 'isBusy'>;
++  notifications?: Pick<NotificationService, 'createNotification'>;
++  clusterEvents?: ClusterEventSink;
++  logger: RebalancerLogger;
++  /** The shared placement pipeline (index.ts), so the policy places with the deploy path's options. */
++  placement?: PlacementPipeline;
++  policy?: RebalancePolicy;
++  detector?: PressureDetector;
++  /** Test seam. */
++  now?: () => Date;
++}
++
++/** What `ReconciliationService` calls. */
++export interface RebalancerTickStep {
++  evaluate(mode: RebalancingMode): Promise<void>;
++  resetForLeadershipChange(): void;
++}
++
++type NotificationParams = Parameters<NotificationService['createNotification']>[0];
++type StateData = { recommendationId?: string; workerId?: string; deviceIndex?: number };
++
++const { PROPOSED, APPLYING, APPLIED, FAILED, DISMISSED, EXPIRED } = RebalanceRecommendationStatus;
++const Reason = RebalanceStateChangedReason;
++
++/** Failure messages cached from finished moves (leader-local, FIFO). */
++const MAX_CACHED_FAILURES = 64;
++
++function sameTarget(
++  a: RebalanceRecommendation['target'],
++  b: RebalanceRecommendation['target'],
++): boolean {
++  if (a.workerId !== b.workerId || a.deviceIndices.length !== b.deviceIndices.length) return false;
++  const x = [...a.deviceIndices].sort((p, q) => p - q);
++  const y = [...b.deviceIndices].sort((p, q) => p - q);
++  return x.every((v, i) => v === y[i]);
++}
++
++function cap(text: string): string {
++  return text.length > MAX_FAILURE_REASON_LENGTH ? text.slice(0, MAX_FAILURE_REASON_LENGTH) : text;
++}
++
++export class Rebalancer implements RebalancerTickStep {
++  private readonly detector: PressureDetector;
++  private readonly policy: RebalancePolicy;
++  private readonly failureMessages = new Map<string, string>();
++  /** undefined = not yet derived this leadership epoch. */
++  private breakerOpen: boolean | undefined;
++
++  constructor(private readonly deps: RebalancerDeps) {
++    this.detector = deps.detector ?? new PressureDetector(deps.config);
++    this.policy = deps.policy ?? new PressureReliefPolicy(deps.config, deps.placement);
++  }
++
++  private now(): Date {
++    return this.deps.now ? this.deps.now() : new Date();
++  }
++
++  /** Leadership change (either direction): drop every leader-epoch field. Never throws, no I/O. */
++  resetForLeadershipChange(): void {
++    this.detector.reset();
++    this.deps.ledger.invalidate();
++    this.breakerOpen = undefined;
++    rebalancePressuredDevices.set(0);
++    rebalanceBreakerOpen.set(0);
++  }
++
++  readShared(): Promise<RebalancingLedgerState> {
++    return this.deps.ledger.readShared();
++  }
++
++  /** Move-orchestration finish listener: remembers why a move failed (O-candidate I). */
++  recordMoveFinish(event: MoveFinishEvent): void {
++    const id = event.operation.replacementInstanceId;
++    if (event.success || !id || event.failureMessage === undefined) return;
++    this.failureMessages.delete(id);
++    this.failureMessages.set(id, event.failureMessage);
++    while (this.failureMessages.size > MAX_CACHED_FAILURES) {
++      const oldest = this.failureMessages.keys().next().value as string;
++      this.failureMessages.delete(oldest);
++    }
++  }
++
++  // ---------------------------------------------------------------------------------------------
++  // Tick step
++  // ---------------------------------------------------------------------------------------------
++
++  async evaluate(mode: RebalancingMode): Promise<void> {
++    const now = this.now();
++    const nowIso = now.toISOString();
++    const { config, lifecycle, memoryBudget, workerPool, modelRepository, moveInitiation } =
++      this.deps;
++    const effects: Array<() => void> = [];
++    const reasons = new Map<RebalanceStateChangedReason, { data: StateData; message: string }>();
++    const noteReason = (
++      reason: RebalanceStateChangedReason,
++      data: StateData,
++      message: string,
++    ): void => {
++      if (!reasons.has(reason)) reasons.set(reason, { data, message });
++    };
++    const outcome = (
++      r: { trigger: { signal: RebalanceRecommendation['trigger']['signal'] } },
++      o: RebalanceOutcome,
++    ): void => {
++      effects.push(() => recordRebalanceOutcome(r.trigger.signal, o));
++    };
++    const expire = (r: RebalanceRecommendation): void => {
++      r.status = EXPIRED;
++      r.updatedAt = nowIso;
++      outcome(r, 'expired');
++      noteReason(
++        Reason.recommendation_updated,
++        { recommendationId: r.id },
++        'Rebalancing: recommendation expired',
++      );
++    };
++
++    await this.deps.ledger.mutate(async (draft) => {
++      // Phase A: every fallible read, before any start() call.
++      const applying = draft.recommendations.filter((r) => r.status === APPLYING);
++      const settleInputs: Array<{
++        r: RebalanceRecommendation;
++        op: MoveOperation | null;
++        replacementState: ModelLifecycleState | undefined;
++        replacementError: string | null | undefined;
++      }> = [];
++      for (const r of applying) {
++        const op = await lifecycle.getMoveOperation(r.modelName);
++        const replacement = r.replacementInstanceId
++          ? await lifecycle.getInstance(r.modelName, r.replacementInstanceId)
++          : null;
++        settleInputs.push({
++          r,
++          op,
++          replacementState: replacement?.state,
++          replacementError: replacement?.errorMessage,
++        });
++      }
++
++      let budgets: ReturnType<MemoryBudgetService['getAllBudgets']> = [];
++      let workers: ReturnType<WorkerPoolService['getAllWorkers']> = [];
++      let instances: Awaited<ReturnType<ModelLifecycleService['getAllInstances']>> = [];
++      let holdsByDevice = new Map<string, Set<string>>();
++      let models = new Map<string, Awaited<ReturnType<ModelRepository['findAll']>>[number]>();
++      let moveOps: MoveOperation[] = [];
++      if (mode !== RebalancingMode.off) {
++        budgets = memoryBudget.getAllBudgets();
++        workers = workerPool.getAllWorkers();
++        instances = await lifecycle.getAllInstances();
++        // Enrich LRU ordering like the other LRU consumers do (lastInferenceAt is per logical model).
++        const ts = await lifecycle.getLastInferenceTimestamps(instances.map((s) => s.modelName));
++        for (const s of instances) s.lastInferenceAt = ts.get(s.modelName) ?? s.lastInferenceAt;
++        holdsByDevice = new Map();
++        for (const b of budgets) {
++          for (const d of b.devices) {
++            const holders = memoryBudget.getReservationHolders(b.workerId, d.deviceIndex);
++            if (holders.size === 0) continue;
++            holdsByDevice.set(deviceKey(b.workerId, d.deviceIndex), new Set(holders.keys()));
++          }
++        }
++        models = new Map((await modelRepository.findAll()).map((m) => [m.name, m]));
++        moveOps = await lifecycle.getAllMoveOperations();
++      }
++
++      // Phase B: decisions and guarded start() calls. Nothing below may throw after a start.
++
++      // Step 2 - settle in-flight moves (every mode).
++      for (const { r, op, replacementState, replacementError } of settleInputs) {
++        if (op && op.replacementInstanceId === r.replacementInstanceId) continue; // still running
++        r.updatedAt = nowIso;
++        if (replacementState === ModelLifecycleState.ACTIVE) {
++          r.status = APPLIED;
++          outcome(r, 'applied');
++        } else {
++          r.status = FAILED;
++          r.failureReason = cap(
++            (r.replacementInstanceId
++              ? this.failureMessages.get(r.replacementInstanceId)
++              : undefined) ??
++              replacementError ??
++              'move did not complete',
++          );
++          outcome(r, 'failed');
++        }
++        noteReason(
++          Reason.recommendation_updated,
++          { recommendationId: r.id },
++          'Rebalancing: recommendation updated',
++        );
++      }
++
++      // Step 1 - off: expire proposals, drop episodes, forget debounce.
++      if (mode === RebalancingMode.off) {
++        for (const r of draft.recommendations) {
++          if (r.status === PROPOSED || r.status === DISMISSED) expire(r);
++        }
++        const first = draft.episodes[0];
++        if (first) {
++          noteReason(
++            Reason.episode_closed,
++            { workerId: first.workerId, deviceIndex: first.deviceIndex },
++            `Rebalancing: episode closed on ${first.workerId} GPU ${first.deviceIndex}`,
++          );
++          draft.episodes = [];
++        }
++        this.detector.reset();
++        return;
++      }
++
++      // Step 3 - detect. Oldest-first: the first row per device survives (failover seed).
++      const input = [...draft.episodes].sort((a, b) => a.since.localeCompare(b.since));
++      const result = this.detector.evaluate({
++        budgets,
++        instances,
++        holdsByDevice,
++        openEpisodes: input,
++        now,
++      });
++      const prevByKey = new Map<string, LedgerEpisode>();
++      for (const e of input) {
++        const k = deviceKey(e.workerId, e.deviceIndex);
++        if (!prevByKey.has(k)) prevByKey.set(k, e);
++      }
++      draft.episodes = result.open.map((ep) => {
++        const prev = prevByKey.get(deviceKey(ep.workerId, ep.deviceIndex));
++        return {
++          ...ep,
++          remedy: prev?.remedy ?? 'pending',
++          noTargetNotified: prev?.noTargetNotified ?? false,
++        };
++      });
++      for (const ep of result.opened) {
++        noteReason(
++          Reason.episode_opened,
++          { workerId: ep.workerId, deviceIndex: ep.deviceIndex },
++          `Rebalancing: episode opened on ${ep.workerId} GPU ${ep.deviceIndex}`,
++        );
++      }
++      for (const c of result.closed) {
++        noteReason(
++          Reason.episode_closed,
++          { workerId: c.episode.workerId, deviceIndex: c.episode.deviceIndex },
++          `Rebalancing: episode closed on ${c.episode.workerId} GPU ${c.episode.deviceIndex}`,
++        );
++      }
++      if (result.duplicates.length > 0) {
++        this.deps.logger.warn(
++          { count: result.duplicates.length },
++          'Dropped duplicate rebalancing episode rows',
++        );
++      }
++      const openKeys = new Set(draft.episodes.map((e) => deviceKey(e.workerId, e.deviceIndex)));
++      for (const r of draft.recommendations) {
++        if (
++          (r.status === PROPOSED || r.status === DISMISSED) &&
++          !openKeys.has(recordDeviceKey(r))
++        ) {
++          expire(r);
++        }
++      }
++
++      const cooldowns = deriveCooldowns(draft.recommendations, now, config);
++      const moveOpModels = new Set(moveOps.map((o) => o.modelName));
++      const budgetsByWorker = new Map(budgets.map((b) => [b.workerId, b]));
++      const snapshotFor = (episodeKey: string): PolicySnapshot => {
++        const excludedModels = new Set<string>([...moveOpModels, ...cooldowns.excludedModels]);
++        for (const r of draft.recommendations) {
++          if (
++            (r.status === PROPOSED || r.status === APPLYING) &&
++            recordDeviceKey(r) !== episodeKey
++          ) {
++            excludedModels.add(r.modelName);
++          }
++        }
++        return {
++          workers,
++          budgets: budgetsByWorker,
++          instances,
++          holdsByDevice,
++          models,
++          openEpisodes: draft.episodes,
++          excludedModels,
++          excludedTargets: cooldowns.excludedTargets,
++          isBusy: (m: string): boolean => {
++            try {
++              return moveInitiation.isBusy(m);
++            } catch {
++              return true; // unbound initiator: conservative
++            }
++          },
++          now,
++        };
++      };
++      const episodeFor = (k: string): LedgerEpisode | undefined =>
++        draft.episodes.find((e) => deviceKey(e.workerId, e.deviceIndex) === k);
++
++      // Step 4 - re-validate standing proposals against a fresh decision.
++      const decisions = new Map<string, RebalanceDecision | NoTarget>();
++      for (const r of draft.recommendations) {
++        if (r.status !== PROPOSED) continue;
++        const k = recordDeviceKey(r);
++        const ep = episodeFor(k);
++        if (!ep) continue;
++        const d = this.policy.decide(ep, snapshotFor(k));
++        decisions.set(k, d);
++        if (
++          d.kind !== 'move' ||
++          d.modelName !== r.modelName ||
++          d.sourceInstanceId !== r.sourceInstanceId ||
++          !sameTarget(d.target, r.target)
++        ) {
++          expire(r);
++        }
++      }
++
++      // Step 5 - propose, and execute in automatic mode.
++      let applyingCount = draft.recommendations.filter((r) => r.status === APPLYING).length;
++      const breakerOpenNow = deriveBreaker(draft.recommendations, now, config).open;
++      const mayStart = (): boolean =>
++        mode === RebalancingMode.automatic && !breakerOpenNow && applyingCount === 0;
++
++      const tryStart = async (
++        rec: RebalanceRecommendation,
++      ): Promise<{ replacementInstanceId: string } | undefined> => {
++        try {
++          return await moveInitiation.start({
++            modelName: rec.modelName,
++            instanceId: rec.sourceInstanceId,
++            targetWorkerId: rec.target.workerId,
++            targetDeviceIndices: [...rec.target.deviceIndices],
++            actor: REBALANCER_ACTOR,
++            requestId: rec.id,
++          });
++        } catch (err) {
++          const details = err instanceof ControlPlaneError ? err.details : undefined;
++          this.deps.logger.info(
++            {
++              modelName: rec.modelName,
++              recommendationId: rec.id,
++              code: err instanceof ControlPlaneError ? err.code : 'INTERNAL_ERROR',
++              reason: (details as { reason?: unknown } | undefined)?.reason,
++            },
++            'Automatic move refused; retrying next tick',
++          );
++          return undefined;
++        }
++      };
++      const announceStart = (rec: RebalanceRecommendation): void => {
++        effects.push(() =>
++          this.notify({
++            title: `Automatic move started: ${rec.modelName} → ${rec.target.workerId}`,
++            description: `Relieving ${rec.trigger.workerId} GPU ${rec.trigger.deviceIndex} (${rec.trigger.signal})`,
++            variant: 'info',
++            source: { type: 'model', name: rec.modelName },
++          }),
++        );
++        noteReason(
++          Reason.recommendation_updated,
++          { recommendationId: rec.id },
++          'Rebalancing: automatic move started',
++        );
++      };
++
++      const ordered = [...draft.episodes].sort((a, b) => a.since.localeCompare(b.since));
++      for (const ep of ordered) {
++        const k = deviceKey(ep.workerId, ep.deviceIndex);
++        const existing = currentRecordFor(ep, draft.recommendations);
++        if (existing) {
++          if (existing.status === PROPOSED && mayStart()) {
++            // 5b: a standing proposal becomes an automatic move (advisory -> automatic switch).
++            const started = await tryStart(existing);
++            if (started) {
++              existing.status = APPLYING;
++              existing.updatedAt = nowIso;
++              existing.initiatedBy = REBALANCER_ACTOR;
++              existing.replacementInstanceId = started.replacementInstanceId;
++              applyingCount += 1;
++              announceStart(existing);
++            }
++          }
++          continue;
++        }
++
++        const d = decisions.get(k) ?? this.policy.decide(ep, snapshotFor(k));
++        if (d.kind === 'no-target') {
++          ep.remedy = 'no-target';
++          if (!ep.noTargetNotified) {
++            ep.noTargetNotified = true;
++            const pct = ep.totalBytes > 0 ? Math.round((ep.usedBytes * 100) / ep.totalBytes) : 0;
++            effects.push(() => {
++              this.notify({
++                title: 'GPU under memory pressure — no model could be relocated',
++                description: `Worker ${ep.workerId} GPU ${ep.deviceIndex}: ${ep.signal} at ${pct}% and no candidate could be placed`,
++                variant: 'warning',
++                source: { type: 'worker', name: ep.workerId },
++              });
++              recordRebalanceOutcome(ep.signal, 'no_target');
++            });
++            noteReason(
++              Reason.no_target,
++              { workerId: ep.workerId, deviceIndex: ep.deviceIndex },
++              `Rebalancing: no relocation target for ${ep.workerId} GPU ${ep.deviceIndex}`,
++            );
++          }
++          continue;
++        }
++
++        ep.remedy = 'pending';
++        const rec: RebalanceRecommendation = {
++          id: randomUUID(),
++          status: PROPOSED,
++          createdAt: nowIso,
++          updatedAt: nowIso,
++          mode:
++            mode === RebalancingMode.automatic
++              ? RebalanceRecommendationMode.automatic
++              : RebalanceRecommendationMode.advisory,
++          trigger: d.trigger,
++          modelName: d.modelName,
++          sourceInstanceId: d.sourceInstanceId,
++          footprintBytes: d.footprintBytes,
++          sufficient: d.sufficient,
++          target: d.target,
++        };
++        if (mayStart()) {
++          const started = await tryStart(rec);
++          if (!started) continue; // refused: nothing recorded, retried next tick
++          rec.status = APPLYING;
++          rec.initiatedBy = REBALANCER_ACTOR;
++          rec.replacementInstanceId = started.replacementInstanceId;
++          draft.recommendations.unshift(rec);
++          applyingCount += 1;
++          outcome(rec, 'proposed');
++          announceStart(rec);
++        } else {
++          draft.recommendations.unshift(rec);
++          outcome(rec, 'proposed');
++          effects.push(() =>
++            this.notify({
++              title: 'Rebalancing recommendation',
++              description: `Move ${rec.modelName} off ${rec.trigger.workerId} GPU ${rec.trigger.deviceIndex} to ${rec.target.workerId} GPU ${rec.target.deviceIndices.join(', ')}`,
++              variant: 'info',
++              source: { type: 'model', name: rec.modelName },
++            }),
++          );
++          noteReason(
++            Reason.recommendation_updated,
++            { recommendationId: rec.id },
++            'Rebalancing: recommendation proposed',
++          );
++        }
++      }
++    }, now);
++
++    // After the (single) write: side effects, breaker transition, gauges.
++    for (const run of effects) run();
++    for (const [reason, { data, message }] of reasons) this.publish(reason, data, message, nowIso);
++
++    const snap = this.deps.ledger.snapshot();
++    const breaker = deriveBreaker(snap.recommendations, now, config);
++    if (
++      this.breakerOpen !== undefined &&
++      breaker.open !== this.breakerOpen &&
++      mode !== RebalancingMode.off
++    ) {
++      if (breaker.open) {
++        this.notify({
++          title: 'Automatic rebalancing paused',
++          description: `${breaker.consecutiveFailures} consecutive automatic moves failed; paused until ${breaker.openUntil}`,
++          variant: 'danger',
++          source: { type: 'system' },
++        });
++      } else {
++        this.notify({
++          title: 'Automatic rebalancing resumed',
++          description: 'The failure window has passed',
++          variant: 'info',
++          source: { type: 'system' },
++        });
++      }
++      this.publish(
++        Reason.breaker_changed,
++        {},
++        breaker.open ? 'Rebalancing: breaker opened' : 'Rebalancing: breaker closed',
++        nowIso,
++      );
++    }
++    this.breakerOpen = breaker.open;
++    rebalanceBreakerOpen.set(breaker.open ? 1 : 0);
++    rebalancePressuredDevices.set(mode === RebalancingMode.off ? 0 : snap.episodes.length);
++  }
++
++  // ---------------------------------------------------------------------------------------------
++  // Routes
++  // ---------------------------------------------------------------------------------------------
++
++  /**
++   * Start the recommended move for a PROPOSED record. Works while a system move is APPLYING and
++   * while the breaker is open (decision 9). `start` gets no `actor` (the request's own audit line
++   * records the human); a refusal propagates unchanged and the record stays PROPOSED.
++   */
++  async applyRecommendation(
++    id: string,
++    actor: string,
++    requestId: string,
++  ): Promise<RebalanceRecommendation> {
++    const now = this.now();
++    const { result } = await this.deps.ledger.mutate(async (draft) => {
++      const r = draft.recommendations.find((x) => x.id === id);
++      if (!r) throw ControlPlaneError.rebalanceRecommendationNotFound(id);
++      if (r.status !== PROPOSED) throw ControlPlaneError.recommendationNotProposed(id, r.status);
++      const started = await this.deps.moveInitiation.start({
++        modelName: r.modelName,
++        instanceId: r.sourceInstanceId,
++        targetWorkerId: r.target.workerId,
++        targetDeviceIndices: [...r.target.deviceIndices],
++        requestId,
++      });
++      r.status = APPLYING;
++      r.updatedAt = now.toISOString();
++      r.initiatedBy = actor;
++      r.replacementInstanceId = started.replacementInstanceId;
++      return structuredClone(r);
++    }, now);
++    this.publish(
++      Reason.recommendation_updated,
++      { recommendationId: id },
++      'Rebalancing: recommendation applied',
++      now.toISOString(),
++    );
++    return result;
++  }
++
++  /** PROPOSED -> DISMISSED. Suppresses new proposals for the device until its episode closes. */
++  async dismissRecommendation(id: string): Promise<RebalanceRecommendation> {
++    const now = this.now();
++    const { result } = await this.deps.ledger.mutate((draft) => {
++      const r = draft.recommendations.find((x) => x.id === id);
++      if (!r) throw ControlPlaneError.rebalanceRecommendationNotFound(id);
++      if (r.status !== PROPOSED) throw ControlPlaneError.recommendationNotProposed(id, r.status);
++      r.status = DISMISSED;
++      r.updatedAt = now.toISOString();
++      return structuredClone(r);
++    }, now);
++    recordRebalanceOutcome(result.trigger.signal, 'dismissed');
++    this.publish(
++      Reason.recommendation_updated,
++      { recommendationId: id },
++      'Rebalancing: recommendation dismissed',
++      now.toISOString(),
++    );
++    return result;
++  }
++
++  // ---------------------------------------------------------------------------------------------
++
++  private notify(params: NotificationParams): void {
++    const { notifications } = this.deps;
++    if (!notifications) return;
++    notifications.createNotification(params).catch(() => {});
++  }
++
++  private publish(
++    reason: RebalanceStateChangedReason,
++    data: StateData,
++    message: string,
++    timestamp: string,
++  ): void {
++    const event: ControlPlaneComponents['schemas']['ClusterEvent'] = {
++      type: ClusterEventType.REBALANCE_STATE_CHANGED,
++      timestamp,
++      message,
++      data: { reason, ...data },
++    };
++    try {
++      void Promise.resolve(this.deps.clusterEvents?.publish(event)).catch(() => {});
++    } catch {
++      // Event publication is advisory.
++    }
++  }
++}
+diff --git a/control-plane/src/services/rebalancing-ledger.ts b/control-plane/src/services/rebalancing-ledger.ts
+new file mode 100644
+index 0000000..4990ea9
+--- /dev/null
++++ b/control-plane/src/services/rebalancing-ledger.ts
+@@ -0,0 +1,479 @@
++import {
++  RebalanceRecommendationMode,
++  RebalanceRecommendationStatus,
++  RebalanceSignal,
++  PressuredDeviceRemedy,
++  type ControlPlaneComponents,
++} from '@sardeenz/types';
++
++import { redisKey, type Redis } from '../clients/redis.js';
++import type { Config } from '../config.js';
++import { ControlPlaneError } from '../errors.js';
++import { REBALANCER_ACTOR } from './move-initiation.js';
++import { deviceKey, type PressureEpisode } from './rebalance-policy.js';
++
++// The shared rebalancing ledger (ADR-045 D5/D7, M29 #421): open pressure episodes plus the
++// recommendation records, one Redis value `{prefix}:rebalancing:state`, written only by the leader
++// and read by every replica (the replica-safety shape of `weights-placement.ts`, #406).
++//
++// Cooldowns and the breaker are never stored: `deriveCooldowns` / `deriveBreaker` compute them from
++// the records' timestamps, so a promoted leader reconstructs them from the loaded value.
++//
++// Writes are compare-and-set at two layers. In the leader process every mutation runs under one
++// async lock (the tick step and the apply/dismiss routes cannot both win a record). The stored
++// value also carries an integer `rev`; each write is a Lua compare-and-set against the `rev` this
++// process last loaded or wrote, which fences any other writer (a stale leader).
++
++export type RebalanceRecommendation = ControlPlaneComponents['schemas']['RebalanceRecommendation'];
++export type PressuredDevice = ControlPlaneComponents['schemas']['PressuredDevice'];
++export type RebalancingBreaker = ControlPlaneComponents['schemas']['RebalancingStatus']['breaker'];
++
++export type RebalancingLedgerConfig = Pick<
++  Config,
++  | 'rebalanceModelCooldownSecs'
++  | 'rebalanceFailureCooldownSecs'
++  | 'rebalanceBreakerThreshold'
++  | 'rebalanceBreakerWindowSecs'
++>;
++
++export interface RebalancingLedgerLogger {
++  warn(obj: Record<string, unknown>, msg: string): void;
++  error(obj: Record<string, unknown>, msg: string): void;
++}
++
++/** A stored open episode: the detector's PressureEpisode plus two internal fields. */
++export interface LedgerEpisode extends PressureEpisode {
++  remedy: 'pending' | 'no-target';
++  /** The once-per-episode no-target warning went out. Never served by GET. */
++  noTargetNotified: boolean;
++}
++export interface RebalancingLedgerState {
++  episodes: LedgerEpisode[];
++  recommendations: RebalanceRecommendation[];
++}
++
++/** Terminal records the GET view serves (and retention keeps unconditionally). */
++export const MAX_TERMINAL_RECOMMENDATIONS = 50;
++/** Cap on a stored failure reason: the text can come from worker/runner error messages. */
++export const MAX_FAILURE_REASON_LENGTH = 512;
++export const LEDGER_FORMAT_VERSION = 1;
++
++const { PROPOSED, APPLYING, APPLIED, FAILED, DISMISSED, EXPIRED } = RebalanceRecommendationStatus;
++
++export const TERMINAL_RECOMMENDATION_STATUSES: ReadonlySet<string> = new Set([
++  APPLIED,
++  FAILED,
++  DISMISSED,
++  EXPIRED,
++]);
++
++/**
++ * Compare-and-set on the stored `rev`: SET only when the current value's `rev` equals ARGV[1]
++ * (absent or malformed counts as 0, and an absent key is always writable so a Redis loss does not
++ * wedge the leader). Same cjson style as the move-operation scripts in model-lifecycle.ts.
++ */
++export const LEDGER_CAS_SCRIPT = `
++local cur = redis.call('GET', KEYS[1])
++if cur then
++  local ok, doc = pcall(cjson.decode, cur)
++  local rev = 0
++  if ok and type(doc) == 'table' and type(doc['rev']) == 'number' then rev = doc['rev'] end
++  if rev ~= tonumber(ARGV[1]) then return 0 end
++end
++redis.call('SET', KEYS[1], ARGV[2])
++return 1
++`;
++
++export function recordDeviceKey(r: RebalanceRecommendation): string {
++  return deviceKey(r.trigger.workerId, r.trigger.deviceIndex);
++}
++
++export function isTerminal(r: RebalanceRecommendation): boolean {
++  return TERMINAL_RECOMMENDATION_STATUSES.has(r.status);
++}
++
++function ms(iso: string): number {
++  const t = Date.parse(iso);
++  return Number.isFinite(t) ? t : 0;
++}
++
++/** The newest `n` records of `records` by `updatedAt` (ties keep array order). */
++function newestByUpdatedAt(
++  records: readonly RebalanceRecommendation[],
++  n: number,
++): RebalanceRecommendation[] {
++  return records
++    .map((r, i) => ({ r, i }))
++    .sort((a, b) => ms(b.r.updatedAt) - ms(a.r.updatedAt) || a.i - b.i)
++    .slice(0, n)
++    .map((x) => x.r);
++}
++
++/**
++ * Breaker from the records alone (ADR-045 D5): the trailing run of FAILED system-initiated moves
++ * (an APPLIED system move ends the run; manual moves are ignored) opens it when it reaches the
++ * threshold and the newest failure is younger than the window.
++ */
++export function deriveBreaker(
++  records: readonly RebalanceRecommendation[],
++  now: Date,
++  config: RebalancingLedgerConfig,
++): RebalancingBreaker {
++  const system = records.filter(
++    (r) => r.initiatedBy === REBALANCER_ACTOR && (r.status === APPLIED || r.status === FAILED),
++  );
++  // Newest first; the array is newest-created first, so ties on updatedAt keep that order.
++  const newestFirst = system
++    .map((r, i) => ({ r, i }))
++    .sort((a, b) => ms(b.r.updatedAt) - ms(a.r.updatedAt) || a.i - b.i)
++    .map((x) => x.r);
++  let consecutiveFailures = 0;
++  for (const r of newestFirst) {
++    if (r.status !== FAILED) break;
++    consecutiveFailures += 1;
++  }
++  if (consecutiveFailures === 0) return { open: false, consecutiveFailures: 0 };
++  const lastFailureMs = ms(newestFirst[0].updatedAt);
++  const windowMs = config.rebalanceBreakerWindowSecs * 1000;
++  const open =
++    consecutiveFailures >= config.rebalanceBreakerThreshold &&
++    now.getTime() - lastFailureMs < windowMs;
++  return open
++    ? { open, consecutiveFailures, openUntil: new Date(lastFailureMs + windowMs).toISOString() }
++    : { open, consecutiveFailures };
++}
++
++/**
++ * Cooldowns from the records alone (decision 3): an APPLIED move makes its model ineligible
++ * model-wide; a FAILED move excludes only its (model, target device) pairs. 0 disables a branch.
++ */
++export function deriveCooldowns(
++  records: readonly RebalanceRecommendation[],
++  now: Date,
++  config: RebalancingLedgerConfig,
++): { excludedModels: Set<string>; excludedTargets: Map<string, Set<string>> } {
++  const excludedModels = new Set<string>();
++  const excludedTargets = new Map<string, Set<string>>();
++  for (const r of records) {
++    const age = now.getTime() - ms(r.updatedAt);
++    if (r.status === APPLIED && age < config.rebalanceModelCooldownSecs * 1000) {
++      excludedModels.add(r.modelName);
++    } else if (r.status === FAILED && age < config.rebalanceFailureCooldownSecs * 1000) {
++      let keys = excludedTargets.get(r.modelName);
++      if (!keys) {
++        keys = new Set();
++        excludedTargets.set(r.modelName, keys);
++      }
++      for (const i of r.target.deviceIndices) keys.add(deviceKey(r.target.workerId, i));
++    }
++  }
++  return { excludedModels, excludedTargets };
++}
++
++/**
++ * Retention (D): keeps every non-terminal record, the 50 newest terminal ones, every APPLIED/FAILED
++ * record younger than the longest cooldown/window (so EXPIRED churn can never push out cooldown or
++ * breaker evidence), the `breakerThreshold` newest system-initiated APPLIED/FAILED records, and any
++ * DISMISSED record whose device still has an open episode.
++ * Leaves the list newest-created first.
++ */
++export function applyRetention(
++  state: RebalancingLedgerState,
++  now: Date,
++  config: RebalancingLedgerConfig,
++): void {
++  const horizonMs =
++    Math.max(
++      config.rebalanceModelCooldownSecs,
++      config.rebalanceFailureCooldownSecs,
++      config.rebalanceBreakerWindowSecs,
++    ) * 1000;
++  const terminal = state.recommendations.filter(isTerminal);
++  const keep = new Set<RebalanceRecommendation>(
++    newestByUpdatedAt(terminal, MAX_TERMINAL_RECOMMENDATIONS),
++  );
++  const outcomes = terminal.filter((r) => r.status === APPLIED || r.status === FAILED);
++  for (const r of outcomes) {
++    if (now.getTime() - ms(r.updatedAt) < horizonMs) keep.add(r);
++  }
++  const system = outcomes.filter((r) => r.initiatedBy === REBALANCER_ACTOR);
++  for (const r of newestByUpdatedAt(system, config.rebalanceBreakerThreshold)) keep.add(r);
++  // A DISMISSED record on a device with an open episode is live suppression state: churn of newer
++  // terminal records must never let the proposal come back.
++  const openKeys = new Set(state.episodes.map((e) => deviceKey(e.workerId, e.deviceIndex)));
++  for (const r of terminal) {
++    if (r.status === DISMISSED && openKeys.has(recordDeviceKey(r))) keep.add(r);
++  }
++  state.recommendations = state.recommendations
++    .filter((r) => !isTerminal(r) || keep.has(r))
++    .map((r, i) => ({ r, i }))
++    .sort((a, b) => ms(b.r.createdAt) - ms(a.r.createdAt) || a.i - b.i)
++    .map((x) => x.r);
++}
++
++/** The contract view: every non-terminal record plus the 50 newest terminal ones, newest first. */
++export function listView(records: readonly RebalanceRecommendation[]): RebalanceRecommendation[] {
++  const recent = new Set(
++    newestByUpdatedAt(records.filter(isTerminal), MAX_TERMINAL_RECOMMENDATIONS),
++  );
++  return records
++    .filter((r) => !isTerminal(r) || recent.has(r))
++    .map((r, i) => ({ r, i }))
++    .sort((a, b) => ms(b.r.createdAt) - ms(a.r.createdAt) || a.i - b.i)
++    .map((x) => x.r);
++}
++
++/** The episode's current record: APPLYING over PROPOSED over DISMISSED. */
++export function currentRecordFor(
++  ep: PressureEpisode,
++  records: readonly RebalanceRecommendation[],
++): RebalanceRecommendation | undefined {
++  const key = deviceKey(ep.workerId, ep.deviceIndex);
++  // DISMISSED is a terminal status for the list view but still suppresses its device's proposals.
++  const onDevice = records.filter(
++    (r) =>
++      (r.status === APPLYING || r.status === PROPOSED || r.status === DISMISSED) &&
++      recordDeviceKey(r) === key,
++  );
++  return (
++    onDevice.find((r) => r.status === APPLYING) ??
++    onDevice.find((r) => r.status === PROPOSED) ??
++    onDevice.find((r) => r.status === DISMISSED)
++  );
++}
++
++/** Contract PressuredDevice: remedy comes from the device's live record first, else the stored value. */
++export function toPressuredDevice(
++  ep: LedgerEpisode,
++  records: readonly RebalanceRecommendation[],
++): PressuredDevice {
++  const rec = currentRecordFor(ep, records);
++  let remedy: PressuredDeviceRemedy;
++  if (rec?.status === APPLYING) remedy = PressuredDeviceRemedy.moving;
++  else if (rec?.status === PROPOSED) remedy = PressuredDeviceRemedy.recommended;
++  else if (rec?.status === DISMISSED) remedy = PressuredDeviceRemedy.dismissed;
++  else
++    remedy =
++      ep.remedy === 'no-target' ? PressuredDeviceRemedy.no_target : PressuredDeviceRemedy.pending;
++  return {
++    workerId: ep.workerId,
++    deviceIndex: ep.deviceIndex,
++    signal: ep.signal,
++    usedBytes: ep.usedBytes,
++    totalBytes: ep.totalBytes,
++    since: ep.since,
++    remedy,
++    ...(rec ? { recommendationId: rec.id } : {}),
++  };
++}
++
++const EMPTY_STATE = (): RebalancingLedgerState => ({ episodes: [], recommendations: [] });
++
++function isObj(v: unknown): v is Record<string, unknown> {
++  return typeof v === 'object' && v !== null && !Array.isArray(v);
++}
++function isFiniteNum(v: unknown): v is number {
++  return typeof v === 'number' && Number.isFinite(v);
++}
++function isIndex(v: unknown): v is number {
++  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
++}
++const SIGNALS: ReadonlySet<unknown> = new Set(Object.values(RebalanceSignal));
++const STATUSES: ReadonlySet<unknown> = new Set(Object.values(RebalanceRecommendationStatus));
++const MODES: ReadonlySet<unknown> = new Set(Object.values(RebalanceRecommendationMode));
++
++function asEpisode(value: unknown): LedgerEpisode | undefined {
++  if (!isObj(value)) return undefined;
++  const { workerId, deviceIndex, signal, usedBytes, totalBytes, since, remedy, noTargetNotified } =
++    value;
++  if (typeof workerId !== 'string' || !isIndex(deviceIndex) || !SIGNALS.has(signal))
++    return undefined;
++  if (!isFiniteNum(usedBytes) || !isFiniteNum(totalBytes)) return undefined;
++  if (typeof since !== 'string' || Number.isNaN(Date.parse(since))) return undefined;
++  return {
++    workerId,
++    deviceIndex,
++    signal: signal as RebalanceSignal,
++    usedBytes,
++    totalBytes,
++    since,
++    remedy: remedy === 'no-target' ? 'no-target' : 'pending',
++    noTargetNotified: noTargetNotified === true,
++  };
++}
++
++function asRecommendation(value: unknown): RebalanceRecommendation | undefined {
++  if (!isObj(value)) return undefined;
++  const { id, status, createdAt, updatedAt, mode, trigger, modelName, sourceInstanceId, target } =
++    value;
++  if (typeof id !== 'string' || !STATUSES.has(status)) return undefined;
++  if (typeof createdAt !== 'string' || typeof updatedAt !== 'string' || !MODES.has(mode))
++    return undefined;
++  if (
++    !isObj(trigger) ||
++    typeof trigger['workerId'] !== 'string' ||
++    !isIndex(trigger['deviceIndex'])
++  ) {
++    return undefined;
++  }
++  if (!SIGNALS.has(trigger['signal'])) return undefined;
++  if (typeof modelName !== 'string' || typeof sourceInstanceId !== 'string') return undefined;
++  if (!isFiniteNum(value['footprintBytes']) || typeof value['sufficient'] !== 'boolean')
++    return undefined;
++  if (!isObj(target) || typeof target['workerId'] !== 'string') return undefined;
++  const indices = target['deviceIndices'];
++  if (!Array.isArray(indices) || indices.length === 0 || !indices.every(isIndex)) return undefined;
++  // Optional initiatedBy / replacementInstanceId / failureReason pass through untouched.
++  return value as unknown as RebalanceRecommendation;
++}
++
++/** One stored value: anything malformed reads as empty (rev 0); invalid rows are dropped. */
++export function parseLedger(raw: string): { rev: number; state: RebalancingLedgerState } {
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(raw);
++  } catch {
++    return { rev: 0, state: EMPTY_STATE() };
++  }
++  if (!isObj(parsed)) return { rev: 0, state: EMPTY_STATE() };
++  const rev =
++    typeof parsed['rev'] === 'number' && Number.isFinite(parsed['rev']) ? parsed['rev'] : 0;
++  const episodes = Array.isArray(parsed['episodes'])
++    ? parsed['episodes'].map(asEpisode).filter((e): e is LedgerEpisode => e !== undefined)
++    : [];
++  const recommendations = Array.isArray(parsed['recommendations'])
++    ? parsed['recommendations']
++        .map(asRecommendation)
++        .filter((r): r is RebalanceRecommendation => r !== undefined)
++    : [];
++  return { rev, state: { episodes, recommendations } };
++}
++
++function errorMessage(error: unknown): string {
++  return error instanceof Error ? error.message : String(error);
++}
++
++export class RebalancingLedger {
++  /** `{prefix}:rebalancing:state`: the shared value every replica reads. */
++  private readonly key: string;
++  private local: RebalancingLedgerState = EMPTY_STATE();
++  private persistedRev = 0;
++  private loaded = false;
++  /** The committed local copy could not be persisted (Redis error); the next mutation re-persists. */
++  private dirty = false;
++  private lock: Promise<unknown> = Promise.resolve();
++
++  constructor(
++    private readonly redis: Redis,
++    keyPrefix: string,
++    private readonly isLeader: () => boolean,
++    private readonly config: RebalancingLedgerConfig,
++    private readonly logger: RebalancingLedgerLogger,
++  ) {
++    this.key = redisKey(keyPrefix, 'rebalancing', 'state');
++  }
++
++  /** Any replica. Absent or malformed reads as empty; a Redis error propagates. */
++  async readShared(): Promise<RebalancingLedgerState> {
++    const raw = await this.redis.get(this.key);
++    return raw === null ? EMPTY_STATE() : parseLedger(raw).state;
++  }
++
++  get isLoaded(): boolean {
++    return this.loaded;
++  }
++
++  /** Drop the local copy (leadership reset, `rev` conflict); the next mutation reloads. */
++  invalidate(): void {
++    this.loaded = false;
++    this.dirty = false;
++    this.local = EMPTY_STATE();
++    this.persistedRev = 0;
++  }
++
++  /** A copy of the committed local copy (empty when not loaded). */
++  snapshot(): RebalancingLedgerState {
++    return structuredClone(this.local);
++  }
++
++  /**
++   * Run `fn` over a draft of the ledger under the leader lock and persist it when it changed.
++   * Leader-only: a follower (or a leader demoted mid-flight) gets NOT_LEADER and nothing is
++   * written. A throwing `fn` discards the draft.
++   */
++  mutate<T>(
++    fn: (draft: RebalancingLedgerState) => T | Promise<T>,
++    now: Date,
++  ): Promise<{ result: T; changed: boolean }> {
++    const run = this.lock.then(() => this.runMutation(fn, now));
++    this.lock = run.catch(() => {});
++    return run;
++  }
++
++  private async load(): Promise<void> {
++    const raw = await this.redis.get(this.key);
++    const parsed = raw === null ? { rev: 0, state: EMPTY_STATE() } : parseLedger(raw);
++    this.local = parsed.state;
++    this.persistedRev = parsed.rev;
++    this.loaded = true;
++    this.dirty = false;
++  }
++
++  private async runMutation<T>(
++    fn: (draft: RebalancingLedgerState) => T | Promise<T>,
++    now: Date,
++  ): Promise<{ result: T; changed: boolean }> {
++    if (!this.isLeader()) throw ControlPlaneError.notLeader();
++    if (!this.loaded) await this.load();
++
++    const draft = structuredClone(this.local);
++    const result = await fn(draft);
++
++    const changed = JSON.stringify(draft) !== JSON.stringify(this.local);
++    if (changed) applyRetention(draft, now, this.config);
++
++    if (changed || this.dirty) {
++      // The live verdict gates the write itself: a lease lost while `fn` ran must not land.
++      if (!this.isLeader()) throw ControlPlaneError.notLeader();
++      const payload = {
++        v: LEDGER_FORMAT_VERSION,
++        rev: this.persistedRev + 1,
++        episodes: draft.episodes,
++        recommendations: draft.recommendations,
++      };
++      let reply: unknown;
++      try {
++        reply = await this.redis.eval(
++          LEDGER_CAS_SCRIPT,
++          1,
++          this.key,
++          String(this.persistedRev),
++          JSON.stringify(payload),
++        );
++      } catch (error) {
++        // The move/proposal this mutation records already happened: keep it authoritative locally
++        // and re-persist on the next mutation (weights-placement `persistOrWarn` posture).
++        this.local = draft;
++        this.dirty = true;
++        this.logger.warn(
++          { err: errorMessage(error) },
++          'Failed to write the shared rebalancing ledger; will retry on the next change or tick',
++        );
++        return { result, changed };
++      }
++      if (reply === 1) {
++        this.local = draft;
++        this.persistedRev += 1;
++        this.dirty = false;
++      } else {
++        this.invalidate();
++        this.logger.error(
++          { key: this.key },
++          'Shared rebalancing ledger was changed by another writer; discarded the mutation and reloading',
++        );
++        throw ControlPlaneError.rebalancingLedgerConflict();
++      }
++    }
++    return { result, changed };
++  }
++}
+diff --git a/control-plane/src/services/reconciliation.ts b/control-plane/src/services/reconciliation.ts
+index f3ac0f0..4defa56 100644
+--- a/control-plane/src/services/reconciliation.ts
++++ b/control-plane/src/services/reconciliation.ts
+@@ -16,6 +16,7 @@ import type { DeviceBudget, MemoryBudgetService } from './memory-budget.js';
+ import type { RoutingMapService } from './routing-map.js';
+ import type { NotificationService } from './notification.js';
+ import type { MoveInitiationService } from './move-initiation.js';
++import type { RebalancerTickStep } from './rebalancer.js';
+ import type { RebalancingModeSource } from './rebalancing-settings.js';
+ import type { InstanceRepository } from './instance-repository.js';
+ import type { ModelRepository } from './model-repository.js';
+@@ -259,6 +260,8 @@ export class ReconciliationService {
+     // #417 (ADR-045): the effective rebalancing mode, read every tick on every replica for the
+     // mode gauge. Optional like the collaborators above; #421 reads the mode for its step.
+     private readonly rebalancingSettings?: RebalancingModeSource,
++    // #421 (ADR-045 D5-D7): the leader-only rebalancer step. Optional like the collaborators above.
++    private readonly rebalancer?: RebalancerTickStep,
+   ) {
+     this.clusterEventsChannel = redisKey(keyPrefix, CLUSTER_EVENTS_CHANNEL);
+   }
+@@ -283,10 +286,13 @@ export class ReconciliationService {
+     }
+   }
+ 
+-  private async refreshRebalanceMode(): Promise<void> {
+-    if (!this.rebalancingSettings) return;
++  /** The mode this tick uses (also feeds the rebalancer step); `undefined` when unwired. */
++  private async refreshRebalanceMode(): Promise<RebalancingMode | undefined> {
++    if (!this.rebalancingSettings) return undefined;
+     try {
+-      recordRebalanceMode(await this.rebalancingSettings.getEffectiveMode());
++      const mode = await this.rebalancingSettings.getEffectiveMode();
++      recordRebalanceMode(mode);
++      return mode;
+     } catch (err) {
+       // Store unreachable: the effective mode is off (decision 7), so the gauge must say so.
+       recordRebalanceMode(RebalancingMode.off);
+@@ -310,6 +316,9 @@ export class ReconciliationService {
+       if (isLeader) {
+         if (!this.wasLeader) {
+           this.logger.info({}, 'Leader promotion detected — running full state rebuild');
++          // #421 (decision 6): detector counters and the loaded ledger copy are leader-epoch
++          // state; the first evaluation of this epoch reloads the shared ledger.
++          this.rebalancer?.resetForLeadershipChange();
+         }
+         this.wasLeader = true;
+         reconciliationTicksTotal.inc();
+@@ -347,7 +356,11 @@ export class ReconciliationService {
+       // #417 (ADR-045): the mode gauge reports what this replica reads now, on every replica and
+       // every tick (leader and follower alike), so it never shows a boot-time value. A store
+       // outage reads as `off` (fail safe).
+-      await this.safeStep('refreshRebalanceMode', () => this.refreshRebalanceMode());
++      // #421: the same read feeds the rebalancer step, so there is one Postgres read per tick; a
++      // failed or unwired read means `off`.
++      const rebalanceMode =
++        (await this.safeStep('refreshRebalanceMode', () => this.refreshRebalanceMode())) ??
++        RebalancingMode.off;
+ 
+       // #403: a worker this tick can still see registered is not absent, so its previous departure
+       // no longer suppresses the next one. Reset before either cleanup path announces, so the one
+@@ -375,6 +388,13 @@ export class ReconciliationService {
+         // confirmation window instead of reusing proofs collected before the leadership break.
+         this.vanishedWorkerTicks.clear();
+ 
++        // #421: a follower never writes the ledger; drop the leader-epoch state so a later
++        // promotion reloads it and the gauges do not report a demoted leader's figures.
++        await this.safeStep('resetRebalancer', () => {
++          this.rebalancer?.resetForLeadershipChange();
++          return Promise.resolve();
++        });
++
+         this.wasLeader = false;
+         return;
+       }
+@@ -418,6 +438,13 @@ export class ReconciliationService {
+       // budget snapshot was built from).
+       await this.safeStep('publishMemoryHolds', () => this.memoryBudget.publishHolds());
+ 
++      // #421 (ADR-045 D6): moves get the first chance — after the holds projection, before the
++      // ADR-029 pool-pressure stop. Never stops, sleeps or evicts.
++      await this.safeStep(
++        'evaluateRebalancing',
++        () => this.rebalancer?.evaluate(rebalanceMode) ?? Promise.resolve(),
++      );
++
+       // Phase 5 (#277): the pool-pressure evaluator reads the budgets refreshed above, so it
+       // runs directly after refreshMemoryBudgets and before the update event publishes them.
+       await this.safeStep('evaluatePoolPressure', () => this.evaluatePoolPressure());
+diff --git a/control-plane/src/utils/audit-log.ts b/control-plane/src/utils/audit-log.ts
+index 9ec7877..3f17116 100644
+--- a/control-plane/src/utils/audit-log.ts
++++ b/control-plane/src/utils/audit-log.ts
+@@ -45,6 +45,10 @@ const ACTION_NAMES: Readonly<Record<string, string>> = {
+   'POST /api/v1/weights/placements': 'startWeightsPlacement',
+   'DELETE /api/v1/weights/placements/:id': 'cancelWeightsPlacement',
+   'PUT /api/v1/rebalancing/mode': 'setRebalancingMode',
++  'POST /api/v1/rebalancing/recommendations/:recommendationId/apply':
++    'applyRebalanceRecommendation',
++  'POST /api/v1/rebalancing/recommendations/:recommendationId/dismiss':
++    'dismissRebalanceRecommendation',
+   // Proxy-only wake trigger: its callers have no user, so it always logs `actor: "service"`.
+   'POST /api/v1/wake': 'triggerWake',
+ };
+@@ -87,7 +91,7 @@ const MAX_TARGET_DEVICE_INDICES = 64;
+ const MAX_ROLES_HEADER_LENGTH = 512;
+ const MAX_ROLES = 32;
+ /** Fixed target key set, read from the path (plus the deploy/wake body) only. */
+-const TARGET_KEYS = ['modelName', 'instanceId', 'id', 'workerId'] as const;
++const TARGET_KEYS = ['modelName', 'instanceId', 'id', 'workerId', 'recommendationId'] as const;
+ /** Per-action detail allowlist. Never a body or header spread (domain rule 7). */
+ const PARAM_SOURCE: Readonly<
+   Record<string, 'force' | 'move' | 'deployment' | 'placement' | 'rebalancingMode'>
+@@ -386,6 +390,10 @@ function buildParams(action: string, request: FastifyRequest): Record<string, un
+     if (typeof body['requiredMemory'] === 'number') {
+       params['requiredMemory'] = body['requiredMemory'];
+     }
++    // #421: the auto-move opt-in is a behaviour switch worth auditing (boolean only: no free text).
++    if (typeof body['allowAutoMove'] === 'boolean') {
++      params['allowAutoMove'] = body['allowAutoMove'];
++    }
+     return params;
+   }
+   if (source === 'placement') {
+diff --git a/control-plane/src/utils/recommendation-id.ts b/control-plane/src/utils/recommendation-id.ts
+new file mode 100644
+index 0000000..ac0fe5a
+--- /dev/null
++++ b/control-plane/src/utils/recommendation-id.ts
+@@ -0,0 +1,17 @@
++import { ControlPlaneError } from '../errors.js';
++
++// Recommendation ids are minted `randomUUID()` (services/rebalancer.ts). The path parameter is
++// validated before any ledger/Redis access for the same reason as `utils/import-id.ts`: a malformed
++// id must be a 400, never a lookup for an id the caller invented. Matches the contract's
++// `format: uuid`.
++const RECOMMENDATION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
++
++/**
++ * Reject any recommendationId path param that is not a UUID. Every route that takes
++ * recommendationId from the URL path must call this first (after the leader gate).
++ */
++export function assertValidRecommendationId(id: string): void {
++  if (!RECOMMENDATION_ID_PATTERN.test(id)) {
++    throw ControlPlaneError.invalidRequest('recommendationId must be a UUID');
++  }
++}
+diff --git a/packages/contracts/specs/control-plane.yaml b/packages/contracts/specs/control-plane.yaml
+index cf6cbed..6c7f379 100644
+--- a/packages/contracts/specs/control-plane.yaml
++++ b/packages/contracts/specs/control-plane.yaml
+@@ -4926,6 +4926,7 @@ components:
+           $ref: "#/components/schemas/RebalanceStateChangedReason"
+         recommendationId:
+           type: string
++          format: uuid
+           description: Present for `recommendation-updated`.
+         workerId:
+           type: string
+diff --git a/packages/types/src/generated/control-plane.ts b/packages/types/src/generated/control-plane.ts
+index 4a81c8f..1c68f04 100644
+--- a/packages/types/src/generated/control-plane.ts
++++ b/packages/types/src/generated/control-plane.ts
+@@ -2549,7 +2549,10 @@ export type components = {
+          */
+         RebalanceStateChangedData: {
+             reason: components["schemas"]["RebalanceStateChangedReason"];
+-            /** @description Present for `recommendation-updated`. */
++            /**
++             * Format: uuid
++             * @description Present for `recommendation-updated`.
++             */
+             recommendationId?: string;
+             /** @description Present for the episode and `no-target` reasons. */
+             workerId?: string;
