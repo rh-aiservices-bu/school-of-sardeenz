@@ -249,10 +249,11 @@ describe('GET /api/metrics/throughput', () => {
     await app.inject({ method: 'GET', url: '/api/metrics/throughput' });
     await app.close();
 
-    // The Rust proxy exports 'sardeenz_proxy_requests_total' as a counter.
-    // The BFF wraps it in rate() to produce a per-second throughput.
+    // The Rust proxy exports 'sardeenz_proxy_requests_total' as a counter; the BFF wraps it in
+    // rate() and aggregates by model so each served model is exactly one line.
     const [query] = queryRangeFn.mock.calls[0] as [string, ...unknown[]];
     expect(query).toContain('sardeenz_proxy_requests_total');
+    expect(query).toContain('sum by (model)');
     expect(query).toContain('rate(');
   });
 
