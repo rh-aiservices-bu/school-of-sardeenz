@@ -24,3 +24,4 @@
 - (#421 verify) rebalance_mode metric help text says 'off while settings store unreachable' — now frozen per O27 (wording fix; candidate follow-up issue); failure cooldown is per (model,target) per decision 3 — #423 docs must say so (issue table says per model).
 - (#421 accept → #423 docs) document: frozen (O27) not visible on the gauge, logs only; O29 pauses automatic for the length of any manual move (no reason in GET); per-(model,target) failure cooldown; apply 500 (N4) wording; rebalance_mode metric help.
 - Filed #429 (rebalancer follow-ups: refusal backoff L4, N1, N2, metric help, DISMISSED→EXPIRED accounting).
+- Filed #430 (rebalancing page follow-ups).

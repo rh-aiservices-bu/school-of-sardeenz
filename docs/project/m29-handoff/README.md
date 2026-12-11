@@ -23,7 +23,7 @@ or a workstation if the original environment is lost. It is refreshed as work pr
 | #417  | integrated, accepted; integration-test fix                               | `783fcee`, `d0b209e` |
 | #418  | integrated, accepted                                                     | `d38c6a2`            |
 | #420  | integrated (3 review rounds); verification + acceptance pending          | `5cab1d7`            |
-| #422  | integrated; verification pending                                         | `a1d5b59`            |
+| #422  | integrated, accepted (live end-to-end verified)                          | `a1d5b59`            |
 | #421  | integrated, accepted (lead to ratify O27)                                | `aaffa95`            |
 | #423  | implementing (see blueprint-423.md; O41–O50)                             | —                    |
 | #424  | implementing parts 1–2 (see blueprint-424.md; O30–O40); part 3 owner-run | —                    |
