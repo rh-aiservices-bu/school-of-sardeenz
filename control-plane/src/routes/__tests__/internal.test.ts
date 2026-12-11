@@ -113,6 +113,7 @@ function toDeps(mocks: Mocks): RouteDeps {
     moduleStore: {} as RouteDeps['moduleStore'],
     weightsBrowser: {} as RouteDeps['weightsBrowser'],
     weightsPolicy: {} as RouteDeps['weightsPolicy'],
+    rebalancingSettings: {} as RouteDeps['rebalancingSettings'],
     weightsPlacement: {} as RouteDeps['weightsPlacement'],
     modelImport: {} as RouteDeps['modelImport'],
     proxyProtocols: {} as RouteDeps['proxyProtocols'],

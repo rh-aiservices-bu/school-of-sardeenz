@@ -18,6 +18,7 @@ describe('loadConfig', () => {
     'SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT',
     'SARDEENZ_POOL_PRESSURE_RELEASE_TARGET_PERCENT',
     'SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS',
+    'SARDEENZ_REBALANCE_DEFAULT_MODE',
     'SARDEENZ_WORKER_VANISHED_AFTER_TICKS',
     'SARDEENZ_MODEL_IMPORT_MAX_MODELS',
     'SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES',
@@ -255,6 +256,26 @@ describe('loadConfig', () => {
       expect(() => loadConfig()).toThrow(
         'SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS must be an integer between 1 and 60',
       );
+    },
+  );
+
+  it('defaults SARDEENZ_REBALANCE_DEFAULT_MODE to off (#417)', () => {
+    expect(loadConfig().rebalanceDefaultMode).toBe('off');
+  });
+
+  it.each(['off', 'advisory', 'automatic'])(
+    'accepts SARDEENZ_REBALANCE_DEFAULT_MODE=%s (#417)',
+    (raw) => {
+      process.env['SARDEENZ_REBALANCE_DEFAULT_MODE'] = raw;
+      expect(loadConfig().rebalanceDefaultMode).toBe(raw);
+    },
+  );
+
+  it.each(['Advisory', 'on', ''])(
+    'rejects SARDEENZ_REBALANCE_DEFAULT_MODE=%j instead of guessing a mode (#417)',
+    (raw) => {
+      process.env['SARDEENZ_REBALANCE_DEFAULT_MODE'] = raw;
+      expect(() => loadConfig()).toThrow('SARDEENZ_REBALANCE_DEFAULT_MODE must be');
     },
   );
 

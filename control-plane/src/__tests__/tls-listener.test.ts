@@ -11,6 +11,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { buildServer, buildAdminServer } from '../server.js';
 import type { Config } from '../config.js';
 import type { RouteDeps } from '../routes/deps.js';
+import { RebalancingMode } from '@sardeenz/types';
 
 const FIXTURES = resolve(import.meta.dirname, '../../../tests/fixtures/tls');
 const CERT = resolve(FIXTURES, 'server.crt');
@@ -39,6 +40,7 @@ function makeConfig(): Config {
     poolPressureThresholdPercent: 90,
     poolPressureReleaseTargetPercent: 75,
     poolPressureDebounceTicks: 3,
+    rebalanceDefaultMode: RebalancingMode.off,
     sleepTimeoutSecs: 300,
     wakeTimeoutSecs: 300,
     healthCheckIntervalSecs: 10,

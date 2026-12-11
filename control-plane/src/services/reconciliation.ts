@@ -1,4 +1,9 @@
-import { ClusterEventType, ModelLifecycleState, WorkerStatus } from '@sardeenz/types';
+import {
+  ClusterEventType,
+  ModelLifecycleState,
+  RebalancingMode,
+  WorkerStatus,
+} from '@sardeenz/types';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 import type { Redis } from '../clients/redis.js';
 import { redisKey } from '../clients/redis.js';
@@ -11,6 +16,7 @@ import type { DeviceBudget, MemoryBudgetService } from './memory-budget.js';
 import type { RoutingMapService } from './routing-map.js';
 import type { NotificationService } from './notification.js';
 import type { MoveInitiationService } from './move-initiation.js';
+import type { RebalancingModeSource } from './rebalancing-settings.js';
 import type { InstanceRepository } from './instance-repository.js';
 import type { ModelRepository } from './model-repository.js';
 import type { StartupLogCaptureService } from './startup-log-capture.js';
@@ -25,6 +31,7 @@ import type { MoveOrchestrationService } from './move-orchestration.js';
 import { WorkerHttpError, type RunnerSummary } from '../clients/worker.js';
 import {
   reconciliationTicksTotal,
+  recordRebalanceMode,
   reconciliationStuckModelsTotal,
   reconciliationDeadWorkersTotal,
   reconciliationMissingRunnersTotal,
@@ -249,6 +256,9 @@ export class ReconciliationService {
     // #416 (ADR-045): starts a move with the route's exact behaviour. Optional like the
     // collaborators above; nothing calls it until the rebalancer step (#421).
     private readonly moveInitiation?: MoveInitiationService,
+    // #417 (ADR-045): the effective rebalancing mode, read every tick on every replica for the
+    // mode gauge. Optional like the collaborators above; #421 reads the mode for its step.
+    private readonly rebalancingSettings?: RebalancingModeSource,
   ) {
     this.clusterEventsChannel = redisKey(keyPrefix, CLUSTER_EVENTS_CHANNEL);
   }
@@ -270,6 +280,17 @@ export class ReconciliationService {
       clearInterval(this.timer);
       this.timer = null;
       this.logger.info({}, 'Reconciliation loop stopped');
+    }
+  }
+
+  private async refreshRebalanceMode(): Promise<void> {
+    if (!this.rebalancingSettings) return;
+    try {
+      recordRebalanceMode(await this.rebalancingSettings.getEffectiveMode());
+    } catch (err) {
+      // Store unreachable: the effective mode is off (decision 7), so the gauge must say so.
+      recordRebalanceMode(RebalancingMode.off);
+      throw err;
     }
   }
 
@@ -322,6 +343,11 @@ export class ReconciliationService {
         'syncModelImportLeadership',
         () => this.modelImport?.syncLeadership(isLeader) ?? Promise.resolve(),
       );
+
+      // #417 (ADR-045): the mode gauge reports what this replica reads now, on every replica and
+      // every tick (leader and follower alike), so it never shows a boot-time value. A store
+      // outage reads as `off` (fail safe).
+      await this.safeStep('refreshRebalanceMode', () => this.refreshRebalanceMode());
 
       // #403: a worker this tick can still see registered is not absent, so its previous departure
       // no longer suppresses the next one. Reset before either cleanup path announces, so the one

@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Runtime settings store and the rebalancing mode API (M29, #417).** Migration `010-settings.sql`
+  adds `updated_by` to the long-unused `settings` table (it already existed from `001`, so the
+  migration alters rather than creates it). A generic `SettingsRepository` (get/upsert) backs
+  `RebalancingSettingsService` for `rebalancing.mode`: the default comes from the new
+  `SARDEENZ_REBALANCE_DEFAULT_MODE` (`off`; an invalid value fails at boot), an invalid stored row
+  reads as the default with a warning, and nothing is written at boot.
+  `GET /api/v1/rebalancing` returns the settings, the `pressure-relief` policy with its default
+  thresholds, a closed breaker and empty episode and recommendation lists (#421 completes it);
+  `PUT /api/v1/rebalancing/mode` is served by any replica, audited as `setRebalancingMode`, and emits
+  `REBALANCE_STATE_CHANGED` (`mode-changed`) plus an info notification. Both answer `503
+  DATABASE_ERROR` when Postgres is unreachable, and the reconciliation tick then treats the mode as
+  `off`. The `sardeenz_control_plane_rebalance_mode{mode}` gauge is refreshed every tick on every
+  replica. No balancing behaviour yet (#421).
+
 - **Worker memory reports state their source (M29, #419).** The worker stamps each
   `WorkerMemoryReport` with `source: nvml` only when its device fleet was itself detected by NVML
   and every device's figure in that report came from an NVML sample; otherwise (configured fleet,

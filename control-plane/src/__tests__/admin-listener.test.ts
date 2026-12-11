@@ -6,6 +6,7 @@ import { buildServer, buildAdminServer } from '../server.js';
 import { registry } from '../health/metrics.js';
 import type { Config } from '../config.js';
 import type { RouteDeps } from '../routes/deps.js';
+import { RebalancingMode } from '@sardeenz/types';
 
 // Same server-assembly fidelity as auth-hook.test.ts: the real factories over mocked deps, driven
 // with `app.inject`, so the assertions cover the actual registration order and routing table.
@@ -28,6 +29,7 @@ function makeConfig(apiToken: string): Config {
     poolPressureThresholdPercent: 90,
     poolPressureReleaseTargetPercent: 75,
     poolPressureDebounceTicks: 3,
+    rebalanceDefaultMode: RebalancingMode.off,
     sleepTimeoutSecs: 300,
     wakeTimeoutSecs: 300,
     healthCheckIntervalSecs: 10,

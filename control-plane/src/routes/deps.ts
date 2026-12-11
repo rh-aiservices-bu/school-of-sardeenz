@@ -24,6 +24,7 @@ import type { RunnerClient } from '../clients/runner.js';
 import type { WorkerClient } from '../clients/worker.js';
 import type { StartupLogRepository } from '../services/startup-log-repository.js';
 import type { ClusterEventSink } from '../services/cluster-events.js';
+import type { RebalancingSettingsService } from '../services/rebalancing-settings.js';
 
 export interface RouteDeps {
   config: Config;
@@ -54,4 +55,6 @@ export interface RouteDeps {
   createWorkerClient: (baseUrl: string, requestId?: string) => WorkerClient;
   startupLogRepository?: StartupLogRepository;
   clusterEvents?: ClusterEventSink;
+  /** #417: runtime rebalancing settings; one instance shared with the reconciliation tick. */
+  rebalancingSettings: RebalancingSettingsService;
 }

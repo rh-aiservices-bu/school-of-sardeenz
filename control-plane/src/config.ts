@@ -1,3 +1,10 @@
+import { RebalancingMode } from '@sardeenz/types';
+
+/** A value of the contract's `RebalancingMode` (`off | advisory | automatic`). */
+export function isRebalancingMode(value: unknown): value is RebalancingMode {
+  return typeof value === 'string' && (Object.values(RebalancingMode) as string[]).includes(value);
+}
+
 export interface Config {
   readonly listenAddr: string;
   readonly listenPort: number;
@@ -33,6 +40,11 @@ export interface Config {
   readonly poolPressureThresholdPercent: number;
   readonly poolPressureReleaseTargetPercent: number;
   readonly poolPressureDebounceTicks: number;
+  // Automatic GPU rebalancing (ADR-045, M29). Only the default mode is boot-time here; the
+  // effective mode is the runtime setting (`rebalancing.mode` in Postgres). #420/#421 add the
+  // policy thresholds, cooldowns and breaker to this block.
+  /** `SARDEENZ_REBALANCE_DEFAULT_MODE`: the mode used while no stored row exists. Default `off`. */
+  readonly rebalanceDefaultMode: RebalancingMode;
   readonly sleepTimeoutSecs: number;
   readonly wakeTimeoutSecs: number;
   readonly healthCheckIntervalSecs: number;
@@ -236,6 +248,22 @@ function poolPressureReleaseTargetPercentEnv(): number {
   return parsed;
 }
 
+/**
+ * ADR-045 Decision 7: the mode in effect while no `rebalancing.mode` row is stored. Exact,
+ * case-sensitive match; an unrecognised (or empty) value fails loudly at boot, like
+ * SARDEENZ_SIF_IMPORTER.
+ */
+function rebalanceDefaultModeEnv(): RebalancingMode {
+  const raw = process.env['SARDEENZ_REBALANCE_DEFAULT_MODE'];
+  if (raw === undefined) return RebalancingMode.off;
+  if (!isRebalancingMode(raw)) {
+    throw new Error(
+      `Environment variable SARDEENZ_REBALANCE_DEFAULT_MODE must be "off", "advisory" or "automatic", got: ${raw}`,
+    );
+  }
+  return raw;
+}
+
 function poolPressureDebounceTicksEnv(): number {
   const raw = process.env['SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS'];
   if (raw === undefined) return 3;
@@ -437,6 +465,8 @@ export function loadConfig(): Config {
     poolPressureThresholdPercent,
     poolPressureReleaseTargetPercent,
     poolPressureDebounceTicks: poolPressureDebounceTicksEnv(),
+    // ADR-045: default `off`, so an upgrade changes no behaviour.
+    rebalanceDefaultMode: rebalanceDefaultModeEnv(),
     sleepTimeoutSecs: intEnv('SARDEENZ_SLEEP_TIMEOUT_SECS', 300),
     wakeTimeoutSecs: intEnv('SARDEENZ_WAKE_TIMEOUT_SECS', 300),
     healthCheckIntervalSecs: intEnv('SARDEENZ_HEALTH_CHECK_INTERVAL_SECS', 10),

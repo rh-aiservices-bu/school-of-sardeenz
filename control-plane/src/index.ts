@@ -38,6 +38,8 @@ import { StubImporter, OrasImporter, type SifImporter } from './services/sif-imp
 import { WorkerClient } from './clients/worker.js';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 import { StartupLogRepository } from './services/startup-log-repository.js';
+import { SettingsRepository } from './services/settings-repository.js';
+import { RebalancingSettingsService } from './services/rebalancing-settings.js';
 import { StartupLogCaptureService } from './services/startup-log-capture.js';
 import { ClusterEventPublisher } from './services/cluster-events.js';
 
@@ -64,6 +66,13 @@ async function main(): Promise<void> {
     error: (obj: Record<string, unknown>, msg: string) => console.error(msg, obj),
     debug: (obj: Record<string, unknown>, msg: string) => console.debug(msg, obj),
   };
+  // ADR-045 Decision 7: the runtime rebalancing mode. One instance shared by the API routes and
+  // the reconciliation tick; it reads Postgres on every call (no cache across leadership changes).
+  const rebalancingSettings = new RebalancingSettingsService(
+    new SettingsRepository(db),
+    config.rebalanceDefaultMode,
+    notificationLogger,
+  );
   // Shared publisher for {prefix}:cluster-events — the channel the BFF relays verbatim to the
   // dashboard SSE stream. Used by the lifecycle's orphan audit (#286) and the runner-catalog events
   // below (one publisher, one channel, one failure policy: never throws).
@@ -269,6 +278,7 @@ async function main(): Promise<void> {
       createWorkerClient,
       startupLogRepository,
       clusterEvents,
+      rebalancingSettings,
     },
   });
 
@@ -339,6 +349,8 @@ async function main(): Promise<void> {
     modelImport,
     // #416: move-initiation seam, unused until #421.
     moveInitiation,
+    // #417: mode gauge every tick; #421's rebalancer reads the mode here.
+    rebalancingSettings,
   );
 
   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects

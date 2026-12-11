@@ -1,5 +1,6 @@
 import { Registry, Gauge, Counter, Histogram, collectDefaultMetrics } from 'prom-client';
 import type { FastifyInstance } from 'fastify';
+import { RebalancingMode } from '@sardeenz/types';
 
 export const registry = new Registry();
 
@@ -202,6 +203,24 @@ export const recoveryStalled = new Gauge({
   help: '1 while any instance row is stalled in state recovery, 0 otherwise',
   registers: [registry],
 });
+
+/**
+ * Effective rebalancing mode (ADR-045): 1 for the mode this replica read on its last
+ * reconciliation tick, 0 for the other two. Refreshed every tick on every replica (never a
+ * boot-time value); `off` while the settings store is unreachable.
+ */
+export const rebalanceMode = new Gauge({
+  name: 'sardeenz_control_plane_rebalance_mode',
+  help: 'Effective rebalancing mode: 1 for the mode in effect, 0 for the others (off while the settings store is unreachable)',
+  labelNames: ['mode'] as const,
+  registers: [registry],
+});
+
+export function recordRebalanceMode(mode: RebalancingMode): void {
+  for (const value of Object.values(RebalancingMode)) {
+    rebalanceMode.set({ mode: value }, value === mode ? 1 : 0);
+  }
+}
 
 export const reconciliationErrors = new Counter({
   name: 'sardeenz_control_plane_reconciliation_errors_total',

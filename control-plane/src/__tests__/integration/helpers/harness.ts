@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { ControlPlaneComponents, WorkerAgentComponents } from '@sardeenz/types';
-import { ModelType, Protocol, SleepLevel } from '@sardeenz/types';
+import { ModelType, Protocol, RebalancingMode, SleepLevel } from '@sardeenz/types';
 
 import { loadRootEnv } from '../../../load-env.js';
 
@@ -17,6 +17,8 @@ import { runMigrations } from '../../../clients/migrations.js';
 import { ModelRepository } from '../../../services/model-repository.js';
 import { InstanceRepository } from '../../../services/instance-repository.js';
 import { ModelLifecycleService } from '../../../services/model-lifecycle.js';
+import { RebalancingSettingsService } from '../../../services/rebalancing-settings.js';
+import { SettingsRepository } from '../../../services/settings-repository.js';
 import { ClusterEventPublisher } from '../../../services/cluster-events.js';
 import { MemoryBudgetService } from '../../../services/memory-budget.js';
 import { WorkerPoolService } from '../../../services/worker-pool.js';
@@ -496,6 +498,7 @@ const HARNESS_API_CONFIG: Config = {
   poolPressureThresholdPercent: 90,
   poolPressureReleaseTargetPercent: 75,
   poolPressureDebounceTicks: 3,
+  rebalanceDefaultMode: RebalancingMode.off,
   sleepTimeoutSecs: 3000,
   wakeTimeoutSecs: 3000,
   healthCheckIntervalSecs: 100,
@@ -559,6 +562,11 @@ export async function buildApiApp(
     weightsPolicy: {},
     proxyProtocols: {},
     moveOrchestration: {},
+    rebalancingSettings: new RebalancingSettingsService(
+      new SettingsRepository(harness.db),
+      config.rebalanceDefaultMode,
+      { warn: () => undefined, error: () => undefined },
+    ),
     createRunnerClient: (host: string, port: number, requestId?: string) =>
       new RunnerClient({ host, port, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
     createWorkerClient: (baseUrl: string, requestId?: string) =>

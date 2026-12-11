@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
+import { isRebalancingMode } from '../config.js';
 import { ControlPlaneError } from '../errors.js';
 import { MAX_REQUEST_ID_LENGTH } from './request-id.js';
 
@@ -43,6 +44,7 @@ const ACTION_NAMES: Readonly<Record<string, string>> = {
   'POST /api/v1/model-imports': 'startModelImport',
   'POST /api/v1/weights/placements': 'startWeightsPlacement',
   'DELETE /api/v1/weights/placements/:id': 'cancelWeightsPlacement',
+  'PUT /api/v1/rebalancing/mode': 'setRebalancingMode',
   // Proxy-only wake trigger: its callers have no user, so it always logs `actor: "service"`.
   'POST /api/v1/wake': 'triggerWake',
 };
@@ -87,7 +89,9 @@ const MAX_ROLES = 32;
 /** Fixed target key set, read from the path (plus the deploy/wake body) only. */
 const TARGET_KEYS = ['modelName', 'instanceId', 'id', 'workerId'] as const;
 /** Per-action detail allowlist. Never a body or header spread (domain rule 7). */
-const PARAM_SOURCE: Readonly<Record<string, 'force' | 'move' | 'deployment' | 'placement'>> = {
+const PARAM_SOURCE: Readonly<
+  Record<string, 'force' | 'move' | 'deployment' | 'placement' | 'rebalancingMode'>
+> = {
   deleteModel: 'force',
   stopModel: 'force',
   [MOVE_ACTION_NAME]: 'move',
@@ -95,6 +99,7 @@ const PARAM_SOURCE: Readonly<Record<string, 'force' | 'move' | 'deployment' | 'p
   updateModel: 'deployment',
   startWeightsPlacement: 'placement',
   cancelWeightsPlacement: 'placement',
+  setRebalancingMode: 'rebalancingMode',
 };
 
 /**
@@ -363,6 +368,11 @@ function buildParams(action: string, request: FastifyRequest): Record<string, un
   if (source === 'force') {
     const query = (request.query ?? {}) as Record<string, unknown>;
     return { force: query['force'] === true || query['force'] === 'true' };
+  }
+  if (source === 'rebalancingMode') {
+    // Only a contract value: an attacker-controlled body cannot inflate the line.
+    const mode = (request.body as { mode?: unknown } | null | undefined)?.mode;
+    return isRebalancingMode(mode) ? { mode } : {};
   }
   if (source === 'move') {
     return buildMoveAuditParams(request.body ?? {});

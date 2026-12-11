@@ -6,7 +6,8 @@ import {
   RunnerProcessState,
   WorkerStatus,
 } from '@sardeenz/types';
-import type { ControlPlaneComponents } from '@sardeenz/types';
+import type { ControlPlaneComponents, RebalancingMode } from '@sardeenz/types';
+import type { RebalancingModeSource } from '../rebalancing-settings.js';
 
 import { ReconciliationService } from '../reconciliation.js';
 import type { ReconciliationConfig } from '../reconciliation.js';
@@ -376,6 +377,8 @@ function createService(
     stateRecovery?: FakeStateRecovery;
     /** Model import ledger sync: opt-in so pre-existing harnesses stay unaffected. */
     withModelImport?: boolean;
+    /** #417: the effective-mode source for the gauge step. Unwired (undefined) by default. */
+    rebalancingSettings?: RebalancingModeSource;
   } = {},
 ): ReconciliationService {
   return new ReconciliationService(
@@ -423,6 +426,9 @@ function createService(
           syncLeadership: mocks.modelImport.syncLeadership,
         }
       : undefined,
+    // moveInitiation slot (#416): not exercised in this file.
+    undefined,
+    options.rebalancingSettings,
   );
 }
 
@@ -452,6 +458,76 @@ describe('ReconciliationService', () => {
   beforeEach(() => {
     mocks = createMocks();
     service = createService(mocks);
+  });
+
+  describe('tick — rebalance mode gauge (#417)', () => {
+    async function gauge(): Promise<Record<string, number>> {
+      const metrics = await registry.getMetricsAsJSON();
+      const metric = metrics.find((m) => m.name === 'sardeenz_control_plane_rebalance_mode');
+      const out: Record<string, number> = {};
+      for (const v of metric?.values ?? []) out[String(v.labels['mode'])] = v.value;
+      return out;
+    }
+
+    function source(mode: RebalancingMode | Error): {
+      source: RebalancingModeSource;
+      getEffectiveMode: Mock;
+    } {
+      const getEffectiveMode = vi.fn(() =>
+        mode instanceof Error ? Promise.reject(mode) : Promise.resolve(mode),
+      );
+      return { source: { getEffectiveMode }, getEffectiveMode };
+    }
+
+    it('sets the gauge from the mode read on a leader tick', async () => {
+      const { source: modes } = source('advisory' as RebalancingMode);
+      mocks.leaderElection.isLeader = true;
+      await createService(mocks, { rebalancingSettings: modes }).tick();
+      expect(await gauge()).toEqual({ off: 0, advisory: 1, automatic: 0 });
+    });
+
+    it('sets the gauge on a follower tick too', async () => {
+      const { source: modes } = source('automatic' as RebalancingMode);
+      mocks.leaderElection.isLeader = false;
+      await createService(mocks, { rebalancingSettings: modes }).tick();
+      expect(await gauge()).toEqual({ off: 0, advisory: 0, automatic: 1 });
+    });
+
+    it('reflects a mode change on the next tick (nothing cached)', async () => {
+      const { source: modes, getEffectiveMode } = source('advisory' as RebalancingMode);
+      const svc = createService(mocks, { rebalancingSettings: modes });
+      await svc.tick();
+      expect((await gauge())['advisory']).toBe(1);
+      getEffectiveMode.mockResolvedValue('off');
+      await svc.tick();
+      expect(await gauge()).toEqual({ off: 1, advisory: 0, automatic: 0 });
+      expect(getEffectiveMode).toHaveBeenCalledTimes(2);
+    });
+
+    it('isolates a failing mode read', async () => {
+      const { source: modes } = source(new Error('boom'));
+      await expect(
+        createService(mocks, { rebalancingSettings: modes }).tick(),
+      ).resolves.toBeUndefined();
+      expect(mocks.logger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ step: 'refreshRebalanceMode' }),
+        'Reconciliation step failed',
+      );
+    });
+
+    it('records off on the gauge when the mode read rejects', async () => {
+      const { source: good } = source('automatic' as RebalancingMode);
+      const { source: bad } = source(new Error('boom'));
+      await createService(mocks, { rebalancingSettings: good }).tick();
+      expect((await gauge())['automatic']).toBe(1);
+      await createService(mocks, { rebalancingSettings: bad }).tick();
+      expect(await gauge()).toEqual({ off: 1, advisory: 0, automatic: 0 });
+    });
+
+    it('leaves the tick unaffected when unwired', async () => {
+      await expect(service.tick()).resolves.toBeUndefined();
+      expect(mocks.logger.error).not.toHaveBeenCalled();
+    });
   });
 
   describe('tick — leader guard', () => {

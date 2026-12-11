@@ -15,6 +15,7 @@ import {
 import type { FastifyRequest } from 'fastify';
 import type { Config } from '../config.js';
 import type { RouteDeps } from '../routes/deps.js';
+import { RebalancingMode } from '@sardeenz/types';
 
 // Same server-assembly fidelity as auth-hook.test.ts: the real `buildServer` over mocked deps,
 // driven with `app.inject`. That is what proves the hooks see a real routing table.
@@ -37,6 +38,7 @@ function makeConfig(apiToken: string): Config {
     poolPressureThresholdPercent: 90,
     poolPressureReleaseTargetPercent: 75,
     poolPressureDebounceTicks: 3,
+    rebalanceDefaultMode: RebalancingMode.off,
     sleepTimeoutSecs: 300,
     wakeTimeoutSecs: 300,
     healthCheckIntervalSecs: 10,
@@ -118,6 +120,16 @@ function makeRouteDeps(config: Config): RouteDeps {
     weightsBrowser: {},
     createRunnerClient: vi.fn(() => ({})),
     createWorkerClient: vi.fn(() => ({})),
+    rebalancingSettings: {
+      setMode: vi.fn(() =>
+        Promise.resolve({
+          mode: 'automatic',
+          source: 'stored',
+          updatedAt: '2026-12-11T10:00:00.000Z',
+          updatedBy: 'alice',
+        }),
+      ),
+    },
   } as unknown as RouteDeps;
 }
 
@@ -264,6 +276,20 @@ describe('control plane audit log', () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]?.['actor']).toBe('service');
     expect(lines[0]?.['outcome']).toEqual({ status: 401, reason: 'UNAUTHORIZED' });
+  });
+
+  it('rejects PUT /api/v1/rebalancing/mode without the bearer token', async () => {
+    const { app, routes } = await buildApp('secret-token');
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/rebalancing/mode',
+      payload: { mode: 'automatic' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(401);
+    const { setMode } = routes.rebalancingSettings as unknown as { setMode: MockInstance };
+    expect(setMode).not.toHaveBeenCalled();
   });
 
   it('ignores the actor header when no apiToken is configured', async () => {
@@ -560,6 +586,53 @@ describe('control plane audit log', () => {
       });
       expect((capped['actor'] as string).length).toBe(256);
       expect((capped['target'] as Record<string, string>)['modelName'].length).toBe(256);
+    });
+  });
+});
+
+describe('control plane audit log — rebalancing mode (#417)', () => {
+  it('audits PUT /api/v1/rebalancing/mode with the asserted actor and the mode', async () => {
+    const { app } = await buildApp('secret-token');
+    const infoSpy = spyOnAudit(app);
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/rebalancing/mode',
+      headers: { authorization: 'Bearer secret-token', 'x-sardeenz-actor': 'alice' },
+      payload: { mode: 'automatic' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    const lines = auditLines(infoSpy);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      action: 'setRebalancingMode',
+      actor: 'alice',
+      target: {},
+      params: { mode: 'automatic' },
+      outcome: { status: 200 },
+    });
+  });
+
+  it('records no params for an invalid mode and the 400 as the outcome', async () => {
+    const { app } = await buildApp('');
+    const infoSpy = spyOnAudit(app);
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/rebalancing/mode',
+      payload: { mode: 'bogus' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(400);
+    const lines = auditLines(infoSpy);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      action: 'setRebalancingMode',
+      params: {},
+      outcome: { status: 400, reason: 'INVALID_REQUEST' },
     });
   });
 });

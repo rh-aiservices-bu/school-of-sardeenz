@@ -17,6 +17,7 @@ import { registerInternalRoutes } from './routes/internal.js';
 import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerCatalogRoutes } from './routes/catalog.js';
 import { registerWeightsRoutes } from './routes/weights.js';
+import { registerRebalancingRoutes } from './routes/rebalancing.js';
 import { registerAuditHooks } from './utils/audit-log.js';
 import { registerApiTokenHooks } from './utils/api-token-hook.js';
 import { normalizeRequestId } from './utils/request-id.js';
@@ -124,6 +125,7 @@ export async function buildServer(deps: ServerDeps) {
   registerNotificationRoutes(app, deps.routes);
   registerCatalogRoutes(app, deps.routes);
   registerWeightsRoutes(app, deps.routes);
+  registerRebalancingRoutes(app, deps.routes, deps.routes.rebalancingSettings);
 
   return app;
 }

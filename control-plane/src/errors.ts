@@ -176,6 +176,20 @@ export class ControlPlaneError extends Error {
     return new ControlPlaneError(503, 'NOT_LEADER', 'This instance is not the active leader');
   }
 
+  /** The runtime settings store (Postgres) could not be read or written (ADR-045 Decision 7). */
+  static settingsStoreUnavailable(): ControlPlaneError {
+    return new ControlPlaneError(
+      503,
+      'DATABASE_ERROR',
+      'The settings store (Postgres) is unreachable',
+    );
+  }
+
+  /** A rebalancing mode outside `off | advisory | automatic` (route body and service guard). */
+  static invalidRebalancingMode(): ControlPlaneError {
+    return ControlPlaneError.invalidRequest('mode must be one of "off", "advisory", "automatic"');
+  }
+
   static invalidRequest(message: string): ControlPlaneError {
     return new ControlPlaneError(400, 'INVALID_REQUEST', message);
   }
