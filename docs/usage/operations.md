@@ -837,7 +837,7 @@ requires the model to be fully stopped; leaving the field out keeps the stored v
 ### Evidence
 
 - **Metrics:** `sardeenz_control_plane_rebalance_mode{mode}` (every replica; `1` for the mode in
-  effect, `off` while the settings store is unreachable), `…_rebalance_pressured_devices` (leader; `0`
+  effect; reports `off` while the settings store is unreachable, when rebalancing is frozen), `…_rebalance_pressured_devices` (leader; `0`
   on followers and in `off`), `…_rebalance_recommendations_total{signal,outcome}` (`proposed`,
   `applied`, `failed`, `dismissed`, `expired`, `no_target`) and `…_rebalance_breaker_open` (leader).
 - **Cluster events:** `REBALANCE_STATE_CHANGED` with `data.reason` one of `mode-changed`,

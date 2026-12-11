@@ -144,8 +144,9 @@ place to add further operator-selectable policies.
    nothing is written while the mode stays `off`. While the settings store cannot be read, the mode
    API answers `503` and the balancer is frozen: it proposes, starts and expires nothing, keeps its
    episodes, dismissals and debounce state, and only settles moves already running. This freeze
-   (rather than treating an unreadable store as `off`) is an implementation choice pending
-   project-lead ratification.
+   (rather than treating an unreadable store as `off`) was ratified by the project lead
+   2026-12-11 (O27): wiping current data (open recommendations, dismissals, episodes) would have
+   worse effects than the outage itself. Only an explicitly stored `off` expires records.
 
 8. **Each model carries an `allowAutoMove` flag, default true, independent of `pinned`.** A model
    with the flag off is never a candidate. It is part of the model configuration (deploy, update,

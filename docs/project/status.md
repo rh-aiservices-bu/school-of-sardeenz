@@ -870,11 +870,11 @@ previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpa
 
 From M29 (implemented on `milestone-M29`):
 
-- **O27 awaits project-lead ratification.** A failed settings read (Postgres down) freezes the
+- **O27 ratified by the project lead on 2026-12-11 (closed).** A failed settings read (Postgres down) freezes the
   balancer — no proposals, starts or expiry; episodes, dismissals and debounce counts are kept —
   instead of acting as `off`. Decision 7's intent (no moves while the mode is unknown) holds;
   the alternative would discard an administrator's dismissal on one Postgres blip. Written into
-  ADR-045 Decision 7 and the operations page as implemented.
+  ADR-045 Decision 7 and the operations page.
 - **#426** (Fastify `FST_ERR_CTP_*` 4xx mapped to 500) and **#427** (weights-extract test flake)
   were filed in Backlog; **#429** collects the accepted rebalancer follow-ups: a refused automatic
   start retried every tick, a cached no-target reused for one tick, breaker announcements and a

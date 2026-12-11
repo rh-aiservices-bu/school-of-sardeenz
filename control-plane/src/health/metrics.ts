@@ -207,11 +207,12 @@ export const recoveryStalled = new Gauge({
 /**
  * Effective rebalancing mode (ADR-045): 1 for the mode this replica read on its last
  * reconciliation tick, 0 for the other two. Refreshed every tick on every replica (never a
- * boot-time value); `off` while the settings store is unreachable.
+ * boot-time value); reports `off` while the settings store is unreachable (rebalancing is then
+ * frozen, not off).
  */
 export const rebalanceMode = new Gauge({
   name: 'sardeenz_control_plane_rebalance_mode',
-  help: 'Effective rebalancing mode: 1 for the mode in effect, 0 for the others (off while the settings store is unreachable)',
+  help: 'Effective rebalancing mode: 1 for the mode in effect, 0 for the others; reports off while the settings store is unreachable, when rebalancing is frozen',
   labelNames: ['mode'] as const,
   registers: [registry],
 });

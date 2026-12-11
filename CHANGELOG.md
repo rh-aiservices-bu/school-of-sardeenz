@@ -14,8 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   model and runs before the opt-in pool-pressure stop. The mode is a runtime setting stored in
   Postgres — `off` (shipped default), `advisory` (recommendations an administrator applies or
   dismisses) or `automatic` — changed on the new Rebalancing dashboard page or
-  `PUT /api/v1/rebalancing/mode`. ADR-045 is accepted. Eleven `SARDEENZ_REBALANCE_*` variables ship
-  in the control-plane manifest with defaults (mode `off`); the dev-only
+  `PUT /api/v1/rebalancing/mode`. ADR-045 is accepted. A settings-store (Postgres) outage
+  freezes rebalancing: in-flight moves settle, nothing is proposed, started or expired (ADR-045
+  D7). Eleven `SARDEENZ_REBALANCE_*` variables ship in the control-plane manifest with defaults (mode `off`); the dev-only
   `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY` is never set in `deployment/**`. Two alerts
   (`SardeenzControlPlaneRebalanceBreakerOpen`, `SardeenzControlPlaneRebalanceNoTarget`) join the
   Prometheus rules with runbook entries. Upgrade note: the pool-threshold cross-check runs whatever

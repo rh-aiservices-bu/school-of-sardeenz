@@ -358,12 +358,11 @@ export class ReconciliationService {
       );
 
       // #417 (ADR-045): the mode gauge reports what this replica reads now, on every replica and
-      // every tick (leader and follower alike), so it never shows a boot-time value. A store
-      // outage reads as `off` (fail safe).
-      // #421: the same read feeds the rebalancer step, so there is one Postgres read per tick; a
-      // failed or unwired read means `off`.
-      // A failed read freezes the rebalancer (O27: settle only, nothing expired or started); an
-      // unwired settings service is a plain `off`.
+      // every tick (leader and follower alike), so it never shows a boot-time value. On a failed
+      // read the gauge reports `off` (it has no `frozen` label value).
+      // #421: the same read feeds the rebalancer step, so there is one Postgres read per tick. A
+      // failed read hands the step `frozen` (O27, ADR-045 D7: settle in-flight moves only; nothing
+      // proposed, started or expired), not `off`; an unwired settings service is a plain `off`.
       const rebalanceMode: RebalancerTickMode =
         (await this.safeStep('refreshRebalanceMode', () => this.refreshRebalanceMode())) ??
         (this.rebalancingSettings ? REBALANCE_MODE_FROZEN : RebalancingMode.off);
