@@ -15,6 +15,7 @@
       "runtimeModulePlaceholder": "Select a runtime module",
       "pinned": "Pinned",
       "allowCoLocation": "Allow Co-location",
+      "allowAutoMove": "Allow Automatic Moves",
       "allowUnsafeWeights": "Allow Unsafe (Pickle-Based) Weights",
       "engineConfig": "Engine Config (JSON)",
       "engineArgs": "Engine Arguments",
@@ -32,6 +33,7 @@
       "runtimeModule": "Installed SIF the worker execs (→ /modules/<name>.sif), filtered to the selected runner.",
       "runtimeModuleNone": "No runtime modules for this runner are installed. Import one from the Runner Catalog to deploy.",
       "pinned": "Pinned models cannot be evicted by the LRU eviction engine.",
+      "allowAutoMove": "Allow automatic rebalancing to relocate this model to another GPU when its GPU is under memory pressure. Independent of Pinned.",
       "allowCoLocation": "Opt in to kvcached elastic co-location: the model may share a GPU with elastic-sharing (kvcached) models past plain capacity, with headroom capped by the cluster's co-location policy. Default off — required bytes must fit.",
       "allowUnsafeWeights": "Pickle-based weights (.bin, .pt, .pth, .ckpt, .pkl, .pickle, .joblib) can execute arbitrary code on the worker when loaded. Only enable this for weights from a source you trust — prefer safetensors.",
       "engineConfig": "Optional engine-specific configuration. Must be valid JSON if provided.",
@@ -186,12 +188,17 @@
       "tensorParallel": "Tensor Parallelism",
       "runtimeModule": "Runtime Module",
       "pinned": "Pinned",
+      "allowAutoMove": "Automatic Moves",
       "lastInference": "Last Inference",
       "created": "Created"
     },
     "pinned": {
       "yes": "Yes",
       "no": "No"
+    },
+    "allowAutoMove": {
+      "yes": "Allowed",
+      "no": "Not allowed"
     },
     "neverInferred": "Never",
     "engineConfig": {

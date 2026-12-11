@@ -420,3 +420,44 @@ describe('measured memory (#163 doctrine: measured is THE number, no reserved/me
     expect(device?.memoryAvailableBytes).toBe(11 * 1024 ** 3);
   });
 });
+
+describe('GET /api/v1/cluster/memory — memorySource (#419)', () => {
+  const budgetWith = (measurementSource?: 'nvml' | 'simulated') => () => ({
+    workerId: 'w1',
+    devices: [
+      {
+        deviceIndex: 0,
+        deviceType: 'CUDA',
+        totalBytes: 16 * 1024 ** 3,
+        usedBytes: 5 * 1024 ** 3,
+        availableBytes: 11 * 1024 ** 3,
+      },
+    ],
+    lastReportAt: new Date().toISOString(),
+    stale: false,
+    ...(measurementSource !== undefined ? { measurementSource } : {}),
+  });
+
+  async function firstWorker(budget?: ReturnType<typeof budgetWith>) {
+    const { app } = buildApp(budget ? { getWorkerBudget: vi.fn(budget) } : {});
+    const res = await app.inject({ method: 'GET', url: '/api/v1/cluster/memory' });
+    expect(res.statusCode).toBe(200);
+    return res.json<{ workers: Array<Record<string, unknown>> }>().workers[0] ?? {};
+  }
+
+  it('returns memorySource "nvml" when the worker budget states it', async () => {
+    expect((await firstWorker(budgetWith('nvml'))).memorySource).toBe('nvml');
+  });
+
+  it('returns memorySource "simulated" when the worker budget states it', async () => {
+    expect((await firstWorker(budgetWith('simulated'))).memorySource).toBe('simulated');
+  });
+
+  it('omits memorySource when the budget has no measurementSource', async () => {
+    expect('memorySource' in (await firstWorker(budgetWith()))).toBe(false);
+  });
+
+  it('omits memorySource when the worker has no budget', async () => {
+    expect('memorySource' in (await firstWorker())).toBe(false);
+  });
+});

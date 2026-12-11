@@ -523,6 +523,15 @@ export function ModelDetail() {
         </DescriptionListGroup>
 
         <DescriptionListGroup>
+          <DescriptionListTerm>{t('detail.fields.allowAutoMove')}</DescriptionListTerm>
+          <DescriptionListDescription>
+            {(model.allowAutoMove ?? true)
+              ? t('detail.allowAutoMove.yes')
+              : t('detail.allowAutoMove.no')}
+          </DescriptionListDescription>
+        </DescriptionListGroup>
+
+        <DescriptionListGroup>
           <DescriptionListTerm>{t('detail.fields.lastInference')}</DescriptionListTerm>
           <DescriptionListDescription>
             {model.lastInferenceAt ? (

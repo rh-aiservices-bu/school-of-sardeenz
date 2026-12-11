@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import Fastify from 'fastify';
 import type { FastifyInstance } from 'fastify';
 import { registerModelRoutes } from '../../routes/models.js';
+import { registerRebalancingRoutes } from '../../routes/rebalancing.js';
 import { authPlugin } from '../../plugins/auth.js';
 import { ControlPlaneClient } from '../../clients/control-plane.js';
 import { BffError } from '../../errors.js';
@@ -75,7 +76,10 @@ function buildDeps(config: Config): RouteDeps {
   };
 }
 
-async function buildApp(config: Config): Promise<FastifyInstance> {
+async function buildApp(
+  config: Config,
+  register: typeof registerModelRoutes = registerModelRoutes,
+): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   app.setErrorHandler((error, _req, reply) => {
     if (error instanceof BffError) {
@@ -84,7 +88,7 @@ async function buildApp(config: Config): Promise<FastifyInstance> {
     return reply.code(500).send({ error: 'Internal error', code: 'INTERNAL_ERROR' });
   });
   await app.register(authPlugin, { config });
-  registerModelRoutes(app, buildDeps(config));
+  register(app, buildDeps(config));
   await app.ready();
   return app;
 }
@@ -160,6 +164,96 @@ describe('BFF actor forwarding to the control plane', () => {
 
     expect(res.statusCode).toBe(202);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const headers = firstCallHeaders();
+    expect(headers['X-Sardeenz-Actor']).toBeUndefined();
+    expect(headers['X-Sardeenz-Actor-Roles']).toBeUndefined();
+  });
+});
+
+describe('rebalancing routes actor forwarding', () => {
+  const ID = '11111111-1111-4111-8111-111111111111';
+
+  beforeEach(() => {
+    fetchSpy.mockReset();
+    fetchSpy.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({}),
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function adminToken(app: FastifyInstance): string {
+    return app.jwt.sign(
+      { username: 'alice', roles: ['admin'], authMode: 'simple' },
+      { expiresIn: 3600 },
+    );
+  }
+
+  it('PUT mode carries the logged-in user, not a browser-supplied x-sardeenz-actor', async () => {
+    const app = await buildApp(mockConfig, registerRebalancingRoutes);
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/rebalancing/mode',
+      headers: {
+        authorization: `Bearer ${adminToken(app)}`,
+        'x-sardeenz-actor': 'system:rebalancer',
+      },
+      payload: { mode: 'advisory' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    const headers = firstCallHeaders();
+    expect(headers['X-Sardeenz-Actor']).toBe('alice');
+    expect(headers['X-Sardeenz-Actor-Roles']).toBe('admin');
+  });
+
+  it('apply carries the logged-in user', async () => {
+    const app = await buildApp(mockConfig, registerRebalancingRoutes);
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/rebalancing/recommendations/${ID}/apply`,
+      headers: { authorization: `Bearer ${adminToken(app)}` },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    expect(firstCallHeaders()['X-Sardeenz-Actor']).toBe('alice');
+  });
+
+  it('GET sends no actor header but a request id', async () => {
+    const app = await buildApp(mockConfig, registerRebalancingRoutes);
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/rebalancing',
+      headers: { authorization: `Bearer ${adminToken(app)}` },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    const headers = firstCallHeaders();
+    expect(headers['X-Sardeenz-Actor']).toBeUndefined();
+    expect(headers['x-request-id']).toEqual(expect.any(String));
+  });
+
+  it('AUTH_MODE=none sends no actor on PUT', async () => {
+    const app = await buildApp(
+      { ...mockConfig, authMode: 'none', jwtSecret: '' },
+      registerRebalancingRoutes,
+    );
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/rebalancing/mode',
+      payload: { mode: 'off' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
     const headers = firstCallHeaders();
     expect(headers['X-Sardeenz-Actor']).toBeUndefined();
     expect(headers['X-Sardeenz-Actor-Roles']).toBeUndefined();

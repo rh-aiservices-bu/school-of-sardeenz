@@ -643,4 +643,44 @@ describe.skipIf(!AVAILABLE)('Deploy integration', () => {
       expect(instance?.state).toBe(ModelLifecycleState.ERROR);
     },
   );
+
+  it('allowAutoMove: migration 011 default, create default, explicit false, update-absent keeps (#418)', async () => {
+    const update = {
+      runnerType: 'vllm',
+      modelPath: '/models/aam',
+      requiredMemory: 8_000_000_000,
+      tensorParallel: 1,
+      pinned: false,
+      allowCoLocation: false,
+      allowUnsafeWeights: false,
+    };
+
+    // A row inserted without the column (what a pre-011 row looks like) reads true.
+    await harness.db.query(
+      "INSERT INTO models (name, runner_type, model_path) VALUES ('aam-legacy', 'vllm', '/models/legacy')",
+    );
+    expect((await harness.modelRepository.findByName('aam-legacy'))?.allowAutoMove).toBe(true);
+
+    const created = await harness.modelRepository.create({
+      name: 'aam-default',
+      runnerType: 'vllm',
+      modelPath: '/models/aam',
+    });
+    expect(created.allowAutoMove).toBe(true);
+
+    const off = await harness.modelRepository.create({
+      name: 'aam-off',
+      runnerType: 'vllm',
+      modelPath: '/models/aam',
+      allowAutoMove: false,
+    });
+    expect(off.allowAutoMove).toBe(false);
+
+    // Absent on update keeps the stored value (M29 decision 1); explicit true overwrites it.
+    const kept = await harness.modelRepository.update('aam-off', update);
+    expect(kept?.allowAutoMove).toBe(false);
+    expect((await harness.modelRepository.findByName('aam-off'))?.allowAutoMove).toBe(false);
+    const on = await harness.modelRepository.update('aam-off', { ...update, allowAutoMove: true });
+    expect(on?.allowAutoMove).toBe(true);
+  });
 });

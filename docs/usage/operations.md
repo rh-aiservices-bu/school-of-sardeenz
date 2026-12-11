@@ -43,19 +43,21 @@ oc logs -l app.kubernetes.io/name=sardeenz-control-plane -n "$SARDEENZ_NAMESPACE
 N is greater than zero, so a startup with no `Applied` line on any replica means "no pending files"
 — the success signal for an already-current schema, not a missing step.
 
-The nine files and what each adds:
+The eleven files and what each adds:
 
-| File                               | Adds                                                                          |
-| ---------------------------------- | ----------------------------------------------------------------------------- |
-| `001-initial-schema.sql`           | `models`, the configuration catalog                                           |
-| `002-add-runtime-module.sql`       | `runtime_module`: the runner SIF a worker execs                               |
-| `003-instances.sql`                | `instances`, the per-instance ledger and its `ON DELETE CASCADE` on the model |
-| `004-add-engine-args.sql`          | `engine_args`: verbatim CLI tokens after the shim's `--` separator            |
-| `005-add-served-model-name.sql`    | `served_model_name`, distinct from the configuration name (ADR-020)           |
-| `006-add-display-name.sql`         | `display_name`: the dashboard's presentation label                            |
-| `007-startup-logs.sql`             | `startup_log_sessions`: durable, instance-scoped startup output               |
-| `008-add-allow-co-location.sql`    | `allow_co_location`: opt-in elastic co-location (Phase 5)                     |
-| `009-add-allow-unsafe-weights.sql` | `allow_unsafe_weights`: opt-in pickle-format loading                          |
+| File                               | Adds                                                                           |
+| ---------------------------------- | ------------------------------------------------------------------------------ |
+| `001-initial-schema.sql`           | `models`, the configuration catalog                                            |
+| `002-add-runtime-module.sql`       | `runtime_module`: the runner SIF a worker execs                                |
+| `003-instances.sql`                | `instances`, the per-instance ledger and its `ON DELETE CASCADE` on the model  |
+| `004-add-engine-args.sql`          | `engine_args`: verbatim CLI tokens after the shim's `--` separator             |
+| `005-add-served-model-name.sql`    | `served_model_name`, distinct from the configuration name (ADR-020)            |
+| `006-add-display-name.sql`         | `display_name`: the dashboard's presentation label                             |
+| `007-startup-logs.sql`             | `startup_log_sessions`: durable, instance-scoped startup output                |
+| `008-add-allow-co-location.sql`    | `allow_co_location`: opt-in elastic co-location (Phase 5)                      |
+| `009-add-allow-unsafe-weights.sql` | `allow_unsafe_weights`: opt-in pickle-format loading                           |
+| `010-settings.sql`                 | `settings.updated_by`: who last wrote a runtime setting (ADR-045)              |
+| `011-add-allow-auto-move.sql`      | `allow_auto_move`: per-model consent to automatic rebalancing (default `true`) |
 
 None of them contains a `DROP`, an `ALTER COLUMN` or a `TRUNCATE`, so an old pod keeps working
 against a migrated schema for the length of a mixed-version window. That property is what makes
@@ -125,6 +127,23 @@ slack. The in-process deadline is derived from the last two, so raise the three 
 ([`deployment/proxy/deployment.yaml`](../../deployment/proxy/deployment.yaml)). The dashboard keeps
 the default one-replica `RollingUpdate`: the replacement pod starts alongside the old one, passes
 readiness, then the old pod goes.
+
+### Upgrading to automatic rebalancing (M29)
+
+The release that adds automatic rebalancing moves nothing on its own: the mode defaults to `off`
+(§ [Automatic rebalancing](#automatic-rebalancing)), migrations `010` and `011` only add a column
+each, and no network flow, token or RBAC rule is new. Three things still need attention:
+
+- **The pool-threshold cross-check can stop the control plane from starting.** It runs whatever the
+  mode: while `SARDEENZ_POOL_PRESSURE_ENABLED=true`, `SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT`
+  (default `80`) must be below `SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT`. An installation running
+  the pool-pressure stop at `80` or lower must set a lower rebalancing pool threshold (and a release
+  target below that) in its overlay before rolling the control plane. The shipped manifest (stop
+  disabled, threshold `90`) is unaffected.
+- **Workers report where their memory figures come from.** A worker image older than this release
+  sends no `source` marker; its figures read as unknown and rebalancing never acts on its devices
+  until the worker is rolled. `GET /api/v1/cluster/memory` shows `memorySource` per worker.
+- **The dashboard page ships with the dashboard image.** Roll it after the control plane, as usual.
 
 ## Readiness
 
@@ -223,7 +242,7 @@ info key answers `0`, so the worker re-registers
 Every leader tick then re-derives runtime state from the durable ledger. Only rows with **no**
 Redis record are considered candidates; a row whose record exists is not this recovery's business
 (the vanished-worker reap in § [Stalled recovery](#stalled-recovery) covers the one such shape whose
-worker is *proven* absent).
+worker is _proven_ absent).
 Verdicts are a closed set ([`control-plane/src/services/state-recovery.ts`](../../control-plane/src/services/state-recovery.ts)):
 
 | Verdict              | Meaning                                                         | What happens                            |
@@ -248,7 +267,7 @@ re-derived next tick, never dropped.
 - Exactly two paths delete ledger rows, both evidence-gated. `reconcileInstanceTable` deletes only
   on positive evidence: the row's worker is reachable in this tick's snapshot and its `GET /runners`
   answer does not list the instance id. `reapVanishedWorkerInstances` deletes the instances of a
-  worker *proven* absent — in no pool and missing from N consecutive completed `info`-key scans
+  worker _proven_ absent — in no pool and missing from N consecutive completed `info`-key scans
   (§ [Stalled recovery](#stalled-recovery)). A merely late or unreachable worker keeps its rows.
 - `handleDeadWorkers` no longer deletes ledger rows: a dead worker's instances get the `ERROR`
   transition, the endpoint and reservation release, and the audited `worker-unreachable` record
@@ -280,7 +299,7 @@ its own and the operator remedy applies.
 ## Stalled recovery
 
 This is the terminal state of the previous section, by design, and the reason this page documents a
-remedy: a worker that never returns keeps its ledger rows in place — unless it is *proven* gone, the
+remedy: a worker that never returns keeps its ledger rows in place — unless it is _proven_ gone, the
 one automatic retirement described below. The gauge
 `sardeenz_control_plane_recovery_stalled` (no labels) reads `1` while any ledger row has gone
 without a Redis record for N consecutive leader ticks, and `0` otherwise. N is
@@ -296,11 +315,11 @@ and its message already names the remedy. One event per instance, not a batch: s
 instances mean several events.
 
 A shape the remedy below does not cover is nonetheless retired automatically: instances whose
-worker is *proven* gone. They are not stalled rows — their Redis records still exist, so the gauge
+worker is _proven_ gone. They are not stalled rows — their Redis records still exist, so the gauge
 above never counts them — but no other step can reach them either, because every pool-gated step
 requires the worker to be in the pool. The proof is the worker's own liveness statement, not a
 timer: every tick scans the `workers:*:info` keys on every replica (only the leader counts a
-proof), so a worker absent from both the pool and a *completed* scan of that key namespace has
+proof), so a worker absent from both the pool and a _completed_ scan of that key namespace has
 deregistered or let its registration key lapse. After `SARDEENZ_WORKER_VANISHED_AFTER_TICKS`
 consecutive such scans (default 3 — three consecutive scans, about 60–90 s at the default 30 s
 interval depending on where the absence starts relative to the next tick) the worker's ACTIVE and
@@ -339,7 +358,7 @@ remedy below. A departure that a handoff straddles can be announced once per rep
 are bounded and conservative.
 
 A time-based retirement is still not the remedy for a long partition — elapsed time alone would
-destroy the record of live runners. Retention is by presumption, not by timer: a *presumed-dead*
+destroy the record of live runners. Retention is by presumption, not by timer: a _presumed-dead_
 worker still in the pool keeps its rows (#241, `handleDeadWorkers`), and so does anything not proven
 vanished. The one exception is the vanished-worker path above, by design: a worker whose own
 registration key was absent from consecutive completed scans is treated as gone, because that key is
@@ -348,7 +367,7 @@ pool. The residual case — a live worker partitioned from Redis for the whole w
 indistinguishable from a vanished one and is retired the same way. The operator delete in the remedy
 below remains for the rows the step does not cover: ERROR rows retained by the dead-worker path
 (#241), instances in any other state, instances with no `workerId`, and any row whose worker cannot
-be *proven* vanished (still registered, but unreachable).
+be _proven_ vanished (still registered, but unreachable).
 
 ### The remedy
 
@@ -521,13 +540,15 @@ The proxy has the same shape elsewhere: `SARDEENZ_ADMIN_ADDR` (default `0.0.0.0:
 
 ### Metrics worth reading
 
-| Metric                                                                     | Reads as                                                                                |
-| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `sardeenz_control_plane_models_total{state}`                               | **Per instance**, not per logical model (the help text says so since #341)              |
-| `sardeenz_control_plane_workers_total{status}`                             | `ONLINE` / `DEGRADED` / `OFFLINE` workers                                               |
-| `sardeenz_control_plane_device_memory_bytes{worker_id,device_index,state}` | NVML-measured device memory. `requiredMemory` is a placement input, never a reservation |
-| `sardeenz_control_plane_recovery_verdicts_total{verdict}`                  | The recovery verdict mix (§ [Redis loss and recovery](#redis-loss-and-recovery))        |
-| `sardeenz_control_plane_recovery_stalled`                                  | `1` while a ledger row is stalled (§ [Stalled recovery](#stalled-recovery))             |
+| Metric                                                                     | Reads as                                                                                   |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `sardeenz_control_plane_models_total{state}`                               | **Per instance**, not per logical model (the help text says so since #341)                 |
+| `sardeenz_control_plane_workers_total{status}`                             | `ONLINE` / `DEGRADED` / `OFFLINE` workers                                                  |
+| `sardeenz_control_plane_device_memory_bytes{worker_id,device_index,state}` | NVML-measured device memory. `requiredMemory` is a placement input, never a reservation    |
+| `sardeenz_control_plane_recovery_verdicts_total{verdict}`                  | The recovery verdict mix (§ [Redis loss and recovery](#redis-loss-and-recovery))           |
+| `sardeenz_control_plane_recovery_stalled`                                  | `1` while a ledger row is stalled (§ [Stalled recovery](#stalled-recovery))                |
+| `sardeenz_control_plane_rebalance_mode{mode}`                              | `1` for the effective rebalancing mode (§ [Automatic rebalancing](#automatic-rebalancing)) |
+| `sardeenz_control_plane_rebalance_recommendations_total{signal,outcome}`   | Rebalancing outcomes, including `no_target`                                                |
 
 A worker is `OFFLINE` once its heartbeat is older than
 `SARDEENZ_WORKER_HEARTBEAT_TIMEOUT_SECS` (default 30) and `DEGRADED` at half that, so a single late
@@ -629,6 +650,267 @@ Two distinctions that trip people up. Device memory is **NVML-measured** — tha
 while a model's `requiredMemory` is an input to placement, never a reserved figure. And
 `SARDEENZ_COLOCATION_MAX_POOL_HEADROOM_PERCENT` (default 50) governs how far elastic co-location may
 oversubscribe a device's KV pool; it does not affect eviction.
+
+Automatic rebalancing (next section) is a separate, opt-in feature that runs **before** this
+evaluator in the same leader tick and moves a model instead of stopping one. While both are
+enabled, its pool threshold must be below this one, so a move gets the first chance; this evaluator
+is unchanged and stays opt-in.
+
+## Automatic rebalancing
+
+Automatic rebalancing relieves memory pressure on a **shared** GPU by moving one model to another
+GPU through the ordinary make-before-break move: a replacement instance starts on the target, traffic
+cuts over, then the source is drained and removed. It never stops, sleeps or evicts a model. The
+design is [ADR-045](../architecture/adrs/adr-045-pressure-driven-automatic-moves.md); the dashboard
+surface is the **Rebalancing** page (`/rebalancing`).
+
+### What opens a pressure episode
+
+The leader evaluates devices on every reconciliation tick (`SARDEENZ_RECONCILIATION_INTERVAL_SECS`,
+default 30 s). Two signals can open an episode:
+
+- `device-memory` — the device's NVML `usedBytes/totalBytes`, for every runner type;
+- `kv-pool` — the kvcached pool's `kvCache.usedBytes/kvCache.totalBytes`, where the device reports
+  a pool.
+
+A device opens an episode once a ratio stays at or above its move threshold for
+`SARDEENZ_REBALANCE_DEBOUNCE_TICKS` consecutive leader ticks (default 3, about 90 s), and the episode
+closes when the ratio falls to or below the release target, when the device's telemetry is lost (a stale
+or non-NVML report, or the figure disappears) or when it is no longer shared (fewer than two tenants).
+A stale report therefore also ends a dismissal and re-arms the once-per-episode no-target warning and
+alert for the next episode. When both signals trigger, device
+memory is the episode's signal; an open `kv-pool` episode switches to `device-memory`, keeping its
+start time, when the device later crosses the memory threshold.
+
+Only a device that is all of the following is evaluated:
+
+- **shared** — at least two instances in its co-location group; moving the only tenant relieves
+  nothing;
+- **fresh** — a stale worker report is absent telemetry, never zero;
+- **measured** — the worker's memory report says `source: nvml` (`memorySource` per worker in
+  `GET /api/v1/cluster/memory`). A worker reports `nvml` only when its device fleet was itself
+  NVML-detected and every device was NVML-sampled in that report; a failed or partial NVML read makes
+  that report `simulated`. A `simulated` report, or one without a marker (a worker older than M29),
+  is never acted on. The Rebalancing page lists the workers it cannot see.
+
+### Modes
+
+| Mode            | What happens                                                                                                                                                                                                                       |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `off` (default) | Nothing is tracked, recommended or moved. Switching to `off` expires open proposals and dismissals and closes every episode in one write; nothing is written while it stays `off`.                                                 |
+| `advisory`      | Each episode gets one recommendation (`PROPOSED`). An administrator applies it — the ordinary move path, which re-validates everything — or dismisses it, which suppresses new proposals for that device until its episode closes. |
+| `automatic`     | The same recommendation is created and started at once and settles `APPLIED` or `FAILED`. A proposal left standing from advisory mode is started on the next tick.                                                                 |
+
+The mode is a runtime setting stored in Postgres and read by every replica on every tick.
+`SARDEENZ_REBALANCE_DEFAULT_MODE` (shipped `off`) applies only while no mode has been stored. Start in
+`advisory`: the recommendation history shows what `automatic` would have done before you trust it.
+
+Change it on the Rebalancing page (the `admin` role; switching to Automatic asks for confirmation) or
+through the API. `PUT /api/v1/rebalancing/mode` is not leader-gated — any replica stores it, and the
+leader obeys it on its next tick. With `CP`, the CA file and the port-forward from
+[The remedy](#the-remedy):
+
+```bash
+curl -sS -X PUT "$CP/api/v1/rebalancing/mode" \
+  --cacert /tmp/sardeenz-service-ca.crt \
+  --resolve "sardeenz-control-plane.${SARDEENZ_NAMESPACE}.svc:3000:127.0.0.1" \
+  -H "Authorization: Bearer $SARDEENZ_API_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"advisory"}'
+# -> 200 {"mode":"advisory","source":"stored","updatedAt":"…","updatedBy":"service"}
+```
+
+The change is audited (`action: "setRebalancingMode"`, `params: {"mode": …}`; `updatedBy` is the
+asserted actor, `service` for a direct token call), emits a `REBALANCE_STATE_CHANGED` cluster event
+(`reason: mode-changed`) and raises a notification. While Postgres is unreachable the route answers
+`503` (`code: DATABASE_ERROR`) and stores nothing.
+
+The page is readable with `admin-readonly`; the mode switch, Apply and Dismiss need `admin`. It shows
+the mode and thresholds, an alert while the breaker is open, the devices under pressure, the
+recommendation history with Apply (confirmation dialog) and Dismiss, and the workers whose memory
+figures are not measured.
+
+### Rebalancing variables
+
+All on the control plane ([`deployment/control-plane/deployment.yaml`](../../deployment/control-plane/deployment.yaml)),
+boot-time only — the effective values are in `GET /api/v1/rebalancing` under `thresholds`:
+
+| Variable                                           | Default | Bounds                         | Meaning                                                                      |
+| -------------------------------------------------- | ------- | ------------------------------ | ---------------------------------------------------------------------------- |
+| `SARDEENZ_REBALANCE_DEFAULT_MODE`                  | `off`   | `off`, `advisory`, `automatic` | Mode while none is stored                                                    |
+| `SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT`      | `80`    | 1–100                          | Device-memory move threshold                                                 |
+| `SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT` | `70`    | 1–100, below the threshold     | Device-memory episode closes at or below this                                |
+| `SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT`        | `80`    | 1–100                          | kvcached-pool move threshold                                                 |
+| `SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT`   | `70`    | 1–100, below the threshold     | Pool episode closes at or below this                                         |
+| `SARDEENZ_REBALANCE_DEBOUNCE_TICKS`                | `3`     | 1–60                           | Consecutive pressured leader ticks before an episode opens                   |
+| `SARDEENZ_REBALANCE_MIN_ACTIVE_SECS`               | `300`   | 0–86400                        | Minimum time ACTIVE before an instance may be moved                          |
+| `SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS`           | `900`   | 0–86400, `0` disables          | After an `APPLIED` move, the model is not a candidate                        |
+| `SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS`         | `1800`  | 0–86400, `0` disables          | After a `FAILED` move, that model/target-device pair is skipped              |
+| `SARDEENZ_REBALANCE_BREAKER_THRESHOLD`             | `3`     | 1–100                          | Consecutive failed automatic moves that open the breaker                     |
+| `SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS`           | `1800`  | 1–86400                        | Breaker stays open this long after the last failure                          |
+| `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY`     | `false` | boolean                        | **Dev only** — lets simulated or unknown figures trigger; never in a cluster |
+
+The control plane refuses to start on a value outside its bounds, on a release target that is not
+below its threshold, and — while `SARDEENZ_POOL_PRESSURE_ENABLED=true` — on a rebalancing pool
+threshold that is not below `SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT`, whatever the mode
+(§ [Upgrading to automatic rebalancing](#upgrading-to-automatic-rebalancing-m29)).
+
+### Which model moves, and where
+
+Candidates are the ACTIVE instances on the pressured device whose model has `allowAutoMove: true`,
+that have been ACTIVE for at least `SARDEENZ_REBALANCE_MIN_ACTIVE_SECS`, that hold no other
+operation, that are out of their cooldown, that no open recommendation for another device already
+names, and that have a runner-scope measured figure on the device (a device- or unknown-scope figure
+is never estimated; that candidate is skipped). With `excess = usedBytes − releaseTarget ×
+totalBytes`, the smallest candidate whose footprint covers the excess is chosen; candidates within
+10% of that footprint are tied and the least recently used wins. If no single candidate is enough,
+the largest one that can be placed moves and the device is re-evaluated afterwards; the same fallback
+applies when sufficient candidates exist but none of them can be placed. A model with no
+`requiredMemory` is never a candidate. On a `kv-pool`
+episode only models of an elastic-sharing runner type are candidates, least recently used first.
+Pinned models are candidates: pinning forbids eviction, and a move keeps the model serving.
+
+The target comes from the same placement pipeline as a deploy (health, runner type, hardware,
+capacity) by plain byte-fit — never elastic co-location headroom. A target device must not be one of
+the source's devices, must report fresh measured telemetry, must not be in an episode itself, and its
+committed use after the move (`totalBytes − availableBytes`, i.e. measured use plus in-flight holds,
+plus the candidate's footprint) must stay at or below the memory release target
+(`SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT`), also on a `kv-pool` episode — the projection is
+a device-memory figure, never the pool ratio. Devices are tried
+emptiest first; a tensor-parallel model needs that many eligible devices on one worker, and workers
+are ranked by their combined free bytes. Weights impose no constraint: every worker mounts the same
+weights claim.
+
+### One move at a time, cooldowns and the breaker
+
+- **One automatic move at a time.** The tick starts nothing while a recommendation is `APPLYING` or
+  any move operation exists, manual moves included; while that pause is in effect `GET` shows no reason for it. An administrator can still apply a
+  recommendation while an automatic move runs; the move path refuses a second move of the same model.
+- **Cooldowns.** After a recommended move of a model reaches `APPLIED`, that model is not a candidate
+  for `SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS`. After one `FAILED`, only that model/target-device pair
+  is skipped for `SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS`. A failed move is cleaned up by the move
+  transaction with its source still serving.
+- **The breaker.** `SARDEENZ_REBALANCE_BREAKER_THRESHOLD` consecutive failed automatic moves (actor
+  `system:rebalancer`; moves an administrator applied do not count) open it: no automatic move starts
+  until `SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS` after the last failure. Proposals are still recorded
+  and can be applied by hand. Opening and closing raise a notification ("Automatic rebalancing
+  paused" / "resumed"; not sent in mode `off`, nor on the first tick after a leader change), a `REBALANCE_STATE_CHANGED` event (`reason: breaker-changed`) and set
+  `sardeenz_control_plane_rebalance_breaker_open`; `SardeenzControlPlaneRebalanceBreakerOpen` alerts
+  on it in `automatic` mode. Read the `failureReason` of the `FAILED` records before the window ends.
+
+Cooldowns and the breaker are derived from the stored records, so a newly elected leader computes the
+same ones.
+
+### No target
+
+`remedy: no-target` on a pressured device means no candidate on it could be placed anywhere. Once per
+episode the control plane raises a warning notification ("GPU under memory pressure — no model could
+be relocated"), a `REBALANCE_STATE_CHANGED` event (`reason: no-target`) and increments
+`sardeenz_control_plane_rebalance_recommendations_total{outcome="no_target"}`, which
+`SardeenzControlPlaneRebalanceNoTarget` alerts on. Nothing is stopped. The balancer keeps evaluating
+every tick and proposes as soon as a target exists. What you can do: free or add capacity on another
+GPU (room below its release target); make a candidate eligible (`allowAutoMove`, or wait out the
+minimum active age or a cooldown); move or stop a model by hand; or wait for usage to fall to the
+release target, which closes the episode.
+
+The counter increments only once per episode, so the alert resolves about 30 minutes after that
+increment even while the device is still pressured with no target. A resolved alert is not relief:
+check `GET /api/v1/rebalancing` for `remedy: no-target`.
+
+### With the pool-pressure stop
+
+The two features are independent and both opt-in. In the leader tick the rebalancer runs first,
+then the pool-pressure evaluator (§ [Memory pool pressure](#memory-pool-pressure)). While both are
+enabled the rebalancing pool threshold must be below the stop threshold (boot-checked), so a move
+gets its chance before a drain-free stop. A move that cannot happen never becomes a stop, and the
+stop itself is unchanged.
+
+### Per-model consent: `allowAutoMove`
+
+Every model configuration carries `allowAutoMove` (default `true`, independent of `pinned`): on the
+deploy form and `POST /api/v1/models`, on model detail next to `pinned`, and in export/import
+documents (omitted on export when `true`; absent on import means `true`). Migration `011` reads every
+existing model as `true`. With the flag off the model is never a candidate; a manual move is
+unaffected. Changing it on an existing model goes through `PUT /api/v1/models/{modelName}`, which
+requires the model to be fully stopped; leaving the field out keeps the stored value.
+
+### Evidence
+
+- **Metrics:** `sardeenz_control_plane_rebalance_mode{mode}` (every replica; `1` for the mode in
+  effect; reports `off` while the settings store is unreachable, when rebalancing is frozen), `…_rebalance_pressured_devices` (leader; `0`
+  on followers and in `off`), `…_rebalance_recommendations_total{signal,outcome}` (`proposed`,
+  `applied`, `failed`, `dismissed`, `expired`, `no_target`) and `…_rebalance_breaker_open` (leader).
+- **Cluster events:** `REBALANCE_STATE_CHANGED` with `data.reason` one of `mode-changed`,
+  `episode-opened`, `episode-closed`, `recommendation-updated`, `breaker-changed`, `no-target`, plus
+  `recommendationId` or `workerId`/`deviceIndex`; at most one event per reason per tick. The
+  dashboard refetches on it.
+- **Audit lines:** an automatic start logs one line with `actor: "system:rebalancer"`,
+  `action: "moveModelInstance"`, the move's target and params, and `requestId` set to the
+  recommendation id. Human actions log `setRebalancingMode`, `applyRebalanceRecommendation` and
+  `dismissRebalanceRecommendation` with `target.recommendationId` (§ [Following a request id](#following-a-request-id)
+  for reading both replicas):
+
+  ```bash
+  for p in $(oc get pods -l app.kubernetes.io/name=sardeenz-control-plane -o name); do
+    oc logs "$p" -n "$SARDEENZ_NAMESPACE" \
+      | jq -c 'select(.audit == true and .actor == "system:rebalancer")'; done
+  ```
+
+- **`GET /api/v1/rebalancing`** (any replica): the settings, policy, thresholds, breaker, every
+  pressured device (`remedy`: `pending`, `recommended`, `moving`, `dismissed`, `no-target`) and the
+  recommendations — every non-terminal one plus the 50 newest terminal ones, newest first:
+
+  ```bash
+  curl -sS "$CP/api/v1/rebalancing" \
+    --cacert /tmp/sardeenz-service-ca.crt \
+    --resolve "sardeenz-control-plane.${SARDEENZ_NAMESPACE}.svc:3000:127.0.0.1" \
+    -H "Authorization: Bearer $SARDEENZ_API_TOKEN" \
+    | jq '{mode: .settings.mode, breaker, pressured: .pressuredDevices,
+           recent: [.recommendations[:5][] | {status, modelName, target, initiatedBy, failureReason}]}'
+  ```
+
+  Apply and dismiss (`POST /api/v1/rebalancing/recommendations/<id>/apply` → `202`, `…/dismiss` →
+  `200`) are leader-gated: a forward that lands on the follower answers `503 NOT_LEADER` — address the
+  leader pod as in [The remedy](#the-remedy).
+
+### When Postgres is unreachable
+
+The mode cannot be read, so the balancer is **frozen**: it proposes, starts and expires nothing, and
+keeps its episodes, proposals, dismissals and debounce counts; moves already running still settle.
+`GET` and `PUT` on the rebalancing routes answer `503 DATABASE_ERROR`, the mode gauge reads `off`,
+and every tick counts an error for the step `refreshRebalanceMode`
+(`SardeenzControlPlaneReconciliationErrors`). When Postgres is back the next tick resumes with the
+stored mode. Side effects of the freeze: the pressured-devices gauge keeps its last value, a breaker
+window that elapses during the outage is still announced as "resumed", a device that was one tick
+short of the debounce can open its episode on its first pressured tick afterwards, and an
+administrator can still apply a standing proposal (the move path re-validates it).
+
+### Known behaviours
+
+- A refused automatic start (for example the target no longer fits) is retried every tick: each
+  attempt logs one `system:rebalancer` audit line with the refusal and an
+  `Automatic move refused; retrying next tick` line, until the decision changes.
+- In `advisory`, when the best decision for a device changes between ticks (the emptiest target
+  changes, or a candidate becomes busy or enters a cooldown), the standing proposal expires and a new
+  one is proposed, each with its own notification.
+- In `automatic` while starts are paused (breaker open, or another move running), a new record raises
+  the "Rebalancing recommendation" notification and later "Automatic move started".
+- A dismissed record turns `EXPIRED` when its episode closes or the mode goes `off`: the history then
+  shows it as expired, and both `dismissed` and `expired` were counted for it.
+- For up to one tick after switching to `off`, a standing proposal can still be applied.
+
+### Known limits
+
+From ADR-045's Consequences, verbatim:
+
+- **A move is a preventive tool, not an emergency one.** It needs the model's full
+  `requiredMemory` free on the target while the source still runs, and relief arrives only after a
+  cold start. The move threshold is therefore deliberately lower than any stop threshold.
+- **Physical pressure with no possible move has no automatic last resort.** ADR-029's stop only
+  watches the pool ratio. Accepted for this decision; an NVML-driven last resort would be a new
+  destructive behaviour and needs its own ADR.
+- **Workers without NVML are invisible to the balancer** in production. The `source` marker makes
+  that explicit instead of letting a ledger-simulated figure pass as a measurement.
 
 ## Routing map health
 

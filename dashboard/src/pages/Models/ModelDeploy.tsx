@@ -61,6 +61,7 @@ interface FormState {
   runtimeModule: string;
   pinned: boolean;
   allowCoLocation: boolean;
+  allowAutoMove: boolean;
   allowUnsafeWeights: boolean;
   engineArgs: string;
   servedModelName: string;
@@ -189,6 +190,7 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
     runtimeModule: '',
     pinned: false,
     allowCoLocation: false,
+    allowAutoMove: true,
     allowUnsafeWeights: false,
     engineArgs: '',
     servedModelName: '',
@@ -266,6 +268,7 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
       runtimeModule: model.runtimeModule ?? '',
       pinned: model.pinned ?? false,
       allowCoLocation: model.allowCoLocation ?? false,
+      allowAutoMove: model.allowAutoMove ?? true,
       allowUnsafeWeights: model.allowUnsafeWeights ?? false,
       engineArgs: model.engineArgs?.join('\n') ?? '',
       servedModelName: model.servedModelName ?? '',
@@ -305,6 +308,7 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
       requiredMemory: Math.round(parseFloat(form.requiredMemoryGib) * GIB),
       tensorParallel: parseInt(form.tensorParallel, 10),
       allowCoLocation: form.allowCoLocation,
+      allowAutoMove: form.allowAutoMove,
       allowUnsafeWeights: form.allowUnsafeWeights,
       pinned: form.pinned,
     };
@@ -348,6 +352,8 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
     const body: ModelDeploymentRequest = {
       ...configuration,
       modelName: form.modelName.trim(),
+      // Optional on the update type, required on the generated deploy type; the form always sets it.
+      allowAutoMove: configuration.allowAutoMove ?? true,
     };
 
     deployModel.mutate(body, {
@@ -546,6 +552,20 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
                 hint={t('deploy.hints.allowCoLocation')}
                 showError={false}
                 fieldId="allow-co-location"
+              />
+            </FormGroup>
+
+            <FormGroup label={t('deploy.fields.allowAutoMove')} fieldId="allow-auto-move">
+              <Switch
+                id="allow-auto-move"
+                label={t('deploy.fields.allowAutoMove')}
+                isChecked={form.allowAutoMove}
+                onChange={(_ev, checked) => set('allowAutoMove', checked)}
+              />
+              <FieldHelper
+                hint={t('deploy.hints.allowAutoMove')}
+                showError={false}
+                fieldId="allow-auto-move"
               />
             </FormGroup>
 

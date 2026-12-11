@@ -39,4 +39,10 @@ describe('ControlPlaneError', () => {
 
     expect(response.details).toBeUndefined();
   });
+
+  it('creates a settings-store-unavailable error (#417)', () => {
+    const err = ControlPlaneError.settingsStoreUnavailable();
+    expect(err.statusCode).toBe(503);
+    expect(err.code).toBe('DATABASE_ERROR');
+  });
 });

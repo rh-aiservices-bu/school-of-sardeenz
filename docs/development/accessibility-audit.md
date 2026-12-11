@@ -15,6 +15,7 @@ Automated axe-core scanning covers the following views:
 - Deploy Model form (`/models/deploy`)
 - Delete model confirmation modal
 - Metrics Dashboard (`/metrics`)
+- Rebalancing (`/rebalancing`)
 
 The automated scan runs the WCAG 2.1 AA ruleset via axe-core. It catches many but not all accessibility issues — colour contrast, label association, role usage, and landmark structure are well covered; focus management within complex keyboard interactions and screen reader announcement quality require manual verification.
 

@@ -15,6 +15,7 @@ export interface NormalizedImportEntry {
   pinned: boolean;
   allowCoLocation: boolean;
   allowUnsafeWeights: boolean;
+  allowAutoMove: boolean;
   displayName?: string;
   servedModelName?: string;
   deviceType?: string;
@@ -320,7 +321,12 @@ function normalizeEntry(
     });
   }
 
-  for (const field of ['pinned', 'allowCoLocation', 'allowUnsafeWeights'] as const) {
+  for (const field of [
+    'pinned',
+    'allowCoLocation',
+    'allowUnsafeWeights',
+    'allowAutoMove',
+  ] as const) {
     if (value[field] !== undefined && typeof value[field] !== 'boolean') {
       errors.push({ index, modelName: cleanName, field, message: `${field} must be a boolean` });
     }
@@ -347,6 +353,7 @@ function normalizeEntry(
     pinned: (value['pinned'] as boolean | undefined) ?? false,
     allowCoLocation: (value['allowCoLocation'] as boolean | undefined) ?? false,
     allowUnsafeWeights: (value['allowUnsafeWeights'] as boolean | undefined) ?? false,
+    allowAutoMove: (value['allowAutoMove'] as boolean | undefined) ?? true,
     ...(displayName !== undefined ? { displayName } : {}),
     ...(servedModelName !== undefined ? { servedModelName: servedModelName as string } : {}),
     ...(deviceType !== undefined ? { deviceType: deviceType as string } : {}),

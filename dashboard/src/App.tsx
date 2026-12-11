@@ -21,6 +21,7 @@ import { ModelDeploy } from './pages/Models/ModelDeploy';
 import { ModelDetail } from './pages/Models/ModelDetail';
 import { WorkersPage } from './pages/Workers/WorkerList';
 import { WorkerDetail } from './pages/Workers/WorkerDetail';
+import { RebalancingPage } from './pages/Rebalancing/RebalancingPage';
 import { RunnerCatalog } from './pages/Catalog/RunnerCatalog';
 import { WeightsPage } from './pages/Weights/WeightsPage';
 import { Login } from './pages/Login/Login';
@@ -139,6 +140,7 @@ export function App() {
                               />
                               <Route path="/catalog" element={<RunnerCatalog />} />
                               <Route path="/weights" element={<WeightsPage />} />
+                              <Route path="/rebalancing" element={<RebalancingPage />} />
                               <Route path="/metrics" element={<MetricsDashboard />} />
                               <Route
                                 path="/playground"

@@ -5,6 +5,7 @@ import {
   type MeasuredMemorySample,
 } from '../registration.js';
 import type { DevWorkerConfig } from '../config.js';
+import type { DetectedDevice } from '../gpu-detect.js';
 import type { KVCacheStats, WorkerInfo, WorkerMemoryReport } from './response-types.js';
 
 function makeConfig(overrides: Partial<DevWorkerConfig> = {}): DevWorkerConfig {
@@ -770,6 +771,125 @@ describe('WorkerRegistration', () => {
       );
       const report = JSON.parse(memoryCall!.args[1] as string) as WorkerMemoryReport;
       expect(report.instances).toEqual([]);
+    });
+  });
+
+  describe('memory report source (#419)', () => {
+    const full: MeasuredMemorySample = {
+      devices: [
+        { deviceIndex: 0, memoryUsedBytes: 1_000 },
+        { deviceIndex: 1, memoryUsedBytes: 2_000 },
+      ],
+      instances: [],
+    };
+
+    function memoryReports(): WorkerMemoryReport[] {
+      return mockRedis._pipelineCalls
+        .filter((c) => c.method === 'set' && (c.args[0] as string).endsWith(':memory'))
+        .map((c) => JSON.parse(c.args[1] as string) as WorkerMemoryReport);
+    }
+
+    function withProvider(
+      provider?: () => Promise<MeasuredMemorySample | null>,
+      fleetMeasured = true,
+      devices?: DetectedDevice[],
+    ) {
+      registration = new WorkerRegistration(
+        mockRedis as never,
+        config,
+        devices,
+        undefined,
+        undefined,
+        provider,
+        undefined,
+        undefined,
+        fleetMeasured,
+      );
+    }
+
+    it('stamps "nvml" when the NVML sample covers every advertised device', async () => {
+      withProvider(() => Promise.resolve(full));
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('nvml');
+    });
+
+    it('stamps "simulated" for a configured fleet even when the NVML sample covers every device', async () => {
+      withProvider(() => Promise.resolve(full), false);
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('simulated');
+    });
+
+    it('stamps "simulated" for an empty fleet even with an NVML sample', async () => {
+      withProvider(() => Promise.resolve(full), true, []);
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('simulated');
+    });
+
+    it('stamps "simulated" when there is no measuredProvider (stub / no NVML reader)', async () => {
+      withProvider();
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('simulated');
+    });
+
+    it('stamps "simulated" when the reader yields nothing for a tick (provider resolves null)', async () => {
+      withProvider(() => Promise.resolve(null));
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('simulated');
+    });
+
+    it('stamps "simulated" when measuredProvider throws', async () => {
+      withProvider(() => Promise.reject(new Error('NVML query failed')));
+      await registration.register();
+      expect(memoryReports()[0].source).toBe('simulated');
+    });
+
+    it('stamps "simulated" when the sample covers only some devices (partial NVML read)', async () => {
+      withProvider(() =>
+        Promise.resolve({ devices: [{ deviceIndex: 0, memoryUsedBytes: 1_000 }], instances: [] }),
+      );
+      await registration.register();
+      const report = memoryReports()[0];
+      expect(report.source).toBe('simulated');
+      expect(report.devices[0].memoryUsedBytes).toBe(1_000);
+    });
+
+    it('decides per report, not per process lifetime', async () => {
+      const provider = vi
+        .fn<() => Promise<MeasuredMemorySample | null>>()
+        .mockResolvedValueOnce(full)
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(full);
+      withProvider(provider);
+      const sources: Array<string | undefined> = [];
+      // pipeline() resets the recorded calls on every register(), so collect after each one.
+      for (let i = 0; i < 3; i++) {
+        await registration.register();
+        sources.push(memoryReports()[0]?.source);
+      }
+      expect(sources).toEqual(['nvml', 'simulated', 'nvml']);
+    });
+
+    it('kvCache relay is independent of source', async () => {
+      const kvStats: KVCacheStats = {
+        totalBytes: 8_000,
+        usedBytes: 3_000,
+        preallocBytes: 1_000,
+        freeBytes: 4_000,
+      };
+      registration = new WorkerRegistration(
+        mockRedis as never,
+        config,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        vi.fn(() => Promise.resolve(new Map([[0, kvStats]]))),
+      );
+      await registration.register();
+      const report = memoryReports()[0];
+      expect(report.source).toBe('simulated');
+      expect(report.devices[0].kvCache).toEqual(kvStats);
     });
   });
 

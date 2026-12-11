@@ -1,4 +1,4 @@
-import { type ControlPlaneComponents } from '@sardeenz/types';
+import { type ControlPlaneComponents, type RebalancingMode } from '@sardeenz/types';
 import type {
   ChatCompletionBody,
   ChatCompletionResponse,
@@ -33,6 +33,10 @@ type ModelExportDocument = ControlPlaneComponents['schemas']['ModelExportDocumen
 type ModelImportRequest = ControlPlaneComponents['schemas']['ModelImportRequest'];
 type ModelImportStatus = ControlPlaneComponents['schemas']['ModelImportStatus'];
 type ModelImportListResponse = { imports: ModelImportStatus[] };
+type RebalancingStatus = ControlPlaneComponents['schemas']['RebalancingStatus'];
+type RebalancingSettings = ControlPlaneComponents['schemas']['RebalancingSettings'];
+type RebalanceRecommendation = ControlPlaneComponents['schemas']['RebalanceRecommendation'];
+type PressuredDevice = ControlPlaneComponents['schemas']['PressuredDevice'];
 
 export {
   type ModelInfo,
@@ -57,6 +61,10 @@ export {
   type WeightsPlacementStatus,
   type WeightsProvenance,
   type ModelExportDocument,
+  type RebalancingStatus,
+  type RebalancingSettings,
+  type RebalanceRecommendation,
+  type PressuredDevice,
   type ModelImportRequest,
   type ModelImportStatus,
   type ModelImportListResponse,
@@ -450,6 +458,24 @@ export const api = {
           method: 'DELETE',
         }),
     },
+  },
+  rebalancing: {
+    get: (signal?: AbortSignal) => request<RebalancingStatus>('/rebalancing', { signal }),
+    setMode: (mode: RebalancingMode) =>
+      request<RebalancingSettings>('/rebalancing/mode', {
+        method: 'PUT',
+        body: JSON.stringify({ mode }),
+      }),
+    apply: (id: string) =>
+      request<RebalanceRecommendation>(
+        `/rebalancing/recommendations/${encodeURIComponent(id)}/apply`,
+        { method: 'POST' },
+      ),
+    dismiss: (id: string) =>
+      request<RebalanceRecommendation>(
+        `/rebalancing/recommendations/${encodeURIComponent(id)}/dismiss`,
+        { method: 'POST' },
+      ),
   },
   catalog: {
     list: (signal?: AbortSignal) => request<RunnerCatalogView>('/catalog', { signal }),

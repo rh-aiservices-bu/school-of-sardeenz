@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { ControlPlaneComponents, WorkerAgentComponents } from '@sardeenz/types';
-import { ModelType, Protocol, SleepLevel } from '@sardeenz/types';
+import { ModelType, Protocol, RebalancingMode, SleepLevel } from '@sardeenz/types';
 
 import { loadRootEnv } from '../../../load-env.js';
 
@@ -17,6 +17,8 @@ import { runMigrations } from '../../../clients/migrations.js';
 import { ModelRepository } from '../../../services/model-repository.js';
 import { InstanceRepository } from '../../../services/instance-repository.js';
 import { ModelLifecycleService } from '../../../services/model-lifecycle.js';
+import { RebalancingSettingsService } from '../../../services/rebalancing-settings.js';
+import { SettingsRepository } from '../../../services/settings-repository.js';
 import { ClusterEventPublisher } from '../../../services/cluster-events.js';
 import { MemoryBudgetService } from '../../../services/memory-budget.js';
 import { WorkerPoolService } from '../../../services/worker-pool.js';
@@ -29,6 +31,11 @@ import {
   MoveOrchestrationService,
   type MoveOrchestrationLogger,
 } from '../../../services/move-orchestration.js';
+import { MoveInitiationService } from '../../../services/move-initiation.js';
+import { RebalancingLedger } from '../../../services/rebalancing-ledger.js';
+import { Rebalancer } from '../../../services/rebalancer.js';
+import type { ClusterEventSink } from '../../../services/cluster-events.js';
+import type { NotificationService } from '../../../services/notification.js';
 import { RunnerClient } from '../../../clients/runner.js';
 import { WorkerClient } from '../../../clients/worker.js';
 
@@ -496,6 +503,18 @@ const HARNESS_API_CONFIG: Config = {
   poolPressureThresholdPercent: 90,
   poolPressureReleaseTargetPercent: 75,
   poolPressureDebounceTicks: 3,
+  rebalanceDefaultMode: RebalancingMode.off,
+  rebalanceMemoryThresholdPercent: 80,
+  rebalanceMemoryReleaseTargetPercent: 70,
+  rebalancePoolThresholdPercent: 80,
+  rebalancePoolReleaseTargetPercent: 70,
+  rebalanceDebounceTicks: 3,
+  rebalanceMinActiveSecs: 300,
+  rebalanceAllowSimulatedTelemetry: false,
+  rebalanceModelCooldownSecs: 900,
+  rebalanceFailureCooldownSecs: 1800,
+  rebalanceBreakerThreshold: 3,
+  rebalanceBreakerWindowSecs: 1800,
   sleepTimeoutSecs: 3000,
   wakeTimeoutSecs: 3000,
   healthCheckIntervalSecs: 100,
@@ -522,6 +541,51 @@ const HARNESS_API_CONFIG: Config = {
 };
 
 /**
+ * A real `Rebalancer` (#421) over this harness's services and a ledger on its Redis keyspace. The
+ * ledger's write authority follows `opts.leader` (default: the harness's own cell), so two replicas
+ * over one store can be modelled with two cells. Pass the same `moveInitiation` the API app binds.
+ */
+export function buildRebalancer(
+  harness: TestHarness,
+  opts: {
+    moveInitiation?: MoveInitiationService;
+    config?: Partial<Config>;
+    notifications?: Pick<NotificationService, 'createNotification'>;
+    clusterEvents?: ClusterEventSink;
+    leader?: LeaderCell;
+  } = {},
+): Rebalancer {
+  const cfg: Config = { ...HARNESS_API_CONFIG, ...opts.config };
+  const logger = {
+    debug: () => undefined,
+    info: () => undefined,
+    warn: () => undefined,
+    error: () => undefined,
+  };
+  const cell = opts.leader ?? harness.leader;
+  const ledger = new RebalancingLedger(
+    harness.redis,
+    harness.keyPrefix,
+    () => cell.value,
+    cfg,
+    logger,
+  );
+  return new Rebalancer({
+    config: cfg,
+    ledger,
+    lifecycle: harness.lifecycle,
+    memoryBudget: harness.memoryBudget,
+    workerPool: harness.workerPool,
+    modelRepository: harness.modelRepository,
+    moveInitiation: opts.moveInitiation ?? new MoveInitiationService(),
+    ...(opts.notifications ? { notifications: opts.notifications } : {}),
+    ...(opts.clusterEvents ? { clusterEvents: opts.clusterEvents } : {}),
+    placement: harness.placement,
+    logger,
+  });
+}
+
+/**
  * Build the **real** control-plane API app over this harness's live services (#342, blueprint hop
  * 11). Deliberately `buildServer`, not a bare `Fastify`: the `x-request-id` adoption edge
  * (`genReqId`), its response echo (`onSend`) and the route table are the very wiring a composed
@@ -535,8 +599,11 @@ const HARNESS_API_CONFIG: Config = {
 export async function buildApiApp(
   harness: TestHarness,
   overrides: Partial<RouteDeps> = {},
+  configOverrides: Partial<Config> = {},
 ): Promise<FastifyInstance> {
-  const config = HARNESS_API_CONFIG;
+  // `configOverrides` lets one test opt into e.g. `apiToken` (service-token auth, so the
+  // `x-sardeenz-actor` header is honoured) without changing the shared no-auth default.
+  const config: Config = { ...HARNESS_API_CONFIG, ...configOverrides };
   const deps = {
     config,
     modelRepository: harness.modelRepository,
@@ -559,6 +626,12 @@ export async function buildApiApp(
     weightsPolicy: {},
     proxyProtocols: {},
     moveOrchestration: {},
+    rebalancingSettings: new RebalancingSettingsService(
+      new SettingsRepository(harness.db),
+      config.rebalanceDefaultMode,
+      { warn: () => undefined, error: () => undefined },
+    ),
+    rebalancer: buildRebalancer(harness),
     createRunnerClient: (host: string, port: number, requestId?: string) =>
       new RunnerClient({ host, port, timeoutMs: 5000, ...(requestId ? { requestId } : {}) }),
     createWorkerClient: (baseUrl: string, requestId?: string) =>

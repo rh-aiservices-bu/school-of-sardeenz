@@ -23,6 +23,11 @@ import {
   ModelImportService,
   type ModelImportExecutor,
 } from '../../services/model-import.js';
+import {
+  MoveInitiationService,
+  REBALANCER_ACTOR,
+  type MoveStartInput,
+} from '../../services/move-initiation.js';
 import { createFakeRedis } from '../../services/__tests__/fake-redis.js';
 import { WorkerHttpError } from '../../clients/worker.js';
 import { StateConflictError } from '../../errors.js';
@@ -273,6 +278,7 @@ interface DeployOverrides {
   weightsDir?: string;
   modelImport?: Partial<RouteDeps['modelImport']>;
   isLeader?: boolean;
+  moveInitiation?: MoveInitiationService;
 }
 
 function buildDeployApp(over: DeployOverrides = {}): {
@@ -331,6 +337,7 @@ function buildDeployApp(over: DeployOverrides = {}): {
             pinned: (params.pinned as boolean | undefined) ?? false,
             allowCoLocation: (params.allowCoLocation as boolean | undefined) ?? false,
             allowUnsafeWeights: (params.allowUnsafeWeights as boolean | undefined) ?? false,
+            allowAutoMove: (params.allowAutoMove as boolean | undefined) ?? true,
             createdAt: new Date(),
             updatedAt: new Date(),
           }),
@@ -432,6 +439,7 @@ function buildDeployApp(over: DeployOverrides = {}): {
     } as unknown as RouteDeps['modelImport'],
     createRunnerClient: vi.fn(() => ({})),
     createWorkerClient: vi.fn(() => ({ stopRunner: vi.fn(() => Promise.resolve()) })),
+    ...(over.moveInitiation ? { moveInitiation: over.moveInitiation } : {}),
   } as unknown as RouteDeps;
 
   const app = Fastify({ logger: false });
@@ -903,6 +911,317 @@ describe('POST /api/v1/models/:modelName/instances/:instanceId/move', () => {
 
     releaseVictim();
     await vi.waitFor(() => expect(deployModel).toHaveBeenCalledOnce());
+    await app.close();
+  });
+});
+
+describe('MoveInitiationService bound by registerModelRoutes (#416)', () => {
+  const MOVE_RECORD = {
+    name: 'm1',
+    runnerType: 'vllm',
+    modelPath: '/weights/m1',
+    requiredMemory: 8e9,
+    deviceType: null,
+    tensorParallel: 1,
+    engineConfig: null,
+    engineArgs: null,
+    runtimeModule: null,
+    servedModelName: null,
+    pinned: false,
+  };
+  const INPUT: MoveStartInput = {
+    modelName: 'm1',
+    instanceId: INSTANCE_ID,
+    targetWorkerId: 'worker-2',
+    targetDeviceIndices: [1],
+  };
+  const worker2 = {
+    workerId: 'worker-2',
+    managementUrl: 'http://worker-2',
+    devices: [{ deviceIndex: 1 }],
+  };
+
+  function moveSetup(extra: DeployOverrides = {}): {
+    app: FastifyInstance;
+    deps: Record<string, unknown>;
+    service: MoveInitiationService;
+  } {
+    const service = new MoveInitiationService();
+    const { app, deps } = buildDeployApp({
+      findByName: vi.fn(() => Promise.resolve(MOVE_RECORD)),
+      getInstance: vi.fn(() => Promise.resolve({ ...ACTIVE_STATE, deviceIndices: [0] })),
+      getWorker: vi.fn(() => worker2),
+      placeFixed: vi.fn(() => ({
+        workerId: 'worker-2',
+        runnerType: 'vllm',
+        devices: [{ deviceIndex: 1, deviceType: 'CUDA' }],
+      })),
+      moveInitiation: service,
+      ...extra,
+    });
+    return { app, deps, service };
+  }
+
+  const auditInfoLines = (app: FastifyInstance, spy: Mock): Record<string, unknown>[] => {
+    void app;
+    return spy.mock.calls
+      .filter((call) => (call[0] as { audit?: unknown } | undefined)?.audit === true)
+      .map((call) => call[0] as Record<string, unknown>);
+  };
+
+  it('binds the route closure at registration', async () => {
+    const { app, service } = moveSetup();
+    expect(service.isBound).toBe(true);
+    await app.close();
+  });
+
+  it('start returns the operation, source and replacement ids', async () => {
+    const { app, deps, service } = moveSetup();
+    const result = await service.start(INPUT);
+    expect(result.sourceInstanceId).toBe(INSTANCE_ID);
+    expect(result.replacementInstanceId).toMatch(/^inst-/);
+    const created = (deps.lifecycle as { createMoveOperation: Mock }).createMoveOperation;
+    expect(created).toHaveBeenCalledOnce();
+    expect((created.mock.calls[0]?.[0] as MoveOperation).operationId).toBe(result.operationId);
+    await app.close();
+  });
+
+  const REFUSALS: [string, string, DeployOverrides, Partial<MoveStartInput>, string?][] = [
+    ['empty targetDeviceIndices', 'invalid-move-target', {}, { targetDeviceIndices: [] }],
+    [
+      'unknown instance',
+      'instance-not-found',
+      { getInstance: vi.fn(() => Promise.resolve(null)) },
+      {},
+    ],
+    [
+      'sleeping source',
+      'INVALID_STATE',
+      {
+        getInstance: vi.fn(() =>
+          Promise.resolve({
+            ...ACTIVE_STATE,
+            state: ModelLifecycleState.SLEEPING,
+            deviceIndices: [0],
+          }),
+        ),
+      },
+      {},
+    ],
+    ['tensor-parallel mismatch', 'tensor-parallel-mismatch', {}, { targetDeviceIndices: [1, 2] }],
+    ['unknown worker', 'WORKER_NOT_FOUND', { getWorker: vi.fn(() => null) }, {}],
+    ['unknown device', 'target-device-not-found', {}, { targetDeviceIndices: [7] }],
+    [
+      'identical placement',
+      'identical-source-placement',
+      {
+        getWorker: vi.fn(() => ({
+          workerId: 'worker-1',
+          managementUrl: 'http://worker-1',
+          devices: [{ deviceIndex: 0 }],
+        })),
+      },
+      { targetWorkerId: 'worker-1', targetDeviceIndices: [0] },
+    ],
+    [
+      'durable move present',
+      'move-in-progress',
+      { getMoveOperation: vi.fn(() => Promise.resolve(DURABLE_MOVE)) },
+      {},
+    ],
+    [
+      'ownership lost',
+      'move-ownership-lost',
+      {
+        getMoveOperation: vi.fn(() => Promise.resolve(null)),
+        createMoveOperation: vi.fn(() => Promise.resolve(true)),
+      },
+      {},
+    ],
+    ['invalid model name', 'INVALID_REQUEST', {}, { modelName: 'bad*name' }, 'bad%2Aname'],
+    ['invalid instance id', 'INVALID_REQUEST', {}, { instanceId: 'bad id' }],
+    [
+      'active source without runner endpoint',
+      'INTERNAL_ERROR',
+      {
+        getInstance: vi.fn(() =>
+          Promise.resolve({ ...ACTIVE_STATE, runnerHost: null, runnerPort: null }),
+        ),
+      },
+      {},
+    ],
+  ];
+
+  it.each(REFUSALS)(
+    'start refuses (%s) with the same error the route answers',
+    async (_label, reason, overrides, inputPatch, urlModel) => {
+      const viaRoute = moveSetup(overrides);
+      const input = { ...INPUT, ...inputPatch };
+      const res = await viaRoute.app.inject({
+        method: 'POST',
+        url: `/api/v1/models/${urlModel ?? input.modelName}/instances/${input.instanceId}/move`,
+        payload: {
+          targetWorkerId: input.targetWorkerId,
+          targetDeviceIndices: input.targetDeviceIndices,
+        },
+      });
+      const body = res.json<{ code: string; details?: Record<string, unknown> }>();
+      expect(res.statusCode).toBeGreaterThanOrEqual(400);
+      expect(body.details?.['reason'] ?? body.code).toBe(reason);
+      await viaRoute.app.close();
+
+      const viaService = moveSetup(overrides);
+      await expect(viaService.service.start(input)).rejects.toMatchObject({
+        statusCode: res.statusCode,
+        code: body.code,
+        details: body.details,
+      });
+      await viaService.app.close();
+    },
+  );
+
+  it('start refuses with operation-in-progress while an instance op is claimed, and isBusy reports it', async () => {
+    let finishSleep!: () => void;
+    const sleepModel = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishSleep = resolve;
+        }),
+    );
+    const { app, service } = moveSetup({ sleepModel });
+    const sleep = await app.inject({
+      method: 'POST',
+      url: `/api/v1/models/m1/instances/${INSTANCE_ID}/sleep`,
+    });
+    expect(sleep.statusCode).toBe(202);
+    expect(service.isBusy('m1')).toBe(true);
+    await expect(service.start(INPUT)).rejects.toMatchObject({
+      details: { reason: 'operation-in-progress' },
+    });
+    finishSleep();
+    await vi.waitFor(() => expect(service.isBusy('m1')).toBe(false));
+    await app.close();
+  });
+
+  it('isBusy is true while a started move is in flight and false once it settles', async () => {
+    let releaseDeploy!: () => void;
+    const deployModel = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseDeploy = resolve;
+        }),
+    );
+    const resumeMove = vi.fn(() => Promise.resolve());
+    const { app, service } = moveSetup({ deployModel, resumeMove });
+    expect(service.isBusy('m1')).toBe(false);
+    await service.start(INPUT);
+    expect(service.isBusy('m1')).toBe(true);
+    expect(service.isBusy('other')).toBe(false);
+    releaseDeploy();
+    await vi.waitFor(() => expect(resumeMove).toHaveBeenCalledWith('m1'));
+    await vi.waitFor(() => expect(service.isBusy('m1')).toBe(false));
+    await app.close();
+  });
+
+  it('a follower refuses before any read', async () => {
+    const { app, deps, service } = moveSetup();
+    (deps.leaderElection as { isLeader: boolean }).isLeader = false;
+    await expect(service.start(INPUT)).rejects.toMatchObject({
+      statusCode: 503,
+      code: 'NOT_LEADER',
+    });
+    const lifecycle = deps.lifecycle as Record<string, Mock>;
+    expect(lifecycle.getInstance).not.toHaveBeenCalled();
+    expect(lifecycle.getMoveOperation).not.toHaveBeenCalled();
+    expect(lifecycle.createMoveOperation).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('a synchronous failure after the fence removes the operation and frees the model', async () => {
+    const { app, deps, service } = moveSetup({
+      getMoveOperation: vi.fn(() => Promise.resolve(null)),
+      createMoveOperation: vi.fn(() => Promise.resolve(true)),
+    });
+    await expect(service.start(INPUT)).rejects.toMatchObject({
+      details: { reason: 'move-ownership-lost' },
+    });
+    expect(
+      (deps.lifecycle as { removeMoveOperation: Mock }).removeMoveOperation,
+    ).toHaveBeenCalled();
+    expect(service.isBusy('m1')).toBe(false);
+    await app.close();
+  });
+
+  it('start throws a programming error when an audited actor lacks the system: prefix', async () => {
+    const { app, service } = moveSetup();
+    await expect(service.start({ ...INPUT, actor: 'alice' })).rejects.toThrow(/system:/);
+    await app.close();
+  });
+
+  it('a rejected resume still clears the in-flight claim', async () => {
+    const resumeMove = vi.fn(() => Promise.reject(new Error('resume failed')));
+    const { app, service } = moveSetup({ resumeMove });
+    await service.start(INPUT);
+    await vi.waitFor(() => expect(resumeMove).toHaveBeenCalledWith('m1'));
+    await vi.waitFor(() => expect(service.isBusy('m1')).toBe(false));
+    await app.close();
+  });
+
+  it('a system-actor start emits exactly one audit line', async () => {
+    const { app, service } = moveSetup();
+    const info = vi.spyOn(app.log, 'info');
+    await service.start({ ...INPUT, actor: REBALANCER_ACTOR, requestId: 'rebalance-1' });
+    const lines = auditInfoLines(app, info);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toEqual({
+      audit: true,
+      requestId: 'rebalance-1',
+      actor: 'system:rebalancer',
+      action: 'moveModelInstance',
+      target: { modelName: 'm1', instanceId: INSTANCE_ID },
+      params: { targetWorkerId: 'worker-2', targetDeviceIndices: [1] },
+      outcome: { status: 202 },
+    });
+    const auditCall = info.mock.calls.find(
+      (call) => (call[0] as { audit?: unknown }).audit === true,
+    );
+    expect(auditCall?.[1]).toBe('audit');
+    await app.close();
+  });
+
+  it('a refused system-actor start emits exactly one line with the reason', async () => {
+    const { app, service } = moveSetup({
+      getMoveOperation: vi.fn(() => Promise.resolve(DURABLE_MOVE)),
+    });
+    const info = vi.spyOn(app.log, 'info');
+    await expect(service.start({ ...INPUT, actor: REBALANCER_ACTOR })).rejects.toBeDefined();
+    const lines = auditInfoLines(app, info);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.['outcome']).toEqual({ status: 409, reason: 'move-in-progress' });
+    await app.close();
+  });
+
+  it('a follower system-actor start is audited once', async () => {
+    const { app, deps, service } = moveSetup();
+    (deps.leaderElection as { isLeader: boolean }).isLeader = false;
+    const info = vi.spyOn(app.log, 'info');
+    await expect(service.start({ ...INPUT, actor: REBALANCER_ACTOR })).rejects.toBeDefined();
+    const lines = auditInfoLines(app, info);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.['outcome']).toEqual({ status: 503, reason: 'NOT_LEADER' });
+    await app.close();
+  });
+
+  it('the HTTP move emits no audit line from the seam', async () => {
+    const { app } = moveSetup();
+    const info = vi.spyOn(app.log, 'info');
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/v1/models/m1/instances/${INSTANCE_ID}/move`,
+      payload: { targetWorkerId: 'worker-2', targetDeviceIndices: [1] },
+    });
+    expect(res.statusCode).toBe(202);
+    expect(auditInfoLines(app, info)).toHaveLength(0);
     await app.close();
   });
 });
@@ -3618,6 +3937,7 @@ describe('allowUnsafeWeights (#336)', () => {
       pinned: false,
       allowCoLocation: false,
       allowUnsafeWeights: false,
+      allowAutoMove: true,
       createdAt: new Date(),
       updatedAt: new Date(),
       ...overrides,
@@ -3888,6 +4208,151 @@ describe('allowUnsafeWeights (#336)', () => {
 
     expect(res.statusCode).toBe(200);
     expect(updateModel.mock.calls[0]?.[1]).toMatchObject({ allowUnsafeWeights: true });
+  });
+});
+
+describe('allowAutoMove (M29 #418)', () => {
+  const PLACEMENT = {
+    workerId: 'w1',
+    runnerType: 'vllm',
+    devices: [{ deviceIndex: 0, deviceType: 'CUDA' }],
+  };
+
+  function storeRecord(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 'rec-1',
+      name: 'm1',
+      runnerType: 'vllm',
+      modelPath: '/weights/m1',
+      requiredMemory: 8e9,
+      deviceType: null,
+      tensorParallel: 1,
+      engineConfig: null,
+      engineArgs: null,
+      runtimeModule: null,
+      servedModelName: null,
+      displayName: null,
+      pinned: false,
+      allowCoLocation: false,
+      allowUnsafeWeights: false,
+      allowAutoMove: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      ...overrides,
+    };
+  }
+
+  const UPDATE_BODY = {
+    runnerType: 'vllm',
+    modelPath: '/weights/m1',
+    requiredMemory: 8e9,
+    tensorParallel: 1,
+    pinned: false,
+    allowCoLocation: false,
+    allowUnsafeWeights: false,
+  };
+
+  function buildUpdateApp() {
+    const updateModel = vi.fn<(name: string, params: Record<string, unknown>) => Promise<unknown>>(
+      () => Promise.resolve(storeRecord()),
+    );
+    const { app } = buildApp({
+      updateModel,
+      getInstance: vi.fn(() => Promise.resolve(null)),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+    });
+    return { app, updateModel };
+  }
+
+  it('deploy persists allowAutoMove: false', async () => {
+    const place: Mock = vi.fn(() => PLACEMENT);
+    const createModelRecord = vi.fn((params: Record<string, unknown>) =>
+      Promise.resolve(storeRecord({ ...params, id: 'rec-1' })),
+    );
+    const { app } = buildDeployApp({ place, createModelRecord });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: { ...DEPLOY_BODY, allowAutoMove: false },
+    });
+
+    expect(res.statusCode).toBe(202);
+    expect(createModelRecord.mock.calls[0]?.[0]).toMatchObject({ allowAutoMove: false });
+  });
+
+  it('deploy without the field leaves the default to the repository', async () => {
+    const place: Mock = vi.fn(() => PLACEMENT);
+    const createModelRecord = vi.fn((params: Record<string, unknown>) =>
+      Promise.resolve(storeRecord({ ...params, id: 'rec-1' })),
+    );
+    const { app } = buildDeployApp({ place, createModelRecord });
+
+    const res = await app.inject({ method: 'POST', url: '/api/v1/models', payload: DEPLOY_BODY });
+
+    expect(res.statusCode).toBe(202);
+    expect(createModelRecord.mock.calls[0]?.[0].allowAutoMove).toBeUndefined();
+  });
+
+  it('rejects a non-boolean allowAutoMove at deploy', async () => {
+    const { app } = buildDeployApp({ place: vi.fn(() => PLACEMENT) });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      payload: { ...DEPLOY_BODY, allowAutoMove: 'no' },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ code: string }>().code).toBe('INVALID_REQUEST');
+    expect(res.json<{ error: string }>().error).toContain('allowAutoMove must be a boolean');
+  });
+
+  it.each([true, false])('serializes allowAutoMove: %s on ModelDetail', async (value) => {
+    const { app } = buildDeployApp({
+      findByName: vi.fn(() => Promise.resolve(storeRecord({ allowAutoMove: value }))),
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/api/v1/models/m1' });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json<{ allowAutoMove?: boolean }>().allowAutoMove).toBe(value);
+  });
+
+  it('update accepts an omitted allowAutoMove and passes undefined (keep stored value)', async () => {
+    const { app, updateModel } = buildUpdateApp();
+
+    const res = await app.inject({ method: 'PUT', url: '/api/v1/models/m1', payload: UPDATE_BODY });
+
+    expect(res.statusCode).toBe(200);
+    expect(updateModel.mock.calls[0]?.[1].allowAutoMove).toBeUndefined();
+  });
+
+  it('update forwards allowAutoMove: false', async () => {
+    const { app, updateModel } = buildUpdateApp();
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/m1',
+      payload: { ...UPDATE_BODY, allowAutoMove: false },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(updateModel.mock.calls[0]?.[1]).toMatchObject({ allowAutoMove: false });
+  });
+
+  it('rejects a non-boolean allowAutoMove at update', async () => {
+    const { app, updateModel } = buildUpdateApp();
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/models/m1',
+      payload: { ...UPDATE_BODY, allowAutoMove: 'no' },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json<{ code: string }>().code).toBe('INVALID_REQUEST');
+    expect(updateModel).not.toHaveBeenCalled();
   });
 });
 
@@ -4423,6 +4888,7 @@ describe('model export / import', () => {
     pinned: false,
     allowCoLocation: false,
     allowUnsafeWeights: false,
+    allowAutoMove: true,
     createdAt: new Date('2026-12-10T12:00:00.000Z'),
     updatedAt: new Date('2026-12-10T12:00:00.000Z'),
   };
@@ -4451,6 +4917,23 @@ describe('model export / import', () => {
     expect(text).not.toContain('lastInferenceAt');
     expect(text).not.toContain('"state"');
     expect(text).not.toContain('createdAt');
+  });
+
+  it('export omits allowAutoMove when true and emits allowAutoMove: false when false', async () => {
+    const exportDoc = async (record: typeof MODEL_RECORD) => {
+      const { app } = buildApp({
+        findAll: vi.fn(() => Promise.resolve([record])),
+        getAllInstances: vi.fn(() => Promise.resolve([])),
+      });
+      const res = await app.inject({ method: 'GET', url: '/api/v1/model-export?format=json' });
+      expect(res.statusCode).toBe(200);
+      return res.json<{ models: Array<Record<string, unknown>> }>();
+    };
+
+    const on = await exportDoc(MODEL_RECORD);
+    expect('allowAutoMove' in on.models[0]).toBe(false);
+    const off = await exportDoc({ ...MODEL_RECORD, allowAutoMove: false });
+    expect(off.models[0].allowAutoMove).toBe(false);
   });
 
   it('serves application/yaml when asked', async () => {
@@ -4825,6 +5308,7 @@ models:
             pinned: false,
             allowCoLocation: false,
             allowUnsafeWeights: false,
+            allowAutoMove: true,
           };
           destroyResult = await executor.destroy('m1', 'req-1');
           createResult = await executor.create(entry, 'req-1');
@@ -4842,6 +5326,49 @@ models:
     expect(destroyResult).toEqual({ ok: true });
     // Without the claim release this is refused by `assertLaunchAllowed` (delete-in-progress).
     expect(createResult).toMatchObject({ ok: true, state: 'STOPPED' });
+  });
+
+  it('import executor create forwards allowAutoMove (#418)', async () => {
+    const weightsDir = await importMakeTempDir('sardeenz-import-automove-');
+    const markerDir = join(weightsDir, 'm1');
+    await mkdir(markerDir, { recursive: true });
+    await writeFile(join(markerDir, 'config.json'), '{}');
+
+    const createModelRecord = vi.fn((params: Record<string, unknown>) =>
+      Promise.resolve({ ...MODEL_RECORD, ...params }),
+    );
+    const { app } = buildDeployApp({
+      weightsDir,
+      createModelRecord,
+      findByName: vi.fn(() => Promise.resolve(null)),
+      getInstancesForModel: vi.fn(() => Promise.resolve([])),
+      place: vi.fn(() => ({ workerId: 'w1', devices: [{ deviceIndex: 0 }] })),
+      modelImport: {
+        start: vi.fn(async (_input: unknown, executor: ModelImportExecutor) => {
+          const entry: NormalizedImportEntry = {
+            modelName: 'm1',
+            runnerType: 'vllm',
+            modelPath: markerDir,
+            requiredMemory: 1024,
+            tensorParallel: 1,
+            pinned: false,
+            allowCoLocation: false,
+            allowUnsafeWeights: false,
+            allowAutoMove: false,
+          };
+          await executor.create(entry, 'req-1');
+          return IMPORT_STATUS as never;
+        }),
+      },
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-imports',
+      payload: importDocFor(markerDir),
+    });
+    expect(res.statusCode).toBe(202);
+    expect(createModelRecord.mock.calls[0]?.[0]).toMatchObject({ allowAutoMove: false });
   });
 
   it('reports a transient instance as transient-state for an import delete, with state and id', async () => {
@@ -4948,6 +5475,7 @@ models:
             pinned: false,
             allowCoLocation: false,
             allowUnsafeWeights: false,
+            allowAutoMove: true,
           };
           createResult = await executor.create(entry, 'req-1');
           return IMPORT_STATUS as never;

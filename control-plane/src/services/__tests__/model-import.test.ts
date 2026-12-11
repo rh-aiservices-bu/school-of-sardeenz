@@ -33,6 +33,7 @@ function entry(name: string): NormalizedImportEntry {
     pinned: false,
     allowCoLocation: false,
     allowUnsafeWeights: false,
+    allowAutoMove: true,
   };
 }
 

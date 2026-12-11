@@ -6,9 +6,16 @@ import type { MockInstance } from 'vitest';
 
 import { buildServer } from '../server.js';
 import { ControlPlaneError } from '../errors.js';
-import { registerAuditHooks } from '../utils/audit-log.js';
+import {
+  assertedActor,
+  buildSystemAuditLine,
+  registerAuditHooks,
+  sanitizeAssertedActor,
+} from '../utils/audit-log.js';
+import type { FastifyRequest } from 'fastify';
 import type { Config } from '../config.js';
 import type { RouteDeps } from '../routes/deps.js';
+import { RebalancingMode } from '@sardeenz/types';
 
 // Same server-assembly fidelity as auth-hook.test.ts: the real `buildServer` over mocked deps,
 // driven with `app.inject`. That is what proves the hooks see a real routing table.
@@ -31,6 +38,18 @@ function makeConfig(apiToken: string): Config {
     poolPressureThresholdPercent: 90,
     poolPressureReleaseTargetPercent: 75,
     poolPressureDebounceTicks: 3,
+    rebalanceDefaultMode: RebalancingMode.off,
+    rebalanceMemoryThresholdPercent: 80,
+    rebalanceMemoryReleaseTargetPercent: 70,
+    rebalancePoolThresholdPercent: 80,
+    rebalancePoolReleaseTargetPercent: 70,
+    rebalanceDebounceTicks: 3,
+    rebalanceMinActiveSecs: 300,
+    rebalanceAllowSimulatedTelemetry: false,
+    rebalanceModelCooldownSecs: 900,
+    rebalanceFailureCooldownSecs: 1800,
+    rebalanceBreakerThreshold: 3,
+    rebalanceBreakerWindowSecs: 1800,
     sleepTimeoutSecs: 300,
     wakeTimeoutSecs: 300,
     healthCheckIntervalSecs: 10,
@@ -112,6 +131,21 @@ function makeRouteDeps(config: Config): RouteDeps {
     weightsBrowser: {},
     createRunnerClient: vi.fn(() => ({})),
     createWorkerClient: vi.fn(() => ({})),
+    rebalancingSettings: {
+      setMode: vi.fn(() =>
+        Promise.resolve({
+          mode: 'automatic',
+          source: 'stored',
+          updatedAt: '2026-12-11T10:00:00.000Z',
+          updatedBy: 'alice',
+        }),
+      ),
+    },
+    rebalancer: {
+      readShared: vi.fn(() => Promise.resolve({ episodes: [], recommendations: [] })),
+      applyRecommendation: vi.fn((id: string) => Promise.resolve({ id, status: 'APPLYING' })),
+      dismissRecommendation: vi.fn((id: string) => Promise.resolve({ id, status: 'DISMISSED' })),
+    },
   } as unknown as RouteDeps;
 }
 
@@ -258,6 +292,20 @@ describe('control plane audit log', () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]?.['actor']).toBe('service');
     expect(lines[0]?.['outcome']).toEqual({ status: 401, reason: 'UNAUTHORIZED' });
+  });
+
+  it('rejects PUT /api/v1/rebalancing/mode without the bearer token', async () => {
+    const { app, routes } = await buildApp('secret-token');
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/rebalancing/mode',
+      payload: { mode: 'automatic' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(401);
+    const { setMode } = routes.rebalancingSettings as unknown as { setMode: MockInstance };
+    expect(setMode).not.toHaveBeenCalled();
   });
 
   it('ignores the actor header when no apiToken is configured', async () => {
@@ -426,5 +474,241 @@ describe('control plane audit log', () => {
     const { app } = await buildApp('secret-token');
     expect(app.hasRoute({ method: 'POST', url: '/api/v1/model-imports' })).toBe(true);
     await app.close();
+  });
+
+  describe('reserved system: actor (ADR-045 decision 8)', () => {
+    const asserted = async (
+      actor: string,
+    ): Promise<{ lines: Record<string, unknown>[]; status: number }> => {
+      const { app } = await buildApp('secret-token');
+      const infoSpy = spyOnAudit(app);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/models/llama-3/sleep',
+        headers: {
+          authorization: 'Bearer secret-token',
+          'x-sardeenz-actor': actor,
+          'x-sardeenz-actor-roles': 'admin',
+        },
+      });
+      await app.close();
+      return { lines: auditLines(infoSpy), status: res.statusCode };
+    };
+
+    it('ignores a client-asserted system: actor and its roles', async () => {
+      const { lines, status } = await asserted('system:rebalancer');
+      expect(status).toBe(202);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]?.['actor']).toBe('service');
+      expect(lines[0]?.['actorRoles']).toBeUndefined();
+    });
+
+    it('ignores the reserved prefix in any case', async () => {
+      const { lines } = await asserted('SYSTEM:Rebalancer');
+      expect(lines[0]?.['actor']).toBe('service');
+    });
+
+    it('still honours actors that merely start with "system" without the colon', async () => {
+      const { lines } = await asserted('systemd-admin');
+      expect(lines[0]?.['actor']).toBe('systemd-admin');
+    });
+
+    it.each([
+      ['a leading NEL', '\x85system:rebalancer'],
+      ['a soft hyphen', 'sys\xADtem:rebalancer'],
+      ['an embedded NEL', 'sys\x85tem:rebalancer'],
+      ['a zero-width space', '\u200Bsystem:rebalancer'],
+      ['a combining grapheme joiner', 's\u034Fystem:rebalancer'],
+      ['a variation selector prefix', '\uFE0Fsystem:x'],
+      ['fullwidth letters and colon', '\uFF53\uFF59\uFF53\uFF54\uFF45\uFF4D\uFF1Ax'],
+      ['a long s (NFKC folds to s)', '\u017Fystem:x'],
+      ['a fullwidth colon', 'system\uFF1Ax'],
+      ['a Hangul filler prefix', '\u3164system:x'],
+    ])('strips control/format characters before the reserved test (%s)', async (_label, actor) => {
+      const { lines } = await asserted(actor);
+      expect(lines[0]?.['actor']).toBe('service');
+    });
+
+    it('stores a normal name without embedded control characters', async () => {
+      const { lines } = await asserted('al\x85ice\u200B');
+      expect(lines[0]?.['actor']).toBe('alice');
+    });
+
+    it('sanitizeAssertedActor filters replayed persisted actors', () => {
+      expect(sanitizeAssertedActor('system:x')).toBeUndefined();
+      expect(sanitizeAssertedActor('\x85system:x')).toBeUndefined();
+      expect(sanitizeAssertedActor(' bob ')).toBe('bob');
+    });
+
+    it('stores every asserted actor NFKC-normalised, not only system: ones', () => {
+      const actor = (value: string): string | undefined =>
+        assertedActor({ headers: { 'x-sardeenz-actor': value } } as unknown as FastifyRequest);
+      expect(actor('\uFF42\uFF4F\uFF42')).toBe('bob');
+      expect(actor('a\u200Bb')).toBe('ab');
+      expect(actor('a\tb')).toBe('ab');
+      expect(actor('\uFB01ona')).toBe('fiona');
+    });
+
+    it('assertedActor never returns a reserved actor', () => {
+      const request = { headers: { 'x-sardeenz-actor': 'system:x' } } as unknown as FastifyRequest;
+      expect(assertedActor(request)).toBe('service');
+    });
+  });
+
+  describe('buildSystemAuditLine', () => {
+    it('has the hook field set on success and omits an unsupplied requestId', () => {
+      const base = {
+        actor: 'system:rebalancer',
+        action: 'moveModelInstance',
+        target: { modelName: 'm1', instanceId: 'inst-1' },
+        params: { targetWorkerId: 'w2' },
+      };
+      const line = buildSystemAuditLine({ ...base, result: { status: 202 } });
+      expect(line).toEqual({ audit: true, ...base, outcome: { status: 202 } });
+      expect(Object.keys(line)).toEqual([
+        'audit',
+        'actor',
+        'action',
+        'target',
+        'params',
+        'outcome',
+      ]);
+      expect(
+        buildSystemAuditLine({ ...base, requestId: 'r-1', result: { status: 202 } })['requestId'],
+      ).toBe('r-1');
+    });
+
+    it('derives status and reason on failure and caps long fields', () => {
+      const base = { actor: 'system:rebalancer', action: 'moveModelInstance', params: {} };
+      const refused = buildSystemAuditLine({
+        ...base,
+        target: {},
+        result: {
+          error: ControlPlaneError.operationInProgress('m1', 'move', 'move-in-progress', 'busy'),
+        },
+      });
+      expect(refused['outcome']).toEqual({ status: 409, reason: 'move-in-progress' });
+      const unknown = buildSystemAuditLine({
+        ...base,
+        target: {},
+        result: { error: new Error('x') },
+      });
+      expect(unknown['outcome']).toEqual({ status: 500, reason: 'INTERNAL_ERROR' });
+      const capped = buildSystemAuditLine({
+        ...base,
+        actor: 'a'.repeat(1000),
+        target: { modelName: 'm'.repeat(1000) },
+        result: { status: 202 },
+      });
+      expect((capped['actor'] as string).length).toBe(256);
+      expect((capped['target'] as Record<string, string>)['modelName'].length).toBe(256);
+    });
+  });
+});
+
+describe('control plane audit log — rebalancing mode (#417)', () => {
+  it('audits PUT /api/v1/rebalancing/mode with the asserted actor and the mode', async () => {
+    const { app } = await buildApp('secret-token');
+    const infoSpy = spyOnAudit(app);
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/rebalancing/mode',
+      headers: { authorization: 'Bearer secret-token', 'x-sardeenz-actor': 'alice' },
+      payload: { mode: 'automatic' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    const lines = auditLines(infoSpy);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      action: 'setRebalancingMode',
+      actor: 'alice',
+      target: {},
+      params: { mode: 'automatic' },
+      outcome: { status: 200 },
+    });
+  });
+
+  it('records no params for an invalid mode and the 400 as the outcome', async () => {
+    const { app } = await buildApp('');
+    const infoSpy = spyOnAudit(app);
+
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/rebalancing/mode',
+      payload: { mode: 'bogus' },
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(400);
+    const lines = auditLines(infoSpy);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      action: 'setRebalancingMode',
+      params: {},
+      outcome: { status: 400, reason: 'INVALID_REQUEST' },
+    });
+  });
+});
+
+describe('control plane audit log — rebalancing recommendations (#421)', () => {
+  const ID = '11111111-2222-4333-8444-555555555555';
+
+  it.each([
+    ['apply', 'applyRebalanceRecommendation', 202],
+    ['dismiss', 'dismissRebalanceRecommendation', 200],
+  ] as const)(
+    'audits %s with the action, target.recommendationId and the asserted actor',
+    async (verb, action, status) => {
+      const { app } = await buildApp('secret-token');
+      const infoSpy = spyOnAudit(app);
+
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/v1/rebalancing/recommendations/${ID}/${verb}`,
+        headers: { authorization: 'Bearer secret-token', 'x-sardeenz-actor': 'alice' },
+      });
+      await app.close();
+
+      expect(res.statusCode).toBe(status);
+      const lines = auditLines(infoSpy);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({
+        action,
+        actor: 'alice',
+        target: { recommendationId: ID },
+        params: {},
+        outcome: { status },
+      });
+    },
+  );
+
+  it('records allowAutoMove in deployModel params only when it is a boolean', async () => {
+    const run = async (allowAutoMove: unknown): Promise<unknown> => {
+      const { app } = await buildApp('secret-token');
+      const infoSpy = spyOnAudit(app);
+      await app.inject({
+        method: 'POST',
+        url: '/api/v1/models',
+        headers: { authorization: 'Bearer secret-token' },
+        payload: {
+          modelName: 'llama-3',
+          runnerType: 'vllm',
+          modelPath: '/weights/llama-3',
+          requiredMemory: 4096,
+          allowAutoMove,
+        },
+      });
+      await app.close();
+      return auditLines(infoSpy)[0]?.['params'];
+    };
+    expect(await run(false)).toEqual({
+      runnerType: 'vllm',
+      requiredMemory: 4096,
+      allowAutoMove: false,
+    });
+    expect(await run('false')).toEqual({ runnerType: 'vllm', requiredMemory: 4096 });
   });
 });

@@ -82,6 +82,23 @@ connect to whatever host ports you configured.
 > `SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS` (default 3600) and the optional
 > `SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES` (default: 4x the layer's declared size).
 
+> **Automatic rebalancing (ADR-045).** The control plane reads twelve `SARDEENZ_REBALANCE_*`
+> variables, all optional with defaults: `SARDEENZ_REBALANCE_DEFAULT_MODE` (`off`), the memory and
+> pool `…_THRESHOLD_PERCENT` / `…_RELEASE_TARGET_PERCENT` pairs (80/70), `…_DEBOUNCE_TICKS` (3),
+> `…_MIN_ACTIVE_SECS` (300), `…_MODEL_COOLDOWN_SECS` (900), `…_FAILURE_COOLDOWN_SECS` (1800),
+> `…_BREAKER_THRESHOLD` (3), `…_BREAKER_WINDOW_SECS` (1800) and the dev-only
+> `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY`. Bounds and meaning are in
+> [`operations.md`](../usage/operations.md#automatic-rebalancing); an out-of-range value, a release
+> target not below its threshold, or a pool threshold not below
+> `SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT` while `SARDEENZ_POOL_PRESSURE_ENABLED=true` fails the start.
+>
+> Dev workers have no NVML, so their memory reports are `simulated` and never trigger rebalancing.
+> To exercise the feature locally, set `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY=true` in `.env`
+> and choose the mode on the dashboard's Rebalancing page (or `PUT /api/v1/rebalancing/mode`).
+> **Dev only** — the same posture as `SARDEENZ_ALLOW_UNAUTHENTICATED_API`: never set it in-cluster or
+> in `deployment/**`. A simulated figure is the worker's own allocation ledger, and with the flag on
+> it can move a model.
+
 ## Project Structure
 
 The monorepo uses npm workspaces for TypeScript and a Cargo workspace for Rust:

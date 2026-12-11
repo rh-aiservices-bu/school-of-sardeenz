@@ -2,8 +2,13 @@
 
 ## Status
 
-Proposed (2026-12-11). Decisions taken by the project lead in the 2026-12-10/11 design discussion;
-implementation is tracked in the GitHub milestone **M29: Automatic GPU Rebalancing**. Extends
+Accepted (2026-12-11). Decisions taken by the project lead in the 2026-12-10/11 design discussion.
+Implemented on the milestone **M29: Automatic GPU Rebalancing** by [#415](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/415) (contracts), [#416](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/416)
+(move-initiation seam), [#417](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/417) (settings store and mode API), [#418](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/418) (`allowAutoMove`), [#419](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/419)
+(memory-report source), [#420](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/420) (pressure detector and policy), [#421](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/421) (rebalancer, ledger,
+apply/dismiss, breaker), [#422](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/422) (dashboard page) and [#423](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/423) (deployment, alerts,
+documentation); verified in CI and on stub workers by [#424](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/424); the GPU cluster gate is owner-run, pending. Details the implementation settled are folded into Decisions 1,
+3, 4, 5, 6 and 7. Extends
 [ADR-011](adr-011-worker-capabilities-and-placement.md) (placement: the target of an automatic move
 is chosen by the same pipeline) and [ADR-019](adr-019-logical-model-vs-instance-split.md) (the unit
 moved is one instance). Amends [ADR-029](adr-029-colocation-hold-and-pressure-stop.md): the
@@ -42,10 +47,16 @@ place to add further operator-selectable policies.
 1. **Pressure is measured physical memory on a shared device; the kvcached pool ratio is a
    secondary trigger.** The primary signal is the device's NVML `usedBytes/totalBytes`, for every
    runner type. Where a device reports a kvcached pool, `kvCache.usedBytes/kvCache.totalBytes` is
-   evaluated as well, and either signal can open an episode. A signal is acted on only when
+   evaluated as well, and either signal can open an episode. When both trigger, device memory is the
+   episode's signal; an open pool episode escalates to device memory (keeping its `since`) when the
+   device later crosses the memory threshold. A signal is acted on only when
    - the worker's report is fresh (a stale budget is absent telemetry, as in ADR-029),
    - the figure is a real measurement — the worker memory report gains a `source` marker, and a
-     ledger-simulated report (no NVML) never triggers outside an explicit dev opt-in,
+     ledger-simulated report (no NVML) never triggers outside an explicit dev opt-in. A worker stamps
+     `nvml` only when its device fleet was itself NVML-detected and every device was NVML-sampled in
+     that report: a configured fleet is never `nvml`, a failed or partial read makes the whole report
+     `simulated`, and a report without the marker (an older worker) is unknown and treated as not
+     measured,
    - the device's co-location group (`coLocationGroup`, the single derivation) holds at least two
      members — moving the only tenant relieves nothing.
 
@@ -63,7 +74,9 @@ place to add further operator-selectable policies.
 3. **The model moved is the smallest one that is sufficient; idle wins ties.** Candidates are the
    ACTIVE members of the pressured device's group whose model allows automatic moves, that hold no
    other operation claim, that have been ACTIVE for a minimum time, that are out of their post-move
-   cooldown, and for which a target exists. A candidate's footprint is its **runner-scope** measured
+   cooldown (model-wide after an `APPLIED` balancer move; only toward the failed target device after
+   a `FAILED` one, see Decision 6), that no open recommendation for another device already names,
+   and for which a target exists. A candidate's footprint is its **runner-scope** measured
    bytes on the pressured device (ADR-027: a device- or unknown-scope row is never used, so such a
    candidate is skipped). With `excess = usedBytes − releaseTarget × totalBytes`:
    - among candidates whose footprint ≥ excess, take the smallest; candidates within 10% of that
@@ -77,27 +90,36 @@ place to add further operator-selectable policies.
    This is the "minimization of migrations" selection of the VM-consolidation literature. Pinned
    models are **not** exempt: pinning forbids eviction, and a move keeps the model serving.
 
-4. **The target is chosen by the placement pipeline, most free memory first.** Targets pass
+4. **The target is chosen by the placement pipeline, emptiest device first.** Targets pass
    `PlacementPipeline`'s existing health, runner-type, hardware and capacity filters, by plain
    byte-fit only — an automatic move never consumes elastic co-location headroom. In addition a
    target device must not be one of the source's devices, must report fresh, real telemetry, must
-   not be in an open episode, and its projected physical usage
-   (`usedBytes + footprint`) must stay at or below the release target. Among survivors the existing
-   `MostAvailableCapacityStrategy` decides. Weights impose no constraint: they sit on one shared
-   claim every worker mounts (ADR-042).
+   not be in an open episode, and its projected committed usage
+   (measured use plus in-flight reservation holds, i.e. `totalBytes − availableBytes`, plus
+   `footprint`) must stay at or below the memory release target (also on a `kv-pool` episode). Survivors are ordered per device by
+   available bytes, emptiest first, across workers and within a worker (an optional placement
+   ordering hook used only by the balancer; other placement callers are unchanged). For
+   tensor-parallel moves, workers are ranked by the free bytes of the N emptiest eligible devices
+   (N = tensor-parallel degree); each chosen device must still pass the release-target
+   projection. Weights impose no constraint: they sit on one shared claim every worker mounts
+   (ADR-042).
 
 5. **An automatic move is the existing move transaction, initiated by the control plane.** The
    move-initiation steps that live in the HTTP route (admission checks, durable `MoveOperation`,
    replacement launch) are exposed to the reconciliation loop unchanged; there is one
    implementation and the route keeps its leader gate as its first statement (ADR-037). At most one
-   balancer-initiated move is in flight cluster-wide. System-initiated moves emit an audit line
+   balancer-initiated move is in flight cluster-wide: the tick starts nothing while a recommendation
+   is `APPLYING` or any move operation exists, manual moves included. An administrator may still
+   apply a recommendation while a balancer move runs; the move path itself refuses a second move of
+   the same model. System-initiated moves emit an audit line
    with the actor `system:rebalancer`.
 
 6. **A move that cannot happen never becomes a stop.** If the selected candidate has no target the
    next candidate is tried; when none can be placed the episode is recorded as having no remedy and
    the administrator is notified once per episode (notification, cluster event, metric). A move
    that starts and fails is cleaned up by the existing transaction with the source still serving;
-   the model/target pair enters a cooldown, and a run of consecutive failures opens a breaker that
+   the model/target-device pair enters a cooldown, and a run of consecutive failures of
+   balancer-initiated moves (administrator-applied moves do not count) opens a breaker that
    pauses automatic execution for a window and notifies. This feature never stops, sleeps or evicts
    a model. ADR-029's pool-pressure stop remains a separate opt-in with its own higher threshold;
    when both are enabled the balancer step runs before the stop evaluator in the tick, so moves get
@@ -106,13 +128,25 @@ place to add further operator-selectable policies.
 7. **The mode is a three-state runtime setting: `off`, `advisory`, `automatic`.** It is stored in a
    generic key/value settings table in Postgres, read by every replica, changed through the API and
    the dashboard by an administrator, and audited. An environment variable supplies only the
-   default used while no row exists; that default is `off`, so an upgrade changes no behaviour.
+   default used while no row exists; that default is `off`, so an upgrade moves nothing. (One
+   boot-time effect is new: the pool-threshold cross-check of Decision 2 runs whatever the mode, so an
+   installation running ADR-029's stop at a threshold of 80% or lower must lower
+   `SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT` before upgrading, or the control plane does not
+   start.)
    Thresholds, debounce, cooldowns and breaker limits stay boot-time environment variables for now.
    In `advisory` the balancer records a recommendation and stops; an administrator applies it
    (the ordinary move path, which re-validates everything) or dismisses it, and a dismissal
-   suppresses new proposals for that device until its episode closes. In `automatic` the same
+   suppresses new proposals for that device until its episode closes (an escalation from the pool
+   signal to device memory keeps the episode, and so the dismissal). In `automatic` the same
    record is created and executed immediately, and becomes the history of what was moved and why.
    Recommendation records live in a shared, leader-written store that every replica serves.
+   Switching to `off` expires open proposals and dismissals and closes the episodes in one write;
+   nothing is written while the mode stays `off`. While the settings store cannot be read, the mode
+   API answers `503` and the balancer is frozen: it proposes, starts and expires nothing, keeps its
+   episodes, dismissals and debounce state, and only settles moves already running. This freeze
+   (rather than treating an unreadable store as `off`) was ratified by the project lead
+   2026-12-11 (O27): wiping current data (open recommendations, dismissals, episodes) would have
+   worse effects than the outage itself. Only an explicitly stored `off` expires records.
 
 8. **Each model carries an `allowAutoMove` flag, default true, independent of `pinned`.** A model
    with the flag off is never a candidate. It is part of the model configuration (deploy, update,

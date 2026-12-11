@@ -23,7 +23,13 @@ import {
 } from '../utils/model-name.js';
 import { assertValidInstanceId } from '../utils/instance-id.js';
 import { assertValidImportId } from '../utils/import-id.js';
-import { assertedActor } from '../utils/audit-log.js';
+import {
+  assertedActor,
+  buildMoveAuditParams,
+  buildSystemAuditLine,
+  MOVE_ACTION_NAME,
+  SYSTEM_ACTOR_PREFIX,
+} from '../utils/audit-log.js';
 import type { ModelRecord } from '../services/model-repository.js';
 import {
   buildModelExportDocument,
@@ -34,6 +40,11 @@ import {
   type NormalizedImportEntry,
 } from '../services/model-import-document.js';
 import type { ModelImportExecutor } from '../services/model-import.js';
+import type {
+  MoveInitiator,
+  MoveStartInput,
+  MoveStartResult,
+} from '../services/move-initiation.js';
 import {
   deriveAggregateState,
   type InstanceState,
@@ -60,6 +71,7 @@ interface DeployBody {
   pinned?: boolean;
   allowCoLocation?: boolean;
   allowUnsafeWeights?: boolean;
+  allowAutoMove?: boolean;
 }
 
 type UpdateModelBody = Omit<DeployBody, 'modelName' | 'tensorParallel' | 'pinned'> & {
@@ -1046,6 +1058,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
   };
   const hasInstanceOperation = (modelName: string): boolean =>
     [...instanceOpInFlight].some((key) => key.startsWith(`${modelName}:`));
+  /** Any non-move lifecycle claim on the model that refuses a move (`operation-in-progress`). */
+  const hasLifecycleClaim = (modelName: string): boolean =>
+    deletingInFlight.has(modelName) ||
+    stoppingInFlight.has(modelName) ||
+    launchingInFlight.has(modelName) ||
+    modelLifecycleInFlight.has(modelName) ||
+    configurationUpdateInFlight.has(modelName) ||
+    hasInstanceOperation(modelName);
   const assertMoveAdmission = async (modelName: string): Promise<void> => {
     const durableMove = await deps.lifecycle.getMoveOperation(modelName);
     if (movingInFlight.has(modelName) || durableMove) {
@@ -1056,14 +1076,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         'a move is already in progress',
       );
     }
-    if (
-      deletingInFlight.has(modelName) ||
-      stoppingInFlight.has(modelName) ||
-      launchingInFlight.has(modelName) ||
-      modelLifecycleInFlight.has(modelName) ||
-      configurationUpdateInFlight.has(modelName) ||
-      hasInstanceOperation(modelName)
-    ) {
+    if (hasLifecycleClaim(modelName)) {
       throw ControlPlaneError.operationInProgress(
         modelName,
         'move',
@@ -1072,6 +1085,10 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       );
     }
   };
+
+  /** ADR-045 decision 4: read-only, process-local. The durable MoveOperation is not consulted. */
+  const isModelBusy = (modelName: string): boolean =>
+    movingInFlight.has(modelName) || hasLifecycleClaim(modelName);
 
   // ---------------------------------------------------------------------------
   // Model removal (DELETE route + import executor)
@@ -1481,6 +1498,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
             pinned: entry.pinned,
             allowCoLocation: entry.allowCoLocation,
             allowUnsafeWeights: entry.allowUnsafeWeights,
+            allowAutoMove: entry.allowAutoMove,
           });
         } catch (err) {
           if (err instanceof Error && err.message.includes('unique')) {
@@ -1591,6 +1609,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
     if (body.allowUnsafeWeights !== undefined && typeof body.allowUnsafeWeights !== 'boolean') {
       throw ControlPlaneError.invalidRequest('allowUnsafeWeights must be a boolean');
     }
+    if (body.allowAutoMove !== undefined && typeof body.allowAutoMove !== 'boolean') {
+      throw ControlPlaneError.invalidRequest('allowAutoMove must be a boolean');
+    }
 
     if (
       body.runtimeModule !== undefined &&
@@ -1700,6 +1721,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           pinned: body.pinned,
           allowCoLocation: body.allowCoLocation,
           allowUnsafeWeights: body.allowUnsafeWeights,
+          allowAutoMove: body.allowAutoMove,
         });
       } catch (err) {
         if (err instanceof Error && err.message.includes('unique')) {
@@ -1771,24 +1793,20 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
     },
   );
 
-  app.post<{
-    Params: { modelName: string; instanceId: string };
-    Body: MoveBody;
-  }>('/api/v1/models/:modelName/instances/:instanceId/move', async (request, reply) => {
+  const startMoveUnaudited = async (input: MoveStartInput): Promise<MoveStartResult> => {
     if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
 
-    const { modelName, instanceId } = request.params;
-    const body = request.body;
+    const { modelName, instanceId } = input;
     assertValidModelName(modelName);
     assertValidInstanceId(instanceId);
+    // Input is untrusted at runtime (HTTP body); keep the defensive checks.
     if (
-      !body ||
-      typeof body.targetWorkerId !== 'string' ||
-      body.targetWorkerId.length === 0 ||
-      !Array.isArray(body.targetDeviceIndices) ||
-      body.targetDeviceIndices.length === 0 ||
-      body.targetDeviceIndices.some((index) => !Number.isInteger(index) || index < 0) ||
-      new Set(body.targetDeviceIndices).size !== body.targetDeviceIndices.length
+      typeof input.targetWorkerId !== 'string' ||
+      input.targetWorkerId.length === 0 ||
+      !Array.isArray(input.targetDeviceIndices) ||
+      input.targetDeviceIndices.length === 0 ||
+      input.targetDeviceIndices.some((index) => !Number.isInteger(index) || index < 0) ||
+      new Set(input.targetDeviceIndices).size !== input.targetDeviceIndices.length
     ) {
       throw new ControlPlaneError(
         400,
@@ -1830,7 +1848,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         `Active instance ${instanceId} of ${modelName} has no runner endpoint`,
       );
     }
-    if (body.targetDeviceIndices.length !== record.tensorParallel) {
+    if (input.targetDeviceIndices.length !== record.tensorParallel) {
       throw new ControlPlaneError(
         400,
         'INVALID_REQUEST',
@@ -1838,10 +1856,10 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         { reason: 'tensor-parallel-mismatch' },
       );
     }
-    const targetWorker = deps.workerPool.getWorker(body.targetWorkerId);
-    if (!targetWorker) throw ControlPlaneError.workerNotFound(body.targetWorkerId);
+    const targetWorker = deps.workerPool.getWorker(input.targetWorkerId);
+    if (!targetWorker) throw ControlPlaneError.workerNotFound(input.targetWorkerId);
     if (
-      body.targetDeviceIndices.some(
+      input.targetDeviceIndices.some(
         (index) => !targetWorker.devices.some((device) => device.deviceIndex === index),
       )
     ) {
@@ -1851,14 +1869,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         'Target device does not exist on target worker',
         {
           reason: 'target-device-not-found',
-          targetWorkerId: body.targetWorkerId,
+          targetWorkerId: input.targetWorkerId,
         },
       );
     }
     if (
-      source.workerId === body.targetWorkerId &&
-      source.deviceIndices?.length === body.targetDeviceIndices.length &&
-      source.deviceIndices.every((index) => body.targetDeviceIndices.includes(index))
+      source.workerId === input.targetWorkerId &&
+      source.deviceIndices?.length === input.targetDeviceIndices.length &&
+      source.deviceIndices.every((index) => input.targetDeviceIndices.includes(index))
     ) {
       throw new ControlPlaneError(
         400,
@@ -1879,8 +1897,8 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       modelName,
       sourceInstanceId: instanceId,
       replacementInstanceId,
-      targetWorkerId: body.targetWorkerId,
-      targetDeviceIndices: body.targetDeviceIndices,
+      targetWorkerId: input.targetWorkerId,
+      targetDeviceIndices: input.targetDeviceIndices,
       phase: 'REPLACEMENT_STARTING',
       createdAt: now,
       updatedAt: now,
@@ -1896,11 +1914,14 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
     movingInFlight.add(modelName);
     try {
       const launch = await deployFromRecord(app, deps, claims, record, replacementInstanceId, {
-        fixedPlacement: { workerId: body.targetWorkerId, deviceIndices: body.targetDeviceIndices },
+        fixedPlacement: {
+          workerId: input.targetWorkerId,
+          deviceIndices: input.targetDeviceIndices,
+        },
         awaitDeployment: true,
         allowMoveClaim: true,
         moveOperationId: operationId,
-        requestId: request.id,
+        requestId: input.requestId,
       });
       const runMove = async (): Promise<void> => {
         try {
@@ -1916,8 +1937,11 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
             errorMessage: err instanceof Error ? err.message : String(err),
           });
         } finally {
-          await deps.moveOrchestration.resume(modelName);
-          movingInFlight.delete(modelName);
+          try {
+            await deps.moveOrchestration.resume(modelName);
+          } finally {
+            movingInFlight.delete(modelName);
+          }
         }
       };
       void runMove().catch((err: unknown) => {
@@ -1927,14 +1951,74 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           'Move task terminated',
         );
       });
-      return reply
-        .code(202)
-        .send({ modelName, sourceInstanceId: instanceId, replacementInstanceId });
+      return { operationId, sourceInstanceId: instanceId, replacementInstanceId };
     } catch (err) {
       movingInFlight.delete(modelName);
       await deps.lifecycle.removeMoveOperation(modelName, operationId).catch(() => {});
       throw err;
     }
+  };
+
+  const startMove = async (input: MoveStartInput): Promise<MoveStartResult> => {
+    if (input.actor === undefined) return startMoveUnaudited(input);
+    const actor = input.actor;
+    // The reservation holds both ways: only `system:` identities may start an audited move
+    // without a request (programming error otherwise).
+    if (!actor.startsWith(SYSTEM_ACTOR_PREFIX)) {
+      throw new Error(`System-initiated move actor must start with "${SYSTEM_ACTOR_PREFIX}"`);
+    }
+    // System-initiated starts have no request, so no hook line: emit exactly one through the
+    // request-independent Fastify logger (as the import executor's `audit` sink does).
+    const emit = (result: { status: number } | { error: unknown }): void => {
+      app.log.info(
+        buildSystemAuditLine({
+          actor,
+          action: MOVE_ACTION_NAME,
+          target: { modelName: input.modelName, instanceId: input.instanceId },
+          params: buildMoveAuditParams(input),
+          ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
+          result,
+        }),
+        'audit',
+      );
+    };
+    let started: MoveStartResult;
+    try {
+      started = await startMoveUnaudited(input);
+    } catch (err) {
+      emit({ error: err });
+      throw err;
+    }
+    emit({ status: 202 });
+    return started;
+  };
+
+  const moveInitiator: MoveInitiator = { start: startMove, isBusy: isModelBusy };
+  deps.moveInitiation?.bind(moveInitiator);
+
+  app.post<{
+    Params: { modelName: string; instanceId: string };
+    Body: MoveBody;
+  }>('/api/v1/models/:modelName/instances/:instanceId/move', async (request, reply) => {
+    if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
+
+    const { modelName, instanceId } = request.params;
+    assertValidModelName(modelName);
+    assertValidInstanceId(instanceId);
+    // The body is untrusted at runtime; startMove re-checks its shape and answers the same 400.
+    const body = request.body as Partial<MoveBody> | null | undefined;
+    const started = await startMove({
+      modelName,
+      instanceId,
+      targetWorkerId: body?.targetWorkerId as string,
+      targetDeviceIndices: body?.targetDeviceIndices as number[],
+      requestId: request.id,
+    });
+    return reply.code(202).send({
+      modelName,
+      sourceInstanceId: started.sourceInstanceId,
+      replacementInstanceId: started.replacementInstanceId,
+    });
   });
 
   app.get<{ Querystring: { state?: string } }>('/api/v1/models', async (request, reply) => {
@@ -2043,6 +2127,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         pinned: record?.pinned ?? false,
         allowCoLocation: record?.allowCoLocation ?? false,
         allowUnsafeWeights: record?.allowUnsafeWeights ?? false,
+        allowAutoMove: record?.allowAutoMove ?? true,
         instances: instances.map((instance) =>
           toInstanceDetail(
             instance,
@@ -2121,6 +2206,9 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       }
       if (typeof body.allowUnsafeWeights !== 'boolean') {
         throw ControlPlaneError.invalidRequest('allowUnsafeWeights must be a boolean');
+      }
+      if (body.allowAutoMove !== undefined && typeof body.allowAutoMove !== 'boolean') {
+        throw ControlPlaneError.invalidRequest('allowAutoMove must be a boolean');
       }
       if (
         body.runtimeModule !== undefined &&
@@ -2212,6 +2300,7 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
           pinned: body.pinned,
           allowCoLocation: body.allowCoLocation,
           allowUnsafeWeights: body.allowUnsafeWeights,
+          allowAutoMove: body.allowAutoMove,
         });
         if (!updated) throw ControlPlaneError.modelNotFound(modelName);
         app.log.info({ modelName }, 'Stopped model configuration updated');

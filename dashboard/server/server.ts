@@ -24,6 +24,7 @@ import { registerEventRoutes } from './routes/events.js';
 import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerCatalogRoutes } from './routes/catalog.js';
 import { registerWeightsRoutes } from './routes/weights.js';
+import { registerRebalancingRoutes } from './routes/rebalancing.js';
 import { reqSerializer } from './log-redaction.js';
 import { normalizeRequestId } from './request-context.js';
 
@@ -142,6 +143,7 @@ export async function buildServer(deps: ServerDeps) {
   registerNotificationRoutes(app, deps.routes);
   registerCatalogRoutes(app, deps.routes);
   registerWeightsRoutes(app, deps.routes);
+  registerRebalancingRoutes(app, deps.routes);
 
   // In production, serve the frontend SPA from dist/client/. SARDEENZ_CLIENT_DIR overrides the
   // resolved path — needed by e2e, which spawns this server from TS source (not the compiled

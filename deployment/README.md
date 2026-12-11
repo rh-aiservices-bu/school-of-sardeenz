@@ -160,7 +160,7 @@ for the target cluster.
 ## Monitoring and alerts
 
 The `monitoring/` base ships the control-plane and proxy ServiceMonitors (scrape interval 15 s) and
-`sardeenz-alerts`, a `PrometheusRule` with 24 alerts split into the `sardeenz.proxy` and
+`sardeenz-alerts`, a `PrometheusRule` with 26 alerts split into the `sardeenz.proxy` and
 `sardeenz.control-plane` groups. OpenShift user-workload monitoring picks up the ServiceMonitors and
 the namespace-local rules; no extra selector label is needed (the kustomization adds
 `app.kubernetes.io/part-of: sardeenz`). Every rule links to one of the fixed anchors of the operator
@@ -171,34 +171,38 @@ Leader-only gauges (`models_total`, `workers_total`, `device_memory_bytes`,
 leader-gated reconciliation tick, so a follower exports no series for them and a demoted leader
 keeps its last value. Every rule reading one of them gates on
 `sardeenz_control_plane_leader_is_leader`; counters need no gate (a follower's counters contribute
-0 to `rate()`/`increase()`).
+0 to `rate()`/`increase()`). The rebalancing gauges (`rebalance_breaker_open`,
+`rebalance_pressured_devices`) are zeroed on followers every tick; the breaker rule still reads the
+leader's series, and only while the effective mode is `automatic`.
 
-| Alert                                            | Condition                                                        | Severity | Runbook anchor                             |
-| ------------------------------------------------ | ---------------------------------------------------------------- | -------- | ------------------------------------------ |
-| `SardeenzProxyScrapeFailing`                     | `up` is 0 (or absent) for a proxy pod                            | critical | `#admin-listener-and-metrics`              |
-| `SardeenzProxyRedisDisconnected`                 | `sardeenz_proxy_redis_connected` is 0 for 2 m                    | critical | `#routing-map-health`                      |
-| `SardeenzProxyRoutingMapStale`                   | routing-map sync age > 120 s                                     | warning  | `#routing-map-health`                      |
-| `SardeenzProxyCircuitBreakerOpen`                | a runner endpoint's breaker open for 5 m                         | warning  | `#routing-map-health`                      |
-| `SardeenzProxyWakesFailing`                      | wake triggers with `result="failed"` > 0.01/s                    | warning  | `#readiness`                               |
-| `SardeenzProxyWakeHerdFastFail`                  | any parked herd fast-failed in 10 m                              | warning  | `#readiness`                               |
-| `SardeenzProxyParkingSaturation`                 | parked / per-model limit > 0.8                                   | warning  | `#proxy-saturation-and-parking-rejections` |
-| `SardeenzProxyParkingLimitRejections`            | > 5 `parking_limit_reached` 503s in 10 m                         | warning  | `#proxy-saturation-and-parking-rejections` |
-| `SardeenzProxyParkingTimeouts`                   | > 5 `parking_timeout` 503s in 10 m                               | warning  | `#proxy-saturation-and-parking-rejections` |
-| `SardeenzProxyOverloaded`                        | `overloaded` 503s > 0.01/s                                       | warning  | `#proxy-saturation-and-parking-rejections` |
-| `SardeenzProxyBodyBudgetExhausted`               | > 5 `body_budget` 503s in 10 m                                   | warning  | `#proxy-saturation-and-parking-rejections` |
-| `SardeenzProxyNotReady`                          | > 5 `model_unavailable` 503s in 10 m                             | warning  | `#readiness`                               |
-| `SardeenzProxyAllEndpointsUnhealthy`             | any `all_endpoints_unhealthy` 503 in 10 m                        | warning  | `#routing-map-health`                      |
-| `SardeenzControlPlaneScrapeFailing`              | `up` is 0 (or absent) for a control-plane pod                    | critical | `#admin-listener-and-metrics`              |
-| `SardeenzControlPlaneNoLeader`                   | every replica reports follower for 2 m                           | critical | `#leader-loss`                             |
-| `SardeenzControlPlaneLeaseFailures`              | > 3 lease failures in 15 m                                       | warning  | `#leader-loss`                             |
-| `SardeenzControlPlaneReconciliationStalled`      | a leader exists but no tick in 5 m                               | critical | `#leader-loss`                             |
-| `SardeenzControlPlaneReconciliationErrors`       | a reconciliation step errors on the leader                       | warning  | `#redis-loss-and-recovery`                 |
-| `SardeenzControlPlaneRecoveryStalled`            | an unadopted ledger row is stalled                               | warning  | `#stalled-recovery`                        |
-| `SardeenzControlPlaneInstanceLedgerGuardRefused` | row guard or runner sweep refused to act                         | warning  | `#instance-ledger-guard`                   |
-| `SardeenzControlPlaneWorkersOffline`             | a worker OFFLINE for 10 m                                        | warning  | `#readiness`                               |
-| `SardeenzControlPlaneInstanceStateStuck`         | oldest PENDING/STARTING/DRAINING/STOPPING instance > 900 s       | warning  | `#stalled-recovery`                        |
-| `SardeenzControlPlanePoolPressure`               | kvcached used/total > 0.9 (silent when no device reports a pool) | warning  | `#memory-pool-pressure`                    |
-| `SardeenzControlPlaneWakeSlow`                   | p95 wake duration > 120 s                                        | warning  | `#readiness`                               |
+| Alert                                            | Condition                                                          | Severity | Runbook anchor                             |
+| ------------------------------------------------ | ------------------------------------------------------------------ | -------- | ------------------------------------------ |
+| `SardeenzProxyScrapeFailing`                     | `up` is 0 (or absent) for a proxy pod                              | critical | `#admin-listener-and-metrics`              |
+| `SardeenzProxyRedisDisconnected`                 | `sardeenz_proxy_redis_connected` is 0 for 2 m                      | critical | `#routing-map-health`                      |
+| `SardeenzProxyRoutingMapStale`                   | routing-map sync age > 120 s                                       | warning  | `#routing-map-health`                      |
+| `SardeenzProxyCircuitBreakerOpen`                | a runner endpoint's breaker open for 5 m                           | warning  | `#routing-map-health`                      |
+| `SardeenzProxyWakesFailing`                      | wake triggers with `result="failed"` > 0.01/s                      | warning  | `#readiness`                               |
+| `SardeenzProxyWakeHerdFastFail`                  | any parked herd fast-failed in 10 m                                | warning  | `#readiness`                               |
+| `SardeenzProxyParkingSaturation`                 | parked / per-model limit > 0.8                                     | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyParkingLimitRejections`            | > 5 `parking_limit_reached` 503s in 10 m                           | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyParkingTimeouts`                   | > 5 `parking_timeout` 503s in 10 m                                 | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyOverloaded`                        | `overloaded` 503s > 0.01/s                                         | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyBodyBudgetExhausted`               | > 5 `body_budget` 503s in 10 m                                     | warning  | `#proxy-saturation-and-parking-rejections` |
+| `SardeenzProxyNotReady`                          | > 5 `model_unavailable` 503s in 10 m                               | warning  | `#readiness`                               |
+| `SardeenzProxyAllEndpointsUnhealthy`             | any `all_endpoints_unhealthy` 503 in 10 m                          | warning  | `#routing-map-health`                      |
+| `SardeenzControlPlaneScrapeFailing`              | `up` is 0 (or absent) for a control-plane pod                      | critical | `#admin-listener-and-metrics`              |
+| `SardeenzControlPlaneNoLeader`                   | every replica reports follower for 2 m                             | critical | `#leader-loss`                             |
+| `SardeenzControlPlaneLeaseFailures`              | > 3 lease failures in 15 m                                         | warning  | `#leader-loss`                             |
+| `SardeenzControlPlaneReconciliationStalled`      | a leader exists but no tick in 5 m                                 | critical | `#leader-loss`                             |
+| `SardeenzControlPlaneReconciliationErrors`       | a reconciliation step errors on the leader                         | warning  | `#redis-loss-and-recovery`                 |
+| `SardeenzControlPlaneRecoveryStalled`            | an unadopted ledger row is stalled                                 | warning  | `#stalled-recovery`                        |
+| `SardeenzControlPlaneInstanceLedgerGuardRefused` | row guard or runner sweep refused to act                           | warning  | `#instance-ledger-guard`                   |
+| `SardeenzControlPlaneWorkersOffline`             | a worker OFFLINE for 10 m                                          | warning  | `#readiness`                               |
+| `SardeenzControlPlaneInstanceStateStuck`         | oldest PENDING/STARTING/DRAINING/STOPPING instance > 900 s         | warning  | `#stalled-recovery`                        |
+| `SardeenzControlPlanePoolPressure`               | kvcached used/total > 0.9 (silent when no device reports a pool)   | warning  | `#memory-pool-pressure`                    |
+| `SardeenzControlPlaneRebalanceBreakerOpen`       | rebalancing breaker open on the leader in `automatic` mode for 5 m | warning  | `#automatic-rebalancing`                   |
+| `SardeenzControlPlaneRebalanceNoTarget`          | a pressure episode found no relocation target (30 m window)        | warning  | `#automatic-rebalancing`                   |
+| `SardeenzControlPlaneWakeSlow`                   | p95 wake duration > 120 s                                          | warning  | `#readiness`                               |
 
 `tests/deployment/verify-prometheus-rules.mjs` is the local and CI gate (the `monitoring` job of
 `ci.yml` runs it, then `promtool check rules` on the extracted groups with a pinned,
@@ -206,9 +210,9 @@ checksum-verified `promtool`):
 
 ```bash
 node tests/deployment/verify-prometheus-rules.mjs
-# verified 24 alerts, 19 metrics
+# verified 26 alerts, 22 metrics
 node tests/deployment/verify-prometheus-rules.cases.mjs
-# Verified the rule gate rejects test-only metric literals (3/3 fixture cases).
+# Verified the rule gate rejects test-only metric literals (13/13 fixture cases).
 ```
 
 `verify-prometheus-rules.cases.mjs` runs the gate against a throwaway copy of the two source trees

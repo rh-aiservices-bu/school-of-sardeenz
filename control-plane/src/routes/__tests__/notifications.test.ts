@@ -44,6 +44,8 @@ function toDeps(mockNotifications: MockNotifications): RouteDeps {
     moduleStore: {} as RouteDeps['moduleStore'],
     weightsBrowser: {} as RouteDeps['weightsBrowser'],
     weightsPolicy: {} as RouteDeps['weightsPolicy'],
+    rebalancingSettings: {} as RouteDeps['rebalancingSettings'],
+    rebalancer: {} as RouteDeps['rebalancer'],
     weightsPlacement: {} as RouteDeps['weightsPlacement'],
     modelImport: {} as RouteDeps['modelImport'],
     proxyProtocols: {} as RouteDeps['proxyProtocols'],

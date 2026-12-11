@@ -10,6 +10,7 @@
  *   auth       — Login and OAuth callback
  *   catalog    — Runner catalog page
  *   weights    — Weights page
+ *   rebalancing — Rebalancing page
  *   playground — Chatbot Playground page
  */
 
@@ -25,6 +26,7 @@ import metricsEn from './locales/en/metrics.json';
 import authEn from './locales/en/auth.json';
 import catalogEn from './locales/en/catalog.json';
 import weightsEn from './locales/en/weights.json';
+import rebalancingEn from './locales/en/rebalancing.json';
 import playgroundEn from './locales/en/playground.json';
 
 void i18n
@@ -42,6 +44,7 @@ void i18n
       'auth',
       'catalog',
       'weights',
+      'rebalancing',
       'playground',
     ],
     resources: {
@@ -54,6 +57,7 @@ void i18n
         auth: authEn,
         catalog: catalogEn,
         weights: weightsEn,
+        rebalancing: rebalancingEn,
         playground: playgroundEn,
       },
     },

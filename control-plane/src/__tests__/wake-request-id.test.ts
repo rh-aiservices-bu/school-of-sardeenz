@@ -11,7 +11,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { Mock, MockInstance } from 'vitest';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
-import { ModelLifecycleState } from '@sardeenz/types';
+import { ModelLifecycleState, RebalancingMode } from '@sardeenz/types';
 
 import { buildServer } from '../server.js';
 import type { Config } from '../config.js';
@@ -39,6 +39,18 @@ function makeConfig(apiToken = ''): Config {
     poolPressureThresholdPercent: 90,
     poolPressureReleaseTargetPercent: 75,
     poolPressureDebounceTicks: 3,
+    rebalanceDefaultMode: RebalancingMode.off,
+    rebalanceMemoryThresholdPercent: 80,
+    rebalanceMemoryReleaseTargetPercent: 70,
+    rebalancePoolThresholdPercent: 80,
+    rebalancePoolReleaseTargetPercent: 70,
+    rebalanceDebounceTicks: 3,
+    rebalanceMinActiveSecs: 300,
+    rebalanceAllowSimulatedTelemetry: false,
+    rebalanceModelCooldownSecs: 900,
+    rebalanceFailureCooldownSecs: 1800,
+    rebalanceBreakerThreshold: 3,
+    rebalanceBreakerWindowSecs: 1800,
     sleepTimeoutSecs: 300,
     wakeTimeoutSecs: 300,
     healthCheckIntervalSecs: 10,

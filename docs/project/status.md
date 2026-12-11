@@ -1,7 +1,9 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-08 (**M28 — Backlog** was merged to `dev` as `033a85a` via
+Last update: 2026-12-11 (**M29 — Automatic GPU Rebalancing** is implemented on `milestone-M29` with
+[ADR-045](../architecture/adrs/adr-045-pressure-driven-automatic-moves.md) accepted — see the M29
+section below. Before it, **M28 — Backlog** was merged to `dev` as `033a85a` via
 [PR #407](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/407), every CI check green;
 decisions [ADR-043](../architecture/adrs/adr-043-proven-vanished-worker-row-retirement.md)
 and [ADR-044](../architecture/adrs/adr-044-owned-error-teardown-scope.md) are accepted. **#403** retires the instances and ledger rows
@@ -82,6 +84,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373) |
 | M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
 | M28       | Backlog (merged to `dev` as `033a85a` via PR #407) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315's SCC tightening validated on OKD and merged (#412) |
+| M29       | Automatic GPU Rebalancing (implemented on `milestone-M29`; ADR-045 accepted) — runtime rebalancing mode off/advisory/automatic (#417), per-model `allowAutoMove` (#418), measured-only memory source (#419), pressure detector and pressure-relief policy (#420), rebalancer with ledger, apply/dismiss, cooldowns and breaker (#421), Rebalancing page (#422), manifests, two alerts and docs (#423), verification in CI and on stub workers (#424; GPU cluster gate owner-run, pending)                                                                                                                                                     |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -618,6 +621,53 @@ trust store) rather than failing closed — was fixed by
 `redisTlsOptions` copies plus the PostgreSQL `sslrootcert` half), and the BFF's Prometheus knob of the
 same class by `#396`. Still open: the `request-ids.md` hop-table nit and Fastify's `FSTDEP024`.
 
+## M29 — Automatic GPU Rebalancing (implemented on `milestone-M29`)
+
+A shared GPU whose measured memory (or kvcached pool) stays above a threshold is relieved by
+**moving one model** to another GPU with the existing make-before-break move transaction, never by
+stopping or evicting anything. Decisions:
+[ADR-045](../architecture/adrs/adr-045-pressure-driven-automatic-moves.md) (accepted), the
+project lead's decisions 1–14 and the orchestrator decisions O1–O50 recorded in the milestone
+hand-off and the PR. The mode is a runtime setting — `off` (shipped default), `advisory` or
+`automatic` — stored in Postgres; operator guide:
+[`operations.md`](../usage/operations.md#automatic-rebalancing).
+
+- **#415 — contracts.** Four rebalancing routes, `allowAutoMove`, the memory-report `source` marker
+  and the `REBALANCE_STATE_CHANGED` event in `control-plane.yaml` / `worker-agent.yaml`; additive
+  only, no Rust mirror change (the proxy mirrors none of these types).
+- **#416 — move-initiation seam.** The route's move-start steps are callable from inside the
+  control plane (`MoveInitiationService`), with a read-only `isBusy`; client-asserted `system:`
+  actors are dropped (recorded as `service`, with a warning logged), not rejected.
+- **#417 — settings store and mode API.** Migration `010-settings.sql` (`settings.updated_by`);
+  `GET /api/v1/rebalancing` and `PUT /api/v1/rebalancing/mode` on any replica; Postgres down answers 503.
+- **#418 — `allowAutoMove`.** Migration `011-add-allow-auto-move.sql` (default `true`); deploy,
+  update (optional, absent keeps the stored value), detail, export/import and the deploy form.
+- **#419 — memory-report source.** Workers stamp `nvml` only when the fleet was NVML-detected and
+  every device was NVML-sampled in that report; the control plane carries `memorySource` and treats
+  anything else as not measured.
+- **#420 — detector and policy.** Debounced two-signal pressure episodes on shared, fresh, measured
+  devices; smallest-sufficient candidate, emptiest-first target within the release target; pure
+  logic behind a named `pressure-relief` policy.
+- **#421 — rebalancer.** Leader-written Redis ledger, tick step, advisory/automatic execution,
+  apply/dismiss (leader-gated), model and per-target failure cooldowns, failure breaker, metrics,
+  notifications and audit lines (`actor: system:rebalancer`).
+- **#422 — Rebalancing page.** Mode switch, pressured devices, recommendation history with
+  Apply/Dismiss, breaker alert and the workers whose memory is not measured; BFF routes with
+  `admin-readonly` reads and `admin` writes.
+- **#423 — deployment and documentation.** The eleven `SARDEENZ_REBALANCE_*` variables in the
+  control-plane manifest (mode `off`), `.env.example` and setup notes, two alerts
+  (`SardeenzControlPlaneRebalanceBreakerOpen`, `SardeenzControlPlaneRebalanceNoTarget`), the
+  operations section, API reference, architecture overview, ADR cross-references and an upgrade
+  note. No new network flow, token or RBAC rule.
+- **#424 — verification.** Failover integration cases in CI, a dev stub recipe and an owner-run
+  cluster gate.
+
+**Not provable here (owner-run):** the GPU-cluster gate of #424 part 3 (physical trigger, the
+pool-versus-NVML ordering measurement ADR-029 left open, the predictive mix, no-target on real
+hardware, threshold tuning) and a real two-replica leader handoff in the middle of a move.
+
+Verification on the integrated tree: recorded at milestone merge.
+
 ## M28 — Backlog (implemented on `milestone/m28-backlog`)
 
 Planned as the five Backlog issues; only one could change code here. **#403** ran the Full pipeline
@@ -818,6 +868,24 @@ previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpa
 
 ## Open follow-ups
 
+From M29 (implemented on `milestone-M29`):
+
+- **O27 ratified by the project lead on 2026-12-11 (closed).** A failed settings read (Postgres down) freezes the
+  balancer — no proposals, starts or expiry; episodes, dismissals and debounce counts are kept —
+  instead of acting as `off`. Decision 7's intent (no moves while the mode is unknown) holds;
+  the alternative would discard an administrator's dismissal on one Postgres blip. Written into
+  ADR-045 Decision 7 and the operations page.
+- **#426** (Fastify `FST_ERR_CTP_*` 4xx mapped to 500) and **#427** (weights-extract test flake)
+  were filed in Backlog; **#429** collects the accepted rebalancer follow-ups: a refused automatic
+  start retried every tick, a cached no-target reused for one tick, breaker announcements and a
+  stale pressured gauge while frozen, DISMISSED→EXPIRED double counting, debounce counts kept
+  through an outage, two error lines per tick during an outage, and a stale comment at
+  `config.ts:595` (the `rebalance_mode` help text and the `reconciliation.ts` comment were fixed
+  with the O27 ratification).
+- A `ModelDetail` test for both `allowAutoMove` branches and an e2e mock echoing `false`; the audit
+  log does not record boolean flag changes on update (pre-existing).
+- #424 part 3 (the cluster gate) is owner-run, as above.
+
 From M28 (merged to `dev` as `033a85a`; the list is also in the M28 section and the
 limitations above):
 
@@ -957,6 +1025,20 @@ From M17 (reviewer-recorded, non-blocking):
   timer left armed, and a throwing `kill` rejects after clearing them.
 
 ## Notable changes
+
+M29 — Automatic GPU Rebalancing (2026-12-11, implemented on `milestone-M29`):
+
+- A leader-only **rebalancer** relieves measured memory pressure on a shared GPU by moving one model
+  with the existing move transaction. The runtime mode is `off` (default), `advisory` (recommend,
+  an administrator applies or dismisses) or `automatic`; it never stops, sleeps or evicts a model,
+  runs before the opt-in pool-pressure stop, and a failure breaker pauses automatic moves.
+- The operator surface: the Rebalancing page, `GET /api/v1/rebalancing`, `PUT /api/v1/rebalancing/mode`
+  and the apply/dismiss routes, four `sardeenz_control_plane_rebalance_*` metrics, the
+  `REBALANCE_STATE_CHANGED` event, and two alerts; per-model `allowAutoMove` consent.
+- **Upgrade note:** the pool-threshold cross-check runs whatever the mode, so an installation
+  running the pool-pressure stop at 80% or lower must lower
+  `SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT` before rolling the control plane; workers older than
+  this release send no memory `source` and are never acted on until rolled.
 
 M28 — Backlog (2026-12-08, merged to `dev` as `033a85a` via PR #407):
 

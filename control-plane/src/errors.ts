@@ -20,6 +20,7 @@ export type ErrorCode =
   | 'WEIGHTS_PLACEMENT_NOT_FOUND'
   | 'WEIGHTS_PROVENANCE_NOT_FOUND'
   | 'MODEL_IMPORT_NOT_FOUND'
+  | 'REBALANCE_RECOMMENDATION_NOT_FOUND'
   | 'MODEL_IMPORT_FAILED'
   | 'IMPORT_DOCUMENT_INVALID'
   | 'UNAUTHORIZED'
@@ -176,6 +177,20 @@ export class ControlPlaneError extends Error {
     return new ControlPlaneError(503, 'NOT_LEADER', 'This instance is not the active leader');
   }
 
+  /** The runtime settings store (Postgres) could not be read or written (ADR-045 Decision 7). */
+  static settingsStoreUnavailable(): ControlPlaneError {
+    return new ControlPlaneError(
+      503,
+      'DATABASE_ERROR',
+      'The settings store (Postgres) is unreachable',
+    );
+  }
+
+  /** A rebalancing mode outside `off | advisory | automatic` (route body and service guard). */
+  static invalidRebalancingMode(): ControlPlaneError {
+    return ControlPlaneError.invalidRequest('mode must be one of "off", "advisory", "automatic"');
+  }
+
   static invalidRequest(message: string): ControlPlaneError {
     return new ControlPlaneError(400, 'INVALID_REQUEST', message);
   }
@@ -307,6 +322,51 @@ export class ControlPlaneError extends Error {
       {
         importId,
       },
+    );
+  }
+
+  static rebalanceRecommendationNotFound(recommendationId: string): ControlPlaneError {
+    return new ControlPlaneError(
+      404,
+      'REBALANCE_RECOMMENDATION_NOT_FOUND',
+      `Rebalance recommendation not found: ${recommendationId}`,
+      { recommendationId },
+    );
+  }
+
+  /**
+   * Apply/dismiss of a recommendation that is no longer PROPOSED. Free-form `details.reason` (the
+   * contract's `RebalanceConflictReason.recommendation_not_proposed`), deliberately not
+   * `operationInProgress`, whose reason parameter is the closed lifecycle `ConflictReason` enum.
+   */
+  static recommendationNotProposed(recommendationId: string, status: string): ControlPlaneError {
+    return new ControlPlaneError(
+      409,
+      'INVALID_STATE',
+      `Recommendation ${recommendationId} is ${status}, not PROPOSED`,
+      { recommendationId, status, reason: 'recommendation-not-proposed' },
+    );
+  }
+
+  /** The shared rebalancing ledger changed under this leader (a stale-writer fence tripped). */
+  static rebalancingLedgerConflict(): ControlPlaneError {
+    return new ControlPlaneError(
+      500,
+      'INTERNAL_ERROR',
+      'The shared rebalancing ledger was changed by another writer; reloaded, retry',
+    );
+  }
+
+  /**
+   * An applied recommendation's move already started but its ledger record could not be committed
+   * (lost leadership, CAS conflict). Non-retryable: a retry would find the model busy.
+   */
+  static rebalanceMoveStartedRecordNotUpdated(replacementInstanceId: string): ControlPlaneError {
+    return new ControlPlaneError(
+      500,
+      'INTERNAL_ERROR',
+      `The move started (replacement instance ${replacementInstanceId}) but the recommendation record could not be updated; do not retry`,
+      { replacementInstanceId },
     );
   }
 

@@ -45,6 +45,10 @@ export interface MeasuredMemorySample {
   instances: MeasuredInstanceSample[];
 }
 
+/** Where one report's device and instance figures came from (worker-agent contract
+ *  `WorkerMemoryReport.source`, ADR-045 Decision 1). Decided per report. */
+export type MemoryReportSource = 'nvml' | 'simulated';
+
 // Supplies a fresh NVML-derived sample on demand. Returns null when measurement isn't possible
 // (no NVML, CPU box) — buildMemoryReport() then falls back to the ledger for devices and to
 // ledgerInstancesProvider for instances. Owned by src/index.ts, which composes the NvmlReader with
@@ -84,6 +88,10 @@ export class WorkerRegistration {
     private readonly measuredProvider?: MeasuredMemoryProvider,
     private readonly ledgerInstancesProvider?: LedgerInstancesProvider,
     private readonly kvCacheDeviceProvider?: KVCacheDeviceProvider,
+    // True only when the advertised fleet itself was NVML-detected (DeviceReport.source ===
+    // 'nvml'). A configured (fabricated) fleet must never be stamped `nvml`, even if an NVML
+    // sample happens to cover its device indices (#419).
+    private readonly fleetMeasured: boolean = false,
   ) {
     this.devices =
       devices ??
@@ -230,7 +238,10 @@ export class WorkerRegistration {
   // RunnerManager's runner records). Both providers degrade silently on failure (thrown error, or
   // genuinely unavailable) rather than ever throwing out of report-building. reportedAt is always
   // set, in every mode, since it's what the control plane uses to judge staleness even for a stub
-  // worker with no NVML measurement at all.
+  // worker with no NVML measurement at all. `source` states which of the two paths produced the
+  // report (`nvml` only when the advertised fleet itself was NVML-detected and every advertised
+  // device was NVML-sampled in this report — a configured fleet is always `simulated`; see ADR-045
+  // Decision 1).
   private async buildMemoryReport(): Promise<Record<string, unknown>> {
     const [measured, kvCache] = await Promise.all([
       this.measuredProvider ? this.measuredProvider().catch(() => null) : Promise.resolve(null),
@@ -239,6 +250,19 @@ export class WorkerRegistration {
         : Promise.resolve(null),
     ]);
     const measuredByDevice = new Map(measured?.devices.map((d) => [d.deviceIndex, d]) ?? []);
+
+    // ADR-045 Decision 1 (#419): `nvml` only when the advertised fleet was NVML-detected
+    // (`fleetMeasured`; a configured fleet never is) and THIS report's figures all came from an NVML
+    // sample — a provider that is absent, resolved null, threw, or left any advertised device to
+    // the ledger fallback below makes the whole report `simulated`. Decided per report, so a tick
+    // whose NVML read fails is stamped `simulated` even on an NVML host. kvCache is unaffected.
+    const source: MemoryReportSource =
+      this.fleetMeasured &&
+      measured &&
+      this.devices.length > 0 &&
+      this.devices.every((d) => measuredByDevice.has(d.deviceIndex))
+        ? 'nvml'
+        : 'simulated';
 
     const devices = this.devices.map((device) => {
       const out: Record<string, unknown> = {
@@ -276,7 +300,7 @@ export class WorkerRegistration {
       ? measured.instances.map((row) => ({ ...row, attribution: 'runner' as const }))
       : ((await this.ledgerInstancesProvider?.().catch(() => [])) ?? []);
 
-    return { devices, instances, reportedAt: new Date().toISOString() };
+    return { devices, instances, reportedAt: new Date().toISOString(), source };
   }
 
   private async pushMemoryReport(): Promise<void> {

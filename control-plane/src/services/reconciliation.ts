@@ -1,4 +1,9 @@
-import { ClusterEventType, ModelLifecycleState, WorkerStatus } from '@sardeenz/types';
+import {
+  ClusterEventType,
+  ModelLifecycleState,
+  RebalancingMode,
+  WorkerStatus,
+} from '@sardeenz/types';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 import type { Redis } from '../clients/redis.js';
 import { redisKey } from '../clients/redis.js';
@@ -10,6 +15,13 @@ import type { DiscoveryOutcome, WorkerPoolService } from './worker-pool.js';
 import type { DeviceBudget, MemoryBudgetService } from './memory-budget.js';
 import type { RoutingMapService } from './routing-map.js';
 import type { NotificationService } from './notification.js';
+import type { MoveInitiationService } from './move-initiation.js';
+import {
+  REBALANCE_MODE_FROZEN,
+  type RebalancerTickMode,
+  type RebalancerTickStep,
+} from './rebalancer.js';
+import type { RebalancingModeSource } from './rebalancing-settings.js';
 import type { InstanceRepository } from './instance-repository.js';
 import type { ModelRepository } from './model-repository.js';
 import type { StartupLogCaptureService } from './startup-log-capture.js';
@@ -24,6 +36,7 @@ import type { MoveOrchestrationService } from './move-orchestration.js';
 import { WorkerHttpError, type RunnerSummary } from '../clients/worker.js';
 import {
   reconciliationTicksTotal,
+  recordRebalanceMode,
   reconciliationStuckModelsTotal,
   reconciliationDeadWorkersTotal,
   reconciliationMissingRunnersTotal,
@@ -245,6 +258,14 @@ export class ReconciliationService {
     private readonly modelImport?: {
       syncLeadership(isLeader: boolean): Promise<void>;
     },
+    // #416 (ADR-045): starts a move with the route's exact behaviour. Optional like the
+    // collaborators above; nothing calls it until the rebalancer step (#421).
+    private readonly moveInitiation?: MoveInitiationService,
+    // #417 (ADR-045): the effective rebalancing mode, read every tick on every replica for the
+    // mode gauge. Optional like the collaborators above; #421 reads the mode for its step.
+    private readonly rebalancingSettings?: RebalancingModeSource,
+    // #421 (ADR-045 D5-D7): the leader-only rebalancer step. Optional like the collaborators above.
+    private readonly rebalancer?: RebalancerTickStep,
   ) {
     this.clusterEventsChannel = redisKey(keyPrefix, CLUSTER_EVENTS_CHANNEL);
   }
@@ -269,6 +290,20 @@ export class ReconciliationService {
     }
   }
 
+  /** The mode this tick uses (also feeds the rebalancer step); `undefined` when unwired. */
+  private async refreshRebalanceMode(): Promise<RebalancingMode | undefined> {
+    if (!this.rebalancingSettings) return undefined;
+    try {
+      const mode = await this.rebalancingSettings.getEffectiveMode();
+      recordRebalanceMode(mode);
+      return mode;
+    } catch (err) {
+      // Store unreachable: the effective mode is off (decision 7), so the gauge must say so.
+      recordRebalanceMode(RebalancingMode.off);
+      throw err;
+    }
+  }
+
   async tick(): Promise<void> {
     if (this.running) return;
     this.running = true;
@@ -285,6 +320,9 @@ export class ReconciliationService {
       if (isLeader) {
         if (!this.wasLeader) {
           this.logger.info({}, 'Leader promotion detected — running full state rebuild');
+          // #421 (decision 6): detector counters and the loaded ledger copy are leader-epoch
+          // state; the first evaluation of this epoch reloads the shared ledger.
+          this.rebalancer?.resetForLeadershipChange();
         }
         this.wasLeader = true;
         reconciliationTicksTotal.inc();
@@ -319,6 +357,16 @@ export class ReconciliationService {
         () => this.modelImport?.syncLeadership(isLeader) ?? Promise.resolve(),
       );
 
+      // #417 (ADR-045): the mode gauge reports what this replica reads now, on every replica and
+      // every tick (leader and follower alike), so it never shows a boot-time value. On a failed
+      // read the gauge reports `off` (it has no `frozen` label value).
+      // #421: the same read feeds the rebalancer step, so there is one Postgres read per tick. A
+      // failed read hands the step `frozen` (O27, ADR-045 D7: settle in-flight moves only; nothing
+      // proposed, started or expired), not `off`; an unwired settings service is a plain `off`.
+      const rebalanceMode: RebalancerTickMode =
+        (await this.safeStep('refreshRebalanceMode', () => this.refreshRebalanceMode())) ??
+        (this.rebalancingSettings ? REBALANCE_MODE_FROZEN : RebalancingMode.off);
+
       // #403: a worker this tick can still see registered is not absent, so its previous departure
       // no longer suppresses the next one. Reset before either cleanup path announces, so the one
       // announcement an episode makes survives the later ticks that can no longer see the worker.
@@ -344,6 +392,13 @@ export class ReconciliationService {
         // #403: a follower tick proves nothing, so a re-promoted leader must re-earn the whole
         // confirmation window instead of reusing proofs collected before the leadership break.
         this.vanishedWorkerTicks.clear();
+
+        // #421: a follower never writes the ledger; drop the leader-epoch state so a later
+        // promotion reloads it and the gauges do not report a demoted leader's figures.
+        await this.safeStep('resetRebalancer', () => {
+          this.rebalancer?.resetForLeadershipChange();
+          return Promise.resolve();
+        });
 
         this.wasLeader = false;
         return;
@@ -387,6 +442,13 @@ export class ReconciliationService {
       // follower's next tick sees exactly what this leader serves (and the value the tick's
       // budget snapshot was built from).
       await this.safeStep('publishMemoryHolds', () => this.memoryBudget.publishHolds());
+
+      // #421 (ADR-045 D6): moves get the first chance — after the holds projection, before the
+      // ADR-029 pool-pressure stop. Never stops, sleeps or evicts.
+      await this.safeStep(
+        'evaluateRebalancing',
+        () => this.rebalancer?.evaluate(rebalanceMode) ?? Promise.resolve(),
+      );
 
       // Phase 5 (#277): the pool-pressure evaluator reads the budgets refreshed above, so it
       // runs directly after refreshMemoryBudgets and before the update event publishes them.

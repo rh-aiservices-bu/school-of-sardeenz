@@ -1,8 +1,9 @@
 # Control Plane — AGENTS.md
 
 TypeScript (Fastify) orchestrator: model lifecycle, instance placement, VRAM budget, LRU eviction,
-sleep/wake, worker pool, runner catalog import, and the routing map the proxy consumes. State is
-Postgres (models, instances) + Redis/Valkey (routing map, worker reports, pub/sub, claims).
+sleep/wake, worker pool, runner catalog import, automatic GPU rebalancing, and the routing map the
+proxy consumes. State is Postgres (models, instances, runtime settings) + Redis/Valkey (routing map,
+worker reports, pub/sub, claims, rebalancing ledger).
 
 **Architecture:** [`docs/architecture/overview.md`](../docs/architecture/overview.md) (Control
 Plane section, request flows, data architecture). **Key ADRs:**
@@ -10,22 +11,23 @@ Plane section, request flows, data architecture). **Key ADRs:**
 [011 placement](../docs/architecture/adrs/adr-011-worker-capabilities-and-placement.md),
 [014 recency tracking](../docs/architecture/adrs/adr-014-inference-recency-tracking.md),
 [019 model vs instance](../docs/architecture/adrs/adr-019-logical-model-vs-instance-split.md),
-[020 naming split](../docs/architecture/adrs/adr-020-config-name-vs-served-model-name.md).
+[020 naming split](../docs/architecture/adrs/adr-020-config-name-vs-served-model-name.md),
+[045 automatic moves](../docs/architecture/adrs/adr-045-pressure-driven-automatic-moves.md).
 **API:** [`packages/contracts/specs/control-plane.yaml`](../packages/contracts/specs/control-plane.yaml)
 (dashboard-facing), `proxy-control-plane.yaml` (proxy-facing), `worker-agent.yaml` (what it calls
 on workers).
 
 ## Layout
 
-| Path            | Role                                                                                                                                                                                                                                                                                        |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/config.ts` | All `SARDEENZ_*` env vars with defaults and validation                                                                                                                                                                                                                                      |
-| `src/server.ts` | Fastify app assembly, auth hook, route registration                                                                                                                                                                                                                                         |
-| `src/routes/`   | `models`, `workers`, `cluster`, `catalog`, `weights`, `model-logs`, `notifications`, `internal` (proxy wake), `deps` (typed DI bag)                                                                                                                                                         |
-| `src/services/` | One service per concern: `model-lifecycle`, `deploy-orchestration`, `placement`, `memory-budget`, `eviction`, `sleep-wake`, `reconciliation`, `routing-map`, `worker-pool`, `leader-election`, `catalog-service`, `sif-importer`, `module-store`, `instance-repository`, `model-repository` |
-| `src/clients/`  | `database` (pg), `redis`, `worker` (worker-agent API), `runner` (engine-runner API), `migrations`                                                                                                                                                                                           |
-| `src/health/`   | Probes + Prometheus metrics                                                                                                                                                                                                                                                                 |
-| `migrations/`   | Numbered SQL migrations, applied at startup                                                                                                                                                                                                                                                 |
+| Path            | Role                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/config.ts` | All `SARDEENZ_*` env vars with defaults and validation                                                                                                                                                                                                                                                                                                                                                                |
+| `src/server.ts` | Fastify app assembly, auth hook, route registration                                                                                                                                                                                                                                                                                                                                                                   |
+| `src/routes/`   | `models`, `workers`, `cluster`, `catalog`, `weights`, `model-logs`, `notifications`, `rebalancing`, `internal` (proxy wake), `deps` (typed DI bag)                                                                                                                                                                                                                                                                    |
+| `src/services/` | One service per concern: `model-lifecycle`, `deploy-orchestration`, `placement`, `memory-budget`, `eviction`, `sleep-wake`, `reconciliation`, `routing-map`, `worker-pool`, `leader-election`, `catalog-service`, `sif-importer`, `module-store`, `instance-repository`, `model-repository`, `move-initiation`, `settings-repository`, `rebalancing-settings`, `rebalance-policy`, `rebalancing-ledger`, `rebalancer` |
+| `src/clients/`  | `database` (pg), `redis`, `worker` (worker-agent API), `runner` (engine-runner API), `migrations`                                                                                                                                                                                                                                                                                                                     |
+| `src/health/`   | Probes + Prometheus metrics                                                                                                                                                                                                                                                                                                                                                                                           |
+| `migrations/`   | Numbered SQL migrations, applied at startup                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Invariants (do not break)
 
@@ -48,6 +50,18 @@ on workers).
   absent from the pool **and** from `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive completed
   `info`-key scans. `handleDeadWorkers` never deletes rows (#241), and a failed vanished-path delete
   must leave the #241/#328 guards refusing to prune — never force that prune from the new path.
+- **Automatic rebalancing (ADR-045):** the rebalancer only ever _starts moves_ through
+  `MoveInitiationService.start` — it never stops, sleeps or evicts a model, and never touches the
+  ADR-029 pool-pressure stop, which runs after it in the tick. Who shares a device is `coLocationGroup`
+  and where a model fits is `PlacementPipeline`; they are the only derivations — never re-derive
+  either inside the balancer. Telemetry counts only when `isMeasured(budget) && !budget.stale`. The
+  mode is read from the settings store on every tick, never cached across ticks or a leadership
+  change, and fails safe: a failed read freezes the balancer (settle in-flight moves only; propose,
+  start and expire nothing) and the mode API answers 503; only an explicitly stored `off` expires
+  records. The ledger (`{prefix}:rebalancing:state`) has one writer — the leader, through
+  `RebalancingLedger.mutate` (in-process lock plus a `rev` compare-and-set); apply/dismiss are
+  leader-gated first, GET serves any replica, and cooldowns and the breaker are derived from the
+  records, never stored.
 - **Path params validate before Redis:** every route taking `:modelName` calls
   `assertValidModelName`, and every route taking `:instanceId` calls `assertValidInstanceId`,
   before any Redis key or Postgres query — both params flow into keys by plain string join.
@@ -56,7 +70,12 @@ on workers).
   a dev-only posture, never set in deployments); workers use `SARDEENZ_WORKER_TOKEN`. The optional
   `X-Sardeenz-Actor` / `X-Sardeenz-Actor-Roles` headers are honoured only on a
   service-token-authenticated request and only feed the audit line (`utils/audit-log.ts`); absent
-  or untrusted means `actor: "service"` — the value is asserted, never an authorization input.
+  or untrusted means `actor: "service"`; a value starting with `system:` (case-insensitive, after
+  NFKC normalisation and removal of control/format characters; Kubernetes `system:*` usernames
+  therefore lose attribution) is reserved for control-plane-initiated actions (e.g.
+  `system:rebalancer`, ADR-045) and is dropped the same way — the value is asserted, never an
+  authorization input. Every asserted actor is stored NFKC-normalised with control, format and
+  default-ignorable characters removed (`ｂｏｂ` → `bob`); an empty persisted actor replays as `service`.
   Plain `http://` catalog sources are rejected unless
   `SARDEENZ_ALLOW_INSECURE_CATALOG` is set (dev only); imported SIFs are verified unless
   `SARDEENZ_VERIFY_SIF` is disabled.

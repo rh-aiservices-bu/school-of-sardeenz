@@ -19,12 +19,20 @@ export interface MoveOrchestrationLogger {
   error(obj: Record<string, unknown>, msg: string): void;
 }
 
+/** Delivered once per finished move (#421), after its durable operation was removed. */
+export interface MoveFinishEvent {
+  operation: MoveOperation;
+  success: boolean;
+  failureMessage?: string;
+}
+
 /**
  * Resumable move transaction executor. The durable MoveOperation is both the distributed
  * admission fence and the recovery cursor; process-local state is only a duplicate-work guard.
  */
 export class MoveOrchestrationService {
   private readonly running = new Set<string>();
+  private readonly finishListeners: Array<(event: MoveFinishEvent) => void> = [];
 
   constructor(
     private readonly lifecycle: ModelLifecycleService,
@@ -461,6 +469,14 @@ export class MoveOrchestrationService {
     if (!restored) throw new Error('source routing endpoint was not found during rollback');
   }
 
+  /**
+   * Observe move completions (the rebalancer caches failure reasons, #421). Additive: listeners
+   * cannot affect the transaction, and a throwing listener is logged and ignored.
+   */
+  addFinishListener(listener: (event: MoveFinishEvent) => void): void {
+    this.finishListeners.push(listener);
+  }
+
   private async finish(
     operation: MoveOperation,
     success: boolean,
@@ -471,6 +487,22 @@ export class MoveOrchestrationService {
       operation.operationId,
     );
     if (!removed) return;
+
+    const event: MoveFinishEvent = {
+      operation,
+      success,
+      ...(failureMessage !== undefined ? { failureMessage } : {}),
+    };
+    for (const listener of this.finishListeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Move finish listener failed',
+        );
+      }
+    }
 
     if (success) {
       this.logger.info(

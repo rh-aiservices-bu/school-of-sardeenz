@@ -19,10 +19,13 @@ import type { WeightsPlacementService } from '../services/weights-placement.js';
 import type { ModelImportService } from '../services/model-import.js';
 import type { ProxyProtocolsService } from '../services/proxy-protocols.js';
 import type { MoveOrchestrationService } from '../services/move-orchestration.js';
+import type { MoveInitiationService } from '../services/move-initiation.js';
 import type { RunnerClient } from '../clients/runner.js';
 import type { WorkerClient } from '../clients/worker.js';
 import type { StartupLogRepository } from '../services/startup-log-repository.js';
 import type { ClusterEventSink } from '../services/cluster-events.js';
+import type { RebalancingSettingsService } from '../services/rebalancing-settings.js';
+import type { Rebalancer } from '../services/rebalancer.js';
 
 export interface RouteDeps {
   config: Config;
@@ -37,6 +40,8 @@ export interface RouteDeps {
   sleepWake: SleepWakeService;
   deployOrchestration: DeployOrchestrationService;
   moveOrchestration: MoveOrchestrationService;
+  /** #416 seam: bound by `registerModelRoutes`; optional so cast-built test deps need not wire it. */
+  moveInitiation?: MoveInitiationService;
   leaderElection: LeaderElectionService;
   notifications: NotificationService;
   catalogService: CatalogService;
@@ -51,4 +56,8 @@ export interface RouteDeps {
   createWorkerClient: (baseUrl: string, requestId?: string) => WorkerClient;
   startupLogRepository?: StartupLogRepository;
   clusterEvents?: ClusterEventSink;
+  /** #417: runtime rebalancing settings; one instance shared with the reconciliation tick. */
+  rebalancingSettings: RebalancingSettingsService;
+  /** #421: rebalancer (shared ledger, apply/dismiss); same instance as the reconciliation tick. */
+  rebalancer: Rebalancer;
 }

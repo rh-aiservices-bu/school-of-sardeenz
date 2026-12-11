@@ -1,3 +1,10 @@
+import { RebalancingMode } from '@sardeenz/types';
+
+/** A value of the contract's `RebalancingMode` (`off | advisory | automatic`). */
+export function isRebalancingMode(value: unknown): value is RebalancingMode {
+  return typeof value === 'string' && (Object.values(RebalancingMode) as string[]).includes(value);
+}
+
 export interface Config {
   readonly listenAddr: string;
   readonly listenPort: number;
@@ -33,6 +40,35 @@ export interface Config {
   readonly poolPressureThresholdPercent: number;
   readonly poolPressureReleaseTargetPercent: number;
   readonly poolPressureDebounceTicks: number;
+  // Automatic GPU rebalancing (ADR-045, M29). Only the default mode is boot-time here; the
+  // effective mode is the runtime setting (`rebalancing.mode` in Postgres). #420/#421 add the
+  // policy thresholds, cooldowns and breaker knobs below.
+  /** `SARDEENZ_REBALANCE_DEFAULT_MODE`: the mode used while no stored row exists. Default `off`. */
+  readonly rebalanceDefaultMode: RebalancingMode;
+  /** `SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT`: device-memory move threshold, integer 1-100 (default 80). */
+  readonly rebalanceMemoryThresholdPercent: number;
+  /** `SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT`: integer 1-100, < memory threshold (default 70). */
+  readonly rebalanceMemoryReleaseTargetPercent: number;
+  /** `SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT`: kvcached-pool move threshold, integer 1-100 (default 80);
+   *  below SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT while the pool-pressure stop is enabled. */
+  readonly rebalancePoolThresholdPercent: number;
+  /** `SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT`: integer 1-100, < pool threshold (default 70). */
+  readonly rebalancePoolReleaseTargetPercent: number;
+  /** `SARDEENZ_REBALANCE_DEBOUNCE_TICKS`: consecutive triggering leader ticks that open an episode, 1-60 (default 3). */
+  readonly rebalanceDebounceTicks: number;
+  /** `SARDEENZ_REBALANCE_MIN_ACTIVE_SECS`: minimum ACTIVE age of a move candidate, integer 0-86400 (default 300). */
+  readonly rebalanceMinActiveSecs: number;
+  /** `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY`: dev only - lets a non-NVML (simulated/unknown) report
+   *  count as observable. Default false; never set in deployment/**. */
+  readonly rebalanceAllowSimulatedTelemetry: boolean;
+  /** `SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS`: after a balancer move of a model reaches APPLIED, the model is not a candidate for this long. Integer 0-86400 (default 900; 0 disables). */
+  readonly rebalanceModelCooldownSecs: number;
+  /** `SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS`: after a balancer move FAILED, its (model, target device) pairs are excluded for this long (decision 3). Integer 0-86400 (default 1800; 0 disables). */
+  readonly rebalanceFailureCooldownSecs: number;
+  /** `SARDEENZ_REBALANCE_BREAKER_THRESHOLD`: consecutive FAILED system-initiated moves that open the breaker. Integer 1-100 (default 3). */
+  readonly rebalanceBreakerThreshold: number;
+  /** `SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS`: the breaker stays open this long after the last such failure. Integer 1-86400 (default 1800). */
+  readonly rebalanceBreakerWindowSecs: number;
   readonly sleepTimeoutSecs: number;
   readonly wakeTimeoutSecs: number;
   readonly healthCheckIntervalSecs: number;
@@ -236,6 +272,22 @@ function poolPressureReleaseTargetPercentEnv(): number {
   return parsed;
 }
 
+/**
+ * ADR-045 Decision 7: the mode in effect while no `rebalancing.mode` row is stored. Exact,
+ * case-sensitive match; an unrecognised (or empty) value fails loudly at boot, like
+ * SARDEENZ_SIF_IMPORTER.
+ */
+function rebalanceDefaultModeEnv(): RebalancingMode {
+  const raw = process.env['SARDEENZ_REBALANCE_DEFAULT_MODE'];
+  if (raw === undefined) return RebalancingMode.off;
+  if (!isRebalancingMode(raw)) {
+    throw new Error(
+      `Environment variable SARDEENZ_REBALANCE_DEFAULT_MODE must be "off", "advisory" or "automatic", got: ${raw}`,
+    );
+  }
+  return raw;
+}
+
 function poolPressureDebounceTicksEnv(): number {
   const raw = process.env['SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS'];
   if (raw === undefined) return 3;
@@ -244,6 +296,26 @@ function poolPressureDebounceTicksEnv(): number {
     throw new Error(
       `Environment variable SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS must be an integer between 1 and 60, got: ${raw}`,
     );
+  }
+  return parsed;
+}
+
+/**
+ * ADR-045 (#420) policy knobs: strict integer syntax (parseInt would truncate '0.5'), bounded domain,
+ * fail loudly at boot - the posture of the SARDEENZ_POOL_PRESSURE_* readers above.
+ */
+function boundedIntEnv(
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+  domain: string,
+): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const parsed = /^-?\d+$/.test(raw.trim()) ? parseInt(raw, 10) : NaN;
+  if (Number.isNaN(parsed) || parsed < min || parsed > max) {
+    throw new Error(`Environment variable ${name} must be ${domain}, got: ${raw}`);
   }
   return parsed;
 }
@@ -409,6 +481,97 @@ export function loadConfig(): Config {
     );
   }
 
+  // ADR-045 (#420): resolve to defaults BEFORE cross-checking (a lone THRESHOLD=65 must meet the default target 70).
+  const poolPressureEnabled = boolEnv('SARDEENZ_POOL_PRESSURE_ENABLED', false);
+  const percentDomain = 'an integer percent between 1 and 100';
+  const rebalanceMemoryThresholdPercent = boundedIntEnv(
+    'SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT',
+    80,
+    1,
+    100,
+    percentDomain,
+  );
+  const rebalanceMemoryReleaseTargetPercent = boundedIntEnv(
+    'SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT',
+    70,
+    1,
+    100,
+    percentDomain,
+  );
+  const rebalancePoolThresholdPercent = boundedIntEnv(
+    'SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT',
+    80,
+    1,
+    100,
+    percentDomain,
+  );
+  const rebalancePoolReleaseTargetPercent = boundedIntEnv(
+    'SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT',
+    70,
+    1,
+    100,
+    percentDomain,
+  );
+  const rebalanceDebounceTicks = boundedIntEnv(
+    'SARDEENZ_REBALANCE_DEBOUNCE_TICKS',
+    3,
+    1,
+    60,
+    'an integer between 1 and 60',
+  );
+  const rebalanceMinActiveSecs = boundedIntEnv(
+    'SARDEENZ_REBALANCE_MIN_ACTIVE_SECS',
+    300,
+    0,
+    86400,
+    'an integer number of seconds between 0 and 86400',
+  );
+  const secsDomain = 'an integer number of seconds between 0 and 86400';
+  const rebalanceModelCooldownSecs = boundedIntEnv(
+    'SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS',
+    900,
+    0,
+    86400,
+    secsDomain,
+  );
+  const rebalanceFailureCooldownSecs = boundedIntEnv(
+    'SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS',
+    1800,
+    0,
+    86400,
+    secsDomain,
+  );
+  const rebalanceBreakerThreshold = boundedIntEnv(
+    'SARDEENZ_REBALANCE_BREAKER_THRESHOLD',
+    3,
+    1,
+    100,
+    'an integer between 1 and 100',
+  );
+  const rebalanceBreakerWindowSecs = boundedIntEnv(
+    'SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS',
+    1800,
+    1,
+    86400,
+    'an integer number of seconds between 1 and 86400',
+  );
+  if (rebalanceMemoryReleaseTargetPercent >= rebalanceMemoryThresholdPercent) {
+    throw new Error(
+      `SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT (${rebalanceMemoryReleaseTargetPercent}) must be below SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT (${rebalanceMemoryThresholdPercent})`,
+    );
+  }
+  if (rebalancePoolReleaseTargetPercent >= rebalancePoolThresholdPercent) {
+    throw new Error(
+      `SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT (${rebalancePoolReleaseTargetPercent}) must be below SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT (${rebalancePoolThresholdPercent})`,
+    );
+  }
+  // A move must get its chance before ADR-029's drain-free stop fires (ADR-045 D2/D6).
+  if (poolPressureEnabled && rebalancePoolThresholdPercent >= poolPressureThresholdPercent) {
+    throw new Error(
+      `SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT (${rebalancePoolThresholdPercent}) must be below SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT (${poolPressureThresholdPercent}) while SARDEENZ_POOL_PRESSURE_ENABLED is on`,
+    );
+  }
+
   return {
     listenAddr: host ?? '0.0.0.0',
     listenPort,
@@ -433,10 +596,26 @@ export function loadConfig(): Config {
     colocationMaxPoolHeadroomPercent: colocationMaxPoolHeadroomPercentEnv(),
     // Off by default until the on-cluster pressure behaviour is proven (the deployment
     // manifest pins the knob so operators can see and flip it).
-    poolPressureEnabled: boolEnv('SARDEENZ_POOL_PRESSURE_ENABLED', false),
+    poolPressureEnabled,
     poolPressureThresholdPercent,
     poolPressureReleaseTargetPercent,
     poolPressureDebounceTicks: poolPressureDebounceTicksEnv(),
+    // ADR-045: default `off`, so an upgrade changes no behaviour.
+    rebalanceDefaultMode: rebalanceDefaultModeEnv(),
+    rebalanceMemoryThresholdPercent,
+    rebalanceMemoryReleaseTargetPercent,
+    rebalancePoolThresholdPercent,
+    rebalancePoolReleaseTargetPercent,
+    rebalanceDebounceTicks,
+    rebalanceMinActiveSecs,
+    rebalanceAllowSimulatedTelemetry: boolEnv(
+      'SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY',
+      false,
+    ), // dev only - never in deployment/**
+    rebalanceModelCooldownSecs,
+    rebalanceFailureCooldownSecs,
+    rebalanceBreakerThreshold,
+    rebalanceBreakerWindowSecs,
     sleepTimeoutSecs: intEnv('SARDEENZ_SLEEP_TIMEOUT_SECS', 300),
     wakeTimeoutSecs: intEnv('SARDEENZ_WAKE_TIMEOUT_SECS', 300),
     healthCheckIntervalSecs: intEnv('SARDEENZ_HEALTH_CHECK_INTERVAL_SECS', 10),

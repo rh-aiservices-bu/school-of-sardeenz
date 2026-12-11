@@ -4,6 +4,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { buildServer } from '../server.js';
 import type { Config } from '../config.js';
 import type { RouteDeps } from '../routes/deps.js';
+import { RebalancingMode } from '@sardeenz/types';
 
 // Real `buildServer` over mocked deps, so the assertions cover the production error handler and
 // the production route registration (body limits included).
@@ -26,6 +27,18 @@ function makeConfig(): Config {
     poolPressureThresholdPercent: 90,
     poolPressureReleaseTargetPercent: 75,
     poolPressureDebounceTicks: 3,
+    rebalanceDefaultMode: RebalancingMode.off,
+    rebalanceMemoryThresholdPercent: 80,
+    rebalanceMemoryReleaseTargetPercent: 70,
+    rebalancePoolThresholdPercent: 80,
+    rebalancePoolReleaseTargetPercent: 70,
+    rebalanceDebounceTicks: 3,
+    rebalanceMinActiveSecs: 300,
+    rebalanceAllowSimulatedTelemetry: false,
+    rebalanceModelCooldownSecs: 900,
+    rebalanceFailureCooldownSecs: 1800,
+    rebalanceBreakerThreshold: 3,
+    rebalanceBreakerWindowSecs: 1800,
     sleepTimeoutSecs: 300,
     wakeTimeoutSecs: 300,
     healthCheckIntervalSecs: 10,

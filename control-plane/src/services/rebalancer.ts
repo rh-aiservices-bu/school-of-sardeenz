@@ -1,0 +1,723 @@
+import { randomUUID } from 'node:crypto';
+import {
+  ClusterEventType,
+  ModelLifecycleState,
+  RebalanceRecommendationMode,
+  RebalanceRecommendationStatus,
+  RebalanceStateChangedReason,
+  RebalancingMode,
+  type ControlPlaneComponents,
+} from '@sardeenz/types';
+
+import { ControlPlaneError } from '../errors.js';
+import {
+  rebalanceBreakerOpen,
+  rebalancePressuredDevices,
+  recordRebalanceOutcome,
+  type RebalanceOutcome,
+} from '../health/metrics.js';
+import type { ClusterEventSink } from './cluster-events.js';
+import type { MemoryBudgetService } from './memory-budget.js';
+import type { ModelLifecycleService, MoveOperation } from './model-lifecycle.js';
+import type { MoveFinishEvent } from './move-orchestration.js';
+import { REBALANCER_ACTOR, type MoveInitiationService } from './move-initiation.js';
+import type { ModelRepository } from './model-repository.js';
+import type { NotificationService } from './notification.js';
+import type { PlacementPipeline } from './placement.js';
+import {
+  deviceKey,
+  PressureDetector,
+  PressureReliefPolicy,
+  type NoTarget,
+  type PolicySnapshot,
+  type RebalanceDecision,
+  type RebalancePolicy,
+  type RebalancePolicyConfig,
+} from './rebalance-policy.js';
+import {
+  currentRecordFor,
+  deriveBreaker,
+  deriveCooldowns,
+  MAX_FAILURE_REASON_LENGTH,
+  recordDeviceKey,
+  type LedgerEpisode,
+  type RebalanceRecommendation,
+  type RebalancingLedger,
+  type RebalancingLedgerConfig,
+  type RebalancingLedgerState,
+} from './rebalancing-ledger.js';
+import type { WorkerPoolService } from './worker-pool.js';
+
+// The rebalancer (ADR-045 D5-D7, M29 #421): the leader-only tick step that turns pressure episodes
+// into recommendation records, executes them in automatic mode through the ordinary move
+// transaction (`MoveInitiationService.start`), settles in-flight moves, and serves the apply and
+// dismiss actions. All ledger changes go through `RebalancingLedger.mutate` (one write per tick).
+//
+// This module only ever *starts moves*. It never stops, sleeps or removes a model, and it does not
+// touch the ADR-029 pool-pressure response.
+
+export type RebalancerConfig = RebalancePolicyConfig & RebalancingLedgerConfig;
+
+export interface RebalancerLogger {
+  debug(obj: Record<string, unknown>, msg: string): void;
+  info(obj: Record<string, unknown>, msg: string): void;
+  warn(obj: Record<string, unknown>, msg: string): void;
+  error(obj: Record<string, unknown>, msg: string): void;
+}
+
+export interface RebalancerDeps {
+  config: RebalancerConfig;
+  ledger: RebalancingLedger;
+  lifecycle: Pick<
+    ModelLifecycleService,
+    | 'getAllInstances'
+    | 'getInstance'
+    | 'getMoveOperation'
+    | 'getAllMoveOperations'
+    | 'getLastInferenceTimestamps'
+  >;
+  memoryBudget: Pick<MemoryBudgetService, 'getAllBudgets' | 'getReservationHolders'>;
+  workerPool: Pick<WorkerPoolService, 'getAllWorkers'>;
+  modelRepository: Pick<ModelRepository, 'findAll'>;
+  moveInitiation: Pick<MoveInitiationService, 'start' | 'isBusy'>;
+  notifications?: Pick<NotificationService, 'createNotification'>;
+  clusterEvents?: ClusterEventSink;
+  logger: RebalancerLogger;
+  /** The shared placement pipeline (index.ts), so the policy places with the deploy path's options. */
+  placement?: PlacementPipeline;
+  policy?: RebalancePolicy;
+  detector?: PressureDetector;
+  /** Test seam. */
+  now?: () => Date;
+}
+
+/**
+ * The mode the tick hands the rebalancer: a stored/default mode, or `frozen` when the settings
+ * store could not be read (O27). Frozen proposes and starts nothing, but settles in-flight moves
+ * and leaves records, episodes and detector state exactly as they are; only an explicit `off`
+ * performs decision 5's expiry.
+ */
+export const REBALANCE_MODE_FROZEN = 'frozen' as const;
+export type RebalancerTickMode = RebalancingMode | typeof REBALANCE_MODE_FROZEN;
+
+/** What `ReconciliationService` calls. */
+export interface RebalancerTickStep {
+  evaluate(mode: RebalancerTickMode): Promise<void>;
+  resetForLeadershipChange(): void;
+}
+
+type NotificationParams = Parameters<NotificationService['createNotification']>[0];
+type StateData = { recommendationId?: string; workerId?: string; deviceIndex?: number };
+
+const { PROPOSED, APPLYING, APPLIED, FAILED, DISMISSED, EXPIRED } = RebalanceRecommendationStatus;
+const Reason = RebalanceStateChangedReason;
+
+/** Finish verdicts cached from finished moves (leader-local, FIFO). */
+const MAX_CACHED_FINISHES = 64;
+
+function sameTarget(
+  a: RebalanceRecommendation['target'],
+  b: RebalanceRecommendation['target'],
+): boolean {
+  if (a.workerId !== b.workerId || a.deviceIndices.length !== b.deviceIndices.length) return false;
+  const x = [...a.deviceIndices].sort((p, q) => p - q);
+  const y = [...b.deviceIndices].sort((p, q) => p - q);
+  return x.every((v, i) => v === y[i]);
+}
+
+function cap(text: string): string {
+  return text.length > MAX_FAILURE_REASON_LENGTH ? text.slice(0, MAX_FAILURE_REASON_LENGTH) : text;
+}
+
+export class Rebalancer implements RebalancerTickStep {
+  private readonly detector: PressureDetector;
+  private readonly policy: RebalancePolicy;
+  private readonly finishes = new Map<string, { success: boolean; message: string | undefined }>();
+  /** undefined = not yet derived this leadership epoch. */
+  private breakerOpen: boolean | undefined;
+
+  constructor(private readonly deps: RebalancerDeps) {
+    this.detector = deps.detector ?? new PressureDetector(deps.config);
+    this.policy = deps.policy ?? new PressureReliefPolicy(deps.config, deps.placement);
+  }
+
+  private now(): Date {
+    return this.deps.now ? this.deps.now() : new Date();
+  }
+
+  /** Leadership change (either direction): drop every leader-epoch field. Never throws, no I/O. */
+  resetForLeadershipChange(): void {
+    this.detector.reset();
+    this.deps.ledger.invalidate();
+    this.breakerOpen = undefined;
+    rebalancePressuredDevices.set(0);
+    rebalanceBreakerOpen.set(0);
+  }
+
+  readShared(): Promise<RebalancingLedgerState> {
+    return this.deps.ledger.readShared();
+  }
+
+  /**
+   * Move-orchestration finish listener: remembers each move's verdict (and, on failure, why) so the
+   * settle step reports the move's own result rather than inferring it from the replacement's state
+   * at the next tick (O-candidate I).
+   */
+  recordMoveFinish(event: MoveFinishEvent): void {
+    const id = event.operation.replacementInstanceId;
+    if (!id) return;
+    const message = event.success ? undefined : event.failureMessage;
+    this.finishes.delete(id);
+    this.finishes.set(id, { success: event.success, message });
+    while (this.finishes.size > MAX_CACHED_FINISHES) {
+      const oldest = this.finishes.keys().next().value as string;
+      this.finishes.delete(oldest);
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Tick step
+  // ---------------------------------------------------------------------------------------------
+
+  async evaluate(mode: RebalancerTickMode): Promise<void> {
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const { config, lifecycle, memoryBudget, workerPool, modelRepository, moveInitiation } =
+      this.deps;
+    const effects: Array<() => void> = [];
+    const reasons = new Map<RebalanceStateChangedReason, { data: StateData; message: string }>();
+    const noteReason = (
+      reason: RebalanceStateChangedReason,
+      data: StateData,
+      message: string,
+    ): void => {
+      if (!reasons.has(reason)) reasons.set(reason, { data, message });
+    };
+    const outcome = (
+      r: { trigger: { signal: RebalanceRecommendation['trigger']['signal'] } },
+      o: RebalanceOutcome,
+    ): void => {
+      effects.push(() => recordRebalanceOutcome(r.trigger.signal, o));
+    };
+    const expire = (r: RebalanceRecommendation): void => {
+      r.status = EXPIRED;
+      r.updatedAt = nowIso;
+      outcome(r, 'expired');
+      noteReason(
+        Reason.recommendation_updated,
+        { recommendationId: r.id },
+        'Rebalancing: recommendation expired',
+      );
+    };
+
+    await this.deps.ledger.mutate(async (draft) => {
+      // Phase A: every fallible read, before any start() call.
+      const applying = draft.recommendations.filter((r) => r.status === APPLYING);
+      const settleInputs: Array<{
+        r: RebalanceRecommendation;
+        op: MoveOperation | null;
+        replacementState: ModelLifecycleState | undefined;
+        replacementError: string | null | undefined;
+      }> = [];
+      for (const r of applying) {
+        const op = await lifecycle.getMoveOperation(r.modelName);
+        const replacement = r.replacementInstanceId
+          ? await lifecycle.getInstance(r.modelName, r.replacementInstanceId)
+          : null;
+        settleInputs.push({
+          r,
+          op,
+          replacementState: replacement?.state,
+          replacementError: replacement?.errorMessage,
+        });
+      }
+
+      let budgets: ReturnType<MemoryBudgetService['getAllBudgets']> = [];
+      let workers: ReturnType<WorkerPoolService['getAllWorkers']> = [];
+      let instances: Awaited<ReturnType<ModelLifecycleService['getAllInstances']>> = [];
+      let holdsByDevice = new Map<string, Set<string>>();
+      let models = new Map<string, Awaited<ReturnType<ModelRepository['findAll']>>[number]>();
+      let moveOps: MoveOperation[] = [];
+      if (mode !== RebalancingMode.off && mode !== REBALANCE_MODE_FROZEN) {
+        budgets = memoryBudget.getAllBudgets();
+        workers = workerPool.getAllWorkers();
+        instances = await lifecycle.getAllInstances();
+        // Enrich LRU ordering like the other LRU consumers do (lastInferenceAt is per logical model).
+        const ts = await lifecycle.getLastInferenceTimestamps(instances.map((s) => s.modelName));
+        for (const s of instances) s.lastInferenceAt = ts.get(s.modelName) ?? s.lastInferenceAt;
+        holdsByDevice = new Map();
+        for (const b of budgets) {
+          for (const d of b.devices) {
+            const holders = memoryBudget.getReservationHolders(b.workerId, d.deviceIndex);
+            if (holders.size === 0) continue;
+            holdsByDevice.set(deviceKey(b.workerId, d.deviceIndex), new Set(holders.keys()));
+          }
+        }
+        models = new Map((await modelRepository.findAll()).map((m) => [m.name, m]));
+        moveOps = await lifecycle.getAllMoveOperations();
+      }
+
+      // Phase B: decisions and guarded start() calls. Nothing below may throw after a start.
+
+      // Step 2 - settle in-flight moves (every mode).
+      for (const { r, op, replacementState, replacementError } of settleInputs) {
+        if (op && op.replacementInstanceId === r.replacementInstanceId) continue; // still running
+        r.updatedAt = nowIso;
+        // The move's own verdict (finish listener) wins; fall back to the replacement's state.
+        const finish = r.replacementInstanceId
+          ? this.finishes.get(r.replacementInstanceId)
+          : undefined;
+        const succeeded = finish ? finish.success : replacementState === ModelLifecycleState.ACTIVE;
+        if (succeeded) {
+          r.status = APPLIED;
+          outcome(r, 'applied');
+        } else {
+          r.status = FAILED;
+          r.failureReason = cap(finish?.message ?? replacementError ?? 'move did not complete');
+          outcome(r, 'failed');
+        }
+        noteReason(
+          Reason.recommendation_updated,
+          { recommendationId: r.id },
+          'Rebalancing: recommendation updated',
+        );
+      }
+
+      // Frozen (settings store unreadable, O27): settling above is all that runs. No expiry, no
+      // episode or detector changes, no proposals, no starts.
+      if (mode === REBALANCE_MODE_FROZEN) return;
+
+      // Step 1 - off: expire proposals, drop episodes, forget debounce.
+      if (mode === RebalancingMode.off) {
+        for (const r of draft.recommendations) {
+          if (r.status === PROPOSED || r.status === DISMISSED) expire(r);
+        }
+        const first = draft.episodes[0];
+        if (first) {
+          noteReason(
+            Reason.episode_closed,
+            { workerId: first.workerId, deviceIndex: first.deviceIndex },
+            `Rebalancing: episode closed on ${first.workerId} GPU ${first.deviceIndex}`,
+          );
+          draft.episodes = [];
+        }
+        this.detector.reset();
+        return;
+      }
+
+      // Step 3 - detect. Oldest-first: the first row per device survives (failover seed).
+      const input = [...draft.episodes].sort((a, b) => a.since.localeCompare(b.since));
+      const result = this.detector.evaluate({
+        budgets,
+        instances,
+        holdsByDevice,
+        openEpisodes: input,
+        now,
+      });
+      const prevByKey = new Map<string, LedgerEpisode>();
+      for (const e of input) {
+        const k = deviceKey(e.workerId, e.deviceIndex);
+        if (!prevByKey.has(k)) prevByKey.set(k, e);
+      }
+      draft.episodes = result.open.map((ep) => {
+        const prev = prevByKey.get(deviceKey(ep.workerId, ep.deviceIndex));
+        return {
+          ...ep,
+          remedy: prev?.remedy ?? 'pending',
+          noTargetNotified: prev?.noTargetNotified ?? false,
+        };
+      });
+      for (const ep of result.opened) {
+        noteReason(
+          Reason.episode_opened,
+          { workerId: ep.workerId, deviceIndex: ep.deviceIndex },
+          `Rebalancing: episode opened on ${ep.workerId} GPU ${ep.deviceIndex}`,
+        );
+      }
+      for (const c of result.closed) {
+        noteReason(
+          Reason.episode_closed,
+          { workerId: c.episode.workerId, deviceIndex: c.episode.deviceIndex },
+          `Rebalancing: episode closed on ${c.episode.workerId} GPU ${c.episode.deviceIndex}`,
+        );
+      }
+      if (result.duplicates.length > 0) {
+        this.deps.logger.warn(
+          { count: result.duplicates.length },
+          'Dropped duplicate rebalancing episode rows',
+        );
+      }
+      const openKeys = new Set(draft.episodes.map((e) => deviceKey(e.workerId, e.deviceIndex)));
+      for (const r of draft.recommendations) {
+        if (
+          (r.status === PROPOSED || r.status === DISMISSED) &&
+          !openKeys.has(recordDeviceKey(r))
+        ) {
+          expire(r);
+        }
+      }
+
+      const cooldowns = deriveCooldowns(draft.recommendations, now, config);
+      const moveOpModels = new Set(moveOps.map((o) => o.modelName));
+      const budgetsByWorker = new Map(budgets.map((b) => [b.workerId, b]));
+      const snapshotFor = (episodeKey: string): PolicySnapshot => {
+        const excludedModels = new Set<string>([...moveOpModels, ...cooldowns.excludedModels]);
+        for (const r of draft.recommendations) {
+          if (
+            (r.status === PROPOSED || r.status === APPLYING) &&
+            recordDeviceKey(r) !== episodeKey
+          ) {
+            excludedModels.add(r.modelName);
+          }
+        }
+        return {
+          workers,
+          budgets: budgetsByWorker,
+          instances,
+          holdsByDevice,
+          models,
+          openEpisodes: draft.episodes,
+          excludedModels,
+          excludedTargets: cooldowns.excludedTargets,
+          isBusy: (m: string): boolean => {
+            try {
+              return moveInitiation.isBusy(m);
+            } catch {
+              return true; // unbound initiator: conservative
+            }
+          },
+          now,
+        };
+      };
+      const episodeFor = (k: string): LedgerEpisode | undefined =>
+        draft.episodes.find((e) => deviceKey(e.workerId, e.deviceIndex) === k);
+
+      // Step 4 - re-validate standing proposals against a fresh decision.
+      const decisions = new Map<string, RebalanceDecision | NoTarget>();
+      for (const r of draft.recommendations) {
+        if (r.status !== PROPOSED) continue;
+        const k = recordDeviceKey(r);
+        const ep = episodeFor(k);
+        if (!ep) continue;
+        const d = this.policy.decide(ep, snapshotFor(k));
+        decisions.set(k, d);
+        if (
+          d.kind !== 'move' ||
+          d.modelName !== r.modelName ||
+          d.sourceInstanceId !== r.sourceInstanceId ||
+          !sameTarget(d.target, r.target)
+        ) {
+          expire(r);
+        }
+      }
+
+      // Step 5 - propose, and execute in automatic mode.
+      let applyingCount = draft.recommendations.filter((r) => r.status === APPLYING).length;
+      const breakerOpenNow = deriveBreaker(draft.recommendations, now, config).open;
+      const mayStart = (): boolean =>
+        mode === RebalancingMode.automatic &&
+        !breakerOpenNow &&
+        applyingCount === 0 &&
+        moveOps.length === 0;
+
+      const tryStart = async (
+        rec: RebalanceRecommendation,
+      ): Promise<{ replacementInstanceId: string } | undefined> => {
+        try {
+          return await moveInitiation.start({
+            modelName: rec.modelName,
+            instanceId: rec.sourceInstanceId,
+            targetWorkerId: rec.target.workerId,
+            targetDeviceIndices: [...rec.target.deviceIndices],
+            actor: REBALANCER_ACTOR,
+            requestId: rec.id,
+          });
+        } catch (err) {
+          const details = err instanceof ControlPlaneError ? err.details : undefined;
+          this.deps.logger.info(
+            {
+              modelName: rec.modelName,
+              recommendationId: rec.id,
+              code: err instanceof ControlPlaneError ? err.code : 'INTERNAL_ERROR',
+              reason: (details as { reason?: unknown } | undefined)?.reason,
+            },
+            'Automatic move refused; retrying next tick',
+          );
+          return undefined;
+        }
+      };
+      const announceStart = (rec: RebalanceRecommendation): void => {
+        effects.push(() =>
+          this.notify({
+            title: `Automatic move started: ${rec.modelName} → ${rec.target.workerId}`,
+            description: `Relieving ${rec.trigger.workerId} GPU ${rec.trigger.deviceIndex} (${rec.trigger.signal})`,
+            variant: 'info',
+            source: { type: 'model', name: rec.modelName },
+          }),
+        );
+        noteReason(
+          Reason.recommendation_updated,
+          { recommendationId: rec.id },
+          'Rebalancing: automatic move started',
+        );
+      };
+
+      const ordered = [...draft.episodes].sort((a, b) => a.since.localeCompare(b.since));
+      for (const ep of ordered) {
+        const k = deviceKey(ep.workerId, ep.deviceIndex);
+        const existing = currentRecordFor(ep, draft.recommendations);
+        if (existing) {
+          if (existing.status === PROPOSED && mayStart()) {
+            // 5b: a standing proposal becomes an automatic move (advisory -> automatic switch).
+            const started = await tryStart(existing);
+            if (started) {
+              existing.status = APPLYING;
+              existing.updatedAt = nowIso;
+              existing.initiatedBy = REBALANCER_ACTOR;
+              existing.replacementInstanceId = started.replacementInstanceId;
+              applyingCount += 1;
+              announceStart(existing);
+            }
+          }
+          continue;
+        }
+
+        // Reuse the step-4 decision only while its model is still eligible: a record created or
+        // kept this tick on another device may have excluded it since (cross-episode exclusion).
+        const snapshot = snapshotFor(k);
+        const cached = decisions.get(k);
+        const d =
+          cached && !(cached.kind === 'move' && snapshot.excludedModels.has(cached.modelName))
+            ? cached
+            : this.policy.decide(ep, snapshot);
+        if (d.kind === 'no-target') {
+          ep.remedy = 'no-target';
+          if (!ep.noTargetNotified) {
+            ep.noTargetNotified = true;
+            const pct = ep.totalBytes > 0 ? Math.round((ep.usedBytes * 100) / ep.totalBytes) : 0;
+            effects.push(() => {
+              this.notify({
+                title: 'GPU under memory pressure — no model could be relocated',
+                description: `Worker ${ep.workerId} GPU ${ep.deviceIndex}: ${ep.signal} at ${pct}% and no candidate could be placed`,
+                variant: 'warning',
+                source: { type: 'worker', name: ep.workerId },
+              });
+              recordRebalanceOutcome(ep.signal, 'no_target');
+            });
+            noteReason(
+              Reason.no_target,
+              { workerId: ep.workerId, deviceIndex: ep.deviceIndex },
+              `Rebalancing: no relocation target for ${ep.workerId} GPU ${ep.deviceIndex}`,
+            );
+          }
+          continue;
+        }
+
+        ep.remedy = 'pending';
+        const rec: RebalanceRecommendation = {
+          id: randomUUID(),
+          status: PROPOSED,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          mode:
+            mode === RebalancingMode.automatic
+              ? RebalanceRecommendationMode.automatic
+              : RebalanceRecommendationMode.advisory,
+          trigger: d.trigger,
+          modelName: d.modelName,
+          sourceInstanceId: d.sourceInstanceId,
+          footprintBytes: d.footprintBytes,
+          sufficient: d.sufficient,
+          target: d.target,
+        };
+        if (mayStart()) {
+          const started = await tryStart(rec);
+          if (!started) continue; // refused: nothing recorded, retried next tick
+          rec.status = APPLYING;
+          rec.initiatedBy = REBALANCER_ACTOR;
+          rec.replacementInstanceId = started.replacementInstanceId;
+          draft.recommendations.unshift(rec);
+          applyingCount += 1;
+          outcome(rec, 'proposed');
+          announceStart(rec);
+        } else {
+          draft.recommendations.unshift(rec);
+          outcome(rec, 'proposed');
+          effects.push(() =>
+            this.notify({
+              title: 'Rebalancing recommendation',
+              description: `Move ${rec.modelName} off ${rec.trigger.workerId} GPU ${rec.trigger.deviceIndex} to ${rec.target.workerId} GPU ${rec.target.deviceIndices.join(', ')}`,
+              variant: 'info',
+              source: { type: 'model', name: rec.modelName },
+            }),
+          );
+          noteReason(
+            Reason.recommendation_updated,
+            { recommendationId: rec.id },
+            'Rebalancing: recommendation proposed',
+          );
+        }
+      }
+    }, now);
+
+    // After the (single) write: side effects, breaker transition, gauges.
+    for (const run of effects) run();
+    for (const [reason, { data, message }] of reasons) this.publish(reason, data, message, nowIso);
+
+    const snap = this.deps.ledger.snapshot();
+    const breaker = deriveBreaker(snap.recommendations, now, config);
+    if (
+      this.breakerOpen !== undefined &&
+      breaker.open !== this.breakerOpen &&
+      mode !== RebalancingMode.off
+    ) {
+      if (breaker.open) {
+        this.notify({
+          title: 'Automatic rebalancing paused',
+          description: `${breaker.consecutiveFailures} consecutive automatic moves failed; paused until ${breaker.openUntil}`,
+          variant: 'danger',
+          source: { type: 'system' },
+        });
+      } else {
+        this.notify({
+          title: 'Automatic rebalancing resumed',
+          description: 'The failure window has passed',
+          variant: 'info',
+          source: { type: 'system' },
+        });
+      }
+      this.publish(
+        Reason.breaker_changed,
+        {},
+        breaker.open ? 'Rebalancing: breaker opened' : 'Rebalancing: breaker closed',
+        nowIso,
+      );
+    }
+    this.breakerOpen = breaker.open;
+    rebalanceBreakerOpen.set(breaker.open ? 1 : 0);
+    rebalancePressuredDevices.set(mode === RebalancingMode.off ? 0 : snap.episodes.length);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Routes
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Start the recommended move for a PROPOSED record. Works while a system move is APPLYING and
+   * while the breaker is open (decision 9). `start` gets no `actor` (the request's own audit line
+   * records the human); a refusal propagates unchanged and the record stays PROPOSED.
+   */
+  async applyRecommendation(
+    id: string,
+    actor: string,
+    requestId: string,
+  ): Promise<RebalanceRecommendation> {
+    const now = this.now();
+    // Set once `start()` has resolved: from then on the move exists and cannot be undone.
+    let started: { replacementInstanceId: string; modelName: string } | undefined;
+    let result: RebalanceRecommendation;
+    try {
+      ({ result } = await this.deps.ledger.mutate(async (draft) => {
+        const r = draft.recommendations.find((x) => x.id === id);
+        if (!r) throw ControlPlaneError.rebalanceRecommendationNotFound(id);
+        if (r.status !== PROPOSED) throw ControlPlaneError.recommendationNotProposed(id, r.status);
+        const move = await this.deps.moveInitiation.start({
+          modelName: r.modelName,
+          instanceId: r.sourceInstanceId,
+          targetWorkerId: r.target.workerId,
+          targetDeviceIndices: [...r.target.deviceIndices],
+          requestId,
+        });
+        started = { replacementInstanceId: move.replacementInstanceId, modelName: r.modelName };
+        r.status = APPLYING;
+        r.updatedAt = now.toISOString();
+        r.initiatedBy = actor;
+        r.replacementInstanceId = move.replacementInstanceId;
+        this.deps.logger.info(
+          {
+            recommendationId: id,
+            modelName: r.modelName,
+            sourceInstanceId: r.sourceInstanceId,
+            target: r.target,
+            replacementInstanceId: move.replacementInstanceId,
+            actor,
+            requestId,
+          },
+          'Rebalancing recommendation applied; move started',
+        );
+        return structuredClone(r);
+      }, now));
+    } catch (err) {
+      if (!started) throw err; // start() itself refused (or nothing ran): the contract's "nothing moved"
+      // The move is running but the record could not be committed (lost leadership, CAS conflict,
+      // ...). A retryable 503 would lie ("nothing moved"), so surface a non-retryable 500.
+      this.deps.logger.warn(
+        {
+          recommendationId: id,
+          modelName: started.modelName,
+          replacementInstanceId: started.replacementInstanceId,
+          actor,
+          requestId,
+          code: err instanceof ControlPlaneError ? err.code : 'INTERNAL_ERROR',
+        },
+        'Move started but the recommendation record could not be updated',
+      );
+      throw ControlPlaneError.rebalanceMoveStartedRecordNotUpdated(started.replacementInstanceId);
+    }
+    this.publish(
+      Reason.recommendation_updated,
+      { recommendationId: id },
+      'Rebalancing: recommendation applied',
+      now.toISOString(),
+    );
+    return result;
+  }
+
+  /** PROPOSED -> DISMISSED. Suppresses new proposals for the device until its episode closes. */
+  async dismissRecommendation(id: string): Promise<RebalanceRecommendation> {
+    const now = this.now();
+    const { result } = await this.deps.ledger.mutate((draft) => {
+      const r = draft.recommendations.find((x) => x.id === id);
+      if (!r) throw ControlPlaneError.rebalanceRecommendationNotFound(id);
+      if (r.status !== PROPOSED) throw ControlPlaneError.recommendationNotProposed(id, r.status);
+      r.status = DISMISSED;
+      r.updatedAt = now.toISOString();
+      return structuredClone(r);
+    }, now);
+    recordRebalanceOutcome(result.trigger.signal, 'dismissed');
+    this.publish(
+      Reason.recommendation_updated,
+      { recommendationId: id },
+      'Rebalancing: recommendation dismissed',
+      now.toISOString(),
+    );
+    return result;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+
+  private notify(params: NotificationParams): void {
+    const { notifications } = this.deps;
+    if (!notifications) return;
+    notifications.createNotification(params).catch(() => {});
+  }
+
+  private publish(
+    reason: RebalanceStateChangedReason,
+    data: StateData,
+    message: string,
+    timestamp: string,
+  ): void {
+    const event: ControlPlaneComponents['schemas']['ClusterEvent'] = {
+      type: ClusterEventType.REBALANCE_STATE_CHANGED,
+      timestamp,
+      message,
+      data: { reason, ...data },
+    };
+    try {
+      void Promise.resolve(this.deps.clusterEvents?.publish(event)).catch(() => {});
+    } catch {
+      // Event publication is advisory.
+    }
+  }
+}

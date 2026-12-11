@@ -6,7 +6,9 @@ Accepted. Refines [ADR-014](adr-014-inference-recency-tracking.md) (inference re
 per-logical-model, not per-instance). Additive within [ADR-005](adr-005-openapi-contracts.md)
 (new/changed schemas and paths in `control-plane.yaml` / `worker-agent.yaml`; the Rust-mirrored
 `proxy-control-plane.yaml` is unchanged). Premise: [#121](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/121)'s
-option A — `models` is the configuration registry, not a running-instance record.
+option A — `models` is the configuration registry, not a running-instance record. Extended by
+[ADR-045](adr-045-pressure-driven-automatic-moves.md): the control plane may itself initiate this
+ADR's move transaction to relieve memory pressure on a shared device.
 
 ## Context
 
@@ -171,7 +173,7 @@ Map<string, string>` (the unambiguous conflict/lookup key). `StartRunnerRequest.
 
 - Load-aware / multi-instance wake-on-request fan-out.
 - Scale-out auto-balancing (how many replicas, automatic rebalancing).
-- Automatic move balancing, cancellation, durable status, or rollback after cutover. The
+- Automatic move balancing (since added by [ADR-045](adr-045-pressure-driven-automatic-moves.md)), cancellation, durable status, or rollback after cutover. The
   first-class move UI/endpoint deliberately polls model detail for its observable progress.
 - Per-instance replica-level LRU eviction ordering.
 - Fixing #140 (endpoint add/remove race) — pre-existing, separately tracked.

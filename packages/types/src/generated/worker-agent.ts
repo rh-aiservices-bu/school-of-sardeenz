@@ -548,6 +548,16 @@ export type components = {
              *     control plane falls back to the time it read the report.
              */
             reportedAt?: string;
+            /**
+             * @description Where this report's device and instance figures came from. `nvml` — read from
+             *     NVML (`memoryUsedBytes` and the attributed `instances`); `simulated` — derived
+             *     from the worker's runner allocation ledger on a host without NVML (the fallback
+             *     described on `memoryUsedBytes` and `instances`). Optional and additive: absent
+             *     means unknown, and consumers must treat unknown — and any unrecognised value —
+             *     as not measured rather than rejecting the report.
+             * @enum {string}
+             */
+            source?: WorkerMemoryReportSource;
         };
         /** @description Memory usage for a single device on the worker. */
         WorkerDeviceMemory: {
@@ -1104,6 +1114,10 @@ export enum RunnerByInstanceResponseState {
 export enum RunnerProcessState {
     STARTING = "STARTING",
     READY = "READY"
+}
+export enum WorkerMemoryReportSource {
+    nvml = "nvml",
+    simulated = "simulated"
 }
 export enum InstanceMemoryMeasurementAttribution {
     runner = "runner",

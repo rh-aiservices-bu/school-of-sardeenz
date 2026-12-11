@@ -13,7 +13,9 @@ system's first non-demand eviction trigger); records semantics adjacent to
 deliberately bypasses the drain loop, see Decision 4). Two earlier phases constrain the shape:
 Phase 4 proved kvcached elastic sharing on one device (spike Gate 9d,
 [`phase4-apptainer-spike.md`](../../project/phase4-apptainer-spike.md)) and Phase 4's deferred
-OOM guard is what #276's fail-closed capability guard delivers.
+OOM guard is what #276's fail-closed capability guard delivers. Amended by
+[ADR-045](adr-045-pressure-driven-automatic-moves.md): a move tier now runs ahead of the
+pool-pressure stop; the decisions below are unchanged.
 
 ## Context
 
@@ -92,7 +94,10 @@ answered together, and answering any one of them in isolation produces a wrong s
    disabled.** Every prior eviction was demand-driven (deploy-fail, wake-shortfall); pressure
    adds a self-initiated path and therefore ships off
    (`SARDEENZ_POOL_PRESSURE_ENABLED=false`) — an upgrade changes no behavior until an operator
-   enables it.
+   enables it. Since [ADR-045](adr-045-pressure-driven-automatic-moves.md) a move tier (automatic
+   rebalancing, also off by default) runs before this stop in the leader tick and, while both are
+   enabled, must trigger at a lower pool threshold, so a move gets the first chance; this stop's
+   trigger and drain-free posture are unchanged.
 
 ## Consequences
 
