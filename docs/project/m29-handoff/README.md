@@ -15,18 +15,18 @@ or a workstation if the original environment is lost. It is refreshed as work pr
 
 ## Status
 
-| Issue | State                                                                  | Where                |
-| ----- | ---------------------------------------------------------------------- | -------------------- |
-| #415  | integrated, accepted                                                   | `c87902a`            |
-| #416  | integrated, accepted after rework                                      | `c4590cb`, `d6c30eb` |
-| #419  | integrated, accepted                                                   | `8f13e60`            |
-| #417  | integrated, accepted; integration-test fix                             | `783fcee`, `d0b209e` |
-| #418  | integrated, accepted                                                   | `d38c6a2`            |
-| #420  | integrated (3 review rounds); verification + acceptance pending        | `5cab1d7`            |
-| #422  | integrated; verification pending                                       | `a1d5b59`            |
-| #421  | integrated, accepted (lead to ratify O27)                              | `aaffa95`            |
-| #423  | blueprint in progress (local worktree off `aaffa95`)                   | —                    |
-| #424  | blueprint in progress (local worktree off `aaffa95`); part 3 owner-run | —                    |
+| Issue | State                                                                    | Where                |
+| ----- | ------------------------------------------------------------------------ | -------------------- |
+| #415  | integrated, accepted                                                     | `c87902a`            |
+| #416  | integrated, accepted after rework                                        | `c4590cb`, `d6c30eb` |
+| #419  | integrated, accepted                                                     | `8f13e60`            |
+| #417  | integrated, accepted; integration-test fix                               | `783fcee`, `d0b209e` |
+| #418  | integrated, accepted                                                     | `d38c6a2`            |
+| #420  | integrated (3 review rounds); verification + acceptance pending          | `5cab1d7`            |
+| #422  | integrated; verification pending                                         | `a1d5b59`            |
+| #421  | integrated, accepted (lead to ratify O27)                                | `aaffa95`            |
+| #423  | blueprint in progress (local worktree off `aaffa95`)                     | —                    |
+| #424  | implementing parts 1–2 (see blueprint-424.md; O30–O40); part 3 owner-run | —                    |
 
 ## Running the integration suite locally
 
