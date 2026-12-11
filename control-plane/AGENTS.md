@@ -60,7 +60,8 @@ on workers).
   NFKC normalisation and removal of control/format characters; Kubernetes `system:*` usernames
   therefore lose attribution) is reserved for control-plane-initiated actions (e.g.
   `system:rebalancer`, ADR-045) and is dropped the same way — the value is asserted, never an
-  authorization input.
+  authorization input. Every asserted actor is stored NFKC-normalised with control, format and
+  default-ignorable characters removed (`ｂｏｂ` → `bob`); an empty persisted actor replays as `service`.
   Plain `http://` catalog sources are rejected unless
   `SARDEENZ_ALLOW_INSECURE_CATALOG` is set (dev only); imported SIFs are verified unless
   `SARDEENZ_VERIFY_SIF` is disabled.

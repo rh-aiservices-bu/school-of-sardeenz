@@ -498,6 +498,15 @@ describe('control plane audit log', () => {
       expect(sanitizeAssertedActor(' bob ')).toBe('bob');
     });
 
+    it('stores every asserted actor NFKC-normalised, not only system: ones', () => {
+      const actor = (value: string): string | undefined =>
+        assertedActor({ headers: { 'x-sardeenz-actor': value } } as unknown as FastifyRequest);
+      expect(actor('\uFF42\uFF4F\uFF42')).toBe('bob');
+      expect(actor('a\u200Bb')).toBe('ab');
+      expect(actor('a\tb')).toBe('ab');
+      expect(actor('\uFB01ona')).toBe('fiona');
+    });
+
     it('assertedActor never returns a reserved actor', () => {
       const request = { headers: { 'x-sardeenz-actor': 'system:x' } } as unknown as FastifyRequest;
       expect(assertedActor(request)).toBe('service');

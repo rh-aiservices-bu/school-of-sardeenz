@@ -47,14 +47,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Starting an instance move is now callable from inside the control plane (M29, #416).** The move
   route's start logic sits behind an internal `MoveInitiationService` seam, with a read-only
   `isBusy` check over the in-flight claims, so the M29 rebalancer can reuse it. HTTP behaviour,
-  errors and the audit line are unchanged; a move whose post-start cleanup fails can no longer leave
+  errors and the audit line are unchanged apart from the actor normalisation below; a move whose post-start cleanup fails can no longer leave
   the model marked busy.
 - **A client can no longer assert a `system:` actor.** An `X-Sardeenz-Actor` value that starts with
   `system:` (case-insensitive, after Unicode NFKC normalisation and removal of control, format and
   default-ignorable characters) is ignored and audited as `service`; the prefix is reserved for
   control-plane-initiated actions. Persisted import actors replayed into audit lines go through the
   same filter. Kubernetes/OpenShift `system:*` usernames forwarded by the BFF therefore lose
-  attribution (fail-closed).
+  attribution (fail-closed). Every asserted actor, not only `system:` ones, is now stored
+  NFKC-normalised with control, format and default-ignorable characters removed, so a fullwidth or
+  zero-width-laden name is recorded in its plain form (`ｂｏｂ` becomes `bob`); an empty persisted
+  import actor now replays as `service`.
 
 - **GPU memory bars draw every segment as its own rounded pill.** Model, Other, Free and KVCache
   segments (cards and compact views) now round both ends instead of only the bar's outer edges,

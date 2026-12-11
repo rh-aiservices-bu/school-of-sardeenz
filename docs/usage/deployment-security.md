@@ -169,6 +169,9 @@ the same field set and no `actorRoles`, and its `requestId` is present only when
 supplied one. Only the prefix is reserved: a joined duplicate header such as `alice, system:x` is
 kept verbatim. This fails closed, so a legitimate Kubernetes or OpenShift identity whose username
 starts with `system:` and is forwarded by the BFF loses its attribution and is logged as `service`.
+Every asserted actor is stored NFKC-normalised with control, format and default-ignorable
+characters removed (fullwidth `ｂｏｂ` is recorded as `bob`), and an empty persisted actor replays as
+`service`.
 
 `actor: "service"` means "no trusted user was asserted": direct API clients using the token, and
 the proxy's model-wake trigger (which has no user behind it). A token holder may assert that
