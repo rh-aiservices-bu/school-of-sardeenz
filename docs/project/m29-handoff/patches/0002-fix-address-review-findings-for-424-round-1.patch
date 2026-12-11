@@ -1,7 +1,7 @@
 From ac73b0f91d5b0e7fbdf625d480036527ae905103 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 11 Dec 2026 04:18:50 +0000
-Subject: [PATCH 2/2] fix: address review findings for #424 (round 1)
+Subject: [PATCH 2/3] fix: address review findings for #424 (round 1)
 
 Recipe: assign ID, bounded polling loops and real filters instead of prose
 waits/placeholders, derive the moved model from the record, port variables,
