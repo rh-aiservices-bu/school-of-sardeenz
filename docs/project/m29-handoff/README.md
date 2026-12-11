@@ -15,18 +15,18 @@ or a workstation if the original environment is lost. It is refreshed as work pr
 
 ## Status
 
-| Issue | State                                                                                             | Where                |
-| ----- | ------------------------------------------------------------------------------------------------- | -------------------- |
-| #415  | integrated, accepted                                                                              | `c87902a`            |
-| #416  | integrated, accepted after rework                                                                 | `c4590cb`, `d6c30eb` |
-| #419  | integrated, accepted                                                                              | `8f13e60`            |
-| #417  | integrated, accepted; integration-test fix                                                        | `783fcee`, `d0b209e` |
-| #418  | integrated, accepted                                                                              | `d38c6a2`            |
-| #420  | integrated (3 review rounds); verification + acceptance pending                                   | `5cab1d7`            |
-| #422  | integrated, accepted (live end-to-end verified)                                                   | `a1d5b59`            |
-| #421  | integrated, accepted (lead to ratify O27)                                                         | `aaffa95`            |
-| #423  | integrated (review r2 pass; M1 = O27 ratification before PR merge); verifying                     | `e49cc16`            |
-| #424  | built (`3629221` on `feat/424-rebalancing-verification`, not pushed); in review; part 3 owner-run | —                    |
+| Issue | State                                                                                                                       | Where                |
+| ----- | --------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| #415  | integrated, accepted                                                                                                        | `c87902a`            |
+| #416  | integrated, accepted after rework                                                                                           | `c4590cb`, `d6c30eb` |
+| #419  | integrated, accepted                                                                                                        | `8f13e60`            |
+| #417  | integrated, accepted; integration-test fix                                                                                  | `783fcee`, `d0b209e` |
+| #418  | integrated, accepted                                                                                                        | `d38c6a2`            |
+| #420  | integrated (3 review rounds); verification + acceptance pending                                                             | `5cab1d7`            |
+| #422  | integrated, accepted (live end-to-end verified)                                                                             | `a1d5b59`            |
+| #421  | integrated, accepted (lead to ratify O27)                                                                                   | `aaffa95`            |
+| #423  | ACCEPTED (r1: deploy PASS; conformance M1 = process-only O27 PR blocker, lows fixed in `39e341f`, no r2 run); verified PASS | `e49cc16`            |
+| #424  | built (`3629221` on `feat/424-rebalancing-verification`, not pushed); in review; part 3 owner-run                           | —                    |
 
 > **#424 safeguard:** its unmerged commit is saved as `patches/0001-*.patch` (base `78c901b`). To resume elsewhere: `git worktree add .claude/worktrees/issue-424 -b feat/424-rebalancing-verification 78c901b && git -C .claude/worktrees/issue-424 am ../../../docs/project/m29-handoff/patches/0001-*.patch`.
 

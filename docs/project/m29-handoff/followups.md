@@ -25,3 +25,10 @@
 - (#421 accept → #423 docs) document: frozen (O27) not visible on the gauge, logs only; O29 pauses automatic for the length of any manual move (no reason in GET); per-(model,target) failure cooldown; apply 500 (N4) wording; rebalance_mode metric help.
 - Filed #429 (rebalancer follow-ups: refusal backoff L4, N1, N2, metric help, DISMISSED→EXPIRED accounting).
 - Filed #430 (rebalancing page follow-ups).
+
+## Wrap-up conditions from #423 acceptance (2026-12-11)
+
+1. PR body lists O27 ratification as a **merge blocker** (ADR-045 says "Accepted" while D7 freeze is pending; if rejected, code + five docs change; settle reconciliation.ts:360 comment and metrics.ts:214 help text in the same pass).
+2. Consolidate CHANGELOG: fold #415, #417–#422 per-issue entries into the consolidated ADR-045 entry (several now false: "no route or behaviour exists yet", "No balancing behaviour yet"); keep #416 `system:`-actor change as its own `### Changed` entry; add dev merge hash (O41) when known.
+3. Re-check "verified by #424" claims in ADR-045, AGENTS.md, status.md, CHANGELOG once #424 is integrated.
+4. Pad the M29 row in docs/project/status.md (prettier); nit: root AGENTS.md "Next: … those four issues" ambiguity.
