@@ -162,6 +162,14 @@ assert any actor**: the line records the _asserted_ actor, so treat it as attrib
 investigation, never as an authorization input. With no `SARDEENZ_API_TOKEN` configured the header
 is never read, so a spoofed value on an unauthenticated request cannot appear in the log.
 
+Asserted actors that start with `system:` (in any letter case, after Unicode NFKC normalisation and
+removal of control and format characters) are ignored and logged as `service`. That prefix marks
+audit lines the control plane emits itself for actions that have no HTTP request. Such a line has
+the same field set and no `actorRoles`, and its `requestId` is present only when the initiator
+supplied one. Only the prefix is reserved: a joined duplicate header such as `alice, system:x` is
+kept verbatim. This fails closed, so a legitimate Kubernetes or OpenShift identity whose username
+starts with `system:` and is forwarded by the BFF loses its attribution and is logged as `service`.
+
 `actor: "service"` means "no trusted user was asserted": direct API clients using the token, and
 the proxy's model-wake trigger (which has no user behind it). A token holder may assert that
 literal, and an authenticated user may be named `service`, so the value alone does not prove
@@ -318,17 +326,17 @@ proxy→runner) keep
 [ADR-031](../architecture/adrs/adr-031-in-namespace-plaintext-traffic.md)'s plaintext posture,
 which also records the trust assumptions and the direction for native TLS (#334).
 
-| Destination              | Port          | Allowed sources                                                                                          | Policy                                      |
-| ------------------------ | ------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| redis (Valkey)           | 6379          | control plane, proxy, dashboard, worker (same-namespace pod selectors)                                   | `prereq/networkpolicy.yaml`                 |
-| PostgreSQL               | 5432          | control plane                                                                                            | `prereq/networkpolicy.yaml`                 |
-| proxy inference          | 8080          | platform router (ingress namespace) and the dashboard BFF (chat forwarding via `SARDEENZ_INFERENCE_URL`) | `proxy/networkpolicy.yaml`                  |
-| proxy admin              | 9099          | `openshift-user-workload-monitoring` namespace                                                           | `proxy/networkpolicy.yaml`                  |
-| dashboard BFF            | 4000          | platform router (ingress namespace)                                                                      | `dashboard/networkpolicy.yaml`              |
-| control plane API        | 3000          | proxy, dashboard                                                                                         | `control-plane/networkpolicy.yaml`          |
-| control plane admin      | 3001          | `openshift-user-workload-monitoring` namespace                                                           | `control-plane/networkpolicy.yaml`          |
-| worker agent + shim mgmt | 9100, 9101+4n | control plane                                                                                            | existing `sif-runner/networkpolicy.yaml`    |
-| worker engines           | 9102+4n       | proxy                                                                                                    | existing `sif-runner/networkpolicy.yaml`    |
+| Destination              | Port          | Allowed sources                                                                                          | Policy                                   |
+| ------------------------ | ------------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| redis (Valkey)           | 6379          | control plane, proxy, dashboard, worker (same-namespace pod selectors)                                   | `prereq/networkpolicy.yaml`              |
+| PostgreSQL               | 5432          | control plane                                                                                            | `prereq/networkpolicy.yaml`              |
+| proxy inference          | 8080          | platform router (ingress namespace) and the dashboard BFF (chat forwarding via `SARDEENZ_INFERENCE_URL`) | `proxy/networkpolicy.yaml`               |
+| proxy admin              | 9099          | `openshift-user-workload-monitoring` namespace                                                           | `proxy/networkpolicy.yaml`               |
+| dashboard BFF            | 4000          | platform router (ingress namespace)                                                                      | `dashboard/networkpolicy.yaml`           |
+| control plane API        | 3000          | proxy, dashboard                                                                                         | `control-plane/networkpolicy.yaml`       |
+| control plane admin      | 3001          | `openshift-user-workload-monitoring` namespace                                                           | `control-plane/networkpolicy.yaml`       |
+| worker agent + shim mgmt | 9100, 9101+4n | control plane                                                                                            | existing `sif-runner/networkpolicy.yaml` |
+| worker engines           | 9102+4n       | proxy                                                                                                    | existing `sif-runner/networkpolicy.yaml` |
 
 Row `control plane API` (3000) is HTTPS: the control plane serves
 `sardeenz-control-plane-serving-cert` and both clients trust `sardeenz-dashboard-service-ca`
@@ -389,7 +397,7 @@ bundle, and `pg` keeps its own parsing.
 ### Trust-store semantics
 
 The bundle is the **whole** trust store for the client that reads it: the Redis crate's `root_cert`,
-Node's `tls.ca`, and `pg`'s `ssl.ca` all *replace* the defaults rather than adding to them. A
+Node's `tls.ca`, and `pg`'s `ssl.ca` all _replace_ the defaults rather than adding to them. A
 deployment that must trust the platform service CA **and** a public CA (a managed Redis, say)
 supplies **one combined PEM file** at that path — concatenate the platform CA with the public roots.
 No public CA is trusted implicitly for these clients. (The proxy's control-plane HTTP client is the
@@ -588,8 +596,8 @@ see — a `pytorch_model.bin.index.json` `weight_map` entry naming `link/model.b
 premise stated above: creating the link requires write access to the weights directory, which is
 already equivalent to code execution on every worker.
 
-| Refused without the opt-in | Allowed |
-| --- | --- |
+| Refused without the opt-in                                                                   | Allowed                                                                                                                                     |
+| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `.bin` (including `pytorch_model.bin`), `.pt`, `.pth`, `.ckpt`, `.pkl`, `.pickle`, `.joblib` | `.safetensors`, `.onnx`, `.gguf`, `.msgpack`, `.h5` / `.keras` (HDF5), `.npy` / `.npz`, `.bst` (XGBoost binary — not a pickle), any `.json` |
 
 Two consequences worth stating explicitly:

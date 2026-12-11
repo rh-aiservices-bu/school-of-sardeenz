@@ -33,6 +33,7 @@ import { WeightsArtifactService } from './services/weights-artifact.js';
 import { RegistryClient } from './services/oci-registry.js';
 import { ProxyProtocolsService } from './services/proxy-protocols.js';
 import { MoveOrchestrationService } from './services/move-orchestration.js';
+import { MoveInitiationService } from './services/move-initiation.js';
 import { StubImporter, OrasImporter, type SifImporter } from './services/sif-importer.js';
 import { WorkerClient } from './clients/worker.js';
 import type { ControlPlaneComponents } from '@sardeenz/types';
@@ -229,6 +230,9 @@ async function main(): Promise<void> {
     notifications,
     startupLogCapture,
   );
+  // Bound by registerModelRoutes inside buildServer; the reconciliation tick starts moves
+  // through it (#421).
+  const moveInitiation = new MoveInitiationService();
 
   const tls = config.tlsCertPath ? readTlsMaterial(config) : undefined;
 
@@ -250,6 +254,7 @@ async function main(): Promise<void> {
       sleepWake,
       deployOrchestration,
       moveOrchestration,
+      moveInitiation,
       leaderElection,
       notifications,
       catalogService,
@@ -332,6 +337,8 @@ async function main(): Promise<void> {
     weightsPlacement,
     // Import ledger adoption/abort on leadership change (same pattern).
     modelImport,
+    // #416: move-initiation seam, unused until #421.
+    moveInitiation,
   );
 
   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects

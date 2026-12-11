@@ -6,7 +6,13 @@ import type { MockInstance } from 'vitest';
 
 import { buildServer } from '../server.js';
 import { ControlPlaneError } from '../errors.js';
-import { registerAuditHooks } from '../utils/audit-log.js';
+import {
+  assertedActor,
+  buildSystemAuditLine,
+  registerAuditHooks,
+  sanitizeAssertedActor,
+} from '../utils/audit-log.js';
+import type { FastifyRequest } from 'fastify';
 import type { Config } from '../config.js';
 import type { RouteDeps } from '../routes/deps.js';
 
@@ -426,5 +432,125 @@ describe('control plane audit log', () => {
     const { app } = await buildApp('secret-token');
     expect(app.hasRoute({ method: 'POST', url: '/api/v1/model-imports' })).toBe(true);
     await app.close();
+  });
+
+  describe('reserved system: actor (ADR-045 decision 8)', () => {
+    const asserted = async (
+      actor: string,
+    ): Promise<{ lines: Record<string, unknown>[]; status: number }> => {
+      const { app } = await buildApp('secret-token');
+      const infoSpy = spyOnAudit(app);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/models/llama-3/sleep',
+        headers: {
+          authorization: 'Bearer secret-token',
+          'x-sardeenz-actor': actor,
+          'x-sardeenz-actor-roles': 'admin',
+        },
+      });
+      await app.close();
+      return { lines: auditLines(infoSpy), status: res.statusCode };
+    };
+
+    it('ignores a client-asserted system: actor and its roles', async () => {
+      const { lines, status } = await asserted('system:rebalancer');
+      expect(status).toBe(202);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]?.['actor']).toBe('service');
+      expect(lines[0]?.['actorRoles']).toBeUndefined();
+    });
+
+    it('ignores the reserved prefix in any case', async () => {
+      const { lines } = await asserted('SYSTEM:Rebalancer');
+      expect(lines[0]?.['actor']).toBe('service');
+    });
+
+    it('still honours actors that merely start with "system" without the colon', async () => {
+      const { lines } = await asserted('systemd-admin');
+      expect(lines[0]?.['actor']).toBe('systemd-admin');
+    });
+
+    it.each([
+      ['a leading NEL', '\x85system:rebalancer'],
+      ['a soft hyphen', 'sys\xADtem:rebalancer'],
+      ['an embedded NEL', 'sys\x85tem:rebalancer'],
+      ['a zero-width space', '\u200Bsystem:rebalancer'],
+      ['a combining grapheme joiner', 's\u034Fystem:rebalancer'],
+      ['a variation selector prefix', '\uFE0Fsystem:x'],
+      ['fullwidth letters and colon', '\uFF53\uFF59\uFF53\uFF54\uFF45\uFF4D\uFF1Ax'],
+      ['a long s (NFKC folds to s)', '\u017Fystem:x'],
+      ['a fullwidth colon', 'system\uFF1Ax'],
+      ['a Hangul filler prefix', '\u3164system:x'],
+    ])('strips control/format characters before the reserved test (%s)', async (_label, actor) => {
+      const { lines } = await asserted(actor);
+      expect(lines[0]?.['actor']).toBe('service');
+    });
+
+    it('stores a normal name without embedded control characters', async () => {
+      const { lines } = await asserted('al\x85ice\u200B');
+      expect(lines[0]?.['actor']).toBe('alice');
+    });
+
+    it('sanitizeAssertedActor filters replayed persisted actors', () => {
+      expect(sanitizeAssertedActor('system:x')).toBeUndefined();
+      expect(sanitizeAssertedActor('\x85system:x')).toBeUndefined();
+      expect(sanitizeAssertedActor(' bob ')).toBe('bob');
+    });
+
+    it('assertedActor never returns a reserved actor', () => {
+      const request = { headers: { 'x-sardeenz-actor': 'system:x' } } as unknown as FastifyRequest;
+      expect(assertedActor(request)).toBe('service');
+    });
+  });
+
+  describe('buildSystemAuditLine', () => {
+    it('has the hook field set on success and omits an unsupplied requestId', () => {
+      const base = {
+        actor: 'system:rebalancer',
+        action: 'moveModelInstance',
+        target: { modelName: 'm1', instanceId: 'inst-1' },
+        params: { targetWorkerId: 'w2' },
+      };
+      const line = buildSystemAuditLine({ ...base, result: { status: 202 } });
+      expect(line).toEqual({ audit: true, ...base, outcome: { status: 202 } });
+      expect(Object.keys(line)).toEqual([
+        'audit',
+        'actor',
+        'action',
+        'target',
+        'params',
+        'outcome',
+      ]);
+      expect(
+        buildSystemAuditLine({ ...base, requestId: 'r-1', result: { status: 202 } })['requestId'],
+      ).toBe('r-1');
+    });
+
+    it('derives status and reason on failure and caps long fields', () => {
+      const base = { actor: 'system:rebalancer', action: 'moveModelInstance', params: {} };
+      const refused = buildSystemAuditLine({
+        ...base,
+        target: {},
+        result: {
+          error: ControlPlaneError.operationInProgress('m1', 'move', 'move-in-progress', 'busy'),
+        },
+      });
+      expect(refused['outcome']).toEqual({ status: 409, reason: 'move-in-progress' });
+      const unknown = buildSystemAuditLine({
+        ...base,
+        target: {},
+        result: { error: new Error('x') },
+      });
+      expect(unknown['outcome']).toEqual({ status: 500, reason: 'INTERNAL_ERROR' });
+      const capped = buildSystemAuditLine({
+        ...base,
+        actor: 'a'.repeat(1000),
+        target: { modelName: 'm'.repeat(1000) },
+        result: { status: 202 },
+      });
+      expect((capped['actor'] as string).length).toBe(256);
+      expect((capped['target'] as Record<string, string>)['modelName'].length).toBe(256);
+    });
   });
 });

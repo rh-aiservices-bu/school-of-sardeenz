@@ -17,6 +17,9 @@ import { MAX_REQUEST_ID_LENGTH } from './request-id.js';
  * untouched by design, and the closed action table below plus the `onRoute` boot guard make an
  * untabled mutating route fail `buildServer` instead of shipping unaudited.
  */
+/** The move action's audit name, shared by the HTTP table and system-initiated starts. */
+export const MOVE_ACTION_NAME = 'moveModelInstance';
+
 const ACTION_NAMES: Readonly<Record<string, string>> = {
   'POST /api/v1/models': 'deployModel',
   'PUT /api/v1/models/:modelName': 'updateModel',
@@ -27,7 +30,7 @@ const ACTION_NAMES: Readonly<Record<string, string>> = {
   'POST /api/v1/models/:modelName/start': 'startModel',
   'POST /api/v1/models/:modelName/instances': 'createModelInstance',
   'DELETE /api/v1/models/:modelName/instances/:instanceId': 'deleteModelInstance',
-  'POST /api/v1/models/:modelName/instances/:instanceId/move': 'moveModelInstance',
+  'POST /api/v1/models/:modelName/instances/:instanceId/move': MOVE_ACTION_NAME,
   'POST /api/v1/models/:modelName/instances/:instanceId/sleep': 'sleepModelInstance',
   'POST /api/v1/models/:modelName/instances/:instanceId/wake': 'wakeModelInstance',
   'POST /api/v1/catalog/refresh': 'refreshCatalog',
@@ -64,6 +67,11 @@ const NON_MUTATING_METHODS: Readonly<Record<string, true>> = {
   OPTIONS: true,
 };
 const ACTOR_HEADER = 'x-sardeenz-actor';
+/**
+ * Reserved for control-plane-initiated actions (e.g. `system:rebalancer`, ADR-045). A client
+ * never gets it: an asserted actor with this prefix is dropped and audited as `service`.
+ */
+export const SYSTEM_ACTOR_PREFIX = 'system:';
 const ACTOR_ROLES_HEADER = 'x-sardeenz-actor-roles';
 // Every value that reaches the line is attacker-controlled: header values even on an
 // authenticated request, body fields on deploy/move, and the forwarded `x-request-id`. The audit
@@ -82,7 +90,7 @@ const TARGET_KEYS = ['modelName', 'instanceId', 'id', 'workerId'] as const;
 const PARAM_SOURCE: Readonly<Record<string, 'force' | 'move' | 'deployment' | 'placement'>> = {
   deleteModel: 'force',
   stopModel: 'force',
-  moveModelInstance: 'move',
+  [MOVE_ACTION_NAME]: 'move',
   deployModel: 'deployment',
   updateModel: 'deployment',
   startWeightsPlacement: 'placement',
@@ -162,8 +170,19 @@ function emitAuditLine(app: FastifyInstance, request: FastifyRequest, reply: Fas
 export function captureAssertedActor(request: FastifyRequest): void {
   const ctx = contexts.get(request);
   if (!ctx) return;
-  const actor = capString(headerValue(request.headers[ACTOR_HEADER]) ?? '', MAX_ACTOR_LENGTH);
-  if (!actor) return;
+  const raw = headerValue(request.headers[ACTOR_HEADER]);
+  if (raw === undefined) return;
+  const stripped = capString(stripActor(raw), MAX_ACTOR_LENGTH);
+  if (!stripped || isReservedActor(stripped)) {
+    if (stripped.length > 0) {
+      request.log.warn(
+        { assertedActor: stripped },
+        'Ignoring reserved system: actor asserted by a client',
+      );
+    }
+    return;
+  }
+  const actor = stripped;
   ctx.actor = actor;
 
   const rolesHeader = headerValue(request.headers[ACTOR_ROLES_HEADER])?.slice(
@@ -187,8 +206,38 @@ export function captureAssertedActor(request: FastifyRequest): void {
 export function assertedActor(request: FastifyRequest): string {
   const ctx = contexts.get(request);
   if (ctx) return ctx.actor;
-  const actor = capString(headerValue(request.headers[ACTOR_HEADER]) ?? '', MAX_ACTOR_LENGTH);
-  return actor || SERVICE_ACTOR;
+  const raw = headerValue(request.headers[ACTOR_HEADER]);
+  return (raw === undefined ? undefined : sanitizeAssertedActor(raw)) ?? SERVICE_ACTOR;
+}
+
+/**
+ * NFKC-normalise (folds fullwidth/compatibility forms such as `ｓｙｓｔｅｍ：` to `system:`), remove
+ * control (Cc), format (Cf) and default-ignorable code points, then trim edge separators/whitespace.
+ * The header path is latin1-only, so this is belt-and-braces for non-header actor sources (e.g.
+ * persisted records replayed into an audit line).
+ */
+function stripActor(raw: string): string {
+  return raw
+    .normalize('NFKC')
+    .replace(/[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, '')
+    .replace(/^[\p{Z}\s]+|[\p{Z}\s]+$/gu, '');
+}
+
+/**
+ * Sanitise an actor identity that came from outside the control plane (header, or a persisted
+ * record replayed into an audit line): strip control/format characters (so an invisible prefix
+ * cannot disguise `system:`), trim, cap, and drop anything carrying the reserved prefix.
+ * Returns undefined when nothing usable remains; callers fall back to `service`.
+ */
+export function sanitizeAssertedActor(raw: string): string | undefined {
+  const actor = capString(stripActor(raw), MAX_ACTOR_LENGTH);
+  if (!actor || isReservedActor(actor)) return undefined;
+  return actor;
+}
+
+/** A client may never assert a reserved control-plane identity (ADR-045, decision 8). */
+function isReservedActor(actor: string): boolean {
+  return actor.toLowerCase().startsWith(SYSTEM_ACTOR_PREFIX);
 }
 
 function headerValue(value: string | string[] | undefined): string | undefined {
@@ -234,6 +283,42 @@ function buildLine(
   return line;
 }
 
+export interface SystemAuditEvent {
+  actor: string;
+  action: string;
+  target: Record<string, string>;
+  params: Record<string, unknown>;
+  requestId?: string;
+  /** `{ status }` on success; `{ error }` for a refused/failed attempt. */
+  result: { status: number } | { error: unknown };
+}
+
+/** The same field set `buildLine` produces, for an action with no HTTP request (ADR-045). */
+export function buildSystemAuditLine(event: SystemAuditEvent): Record<string, unknown> {
+  const outcome: Record<string, unknown> =
+    'error' in event.result
+      ? {
+          status:
+            event.result.error instanceof ControlPlaneError ? event.result.error.statusCode : 500,
+          reason: deriveReason(event.result.error),
+        }
+      : { status: event.result.status };
+  const target: Record<string, string> = {};
+  for (const [key, value] of Object.entries(event.target)) {
+    target[key] = capString(value, MAX_FIELD_LENGTH);
+  }
+  const line: Record<string, unknown> = { audit: true };
+  if (event.requestId !== undefined) {
+    line['requestId'] = capString(event.requestId, MAX_REQUEST_ID_LENGTH);
+  }
+  line['actor'] = capString(event.actor, MAX_ACTOR_LENGTH);
+  line['action'] = event.action;
+  line['target'] = target;
+  line['params'] = event.params;
+  line['outcome'] = outcome;
+  return line;
+}
+
 /** Fixed key set from the path; actions with no path target (`deployModel`, `triggerWake`)
  *  take `modelName` from the body, the only body field that names a target. Values are capped:
  *  path segments and body strings are caller-supplied. */
@@ -255,6 +340,24 @@ function buildTarget(request: FastifyRequest): Record<string, string> {
   return target;
 }
 
+/** The `params` of a move audit line: shared by the HTTP hook and system-initiated starts. */
+export function buildMoveAuditParams(source: {
+  targetWorkerId?: unknown;
+  targetDeviceIndices?: unknown;
+}): Record<string, unknown> {
+  const params: Record<string, unknown> = {};
+  if (typeof source.targetWorkerId === 'string') {
+    params['targetWorkerId'] = capString(source.targetWorkerId, MAX_FIELD_LENGTH);
+  }
+  const indices = source.targetDeviceIndices;
+  const isDeviceIndex = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isInteger(value);
+  if (Array.isArray(indices) && indices.every(isDeviceIndex)) {
+    params['targetDeviceIndices'] = indices.slice(0, MAX_TARGET_DEVICE_INDICES);
+  }
+  return params;
+}
+
 function buildParams(action: string, request: FastifyRequest): Record<string, unknown> {
   const source = PARAM_SOURCE[action];
   if (source === 'force') {
@@ -262,18 +365,7 @@ function buildParams(action: string, request: FastifyRequest): Record<string, un
     return { force: query['force'] === true || query['force'] === 'true' };
   }
   if (source === 'move') {
-    const body = (request.body ?? {}) as Record<string, unknown>;
-    const params: Record<string, unknown> = {};
-    if (typeof body['targetWorkerId'] === 'string') {
-      params['targetWorkerId'] = capString(body['targetWorkerId'], MAX_FIELD_LENGTH);
-    }
-    const indices = body['targetDeviceIndices'];
-    const isDeviceIndex = (value: unknown): value is number =>
-      typeof value === 'number' && Number.isInteger(value);
-    if (Array.isArray(indices) && indices.every(isDeviceIndex)) {
-      params['targetDeviceIndices'] = indices.slice(0, MAX_TARGET_DEVICE_INDICES);
-    }
-    return params;
+    return buildMoveAuditParams(request.body ?? {});
   }
   if (source === 'deployment') {
     const body = (request.body ?? {}) as Record<string, unknown>;

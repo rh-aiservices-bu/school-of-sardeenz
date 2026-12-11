@@ -10,6 +10,7 @@ import type { DiscoveryOutcome, WorkerPoolService } from './worker-pool.js';
 import type { DeviceBudget, MemoryBudgetService } from './memory-budget.js';
 import type { RoutingMapService } from './routing-map.js';
 import type { NotificationService } from './notification.js';
+import type { MoveInitiationService } from './move-initiation.js';
 import type { InstanceRepository } from './instance-repository.js';
 import type { ModelRepository } from './model-repository.js';
 import type { StartupLogCaptureService } from './startup-log-capture.js';
@@ -245,6 +246,9 @@ export class ReconciliationService {
     private readonly modelImport?: {
       syncLeadership(isLeader: boolean): Promise<void>;
     },
+    // #416 (ADR-045): starts a move with the route's exact behaviour. Optional like the
+    // collaborators above; nothing calls it until the rebalancer step (#421).
+    private readonly moveInitiation?: MoveInitiationService,
   ) {
     this.clusterEventsChannel = redisKey(keyPrefix, CLUSTER_EVENTS_CHANNEL);
   }

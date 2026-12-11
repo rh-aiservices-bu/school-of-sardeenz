@@ -9,6 +9,7 @@ import {
   type ModelLifecycleState,
 } from '@sardeenz/types';
 
+import { sanitizeAssertedActor } from '../utils/audit-log.js';
 import { redisKey, type Redis } from '../clients/redis.js';
 import { ControlPlaneError, type ImportBlocker } from '../errors.js';
 import type { NormalizedImportEntry } from './model-import-document.js';
@@ -498,7 +499,7 @@ export class ModelImportService {
           audit: true,
           action: 'startModelImport',
           phase: 'terminal',
-          actor: record.actor ?? SERVICE_ACTOR,
+          actor: (record.actor && sanitizeAssertedActor(record.actor)) || SERVICE_ACTOR,
           importId,
           state: record.status.state,
           counts: {

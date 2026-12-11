@@ -19,6 +19,7 @@ import type { WeightsPlacementService } from '../services/weights-placement.js';
 import type { ModelImportService } from '../services/model-import.js';
 import type { ProxyProtocolsService } from '../services/proxy-protocols.js';
 import type { MoveOrchestrationService } from '../services/move-orchestration.js';
+import type { MoveInitiationService } from '../services/move-initiation.js';
 import type { RunnerClient } from '../clients/runner.js';
 import type { WorkerClient } from '../clients/worker.js';
 import type { StartupLogRepository } from '../services/startup-log-repository.js';
@@ -37,6 +38,8 @@ export interface RouteDeps {
   sleepWake: SleepWakeService;
   deployOrchestration: DeployOrchestrationService;
   moveOrchestration: MoveOrchestrationService;
+  /** #416 seam: bound by `registerModelRoutes`; optional so cast-built test deps need not wire it. */
+  moveInitiation?: MoveInitiationService;
   leaderElection: LeaderElectionService;
   notifications: NotificationService;
   catalogService: CatalogService;
