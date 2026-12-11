@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Rebalancing verification gates (M29, #424).** A new blocking integration file,
+  `rebalancing-failover.integration.test.ts`, runs five scenarios over two control-plane graphs
+  sharing one Postgres/Valkey (ADR-037 two-graph harness): an automatic move resumed and settled
+  `APPLIED` by the new leader after a mid-transaction leader change, a dismissal that survives a
+  leader change until its episode closes, a mode change on a follower obeyed by the leader's next
+  tick, mode `off` writing nothing on either graph, and the balancer running before the ADR-029
+  pool-pressure stop in one tick with the record settling instead of hanging. The CI
+  executed-count gate now covers 92 integration tests. New `docs/project/m29-rebalancing-gate.md`:
+  the CI gate, a stub-worker dev recipe (advisory apply, no-target, automatic) with captured output
+  and dashboard screenshots, and the owner-run GPU cluster procedure (physical and pool triggers,
+  mixed vLLM/MLServer fleet, no target, threshold tuning).
+
 - **Dashboard Rebalancing page (M29, #422).**
   - **BFF routes:**
     - `GET /api/rebalancing` requires `admin-readonly`.
