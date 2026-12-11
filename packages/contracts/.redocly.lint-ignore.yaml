@@ -11,10 +11,6 @@
 # ProxyProtocolSet — reachable over Redis (`{prefix}:proxy:protocols`), not
 # HTTP. Written by the proxy at startup and read by the control plane's
 # catalog-import forward-compat guard, so no path can $ref it (see issue #125).
-#
-# RebalanceStateChangedData — documents the `data` payload of the
-# REBALANCE_STATE_CHANGED cluster event. ClusterEvent.data deliberately stays a
-# generic object, so no schema property can $ref it.
 
 specs/proxy-control-plane.yaml:
   no-unused-components:

@@ -13,6 +13,10 @@
 # `... and on(pod) (sardeenz_control_plane_leader_is_leader == 1)`. Counters need no gate: a
 # follower's counters simply stop incrementing and contribute 0 to rate()/increase().
 #
+# Rebalancing gauges (`rebalance_breaker_open`, `rebalance_pressured_devices`) are zero-initialised
+# and zeroed on followers every tick, so they are not leader-only in the sense above; the breaker
+# rule still reads the leader's series, and only while the effective mode is `automatic`.
+#
 # Runbook links point at the operator page's fixed anchors (docs/usage/operations.md).
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -374,6 +378,48 @@ spec:
               are not keeping up. No series means no worker reports a pool: feature off, silent by
               design.
             runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#memory-pool-pressure
+        # The breaker pauses only automatic starts, so the rule reads the leader's gauge while the
+        # leader's effective mode is `automatic`; the mode gauge reads `off` while the settings store
+        # is unreachable. A feature-off (or advisory) cluster stays silent.
+        - alert: SardeenzControlPlaneRebalanceBreakerOpen
+          expr: >-
+            max(sardeenz_control_plane_rebalance_breaker_open
+              and on(pod) (sardeenz_control_plane_leader_is_leader == 1)
+              and on(pod) (sardeenz_control_plane_rebalance_mode{mode="automatic"} == 1)) == 1
+          for: 5m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: Automatic rebalancing paused by its failure breaker
+            description: >-
+              SARDEENZ_REBALANCE_BREAKER_THRESHOLD (default 3) consecutive automatic moves failed,
+              so the leader starts no automatic move until SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS
+              (default 1800 s) after the last failure. A failed move is cleaned up by the move
+              transaction with its source still serving, and recommendations can still be applied
+              by hand. Read the FAILED records' failureReason in GET /api/v1/rebalancing.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#automatic-rebalancing
+        # A counter (no leader gate): +1 once per pressure episode for which no model could be
+        # relocated. It never increments in mode `off`, so a feature-off cluster stays silent.
+        - alert: SardeenzControlPlaneRebalanceNoTarget
+          expr: >-
+            sum by (signal) (increase(sardeenz_control_plane_rebalance_recommendations_total{outcome="no_target"}[30m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: A shared GPU is under memory pressure and no model can be moved off it
+            description: >-
+              A pressure episode opened on a shared GPU (signal label) and no candidate model could
+              be placed on another GPU within the release target. Nothing is stopped: automatic
+              rebalancing never stops or evicts. GET /api/v1/rebalancing lists the device with
+              remedy no-target; free or add capacity elsewhere, allow a candidate (allowAutoMove,
+              minimum active age, cooldowns), or move or stop a model by hand.
+              The counter increments once per episode, so this alert resolves about 30 minutes
+              after the increment even if the device is still pressured with no target; check
+              GET /api/v1/rebalancing before assuming relief.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#automatic-rebalancing
         - alert: SardeenzControlPlaneWakeSlow
           expr: >-
             histogram_quantile(0.95, sum by (le) (rate(sardeenz_control_plane_wake_duration_seconds_bucket[15m]))) > 120

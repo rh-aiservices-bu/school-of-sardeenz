@@ -41,7 +41,7 @@ function assert(condition, message) {
 
 /** The real rule set with three expressions pointed at the fixture metrics. Pointing rules at the
  * fixtures is what makes the literals matter (an unreferenced literal proves nothing), and swapping
- * expressions one-for-one keeps the alert count at 24 so the count guard stays silent. */
+ * expressions one-for-one keeps the alert count at 26 so the count guard stays silent. */
 function fixtureRules() {
   const rewrites = [
     [
@@ -299,7 +299,7 @@ try {
           `${result.stderr || result.stdout}`,
       );
       assert(
-        result.stdout.includes('verified 24 alerts, 19 metrics'),
+        result.stdout.includes('verified 26 alerts, 22 metrics'),
         `${name}: green fixture must resolve through the real rule set: ${result.stdout}`,
       );
       return;

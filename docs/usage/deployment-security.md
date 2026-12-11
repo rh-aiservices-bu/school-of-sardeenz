@@ -200,7 +200,7 @@ is **replaced**, not truncated, so it can neither inject log content nor inflate
 
 Request bodies, `engineArgs`/`engineConfig`, model paths, `Authorization` headers and tokens are
 never included. `params` is built from a per-action allowlist (`force`; `targetWorkerId` +
-`targetDeviceIndices`; `runnerType` + `requiredMemory`), and `target` from the path parameters
+`targetDeviceIndices`; `runnerType` + `requiredMemory` + the boolean `allowAutoMove` on deploy; the rebalancing `mode`), and `target` from the path parameters
 (plus `modelName` for the two body-only actions, deploy and the proxy wake trigger), so credentials
 that end up in a deploy body cannot leak into the audit trail.
 

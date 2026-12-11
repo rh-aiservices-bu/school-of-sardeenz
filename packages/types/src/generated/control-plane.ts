@@ -4609,7 +4609,12 @@ export interface operations {
                     "application/json": components["schemas"]["RebalanceConflictErrorResponse"];
                 };
             };
-            /** @description The shared rebalancing ledger could not be read or written, or a corrupt active source endpoint */
+            /**
+             * @description The shared rebalancing ledger could not be read or written; a corrupt active source
+             *     endpoint; or the move started but the record could not be updated afterwards
+             *     (`code: INTERNAL_ERROR`, `details.replacementInstanceId`): the move is running, so do
+             *     not retry.
+             */
             500: {
                 headers: {
                     [name: string]: unknown;

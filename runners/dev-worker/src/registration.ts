@@ -239,7 +239,9 @@ export class WorkerRegistration {
   // genuinely unavailable) rather than ever throwing out of report-building. reportedAt is always
   // set, in every mode, since it's what the control plane uses to judge staleness even for a stub
   // worker with no NVML measurement at all. `source` states which of the two paths produced the
-  // report (`nvml` only when every advertised device was NVML-sampled; see ADR-045 Decision 1).
+  // report (`nvml` only when the advertised fleet itself was NVML-detected and every advertised
+  // device was NVML-sampled in this report — a configured fleet is always `simulated`; see ADR-045
+  // Decision 1).
   private async buildMemoryReport(): Promise<Record<string, unknown>> {
     const [measured, kvCache] = await Promise.all([
       this.measuredProvider ? this.measuredProvider().catch(() => null) : Promise.resolve(null),
@@ -249,7 +251,8 @@ export class WorkerRegistration {
     ]);
     const measuredByDevice = new Map(measured?.devices.map((d) => [d.deviceIndex, d]) ?? []);
 
-    // ADR-045 Decision 1 (#419): `nvml` only when THIS report's figures all came from an NVML
+    // ADR-045 Decision 1 (#419): `nvml` only when the advertised fleet was NVML-detected
+    // (`fleetMeasured`; a configured fleet never is) and THIS report's figures all came from an NVML
     // sample — a provider that is absent, resolved null, threw, or left any advertised device to
     // the ledger fallback below makes the whole report `simulated`. Decided per report, so a tick
     // whose NVML read fails is stamped `simulated` even on an NVML host. kvCache is unaffected.

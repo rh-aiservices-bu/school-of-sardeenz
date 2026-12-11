@@ -63,7 +63,7 @@ export interface WorkerMemoryReport {
   /** Always present post-doctrine: NVML-attributed in NVML mode, ledger-simulated otherwise. */
   instances: WorkerMemoryReportInstance[];
   reportedAt?: string;
-  /** Report-level provenance (#419): `nvml` only when every device was NVML-sampled. */
+  /** Report-level provenance (#419): `nvml` only when the fleet was NVML-detected and every device was NVML-sampled. */
   source?: 'nvml' | 'simulated';
 }
 

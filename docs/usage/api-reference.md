@@ -31,6 +31,27 @@ The dashboard BFF exposes its own `/api/*` surface (auth, events, metrics, catal
 relay) for the frontend only; it is documented in
 [`docs/architecture/components/dashboard.md`](../architecture/components/dashboard.md).
 
+## Rebalancing routes and fields
+
+Automatic GPU rebalancing ([ADR-045](../architecture/adrs/adr-045-pressure-driven-automatic-moves.md))
+adds four `control-plane.yaml` routes, all on the shared `SARDEENZ_API_TOKEN`; the operator view is in
+[`operations.md`](operations.md#automatic-rebalancing).
+
+| Route                                                                                | Leader-gated | Success                         | Notable errors                                                                                                                                          |
+| ------------------------------------------------------------------------------------ | ------------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/rebalancing`                                                            | no           | `200` `RebalancingStatus`       | `500`, `503 DATABASE_ERROR` (settings store unreachable)                                                                                                |
+| `PUT /api/v1/rebalancing/mode` (body `{"mode": "off" \| "advisory" \| "automatic"}`) | no           | `200` `RebalancingSettings`     | `400 INVALID_REQUEST`; `503 DATABASE_ERROR` (nothing stored)                                                                                            |
+| `POST /api/v1/rebalancing/recommendations/{recommendationId}/apply`                  | yes          | `202` `RebalanceRecommendation` | `409` (`recommendation-not-proposed` or a move refusal), `404`, `400`, `503 NOT_LEADER`/`PLACEMENT_FAILED`; `500` after the move started (do not retry) |
+| `POST /api/v1/rebalancing/recommendations/{recommendationId}/dismiss`                | yes          | `200` `RebalanceRecommendation` | `409 recommendation-not-proposed`, `404`, `400`, `500` (ledger unreadable), `503 NOT_LEADER`                                                            |
+
+The mode write and the two actions are audited (`setRebalancingMode`,
+`applyRebalanceRecommendation`, `dismissRebalanceRecommendation`); state changes are announced as the
+`REBALANCE_STATE_CHANGED` cluster event. Each model configuration carries `allowAutoMove` (boolean,
+default `true`): accepted on `POST /api/v1/models`, optional on `PUT /api/v1/models/{modelName}`
+(absent keeps the stored value), returned on model detail, and carried in model export/import
+documents (omitted when `true`). `GET /api/v1/cluster/memory` reports `memorySource` per worker
+(`nvml`, `simulated`, or absent for unknown); only `nvml` figures can trigger a move.
+
 ## Proxy request limits
 
 The proxy buffers each inference request body before routing it, capped by

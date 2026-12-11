@@ -128,19 +128,20 @@ The frontend never constructs PromQL queries. The BFF owns the query templates a
 
 ### Route structure
 
-| Path                 | Component          | View                                                                              |
-| -------------------- | ------------------ | --------------------------------------------------------------------------------- |
-| `/`                  | `ClusterOverview`  | Cluster health dashboard (landing page)                                           |
-| `/models`            | `ModelList`        | Model management table (configured models, running or not) with filtering/sorting |
-| `/models/deploy`     | `ModelDeploy`      | Deploy form (full page)                                                           |
-| `/models/:modelName` | `ModelDetail`      | Model detail with progress/error display                                          |
-| `/workers`           | `WorkersPage`      | Fleet: worker table and measured GPU placement as URL-backed tabs                 |
-| `/workers/:workerId` | `WorkerDetail`     | Per-worker GPU memory breakdown                                                   |
-| `/gpu-memory`        | — (redirect)       | Redirects to `/workers?tab=placement`                                             |
-| `/catalog`           | `RunnerCatalog`    | Runner catalog: browse and import runner SIFs                                     |
-| `/playground`        | `Playground`       | Chat playground against the inference endpoint (admin only; lazy chunk)           |
-| `/metrics`           | `MetricsDashboard` | Prometheus-backed performance charts (lazy chunk)                                 |
-| `/weights`           | `WeightsPage`      | Weights placement directory, provenance and admin-gated detail (ADR-042)          |
+| Path                 | Component          | View                                                                                                                             |
+| -------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `/`                  | `ClusterOverview`  | Cluster health dashboard (landing page)                                                                                          |
+| `/models`            | `ModelList`        | Model management table (configured models, running or not) with filtering/sorting                                                |
+| `/models/deploy`     | `ModelDeploy`      | Deploy form (full page)                                                                                                          |
+| `/models/:modelName` | `ModelDetail`      | Model detail with progress/error display                                                                                         |
+| `/workers`           | `WorkersPage`      | Fleet: worker table and measured GPU placement as URL-backed tabs                                                                |
+| `/workers/:workerId` | `WorkerDetail`     | Per-worker GPU memory breakdown                                                                                                  |
+| `/gpu-memory`        | — (redirect)       | Redirects to `/workers?tab=placement`                                                                                            |
+| `/catalog`           | `RunnerCatalog`    | Runner catalog: browse and import runner SIFs                                                                                    |
+| `/playground`        | `Playground`       | Chat playground against the inference endpoint (admin only; lazy chunk)                                                          |
+| `/metrics`           | `MetricsDashboard` | Prometheus-backed performance charts (lazy chunk)                                                                                |
+| `/weights`           | `WeightsPage`      | Weights placement directory, provenance and admin-gated detail (ADR-042)                                                         |
+| `/rebalancing`       | `RebalancingPage`  | Automatic GPU rebalancing (ADR-045): mode switch, devices under pressure, recommendations with apply/dismiss (writes need admin) |
 
 ### State management
 
@@ -266,17 +267,19 @@ completions, model logs) are deliberately untimed.
 
 ### Fallback coverage
 
-| Route                       | Fallback | Degraded behavior                           |
-| --------------------------- | -------- | ------------------------------------------- |
-| `GET /api/models`           | Redis    | Full model list, may be stale               |
-| `GET /api/models/:name`     | Redis    | Full model detail, may be stale             |
-| `GET /api/workers`          | Redis    | Worker list, may be stale                   |
-| `GET /api/workers/:id`      | Redis    | Worker detail, may be stale                 |
-| `GET /api/cluster/status`   | Redis    | Aggregate status, may be stale              |
-| `GET /api/cluster/memory`   | Redis    | Per-device memory, may be stale             |
-| `GET /api/metrics/*`        | None     | Metrics unavailable (Prometheus dependency) |
-| `GET /api/events`           | None     | SSE stream disconnected                     |
-| `POST/DELETE /api/models/*` | None     | Mutating operations fail with 502           |
+| Route                         | Fallback | Degraded behavior                                  |
+| ----------------------------- | -------- | -------------------------------------------------- |
+| `GET /api/models`             | Redis    | Full model list, may be stale                      |
+| `GET /api/models/:name`       | Redis    | Full model detail, may be stale                    |
+| `GET /api/workers`            | Redis    | Worker list, may be stale                          |
+| `GET /api/workers/:id`        | Redis    | Worker detail, may be stale                        |
+| `GET /api/cluster/status`     | Redis    | Aggregate status, may be stale                     |
+| `GET /api/cluster/memory`     | Redis    | Per-device memory, may be stale                    |
+| `GET /api/metrics/*`          | None     | Metrics unavailable (Prometheus dependency)        |
+| `GET /api/events`             | None     | SSE stream disconnected                            |
+| `GET /api/rebalancing`        | None     | Rebalancing status unavailable (no Redis fallback) |
+| `PUT/POST /api/rebalancing/*` | None     | Mode change, apply and dismiss fail                |
+| `POST/DELETE /api/models/*`   | None     | Mutating operations fail with 502                  |
 
 ### Health probes
 
@@ -305,7 +308,7 @@ In production (`NODE_ENV=production`), the BFF serves the frontend's static asse
 | `SARDEENZ_PROMETHEUS_CA_PATH`                             | _(empty)_                                                | PEM CA bundle used to validate the Prometheus endpoint's TLS certificate                                                                                                                                                                                                                                                                                                                   |
 | `SARDEENZ_PROMETHEUS_TENANT_NAMESPACE`                    | _(empty)_                                                | Sent as the `namespace` query parameter on every Prometheus request (Thanos Querier tenancy)                                                                                                                                                                                                                                                                                               |
 | `SARDEENZ_INFERENCE_URL`                                  | `http://localhost:8080`                                  | Proxy inference base URL used by the Playground                                                                                                                                                                                                                                                                                                                                            |
-| `SARDEENZ_INFERENCE_API_KEY`                              | _(empty)_                                                | The proxy's optional static inference key (the same `sardeenz-service-tokens` Secret key the proxy reads as `SARDEENZ_PROXY_INFERENCE_API_KEY`, #332). Held server-side only — `InferenceClient` sends the first key of the comma-separated rotation list as the bearer token; the browser never sees it. Empty = the proxy key is disabled and no header is sent                                                                                                                                                                                                                             |
+| `SARDEENZ_INFERENCE_API_KEY`                              | _(empty)_                                                | The proxy's optional static inference key (the same `sardeenz-service-tokens` Secret key the proxy reads as `SARDEENZ_PROXY_INFERENCE_API_KEY`, #332). Held server-side only — `InferenceClient` sends the first key of the comma-separated rotation list as the bearer token; the browser never sees it. Empty = the proxy key is disabled and no header is sent                          |
 | `SARDEENZ_REPO_STATS_URL`                                 | GitHub API URL for `rh-aiservices-bu/school-of-sardeenz` | Repo API URL polled for the sidebar star/fork counts; empty string disables the lookup                                                                                                                                                                                                                                                                                                     |
 | `SARDEENZ_BFF_MAX_CONCURRENT_INFERENCE_REQUESTS_PER_USER` | `4`                                                      | Maximum active chat-completions responses for one identity, per BFF replica                                                                                                                                                                                                                                                                                                                |
 | `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS`                        | `20000`                                                  | Timeout in ms for the BFF's buffered JSON upstream calls (control plane, Prometheus, inference health). Must stay above the longest bounded operation it drives — the control plane's own 15 s catalog-source fetch — otherwise slow-but-valid catalog refreshes 504 at the BFF after the control plane already succeeded. Streaming routes (SSE, chat completions, model logs) are exempt |
@@ -425,16 +428,18 @@ The frontend uses **react-i18next** with a namespace-per-page pattern.
 
 ### Namespaces
 
-| Namespace    | Pages / components                                                       |
-| ------------ | ------------------------------------------------------------------------ |
-| `common`     | Shared strings: nav labels, action names, status labels, degraded banner |
-| `cluster`    | Cluster Overview page                                                    |
-| `models`     | Model List, Model Detail, Model Deploy pages                             |
-| `workers`    | Worker List, Worker Detail pages                                         |
-| `metrics`    | Metrics Dashboard page                                                   |
-| `auth`       | Login page, OAuth callback page                                          |
-| `catalog`    | Runner Catalog page                                                      |
-| `playground` | Playground page                                                          |
+| Namespace     | Pages / components                                                       |
+| ------------- | ------------------------------------------------------------------------ |
+| `common`      | Shared strings: nav labels, action names, status labels, degraded banner |
+| `cluster`     | Cluster Overview page                                                    |
+| `models`      | Model List, Model Detail, Model Deploy pages                             |
+| `workers`     | Worker List, Worker Detail pages                                         |
+| `metrics`     | Metrics Dashboard page                                                   |
+| `auth`        | Login page, OAuth callback page                                          |
+| `catalog`     | Runner Catalog page                                                      |
+| `weights`     | Weights page                                                             |
+| `rebalancing` | Rebalancing page                                                         |
+| `playground`  | Playground page                                                          |
 
 ### Configuration
 

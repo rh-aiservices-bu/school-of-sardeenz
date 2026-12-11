@@ -98,6 +98,38 @@ spec:
               value: '75'
             - name: SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS
               value: '3'
+            # ADR-045 (M29): automatic GPU rebalancing. The mode is a runtime setting (dashboard
+            # Rebalancing page or PUT /api/v1/rebalancing/mode, stored in Postgres); DEFAULT_MODE is
+            # only what applies while no mode is stored, and ships 'off' so an upgrade moves nothing.
+            # Thresholds are integer percents 1-100 of measured (NVML) device memory or of the
+            # kvcached pool; each release target must stay below its threshold, and the pool
+            # threshold below SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT while the stop above is
+            # enabled (all cross-checked at boot, whatever the mode). Debounce 1-60 leader ticks;
+            # min-active and cooldowns 0-86400 s (0 disables a cooldown); breaker 1-100 consecutive
+            # failed automatic moves, paused for a 1-86400 s window. The dev-only simulated-telemetry
+            # opt-in must never be set in these manifests.
+            - name: SARDEENZ_REBALANCE_DEFAULT_MODE
+              value: 'off'
+            - name: SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT
+              value: '80'
+            - name: SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT
+              value: '70'
+            - name: SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT
+              value: '80'
+            - name: SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT
+              value: '70'
+            - name: SARDEENZ_REBALANCE_DEBOUNCE_TICKS
+              value: '3'
+            - name: SARDEENZ_REBALANCE_MIN_ACTIVE_SECS
+              value: '300'
+            - name: SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS
+              value: '900'
+            - name: SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS
+              value: '1800'
+            - name: SARDEENZ_REBALANCE_BREAKER_THRESHOLD
+              value: '3'
+            - name: SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS
+              value: '1800'
             - name: SARDEENZ_API_TOKEN
               valueFrom:
                 secretKeyRef:

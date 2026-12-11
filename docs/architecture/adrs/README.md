@@ -18,7 +18,7 @@
 - [ADR-016](adr-016-sif-worker-security-posture.md) — Worker Security Posture for SIF Execution _(extended by ADR-032)_
 - [ADR-017](adr-017-runner-image-pipeline.md) — Runner Image Build and Supply Chain _(amended by ADR-018; extended by ADR-040)_
 - [ADR-018](adr-018-runner-catalog-oras-distribution.md) — Runner Catalog and ORAS Distribution _(amends ADR-017)_
-- [ADR-019](adr-019-logical-model-vs-instance-split.md) — Logical Model vs. Instance Split _(refines ADR-014)_
+- [ADR-019](adr-019-logical-model-vs-instance-split.md) — Logical Model vs. Instance Split _(refines ADR-014; extended by ADR-045)_
 - [ADR-020](adr-020-config-name-vs-served-model-name.md) — Configuration Name vs. Served Model Name _(refines ADR-019; amended by ADR-021)_
 - [ADR-021](adr-021-protocol-family-path-prefixes.md) — Protocol-Family Path Prefixes for Multi-Protocol Runners _(amends ADR-020)_
 - [ADR-022](adr-022-fail-closed-service-tokens.md) — Service Tokens Fail Closed; the Dev Opt-Out Is a Dev-Only Escape Hatch _(extends ADR-013; extended by ADR-035)_
@@ -28,7 +28,7 @@
 - [ADR-026](adr-026-vap-activation-labeled-namespace.md) — The VAP Module-Guard Activates by Shipping the Labeled Namespace _(completes ADR-017's deferred mechanism choice)_
 - [ADR-027](adr-027-shim-memory-device-scope.md) — Shim Memory Figures Are Device-Scope Observations, Not Attributions _(extends ADR-010/ADR-011)_
 - [ADR-028](adr-028-drain-signal-semantics.md) — The Drain Signal Is Two-Valued: Unknown Never Means Drained _(extends ADR-010)_
-- [ADR-029](adr-029-colocation-hold-and-pressure-stop.md) — Co-location Keeps Sleep's Hold, and Pressure Evicts by Stopping _(extends ADR-011/ADR-014; amends ADR-011)_
+- [ADR-029](adr-029-colocation-hold-and-pressure-stop.md) — Co-location Keeps Sleep's Hold, and Pressure Evicts by Stopping _(extends ADR-011/ADR-014; amends ADR-011; amended by ADR-045)_
 - [ADR-030](adr-030-platform-image-signing-and-scanning.md) — Platform Images Are Digest-Pinned, Trivy-Gated and Cosign-Signed in CI _(clarifies ADR-017; amended by ADR-036)_
 - [ADR-031](adr-031-in-namespace-plaintext-traffic.md) — In-Namespace Traffic Is Plaintext by Design at This Stage _(extends ADR-022/ADR-025; amended by ADR-041)_
 - [ADR-032](adr-032-pickle-weights-refusal.md) — Pickle-Based Weights Are Refused at Runner Startup, With a Per-Model Opt-In _(extends ADR-016; amended 2026-11-30, #370)_
@@ -44,4 +44,4 @@
 - [ADR-042](adr-042-weights-placement.md) — The Control Plane Is the Only Writer of the Weights Claim, Through a Digest-Pinned Single-Layer Tar _(amends ADR-022; extends ADR-032)_
 - [ADR-043](adr-043-proven-vanished-worker-row-retirement.md) — A Proven-Vanished Worker Retires Its Instances' Ledger Rows _(amends ADR-038; applied by ADR-044)_
 - [ADR-044](adr-044-owned-error-teardown-scope.md) — Vanished-Worker Teardown Admits Only the ERROR Records It Owns; Ownership Is Instance-Scoped _(refines ADR-019; applies ADR-043)_
-- [ADR-045](adr-045-pressure-driven-automatic-moves.md) — Memory Pressure on a Shared GPU Is Relieved by Moving a Model First; the Mode Is a Runtime Setting _(proposed; extends ADR-011/ADR-019; amends ADR-029)_
+- [ADR-045](adr-045-pressure-driven-automatic-moves.md) — Memory Pressure on a Shared GPU Is Relieved by Moving a Model First; the Mode Is a Runtime Setting _(extends ADR-011/ADR-019; amends ADR-029)_

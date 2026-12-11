@@ -46,11 +46,13 @@ const defaultSourceRoot = repositoryRoot;
 const runbookBase = 'https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/';
 const operationsPagePath = join(repositoryRoot, 'docs/usage/operations.md');
 
-/** The alert set size (#341): 13 proxy rules + 11 control-plane rules. Bumping this constant is
- * part of deliberately adding or removing a rule — a truncated extraction otherwise reads green. */
-const expectedAlerts = 24;
+/** The alert set size (#341): 13 proxy rules + 13 control-plane rules (two rebalancing rules since
+ * M29, #423). Bumping this constant is part of deliberately adding or removing a rule — a truncated
+ * extraction otherwise reads green. */
+const expectedAlerts = 26;
 
-/** #250's fixed anchors — the only runbook links this rule set may use. */
+/** #250's fixed anchors (plus M29's `automatic-rebalancing`, #423) — the only runbook links this
+ * rule set may use. */
 const anchors = [
   'upgrade-and-migration-order',
   'readiness',
@@ -61,6 +63,7 @@ const anchors = [
   'admin-listener-and-metrics',
   'proxy-saturation-and-parking-rejections',
   'memory-pool-pressure',
+  'automatic-rebalancing',
   'routing-map-health',
   'following-a-request-id',
 ];

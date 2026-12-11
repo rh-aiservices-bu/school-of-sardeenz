@@ -102,10 +102,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `GET /api/v1/rebalancing` returns the settings, the `pressure-relief` policy with its default
   thresholds, a closed breaker and empty episode and recommendation lists (#421 completes it);
   `PUT /api/v1/rebalancing/mode` is served by any replica, audited as `setRebalancingMode`, and emits
-  `REBALANCE_STATE_CHANGED` (`mode-changed`) plus an info notification. Both answer `503
-  DATABASE_ERROR` when Postgres is unreachable, and the reconciliation tick then freezes rebalancing
-  (#421). The `sardeenz_control_plane_rebalance_mode{mode}` gauge is refreshed every tick on every
-  replica. No balancing behaviour yet (#421).
+  `REBALANCE_STATE_CHANGED` (`mode-changed`) plus an info notification. Both answer
+  `503 DATABASE_ERROR` when Postgres is unreachable, and the reconciliation tick then freezes
+  rebalancing (#421). The `sardeenz_control_plane_rebalance_mode{mode}` gauge is refreshed every
+  tick on every replica. No balancing behaviour yet (#421).
 
 - **Worker memory reports state their source (M29, #419).** The worker stamps each
   `WorkerMemoryReport` with `source: nvml` only when its device fleet was itself detected by NVML
@@ -129,12 +129,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   additive; types are regenerated, and no route or behaviour exists yet (#416–#422). No Rust mirror
   is affected.
 
-- **ADR-045 (proposed) records the design for automatic GPU rebalancing (M29).** When a shared GPU
-  comes under measured memory pressure the control plane will relocate one model with the existing
-  move transaction instead of waiting for the pool-pressure stop: NVML usage is the primary signal
-  and the kvcached pool ratio a secondary one, the smallest sufficient model moves to the GPU with
-  the most free memory, and an administrator picks `off`, `advisory` or `automatic` at runtime.
-  Design only; nothing is implemented yet.
+- **Automatic GPU rebalancing (ADR-045, M29, #415–#424).** A leader-only rebalancer relieves
+  measured memory pressure (NVML device ratio, kvcached pool ratio) on a shared GPU by moving one
+  model with the existing make-before-break move transaction; it never stops, sleeps or evicts a
+  model and runs before the opt-in pool-pressure stop. The mode is a runtime setting stored in
+  Postgres — `off` (shipped default), `advisory` (recommendations an administrator applies or
+  dismisses) or `automatic` — changed on the new Rebalancing dashboard page or
+  `PUT /api/v1/rebalancing/mode`. ADR-045 is accepted. Eleven `SARDEENZ_REBALANCE_*` variables ship
+  in the control-plane manifest with defaults (mode `off`); the dev-only
+  `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY` is never set in `deployment/**`. Two alerts
+  (`SardeenzControlPlaneRebalanceBreakerOpen`, `SardeenzControlPlaneRebalanceNoTarget`) join the
+  Prometheus rules with runbook entries. Upgrade note: the pool-threshold cross-check runs whatever
+  the mode, so an installation running the pool-pressure stop at 80% or lower must lower
+  `SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT` before upgrading; workers older than this release send
+  no `source` and are not acted on until rolled. Operator guide:
+  `docs/usage/operations.md#automatic-rebalancing` (#423).
 
 - **Models can be exported and imported as a YAML or JSON document.** The Models page gains an **Export** menu (YAML or JSON; configuration only — no lifecycle state, instances, placement or measured memory) and an admin **Import** dialog. An import validates the whole document, every weights path and every model it would destroy before touching anything, then either merges (per-`modelName`: keep and skip, or stop-delete-recreate) or replaces every model. Imported models are restored as stopped configuration — they are not started automatically. Import runs as a leader-owned asynchronous job with a shared, replica-safe status ledger (poll `GET /api/v1/model-imports/{importId}`; a leader change resolves it to `INTERRUPTED` and never lets the interrupted job resume mutating, not even when its own replica regains the lease before the in-flight teardown returns), duplicates are decided on the configuration name only, and failures after execution starts are reported per operation and never rolled back. A second
   submission while one runs answers `409` with that job's id and the dialog opens its progress; an
