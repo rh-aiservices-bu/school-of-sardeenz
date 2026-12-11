@@ -26,9 +26,7 @@ or a workstation if the original environment is lost. It is refreshed as work pr
 | #422  | integrated, accepted (live end-to-end verified)                                                                             | `a1d5b59`            |
 | #421  | integrated, accepted (lead to ratify O27)                                                                                   | `aaffa95`            |
 | #423  | ACCEPTED (r1: deploy PASS; conformance M1 = process-only O27 PR blocker, lows fixed in `39e341f`, no r2 run); verified PASS | `e49cc16`            |
-| #424  | built (`3629221` on `feat/424-rebalancing-verification`, not pushed); in review; part 3 owner-run                           | —                    |
-
-> **#424 safeguard:** its unmerged commit is saved as `patches/000*.patch` (base `78c901b`). To resume elsewhere: `git worktree add .claude/worktrees/issue-424 -b feat/424-rebalancing-verification 78c901b && git -C .claude/worktrees/issue-424 am ../../../docs/project/m29-handoff/patches/000*.patch`.
+| #424  | integrated (review r3 PASS after 2 fix rounds; lows L-a..L-d deferred); verifying; part 3 owner-run                         | `da4b14f`            |
 
 ## Running the integration suite locally
 

@@ -32,3 +32,10 @@
 2. Consolidate CHANGELOG: fold #415, #417–#422 per-issue entries into the consolidated ADR-045 entry (several now false: "no route or behaviour exists yet", "No balancing behaviour yet"); keep #416 `system:`-actor change as its own `### Changed` entry; add dev merge hash (O41) when known.
 3. Re-check "verified by #424" claims in ADR-045, AGENTS.md, status.md, CHANGELOG once #424 is integrated.
 4. Pad the M29 row in docs/project/status.md (prettier); nit: root AGENTS.md "Next: … those four issues" ambiguity.
+
+## #424 deferred lows (review r3, 2026-12-11) — gate doc docs/project/m29-rebalancing-gate.md
+
+- L-a: the Gate 2 BFF check (step G) is prose; wrap it in a waitfor loop (immediate run prints 000, 200 after ~3 s).
+- L-b: step 2 failed-request rule fails any non-2xx outside the move window (load-induced 400s/timeouts before a move would FAIL); the issue only asks to record cutover failures. Owner to settle when running Gate 3.
+- L-c: step 2 "early episode recorded as no-target" wording — say to keep load on; a proposal follows once models are ACTIVE 300 s.
+- L-d: Gate 2 env table describes SARDEENZ_REBALANCE_MIN_ACTIVE_SECS as "no minimum episode age" (it filters candidates).
