@@ -7,7 +7,7 @@ Implemented on the milestone **M29: Automatic GPU Rebalancing** by [#415](https:
 (move-initiation seam), [#417](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/417) (settings store and mode API), [#418](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/418) (`allowAutoMove`), [#419](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/419)
 (memory-report source), [#420](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/420) (pressure detector and policy), [#421](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/421) (rebalancer, ledger,
 apply/dismiss, breaker), [#422](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/422) (dashboard page) and [#423](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/423) (deployment, alerts,
-documentation); verified by [#424](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/424). Details the implementation settled are folded into Decisions 1,
+documentation); verified in CI and on stub workers by [#424](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/424); the GPU cluster gate is owner-run, pending. Details the implementation settled are folded into Decisions 1,
 3, 4, 5, 6 and 7. Extends
 [ADR-011](adr-011-worker-capabilities-and-placement.md) (placement: the target of an automatic move
 is chosen by the same pipeline) and [ADR-019](adr-019-logical-model-vs-instance-split.md) (the unit

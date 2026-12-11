@@ -99,11 +99,11 @@ via #319, #248 via #320, #268 via #273). M28 "Backlog" is implemented on `milest
 merged to `dev` as `033a85a` (PR #407): #403 reaps the instances and ledger rows of a worker _proven_ absent from the pool and
 from consecutive completed `info`-key scans (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`; ADR-043/ADR-044),
 while #351/#352 (base-digest bumps blocked upstream), #356 (accepted-risk CVE re-triage) and #315
-(cluster-only SCC evaluation) stay open. M29 "Automatic GPU Rebalancing" is implemented on `milestone-M29` (#415–#423, verified by #424) with
+(cluster-only SCC evaluation) stay open. M29 "Automatic GPU Rebalancing" is implemented on `milestone-M29` (#415–#424; not yet merged to `dev`) with
 [ADR-045](docs/architecture/adrs/adr-045-pressure-driven-automatic-moves.md) accepted: a leader-only
 rebalancer relieves measured memory pressure on a shared GPU by moving one model with the existing move
 transaction — a runtime mode `off`/`advisory`/`automatic` (default `off`), never a stop or eviction
-([operator guide](docs/usage/operations.md#automatic-rebalancing)). Next: the vLLM/MLServer SIF republishes and those four issues,
+([operator guide](docs/usage/operations.md#automatic-rebalancing)); verified in CI and on stub workers by #424, GPU cluster gate owner-run, pending. Next: the vLLM/MLServer SIF republishes and the four M28 issues still open (#351/#352, #356, #315),
 plus the M23 follow-ups recorded in [`docs/project/status.md`](docs/project/status.md) (cluster-gated
 failover TTR and UWM alert load test, the accepted-CVE re-triage).
 Details and history: [`docs/project/status.md`](docs/project/status.md); full plan:

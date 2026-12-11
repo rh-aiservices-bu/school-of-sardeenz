@@ -90,7 +90,7 @@ sessions). Check that your ports are free first.
 | control plane | `SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT`                              | `50`                                                    | two 5 GiB models on a 16 GiB device = 62.5 % ≥ 50                |
 | control plane | `SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT`                         | `40`                                                    | excess over 6.4 GiB = 3.6 GiB ≤ the 5 GiB footprint (sufficient) |
 | control plane | `SARDEENZ_REBALANCE_DEBOUNCE_TICKS`                                        | `1`                                                     | act on the first pressured tick                                  |
-| control plane | `SARDEENZ_REBALANCE_MIN_ACTIVE_SECS`                                       | `0`                                                     | no minimum episode age                                           |
+| control plane | `SARDEENZ_REBALANCE_MIN_ACTIVE_SECS`                                       | `0`                                                     | candidates need no minimum time ACTIVE                           |
 | control plane | `SARDEENZ_RUNNER_CATALOG_URL`, `SARDEENZ_SIF_IMPORTER`                     | `$WT/runners.yaml`, `stub`                              | local catalog, no SIF import                                     |
 | worker        | `SARDEENZ_WORKER_MODE`                                                     | `stub`                                                  | simulated runners                                                |
 | worker        | `SARDEENZ_DEVICE_COUNT` / `SARDEENZ_DEVICE_MEMORY_GB`                      | `1` / `16`                                              | one 16 GiB device per worker                                     |
@@ -474,8 +474,15 @@ env SARDEENZ_BFF_LISTEN_ADDR=127.0.0.1:$BFF_PORT SARDEENZ_CONTROL_PLANE_URL=$CP 
 echo $! > $RUN/bff.pid
 ```
 
-Open `http://127.0.0.1:$BFF_PORT/rebalancing` (`curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:$BFF_PORT/api/rebalancing` should print `200`) (the screenshots were taken with Playwright, 1280 px wide
-at device scale factor 2).
+Check that the BFF serves the rebalancing API (bounded retry, expects `200`):
+
+```bash
+bff_ok() { [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$BFF_PORT/api/rebalancing)" = 200 ]; }
+waitfor 30 bff_ok
+```
+
+Then open `http://127.0.0.1:$BFF_PORT/rebalancing` (the screenshots were taken with Playwright,
+1280 px wide at device scale factor 2).
 
 Advisory, after step D's proposal and before the apply — the pressured device, the `Recommended`
 remedy and the PROPOSED row with Apply / Dismiss:
@@ -574,8 +581,10 @@ executed.** Issue #424 stays open until the run note
      ADR-045 D3 allows an insufficient best candidate (the largest placeable one), and a
      pool-triggered recommendation is always `sufficient: false`, so neither value is a pass or
      fail criterion. The model should agree with the D3 rule for the signal and the runner-scope
-     rows. (`SARDEENZ_REBALANCE_MIN_ACTIVE_SECS` only filters candidates; an episode that opens
-     early and yields no candidate is correct behaviour, recorded as `no-target`.)
+     rows. Keep the load on: `SARDEENZ_REBALANCE_MIN_ACTIVE_SECS` only filters candidate models by how
+     long they have been ACTIVE, so an episode that opens early may be recorded as `no-target`
+     until the models have been ACTIVE that long; the rebalancer re-decides every tick, so a
+     proposal follows once a candidate qualifies.
    - Apply the advisory proposal **before** the automatic run only if you want to test Apply on
      real GPUs; that model is then excluded for `SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS` (900 s),
      so either wait that long (and let the episode close), choose another model, or run the
@@ -589,12 +598,14 @@ executed.** Issue #424 stays open until the run note
      exactly one replacement instance exists, `ACTIVE`, on the target; the source instance is
      gone (reaped); the audit log has exactly one `actor: "system:rebalancer"` line per
      automatic move (more than one move can occur in a session). **Failed requests:**
-     neither issue #424 nor ADR-045 states a bound, so none is invented here. Record the count and
-     the status codes. Pass = every non-2xx request falls inside the window between the record's
-     `createdAt` and its `APPLIED` `updatedAt` and none occurs after the source is reaped; a
-     failure outside that window is a fail. **Flag for the
-     owner:** if a stricter bound (for example zero failed requests during cutover) is wanted,
-     state it in the run note; this recipe makes no such claim.
+     neither issue #424 nor ADR-045 states a bound, so none is invented here. Record every non-2xx
+     response and connection error with its timestamp and model. Step 2 **fails** only on a
+     5xx or connection error for the _moved_ model outside the cutover window (the record's
+     `createdAt` to its `APPLIED` `updatedAt`), or on any such error after the source is reaped.
+     Errors on other models, and load-induced 4xx/429 responses, are recorded but not judged.
+     Errors inside the window are recorded for the owner, who may state a stricter bound (for
+     example zero failed requests during cutover) in the run note; this recipe makes no such
+     claim.
 3. **Pool trigger.** From `sampler.log`, record which ratio crossed its threshold first under the
    step 2 load: the pool ratio `kvCache.usedBytes/totalBytes` or NVML `used/total`. Record both
    ratios at that moment and the time between the first crossing and the other. This is the
@@ -644,8 +655,10 @@ executed.** Issue #424 stays open until the run note
 - An automatic move needs the full `requiredMemory` free on the target.
 - The balancer never stops anything. The ADR-029 pool-pressure stop is separate and off by default;
   it stays off throughout this procedure (step 3 only measures the pool ratio and does not enable
-  it; see the prerequisites). Any stop with
-  `evictions_total{reason="pressure"}` unchanged is a failure of step 5.
+  it; see the prerequisites). Step 5 (no target) checks that, while the
+  balancer reports `no-target`, no model is stopped: the instance count and
+  `sardeenz_control_plane_evictions_total{reason="pressure"}` must both be unchanged, otherwise
+  step 5 fails.
 - No byte-value assertions: record the figures.
 - The load generator must target the proxy, not the runner, so cutover failures are visible.
 
