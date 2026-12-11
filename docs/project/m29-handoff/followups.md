@@ -14,3 +14,5 @@
 - (#420 → #423) .env.example + deployment + docs for the 7 SARDEENZ_REBALANCE_* vars (and #417's mode var).
 - Integration suite CAN run locally: private postgres16 + redis-server (see fix-417-v1.md for commands). Use it in every verification.
 - (#418 accept) ModelDetail RTL test for both allowAutoMove branches + e2e mock echoing false (→ #423 or later); fallback-data flags show defaults (LOW, sibling flags too); audit log lacks boolean flag changes (pre-existing).
+- (#420 r3 → #421) pass ledger episodes to the detector oldest-first (first row per device survives); rebuild the stored episode list from `open` (which includes `opened`) rather than deleting rows by match; `duplicates` = rows to drop, records untouched; survivor may be in `closed` on the same tick. Handle `escalated` (update the row's signal/figures; dismissal persists per O2).
+- CHANGELOG prettier nit at the #417 entry line ~56 (pre-existing; fix at wrap-up consolidation).

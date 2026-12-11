@@ -15,18 +15,18 @@ or a workstation if the original environment is lost. It is refreshed as work pr
 
 ## Status
 
-| Issue | State                                                              | Where                        |
-| ----- | ------------------------------------------------------------------ | ---------------------------- |
-| #415  | integrated, accepted                                               | `c87902a`                    |
-| #416  | integrated, accepted after rework                                  | `c4590cb`, `d6c30eb`         |
-| #419  | integrated, accepted                                               | `8f13e60`                    |
-| #417  | integrated, accepted; integration-test fix                         | `783fcee`, `d0b209e`         |
-| #418  | integrated, accepted                                               | `d38c6a2`                    |
-| #420  | review round 3 in progress (rounds 1–2 fixed; decisions 12–14, O1) | `wip-420.patch` vs `d0b209e` |
-| #422  | review passed (round 2); integrates after #421                     | `wip-422.patch` vs `d0b209e` |
-| #421  | not started (needs #420)                                           | —                            |
-| #423  | not started (needs #421)                                           | —                            |
-| #424  | not started (parts 1–2 after #421; part 3 owner-run on a cluster)  | —                            |
+| Issue | State                                                                | Where                        |
+| ----- | -------------------------------------------------------------------- | ---------------------------- |
+| #415  | integrated, accepted                                                 | `c87902a`                    |
+| #416  | integrated, accepted after rework                                    | `c4590cb`, `d6c30eb`         |
+| #419  | integrated, accepted                                                 | `8f13e60`                    |
+| #417  | integrated, accepted; integration-test fix                           | `783fcee`, `d0b209e`         |
+| #418  | integrated, accepted                                                 | `d38c6a2`                    |
+| #420  | integrated (3 review rounds); verification + acceptance pending      | `5cab1d7`                    |
+| #422  | review passed (round 2); integrates after #421                       | `wip-422.patch` vs `d0b209e` |
+| #421  | blueprint in progress (worktree `feat/421-rebalancer` off `5cab1d7`) | —                            |
+| #423  | not started (needs #421)                                             | —                            |
+| #424  | not started (parts 1–2 after #421; part 3 owner-run on a cluster)    | —                            |
 
 ## Running the integration suite locally
 
