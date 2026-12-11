@@ -28,6 +28,8 @@ or a workstation if the original environment is lost. It is refreshed as work pr
 | #423  | integrated (review r2 pass; M1 = O27 ratification before PR merge); verifying                     | `e49cc16`            |
 | #424  | built (`3629221` on `feat/424-rebalancing-verification`, not pushed); in review; part 3 owner-run | —                    |
 
+> **#424 safeguard:** its unmerged commit is saved as `patches/0001-*.patch` (base `78c901b`). To resume elsewhere: `git worktree add .claude/worktrees/issue-424 -b feat/424-rebalancing-verification 78c901b && git -C .claude/worktrees/issue-424 am ../../../docs/project/m29-handoff/patches/0001-*.patch`.
+
 ## Running the integration suite locally
 
 No services in the cloud container by default. Start private ones (as root, data dir must be
