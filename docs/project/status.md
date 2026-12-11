@@ -1,7 +1,11 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-11 (**M29 — Automatic GPU Rebalancing** is implemented on `milestone-M29` with
+Last update: 2026-12-11 (a **Helm chart and installer** now ship alongside the Kustomize bases,
+with a CI parity gate and a user-facing installation guide —
+[ADR-046](../architecture/adrs/adr-046-helm-chart-alongside-kustomize.md), proposed; first
+on-cluster installer run is owner-run. **M29 — Automatic GPU Rebalancing** is merged to `dev` as
+`e112ca1` via [PR #431](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/431) with
 [ADR-045](../architecture/adrs/adr-045-pressure-driven-automatic-moves.md) accepted — see the M29
 section below. Before it, **M28 — Backlog** was merged to `dev` as `033a85a` via
 [PR #407](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/407), every CI check green;

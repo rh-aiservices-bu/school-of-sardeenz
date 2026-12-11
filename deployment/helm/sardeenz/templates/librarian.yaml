@@ -1,0 +1,46 @@
+{{- if .Values.librarian.enabled }}
+# ServiceAccount and RBAC for the runner-publishing Job (deployment/librarian/README.md). The
+# Job itself is an OpenShift Template processed out of band; nothing here runs by itself.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sardeenz-librarian
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sardeenz-librarian-use-sif-runner-scc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ['security.openshift.io']
+    resources: ['securitycontextconstraints']
+    resourceNames: ['sardeenz-sif-runner']
+    verbs: ['use']
+  - apiGroups: ['build.openshift.io']
+    resources: ['builds']
+    verbs: ['create', 'get', 'list', 'watch']
+  - apiGroups: ['build.openshift.io']
+    resources: ['builds/log']
+    verbs: ['get']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sardeenz-librarian-sif-runner-scc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sardeenz-librarian-use-sif-runner-scc
+subjects:
+  - kind: ServiceAccount
+    name: sardeenz-librarian
+    namespace: {{ .Release.Namespace }}
+{{- end }}

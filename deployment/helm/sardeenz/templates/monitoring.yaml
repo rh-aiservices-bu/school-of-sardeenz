@@ -1,0 +1,45 @@
+{{- if .Values.monitoring.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: sardeenz-control-plane
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-control-plane
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-control-plane
+  endpoints:
+    - port: admin
+      path: /metrics
+      interval: 15s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: sardeenz-proxy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: sardeenz-proxy
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-proxy-admin
+  endpoints:
+    - port: admin
+      path: /metrics
+      interval: 15s
+{{- /*
+The alert rules are a verbatim copy of deployment/monitoring/prometheusrule.yaml (the
+verify-helm-chart gate fails when the two differ). They are loaded as data, not as a template,
+because alert annotations use Prometheus's own {{ ... }} syntax.
+*/}}
+{{- $rule := .Files.Get "files/prometheusrule.yaml" | fromYaml }}
+{{- $labels := include "sardeenz.labels" . | fromYaml }}
+{{- $metadata := dict "name" $rule.metadata.name "namespace" .Release.Namespace "labels" $labels }}
+---
+{{ toYaml (dict "apiVersion" $rule.apiVersion "kind" $rule.kind "metadata" $metadata "spec" $rule.spec) }}
+{{- end }}

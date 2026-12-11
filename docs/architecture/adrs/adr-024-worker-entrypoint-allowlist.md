@@ -4,7 +4,7 @@
 
 Accepted. Implemented in M15 ([#238](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/238),
 merged `46f204d`; design option B per the 2026-11-11 decision comment). The worker-agent
-contract ([`packages/contracts/specs/worker-agent.yaml`](../../packages/contracts/specs/worker-agent.yaml))
+contract ([`packages/contracts/specs/worker-agent.yaml`](../../../packages/contracts/specs/worker-agent.yaml))
 records the constraint descriptively (version 0.1.3).
 
 ## Context

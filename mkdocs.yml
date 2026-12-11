@@ -1,40 +1,49 @@
-site_name: Sardeenz v2 Documentation
-site_description: High-density GPU workload orchestration — a software-defined VRAM multiplexer that sleeps, wakes, and evicts models on demand
+site_name: Sardeenz
+site_description: Serve more models than fit on your GPUs. Sardeenz packs, sleeps and wakes models on demand, behind one OpenAI-compatible endpoint.
 site_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/
 repo_url: https://github.com/rh-aiservices-bu/school-of-sardeenz
 repo_name: rh-aiservices-bu/school-of-sardeenz
 edit_uri: edit/dev/docs/
 docs_dir: docs
+copyright: Documentation theme and illustrations follow the Sardeenz logo and the “Every Gigabyte” film · fonts under the SIL Open Font License
 
 theme:
   name: material
   logo: assets/sardeenz.svg
   favicon: assets/sardeenz.svg
+  # Fonts are self-hosted (docs/assets/fonts) and declared in stylesheets/sardeenz.css.
+  font: false
   palette:
     - media: '(prefers-color-scheme: light)'
       scheme: default
-      primary: blue
-      accent: blue
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: Switch to dark mode
     - media: '(prefers-color-scheme: dark)'
       scheme: slate
-      primary: blue
-      accent: blue
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
   features:
     - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.sections
     - navigation.top
     - navigation.indexes
+    - navigation.footer
     - search.suggest
     - search.highlight
     - content.action.edit
     - content.code.copy
+    - content.tabs.link
     - toc.follow
+
+extra_css:
+  - stylesheets/sardeenz.css
 
 plugins:
   - search
@@ -69,9 +78,30 @@ exclude_docs: |
   architecture/adrs/
   architecture/archive/
   architecture/Sardeenz Architecture.html
+  assets/fonts/README.md
 
 nav:
   - Home: README.md
+  - How it works:
+      - how-it-works/README.md
+      - 1 · The wasted corner: how-it-works/wasted-memory.md
+      - 2 · Packing by size: how-it-works/packing.md
+      - 3 · One front door: how-it-works/routing.md
+      - 4 · Sleep, park, swap: how-it-works/sleep-and-wake.md
+      - Who is who: how-it-works/glossary.md
+      - Film transcripts: how-it-works/transcript.md
+      - Flow Visualizer: architecture-visualizer.html
+  - Install & use:
+      - usage/README.md
+      - Installation: usage/installation.md
+      - Runner Catalog: usage/runner-catalog.md
+      - MLServer Models: usage/mlserver-models.md
+      - Model Export / Import: usage/model-export-import.md
+      - API Reference: usage/api-reference.md
+      - Deployment Security: usage/deployment-security.md
+      - OpenShift RBAC: usage/openshift-rbac.md
+      - Operations: usage/operations.md
+      - Request IDs: usage/request-ids.md
   - Architecture:
       - architecture/README.md
       - Overview: architecture/overview.md
@@ -83,15 +113,6 @@ nav:
           - Admin Dashboard: architecture/components/dashboard.md
           - Runner Contract: architecture/components/runner-contract.md
           - Structured Output Compatibility: architecture/components/structured-output-compatibility.md
-  - Usage:
-      - usage/README.md
-      - API Reference: usage/api-reference.md
-      - Runner Catalog: usage/runner-catalog.md
-      - MLServer Models: usage/mlserver-models.md
-      - OpenShift RBAC: usage/openshift-rbac.md
-      - Deployment Security: usage/deployment-security.md
-      - Request IDs: usage/request-ids.md
-      - Operations: usage/operations.md
   - Development:
       - development/README.md
       - Setup: development/setup.md

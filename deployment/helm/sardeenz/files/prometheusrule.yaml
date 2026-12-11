@@ -1,0 +1,436 @@
+# Alert rules for the Sardeenz control plane and proxy (#341).
+#
+# Every expression is built on a series that a component actually emits (or on `up`, which the
+# Prometheus operator provides): `tests/deployment/verify-prometheus-rules.mjs` resolves each
+# metric name against `proxy/src/**` and `control-plane/src/**` and fails when a name has no
+# definition, and `promtool check rules` validates the PromQL in CI.
+#
+# Leader-only gauges: `models_total`, `workers_total`, `device_memory_bytes`,
+# `instance_state_age_seconds`, `recovery_stalled` and `pool_bytes` are written only inside the
+# leader-gated reconciliation tick, so a follower that was never leader exports no series for
+# them and a demoted leader keeps exporting its last value. Every expression that reads one of
+# them selects the leader's series first with
+# `... and on(pod) (sardeenz_control_plane_leader_is_leader == 1)`. Counters need no gate: a
+# follower's counters simply stop incrementing and contribute 0 to rate()/increase().
+#
+# Rebalancing gauges (`rebalance_breaker_open`, `rebalance_pressured_devices`) are zero-initialised
+# and zeroed on followers every tick, so they are not leader-only in the sense above; the breaker
+# rule still reads the leader's series, and only while the effective mode is `automatic`.
+#
+# Runbook links point at the operator page's fixed anchors (docs/usage/operations.md).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: sardeenz-alerts
+spec:
+  groups:
+    - name: sardeenz.proxy
+      rules:
+        # Cluster-provided `up` only: the target-health series the Prometheus operator owns.
+        - alert: SardeenzProxyScrapeFailing
+          expr: >-
+            (min by (pod) (up{pod=~"sardeenz-proxy-.*"}) == 0)
+            or absent(up{pod=~"sardeenz-proxy-.*"})
+          for: 5m
+          labels:
+            severity: critical
+            component: proxy
+          annotations:
+            summary: Proxy metrics target is down or unscrapable
+            description: >-
+              A sardeenz-proxy pod is not being scraped (up==0) or no proxy target exists at all.
+              Check `oc get pods -l app.kubernetes.io/name=sardeenz-proxy`; /metrics is served on
+              the admin listener.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#admin-listener-and-metrics
+        - alert: SardeenzProxyRedisDisconnected
+          expr: min by (pod) (sardeenz_proxy_redis_connected) == 0
+          for: 2m
+          labels:
+            severity: critical
+            component: proxy
+          annotations:
+            summary: Proxy lost its Redis connection
+            description: >-
+              The proxy's Redis sync loop has been disconnected for 2 minutes; the process serves
+              from its last-known-good routing map and parks/declines new work. The loop retries
+              on its own; if it does not recover, check Redis and the network policy. This is also
+              where a sync loop hung inside a refresh surfaces: the gauge drops to 0 when the task
+              exits, which is why a frozen routing-map sync age is not alerted on its own.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#routing-map-health
+        - alert: SardeenzProxyRoutingMapStale
+          expr: max by (pod) (sardeenz_proxy_routing_map_sync_age_seconds) > 120
+          for: 5m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Proxy routing map has not synced for over 2 minutes
+            description: >-
+              The routing map refresh (pub/sub plus the 60 s full resync) has not completed for
+              over 120 s on one proxy. The proxy still serves from the last-known-good map; new or
+              moved models are not visible to it. The age is published by the very loop it
+              measures, so a loop blocked inside a refresh freezes this value instead of growing
+              it — that case surfaces as SardeenzProxyRedisDisconnected once the sync task gives
+              up and clears `sardeenz_proxy_redis_connected`, not as a rising age here.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#routing-map-health
+        - alert: SardeenzProxyCircuitBreakerOpen
+          expr: max by (endpoint) (sardeenz_proxy_circuit_breaker_state) == 1
+          for: 5m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Circuit breaker open for an endpoint for over 5 minutes
+            description: >-
+              The circuit breaker for one runner endpoint has been open (state 1) for over 5
+              minutes; the breaker's recovery timeout default is 15 s, so failures keep recurring.
+              Check the runner behind the endpoint label. A breaker also stays open when its
+              endpoint stops receiving traffic: Open only advances to HalfOpen when a request
+              selects the endpoint and probes it, so an endpoint nobody routes to keeps showing
+              state 1 long after the failures stopped. Send a request to the model that owns the
+              endpoint, or restart the proxy, to force a probe; if no model should route there any
+              more, the routing entry is stale (see the runbook below).
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#routing-map-health
+        - alert: SardeenzProxyWakesFailing
+          expr: sum(rate(sardeenz_proxy_wake_triggers_total{result="failed"}[10m])) > 0.01
+          for: 10m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Wake triggers to the control plane keep failing
+            description: >-
+              The proxy's wake triggers to POST /api/v1/wake are failing at a sustained rate
+              (more than ~1 per 100 s over 10 minutes). Parked requests are failing or
+              fast-failing their herd. The wake hop ends at the control plane — check its
+              readiness first.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#readiness
+        - alert: SardeenzProxyWakeHerdFastFail
+          expr: sum(increase(sardeenz_proxy_wake_herd_fastfail_total[10m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Parked herds failed fast on a shared wake trigger
+            description: >-
+              At least one parked herd was fast-failed because the shared wake trigger failed.
+              Individual requests already received 503s; this alert says the wake path itself is
+              unhealthy, not a single model.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#readiness
+        # The limit is per process, so the honest reading at N replicas is the worst replica's
+        # ratio. No zero-limit guard is needed: `reserve_slot` treats max_per_model == 0 as
+        # "parking disabled" (every admission is rejected), so parked_connections is 0 and the
+        # ratio is NaN > 0.8 = false.
+        - alert: SardeenzProxyParkingSaturation
+          expr: >-
+            (max by (model) (sardeenz_proxy_parked_connections)
+              / scalar(max(sardeenz_proxy_parking_limit{scope="per_model"}))) > 0.8
+          for: 10m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Parked connections above 80% of the per-model parking limit
+            description: >-
+              One model's parked-connection count on the worst single replica is above 80% of the
+              configured per-model limit (SARDEENZ_PARKING_MAX_PER_MODEL). The limit is per
+              process, so with N replicas the honest reading is the worst replica's ratio. Expect
+              parking_limit_reached 503s when it crosses 100%.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#proxy-saturation-and-parking-rejections
+        - alert: SardeenzProxyParkingLimitRejections
+          expr: sum(increase(sardeenz_proxy_request_rejections_total{reason="parking_limit_reached"}[10m])) > 5
+          for: 10m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Requests rejected at the parking admission limits
+            description: >-
+              More than 5 requests in 10 minutes were 503-rejected because a parking limit
+              (per-model, global, or byte budget) was reached. Wake throughput is not keeping up
+              with arrivals.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#proxy-saturation-and-parking-rejections
+        - alert: SardeenzProxyParkingTimeouts
+          expr: sum(increase(sardeenz_proxy_request_rejections_total{reason="parking_timeout"}[10m])) > 5
+          for: 10m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Parked requests timing out
+            description: >-
+              More than 5 parked requests in 10 minutes exceeded the parking budget
+              (SARDEENZ_PARKING_TIMEOUT_SECS, default 120 s) without their model becoming ready.
+              Wakes are too slow or models never reach READY.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#proxy-saturation-and-parking-rejections
+        - alert: SardeenzProxyOverloaded
+          expr: sum(rate(sardeenz_proxy_request_rejections_total{reason="overloaded"}[10m])) > 0.01
+          for: 10m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Sustained forwarding-concurrency rejections
+            description: >-
+              Requests are being 503-rejected at the forwarding concurrency limits
+              (per-model or global) at a sustained rate. The proxy is CPU/connection-saturated or
+              the limits are set below real load.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#proxy-saturation-and-parking-rejections
+        - alert: SardeenzProxyBodyBudgetExhausted
+          expr: sum(increase(sardeenz_proxy_request_rejections_total{reason="body_budget"}[10m])) > 5
+          for: 10m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Buffered-body budget exhausted
+            description: >-
+              More than 5 requests in 10 minutes were 503-rejected because the aggregate buffered
+              body budget (SARDEENZ_PROXY_MAX_BUFFERED_BYTES) was exhausted. Large payloads are
+              parked concurrently; raise the budget or shed load.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#proxy-saturation-and-parking-rejections
+        - alert: SardeenzProxyNotReady
+          expr: sum(increase(sardeenz_proxy_request_rejections_total{reason="model_unavailable"}[10m])) > 5
+          for: 10m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Requests declined because the proxy is not admission-ready
+            description: >-
+              Requests are being declined with model-unavailable 503s: the proxy's routing state
+              is not connected or the wake path failed. With Redis connected this points at the
+              control plane or the runners.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#readiness
+        - alert: SardeenzProxyAllEndpointsUnhealthy
+          expr: sum(increase(sardeenz_proxy_request_rejections_total{reason="all_endpoints_unhealthy"}[10m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            component: proxy
+          annotations:
+            summary: Model routed but every endpoint unhealthy
+            description: >-
+              A model resolved to a routing entry whose endpoints were all unhealthy, so requests
+              were 503-rejected. The routing map knows the model; the runners behind it do not
+              answer health checks.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#routing-map-health
+    - name: sardeenz.control-plane
+      rules:
+        - alert: SardeenzControlPlaneScrapeFailing
+          expr: >-
+            (min by (pod) (up{pod=~"sardeenz-control-plane-.*"}) == 0)
+            or absent(up{pod=~"sardeenz-control-plane-.*"})
+          for: 5m
+          labels:
+            severity: critical
+            component: control-plane
+          annotations:
+            summary: Control-plane metrics target is down or unscrapable
+            description: >-
+              A control-plane pod is not being scraped (up==0) or no control-plane target exists.
+              Check `oc get pods -l app.kubernetes.io/name=sardeenz-control-plane`; /metrics is on
+              the admin listener (default 0.0.0.0:3001).
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#admin-listener-and-metrics
+        # Fires only after one lease duration (30 s) plus a 2-minute `for`, so a normal
+        # re-election does not page. Every replica exports this gauge, leader or not.
+        - alert: SardeenzControlPlaneNoLeader
+          expr: max(sardeenz_control_plane_leader_is_leader) == 0
+          for: 2m
+          labels:
+            severity: critical
+            component: control-plane
+          annotations:
+            summary: No control-plane replica holds the leader lease
+            description: >-
+              Every replica reports follower for 2 minutes. A normal re-election completes within
+              one lease duration (30 s), so this is a dead or partitioned election. Both replicas
+              are Ready but all mutations answer 503 NOT_LEADER.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#leader-loss
+        - alert: SardeenzControlPlaneLeaseFailures
+          expr: sum(increase(sardeenz_control_plane_leader_lease_failures_total[15m])) > 3
+          for: 15m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: Leader lease acquisition/renewal failures accumulating
+            description: >-
+              More than 3 lease failures in 15 minutes. Renewal runs every 10 s against a 30 s
+              lease, so occasional conflicts are normal; a sustained count means election churn or
+              an unreachable lease endpoint.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#leader-loss
+        # `or vector(0)` restores "no ticks observed at all" as a firing condition: the counter is
+        # incremented only inside the leader tick, so a freshly started leader that never ticked
+        # would leave sum(rate(...)) an empty vector and this alert silently unable to fire.
+        - alert: SardeenzControlPlaneReconciliationStalled
+          expr: >-
+            ((sum(rate(sardeenz_control_plane_reconciliation_ticks_total[5m])) or vector(0)) == 0)
+            and on() (max(sardeenz_control_plane_leader_is_leader) == 1)
+          for: 5m
+          labels:
+            severity: critical
+            component: control-plane
+          annotations:
+            summary: Leader exists but reconciliation is not ticking
+            description: >-
+              A leader is elected but the reconciliation loop has emitted no ticks for 5 minutes
+              (normal cadence is 30 s). Heartbeats, memory budgets and state recovery are all
+              frozen; the proxy keeps serving from the last-known-good state.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#leader-loss
+        - alert: SardeenzControlPlaneReconciliationErrors
+          expr: >-
+            sum by (step) (rate(sardeenz_control_plane_reconciliation_errors_total[15m])
+              and on(pod) (sardeenz_control_plane_leader_is_leader == 1)) > 0
+          for: 15m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: Reconciliation steps failing on the leader
+            description: >-
+              The leader's reconciliation loop is recording errors for the step(s) in the alert
+              label. Steps are isolated, so the loop continues, but the failing step's state goes
+              stale — for the Redis-backed steps this is the first symptom of a Redis problem.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#redis-loss-and-recovery
+        - alert: SardeenzControlPlaneRecoveryStalled
+          expr: >-
+            max by (pod) (sardeenz_control_plane_recovery_stalled
+              and on(pod) (sardeenz_control_plane_leader_is_leader == 1)) == 1
+          for: 10m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: State recovery stalled on unadopted ledger rows
+            description: >-
+              At least one durable instance row has gone unadopted for the configured consecutive
+              leader ticks — its worker has not returned since a Redis loss. The row is kept
+              deliberately (no automatic retirement); an operator must decide. See the stalled
+              recovery runbook for the symptom, the decision and the command.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#stalled-recovery
+        - alert: SardeenzControlPlaneInstanceLedgerGuardRefused
+          expr: >-
+            sum(increase(sardeenz_control_plane_reconciliation_unclaimed_runners_total{action=~"refused_row_guard|refused_runner_sweep"}[15m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: Instance-ledger guard or runner sweep refused to act
+            description: >-
+              The evidence-based row guard or the runner sweep refused a destructive action
+              (refused_row_guard / refused_runner_sweep) in the last 15 minutes. This is the
+              conservative direction — nothing is deleted on inconclusive evidence — but it means
+              Redis and Postgres disagree and a human should look.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#instance-ledger-guard
+        - alert: SardeenzControlPlaneWorkersOffline
+          expr: >-
+            max by (pod) (sardeenz_control_plane_workers_total{status="OFFLINE"}
+              and on(pod) (sardeenz_control_plane_leader_is_leader == 1)) > 0
+          for: 10m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: A worker is OFFLINE for over 10 minutes
+            description: >-
+              The leader reports at least one registered worker with no heartbeat for over 10
+              minutes. Its instances are not served; if the worker is gone for good, the recovery
+              stall alert and the stalled-recovery runbook take over.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#readiness
+        # 900 s sits above the slowest deploy bucket (600 s) and the wake/parking budget, so a slow
+        # but legitimate deploy cannot trip it.
+        - alert: SardeenzControlPlaneInstanceStateStuck
+          expr: >-
+            max by (state) (sardeenz_control_plane_instance_state_age_seconds{state=~"PENDING|STARTING|DRAINING|STOPPING"}
+              and on(pod) (sardeenz_control_plane_leader_is_leader == 1)) > 900
+          for: 10m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: Instance stuck in a transitional state for over 15 minutes
+            description: >-
+              The oldest instance in PENDING/STARTING/DRAINING/STOPPING has been there for over
+              900 s — above the slowest deploy bucket (600 s) and the wake/parking budget. The
+              state machine will not resolve it on its own.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#stalled-recovery
+        # No series when no worker reports a kvcached pool: an empty ratio never fires, which is
+        # the intended "feature off => silent" behaviour.
+        - alert: SardeenzControlPlanePoolPressure
+          expr: >-
+            (sum(sardeenz_control_plane_pool_bytes{state="used"}
+              and on(pod) (sardeenz_control_plane_leader_is_leader == 1))
+              / sum(sardeenz_control_plane_pool_bytes{state="total"}
+              and on(pod) (sardeenz_control_plane_leader_is_leader == 1))) > 0.9
+          for: 15m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: kvcached pool usage above 90% of total
+            description: >-
+              Aggregate kvcached pool usedBytes/totalBytes across reporting devices is above 90% —
+              the same quantity and threshold the control plane's own pressure evaluator uses
+              (default 90%, 3-tick debounce). Evictions are already running; this alert says they
+              are not keeping up. No series means no worker reports a pool: feature off, silent by
+              design.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#memory-pool-pressure
+        # The breaker pauses only automatic starts, so the rule reads the leader's gauge while the
+        # leader's effective mode is `automatic`; the mode gauge reads `off` while the settings store
+        # is unreachable. A feature-off (or advisory) cluster stays silent.
+        - alert: SardeenzControlPlaneRebalanceBreakerOpen
+          expr: >-
+            max(sardeenz_control_plane_rebalance_breaker_open
+              and on(pod) (sardeenz_control_plane_leader_is_leader == 1)
+              and on(pod) (sardeenz_control_plane_rebalance_mode{mode="automatic"} == 1)) == 1
+          for: 5m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: Automatic rebalancing paused by its failure breaker
+            description: >-
+              SARDEENZ_REBALANCE_BREAKER_THRESHOLD (default 3) consecutive automatic moves failed,
+              so the leader starts no automatic move until SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS
+              (default 1800 s) after the last failure. A failed move is cleaned up by the move
+              transaction with its source still serving, and recommendations can still be applied
+              by hand. Read the FAILED records' failureReason in GET /api/v1/rebalancing.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#automatic-rebalancing
+        # A counter (no leader gate): +1 once per pressure episode for which no model could be
+        # relocated. It never increments in mode `off`, so a feature-off cluster stays silent.
+        - alert: SardeenzControlPlaneRebalanceNoTarget
+          expr: >-
+            sum by (signal) (increase(sardeenz_control_plane_rebalance_recommendations_total{outcome="no_target"}[30m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: A shared GPU is under memory pressure and no model can be moved off it
+            description: >-
+              A pressure episode opened on a shared GPU (signal label) and no candidate model could
+              be placed on another GPU within the release target. Nothing is stopped: automatic
+              rebalancing never stops or evicts. GET /api/v1/rebalancing lists the device with
+              remedy no-target; free or add capacity elsewhere, allow a candidate (allowAutoMove,
+              minimum active age, cooldowns), or move or stop a model by hand.
+              The counter increments once per episode, so this alert resolves about 30 minutes
+              after the increment even if the device is still pressured with no target; check
+              GET /api/v1/rebalancing before assuming relief.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#automatic-rebalancing
+        - alert: SardeenzControlPlaneWakeSlow
+          expr: >-
+            histogram_quantile(0.95, sum by (le) (rate(sardeenz_control_plane_wake_duration_seconds_bucket[15m]))) > 120
+          for: 15m
+          labels:
+            severity: warning
+            component: control-plane
+          annotations:
+            summary: p95 wake duration above 2 minutes
+            description: >-
+              The 95th-percentile runner wake takes over 120 s, past the proxy's default parking
+              budget (120 s): parked requests will start timing out even when wakes succeed. The
+              wake hop ends at the control plane — check its readiness and runner startup health.
+            runbook_url: https://rh-aiservices-bu.github.io/school-of-sardeenz/usage/operations/#readiness

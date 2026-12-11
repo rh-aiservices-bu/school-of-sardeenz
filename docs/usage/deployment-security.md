@@ -547,7 +547,9 @@ Since #372 the platform owns **placement**, so the claim has one writer
   denies any other Pod a read-write mount, exempting only the `sardeenz-control-plane`
   ServiceAccount. Both guards are active through the one namespace label
   `sardeenz.io/module-guard: enforce` (`deployment/prereq/namespace.yaml`); removing that label is
-  the explicit opt-out and disables **both**. The policy's header documents the fallback (worker
+  the explicit opt-out and disables **both**. (A Helm install selects the release namespace by name
+  instead, so there is no label to apply or remove; the opt-out is `moduleGuard.enabled=false` —
+  see the [chart README](../../deployment/helm/sardeenz/README.md).) The policy's header documents the fallback (worker
   `readOnly` mounts + restricted RBAC) for clusters without admission policies.
 - **Digest-pinned, hardened placement.** `POST /api/v1/weights/placements` (proxied by the
   dashboard BFF, authorised by the BFF-only `SARDEENZ_WEIGHTS_API_TOKEN`) pulls one OCI artifact

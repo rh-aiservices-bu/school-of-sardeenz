@@ -1,0 +1,96 @@
+/* Shared chrome for the in-browser film players (cannery/, iso/). */
+html,
+body {
+  margin: 0;
+  background: #113f6f;
+  overflow: hidden;
+  font-family: system-ui, sans-serif;
+}
+#fit {
+  position: relative;
+  overflow: hidden;
+  background: #fffeda;
+}
+#film {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1920px;
+  height: 1080px;
+  transform-origin: 0 0;
+}
+#film > * {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+}
+#big {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 88px;
+  height: 88px;
+  border-radius: 50%;
+  border: 4px solid #113f6f;
+  background: #ffcf40;
+  box-shadow: 6px 6px 0 rgba(17, 63, 111, 0.35);
+  cursor: pointer;
+  padding: 0;
+}
+#big svg {
+  width: 40px;
+  height: 40px;
+  margin-left: 6px;
+  fill: #113f6f;
+}
+#big[hidden] {
+  display: none;
+}
+#bar {
+  height: 48px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 14px;
+  box-sizing: border-box;
+  color: #fffeda;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+#bar button {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid #fffeda;
+  background: transparent;
+  cursor: pointer;
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+#bar button svg {
+  width: 16px;
+  height: 16px;
+  fill: #fffeda;
+}
+#bar button:hover,
+#bar button:focus-visible {
+  background: #1f5a94;
+}
+#seek {
+  flex: 1;
+  min-width: 0;
+  accent-color: #ffcf40;
+  cursor: pointer;
+}
+#note {
+  opacity: 0.75;
+  white-space: nowrap;
+}
+@media (max-width: 520px) {
+  #note {
+    display: none;
+  }
+}

@@ -1,48 +1,75 @@
 # deployment/
 
-Kubernetes/OpenShift manifests for Sardeenz.
+Everything needed to run Sardeenz on OpenShift/OKD. **First install? Follow the
+[installation guide](../docs/usage/installation.md)** — it covers prerequisites, the installer and
+deploying a first model. This page is the reference for the manifests themselves and for
+installing with Kustomize.
 
-## Manifest format (decision)
+## Three ways to install
 
-**Kustomize, raw YAML bases.** These are the repo's first cluster manifests, so the convention is
-set here:
+| Method                      | Command                                                      | Secrets                | Guide                                                    |
+| --------------------------- | ------------------------------------------------------------ | ---------------------- | -------------------------------------------------------- |
+| **Installer** (recommended) | `deployment/install.sh --namespace <ns> …`                   | Generated              | [Installation](../docs/usage/installation.md)            |
+| **Helm chart**              | `helm upgrade --install sardeenz deployment/helm/sardeenz …` | Generated, or your own | [`helm/sardeenz/README.md`](helm/sardeenz/README.md)     |
+| **Kustomize**               | `oc apply -k deployment/overlays/<env>/`                     | You create them        | [Install with Kustomize](#install-with-kustomize), below |
 
-- **Kustomize** (not Helm) — bases under `deployment/<component>/`, overlaid per environment. Helm
-  is not adopted anywhere in the repo; avoid it unless that changes.
-- **Plain YAML** resources, one file per resource kind where practical, aggregated by a
-  `kustomization.yaml`.
-- **Namespace:** set by the overlay via `kustomization.yaml` `namespace:` (bases are
-  namespace-light). Default `sardeenz`.
-- **Naming:** all resources are prefixed `sardeenz-` (e.g. `sardeenz-sif-runner` SCC,
-  `sardeenz-worker` SA/Deployment, `sardeenz-modules`/`sardeenz-weights` PVCs); the exception is
-  the `sardeenz` Namespace object itself (see `prereq/`).
-- **Cluster prerequisites** (self-managed OpenShift/OKD **4.15+**, tested on 4.21): `crun`
-  runtime, a shared RWX StorageClass, rights to create a custom SCC, and the
-  `io.kubernetes.cri-o.Devices: "/dev/fuse"` pod annotation (no device plugin on 4.15+).
+All three produce the same resources. The Kustomize bases are the reviewed source of truth; the
+Helm chart mirrors them, and `make verify-helm-chart` (a CI gate) fails when the two differ
+([ADR-046](../docs/architecture/adrs/adr-046-helm-chart-alongside-kustomize.md)). The installer is
+a wrapper around the chart.
+
+## Cluster prerequisites
+
+- Self-managed OpenShift/OKD **4.17+** (tested on 4.21). The worker's `/dev/fuse` path works from
+  4.15, but the PVC write-protection admission policies need 4.17.
+- The `crun` container runtime (the OpenShift default).
+- A shared **ReadWriteMany** StorageClass (CephFS/ODF is the target; EFS is proven).
+- Rights to create a custom SCC and ValidatingAdmissionPolicies (cluster admin).
+- A GPU node exposing `nvidia.com/gpu` (NVIDIA GPU Operator).
+
+## Conventions
+
+- **Kustomize bases are plain YAML**, one file per resource kind where practical, aggregated by a
+  `kustomization.yaml` under `deployment/<component>/` and overlaid per environment.
+- **The Helm chart** lives in `helm/sardeenz/` and changes together with the base it mirrors.
+- **Namespace:** default `sardeenz`. Kustomize sets it through the overlay's `namespace:` field;
+  Helm uses the release namespace.
+- **Naming:** every resource is prefixed `sardeenz-` (e.g. the `sardeenz-sif-runner` SCC, the
+  `sardeenz-worker` ServiceAccount/Deployment, the `sardeenz-modules`/`sardeenz-weights` PVCs); the
+  exception is the `sardeenz` Namespace object itself (see `prereq/`). Names are fixed in both
+  formats because policies and URLs reference them.
 
 ## Layout
 
 ```
 deployment/
-├── kustomization.yaml      # full PoC stack composition
-├── README.md               # install and configuration guide
+├── install.sh              # installer: cluster checks + Helm install + rollout wait
+├── helm/sardeenz/          # Helm chart (mirrors the bases below)
+├── kustomization.yaml      # Kustomize: full stack composition
+├── README.md               # this file
 ├── control-plane/          # API Deployment, Service, Lease RBAC, catalog mounts, policy
 ├── dashboard/              # React frontend + BFF Deployment and Service
-├── prereq/                 # Namespace + PoC PostgreSQL + Valkey backing services
+├── prereq/                 # Namespace + evaluation-grade PostgreSQL + Valkey
 ├── proxy/                  # routing proxy Deployment and inference/admin Services
-├── sif-runner/             # worker security posture + worker Deployment (Task 8)
-├── librarian/              # SIF build/sign/convert Job + signing keys (Task 7)
+├── sif-runner/             # worker security posture + worker Deployment
+├── librarian/              # SIF build/sign/convert Job + signing keys
 └── monitoring/             # ServiceMonitors + PrometheusRule alerts for user-workload monitoring
 ```
 
-Each directory is independently deployable. The root Kustomization composes the full PoC stack;
-the Librarian's parameterized publishing Job remains a separately processed Template.
+Each Kustomize directory is independently deployable. The root Kustomization composes the full
+stack; the Librarian's parameterized publishing Job remains a separately processed Template.
 
-## Full PoC installation
+## Install with Kustomize
 
-These manifests provide single-replica PostgreSQL and Valkey instances for evaluation. They are
-not an HA production database design. Before applying, choose a namespace and create the required
-Secrets out of band:
+Unlike the installer and the chart, Kustomize generates nothing: you create the Secrets, write an
+overlay for your namespace, apply it, and create the Routes.
+
+The manifests provide single-replica PostgreSQL and Valkey instances for evaluation. They are
+not an HA production database design.
+
+### 1. Create the Secrets
+
+Choose a namespace and create the required Secrets out of band:
 
 ```bash
 SARDEENZ_NAMESPACE=school-of-sardeenz
@@ -105,8 +132,10 @@ Real registry credentials remain in `sardeenz-librarian-registry`, created as de
 [`librarian/README.md`](librarian/README.md). The control plane also uses that Docker configuration
 when importing from a private ORAS catalog repository.
 
-The checked-in bases default to namespace `sardeenz`. For another namespace, create a local,
-untracked overlay such as:
+### 2. Write an overlay
+
+The checked-in bases default to namespace `sardeenz`. For another namespace, or to set a
+StorageClass, pin images or change sizes, create a local, untracked overlay such as:
 
 ```yaml
 # deployment/overlays/school-of-sardeenz/kustomization.yaml
@@ -123,6 +152,42 @@ resources:
   - ../../sif-runner
   - ../../librarian
   - ../../monitoring # ServiceMonitors + PrometheusRule alerts; see "Monitoring and alerts" below
+
+patches:
+  # Required whenever the namespace is not `sardeenz`: the proxy and the dashboard verify the
+  # control plane's TLS certificate against this host name, which contains the namespace.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: sardeenz-proxy
+      spec:
+        template:
+          spec:
+            containers:
+              - name: proxy
+                env:
+                  - name: SARDEENZ_CONTROL_PLANE_URL
+                    value: https://sardeenz-control-plane.school-of-sardeenz.svc:3000
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: sardeenz-dashboard
+      spec:
+        template:
+          spec:
+            containers:
+              - name: dashboard
+                env:
+                  - name: SARDEENZ_CONTROL_PLANE_URL
+                    value: https://sardeenz-control-plane.school-of-sardeenz.svc:3000
+  # The two shared volumes need a ReadWriteMany StorageClass.
+  - target: { kind: PersistentVolumeClaim, name: 'sardeenz-(modules|weights)' }
+    patch: |-
+      - op: add
+        path: /spec/storageClassName
+        value: ocs-storagecluster-cephfs
 ```
 
 Applying this overlay also creates the control-plane and proxy ServiceMonitors; the control
@@ -131,7 +196,7 @@ plane's scrape target is its admin listener (`SARDEENZ_CONTROL_PLANE_ADMIN_ADDR`
 The `librarian/` base contributes only the ServiceAccount and its SCC-`use` Role/RoleBinding — its
 publishing Job still runs out of band (see [`librarian/README.md`](librarian/README.md)).
 
-Apply the full stack:
+### 3. Apply
 
 ```bash
 oc apply -k deployment/overlays/school-of-sardeenz/
@@ -156,6 +221,18 @@ your overlay patches. The next `oc apply -k` then records the namespace cleanly.
 The worker requests one GPU and will remain Pending until a suitable node is available. Patch
 image tags/digests, PVC StorageClasses, capacities, replicas, and resources in the local overlay
 for the target cluster.
+
+The worker also refuses to start until it has a SIF signing public key or verification is
+explicitly disabled — see [Unsigned PoC runners](#unsigned-poc-runners) and
+[`sif-runner/README.md`](sif-runner/README.md#sif-signing-public-key).
+
+### 4. Expose the dashboard
+
+Create the Routes and set the dashboard's public URL as described under
+[External access](#external-access), then continue with
+[Log in](../docs/usage/installation.md#log-in) and
+[Deploy your first model](../docs/usage/installation.md#deploy-your-first-model) in the
+installation guide.
 
 ## Monitoring and alerts
 

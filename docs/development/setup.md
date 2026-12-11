@@ -237,6 +237,20 @@ a real heading anchor of `docs/usage/operations.md`. Run it locally with the sam
 fixture harness `tests/deployment/verify-prometheus-rules.cases.mjs` proves the gate rejects
 test-only metric literals.
 
+## Helm chart check in CI
+
+The `helm` job of `.github/workflows/ci.yml` runs `make verify-helm-chart`
+(`tests/deployment/verify-helm-chart.mjs`): it lints the chart in `deployment/helm/sardeenz/`,
+renders it with `ci/parity-values.yaml` and requires the result to equal
+`kustomize build deployment/` resource for resource, checks that the chart's copy of the alert
+rules is identical to `deployment/monitoring/prometheusrule.yaml`, and renders the install
+scenarios (default install, external data stores, plain Kubernetes, a resized runner port
+envelope, refused misconfigurations). A failure names the resource and the field that differ. To
+run it locally you need `helm` (3.14+) and `kustomize` (5+) on `PATH`, or `HELM` / `KUSTOMIZE`
+pointing at the binaries; neither is in the dev container by default. The rule behind it — change
+the Kustomize base, mirror it in the chart — is
+[ADR-046](../architecture/adrs/adr-046-helm-chart-alongside-kustomize.md).
+
 ## Common Commands
 
 | Command                           | Description                                                                                                                                                                                                                                  |

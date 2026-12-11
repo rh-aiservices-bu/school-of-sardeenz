@@ -1,0 +1,247 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sardeenz-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+---
+# Marker Roles: not backed by real API resources. Binding a user or group to one grants that
+# dashboard privilege in OAuth mode (docs/usage/openshift-rbac.md).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sardeenz-admin
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ['sardeenz.rh-aiservices-bu.io']
+    resources: ['admin']
+    verbs: ['get']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sardeenz-admin-readonly
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ['sardeenz.rh-aiservices-bu.io']
+    resources: ['admin-readonly']
+    verbs: ['get']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sardeenz-auth-reviewer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ['authorization.k8s.io']
+    resources: ['localsubjectaccessreviews']
+    verbs: ['create']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sardeenz-auth-reviewer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sardeenz-auth-reviewer
+subjects:
+  - kind: ServiceAccount
+    name: sardeenz-dashboard
+    namespace: {{ .Release.Namespace }}
+---
+# The Thanos Querier tenancy port authorises the caller with a SubjectAccessReview for
+# `get pods.metrics.k8s.io` in the queried namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sardeenz-dashboard-metrics-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ['metrics.k8s.io']
+    resources: ['pods']
+    verbs: ['get']
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sardeenz-dashboard-metrics-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sardeenz-dashboard-metrics-reader
+subjects:
+  - kind: ServiceAccount
+    name: sardeenz-dashboard
+    namespace: {{ .Release.Namespace }}
+{{- if .Values.openshift.enabled }}
+---
+# The service-ca operator injects the cluster's internal CA bundle (service-ca.crt). The proxy,
+# dashboard, control plane and worker mount it to validate in-cluster TLS. On plain Kubernetes
+# create a ConfigMap of this name with a `service-ca.crt` key yourself.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sardeenz-dashboard-service-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+  annotations:
+    service.beta.openshift.io/inject-cabundle: 'true'
+data: {}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sardeenz-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: sardeenz-dashboard
+  ports:
+    - name: http
+      port: 4000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sardeenz-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sardeenz.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.dashboard.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sardeenz-dashboard
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sardeenz-dashboard
+    spec:
+      serviceAccountName: sardeenz-dashboard
+      {{- include "sardeenz.imagePullSecrets" . }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      {{- include "sardeenz.scheduling" .Values.dashboard }}
+      containers:
+        - name: dashboard
+          image: {{ include "sardeenz.image" (dict "root" . "image" .Values.dashboard.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: SARDEENZ_BFF_LISTEN_ADDR
+              value: 0.0.0.0:4000
+            - name: SARDEENZ_CONTROL_PLANE_URL
+              value: {{ include "sardeenz.controlPlaneUrl" . }}
+            - name: SARDEENZ_SERVICE_CA_PATH
+              value: /etc/sardeenz/service-ca/service-ca.crt
+            - name: SARDEENZ_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-redis-credentials
+                  key: SARDEENZ_REDIS_URL
+            - name: SARDEENZ_INFERENCE_URL
+              value: http://sardeenz-proxy:8080
+            # Same Secret key as the proxy's inference API key, so the Playground keeps working.
+            - name: SARDEENZ_INFERENCE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_PROXY_INFERENCE_API_KEY
+                  optional: true
+            - name: SARDEENZ_PROMETHEUS_URL
+              value: {{ .Values.dashboard.prometheus.url | quote }}
+            {{- if .Values.dashboard.prometheus.tenancy }}
+            - name: SARDEENZ_PROMETHEUS_BEARER_TOKEN_PATH
+              value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            - name: SARDEENZ_PROMETHEUS_CA_PATH
+              value: /etc/sardeenz/service-ca/service-ca.crt
+            - name: SARDEENZ_PROMETHEUS_TENANT_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- end }}
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: K8S_API_URL
+              value: https://kubernetes.default.svc
+            - name: NODE_EXTRA_CA_CERTS
+              value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+            - name: SARDEENZ_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_API_TOKEN
+            # The BFF is the only holder of the weights placement writer credential (ADR-042).
+            - name: SARDEENZ_WEIGHTS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sardeenz-service-tokens
+                  key: SARDEENZ_WEIGHTS_API_TOKEN
+            {{- with .Values.dashboard.publicUrl }}
+            - name: SARDEENZ_PUBLIC_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- include "sardeenz.envMap" .Values.dashboard.env }}
+          envFrom:
+            - secretRef:
+                name: sardeenz-dashboard-auth
+          volumeMounts:
+            - name: service-ca
+              mountPath: /etc/sardeenz/service-ca
+              readOnly: true
+          ports:
+            - name: http
+              containerPort: 4000
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.dashboard.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ['ALL']
+            runAsNonRoot: true
+      volumes:
+        - name: service-ca
+          configMap:
+            name: sardeenz-dashboard-service-ca

@@ -406,7 +406,7 @@ Run with: `cargo test --features redis-integration test_redis`
 
 From the [overall project plan](overall-plan.md#phase-1-rust-proxy-with-connection-parking):
 
-- [x] Proxy routes requests to active models with < 1ms overhead (p99, excluding network transit) — [measured on loopback](architecture/components/proxy.md#measured-overhead)
+- [x] Proxy routes requests to active models with < 1ms overhead (p99, excluding network transit) — [measured on loopback](../architecture/components/proxy.md#measured-overhead)
 - [x] Connection parking works end-to-end: client sends request → proxy parks → model wakes → client receives response, with no client-side retry needed
 - [x] Thundering herd: 100 concurrent requests to the same sleeping model produce exactly 1 wake trigger
 - [x] Circuit breaker trips after configurable failure threshold and recovers after backoff

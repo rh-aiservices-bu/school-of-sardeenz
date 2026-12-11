@@ -10,14 +10,14 @@ read the one for the directory you are working in. `CLAUDE.md` files are symlink
 
 ## Components
 
-| Component       | Directory                    | Stack                                   | Agent guide                                                    |
-| --------------- | ---------------------------- | --------------------------------------- | -------------------------------------------------------------- |
-| Routing Proxy   | `proxy/`                     | Rust (axum/tokio)                       | [`proxy/AGENTS.md`](proxy/AGENTS.md)                           |
-| Control Plane   | `control-plane/`             | TypeScript (Fastify, Postgres, Redis)   | [`control-plane/AGENTS.md`](control-plane/AGENTS.md)           |
-| Admin Dashboard | `dashboard/`                 | React + PatternFly 6 (Vite) + BFF       | [`dashboard/AGENTS.md`](dashboard/AGENTS.md)                   |
-| Engine Runners  | `runners/`                   | TypeScript dev worker, Python shims     | [`runners/AGENTS.md`](runners/AGENTS.md)                       |
-| Contracts       | `packages/contracts/`        | OpenAPI 3.1 (source of truth)           | [`packages/contracts/AGENTS.md`](packages/contracts/AGENTS.md) |
-| Images & Deploy | `containers/`, `deployment/` | Containerfiles, SIF pipeline, Kustomize | [`deployment/AGENTS.md`](deployment/AGENTS.md)                 |
+| Component       | Directory                    | Stack                                          | Agent guide                                                    |
+| --------------- | ---------------------------- | ---------------------------------------------- | -------------------------------------------------------------- |
+| Routing Proxy   | `proxy/`                     | Rust (axum/tokio)                              | [`proxy/AGENTS.md`](proxy/AGENTS.md)                           |
+| Control Plane   | `control-plane/`             | TypeScript (Fastify, Postgres, Redis)          | [`control-plane/AGENTS.md`](control-plane/AGENTS.md)           |
+| Admin Dashboard | `dashboard/`                 | React + PatternFly 6 (Vite) + BFF              | [`dashboard/AGENTS.md`](dashboard/AGENTS.md)                   |
+| Engine Runners  | `runners/`                   | TypeScript dev worker, Python shims            | [`runners/AGENTS.md`](runners/AGENTS.md)                       |
+| Contracts       | `packages/contracts/`        | OpenAPI 3.1 (source of truth)                  | [`packages/contracts/AGENTS.md`](packages/contracts/AGENTS.md) |
+| Images & Deploy | `containers/`, `deployment/` | Containerfiles, SIF pipeline, Kustomize + Helm | [`deployment/AGENTS.md`](deployment/AGENTS.md)                 |
 
 **Architecture:** [`docs/architecture/overview.md`](docs/architecture/overview.md) (system
 description, request flows, data architecture). **Decisions:**
@@ -55,17 +55,29 @@ sardeenz/
 ├── packages/           # contracts/ (OpenAPI), types/ (generated TS), utils/ (type-only)
 ├── runners/            # dev-worker/ (TS worker agent + stubs), vllm/, mlserver/, conformance/
 ├── containers/         # Service images, worker-base, versioned runners/<engine>/<version> → SIFs
-├── deployment/         # Kustomize manifests (control-plane, sif-runner, librarian)
+├── deployment/         # Kustomize bases, the Helm chart that mirrors them (helm/sardeenz), install.sh
 ├── docs/               # architecture/, project/, development/, usage/
 ├── scripts/, tests/    # build-sif.sh, dev-proxy.sh; tests/gates/ spike gates
 └── Makefile            # `make help` lists every target
 ```
+
+## Installing and using Sardeenz
+
+User-facing documentation lives in [`docs/usage/`](docs/usage/README.md) and starts at
+[`docs/usage/installation.md`](docs/usage/installation.md) (installer → first model → first
+request). Three install paths produce the same resources: `deployment/install.sh`, the Helm chart
+in `deployment/helm/sardeenz/`, and the Kustomize bases, which stay the source of truth
+([ADR-046](docs/architecture/adrs/adr-046-helm-chart-alongside-kustomize.md)). When a change alters
+what a user must do — a prerequisite, a Secret, a default, a flag — update the installation guide
+and the chart README in the same PR, in plain task-oriented language.
 
 ## Development
 
 - Setup, dev services, logs, common commands: [`docs/development/setup.md`](docs/development/setup.md).
 - Coding standards (TS, Rust, cross-language): [`docs/development/coding-standards.md`](docs/development/coding-standards.md).
 - Contract workflow (edit spec → validate → `make codegen` → fix consumers): [`docs/development/contracts.md`](docs/development/contracts.md).
+- A manifest change is made in the Kustomize base **and** the Helm chart; `make verify-helm-chart`
+  (needs `helm` + `kustomize`, also a CI job) fails when they differ.
 - `make lint typecheck test` is the pre-commit gate; `make test-python` covers the Python shims.
   `make test-integration` (Postgres + Valkey) runs in CI on every PR as a blocking gate — it
   self-skips and exits 0 when the services are absent, so use the CI job's executed-count gate as
@@ -99,7 +111,7 @@ via #319, #248 via #320, #268 via #273). M28 "Backlog" is implemented on `milest
 merged to `dev` as `033a85a` (PR #407): #403 reaps the instances and ledger rows of a worker _proven_ absent from the pool and
 from consecutive completed `info`-key scans (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`; ADR-043/ADR-044),
 while #351/#352 (base-digest bumps blocked upstream), #356 (accepted-risk CVE re-triage) and #315
-(cluster-only SCC evaluation) stay open. M29 "Automatic GPU Rebalancing" is implemented on `milestone-M29` (#415–#424; not yet merged to `dev`) with
+(cluster-only SCC evaluation) stay open. M29 "Automatic GPU Rebalancing" (#415–#424) is merged to `dev` as `e112ca1` (PR #431) with
 [ADR-045](docs/architecture/adrs/adr-045-pressure-driven-automatic-moves.md) accepted: a leader-only
 rebalancer relieves measured memory pressure on a shared GPU by moving one model with the existing move
 transaction — a runtime mode `off`/`advisory`/`automatic` (default `off`), never a stop or eviction

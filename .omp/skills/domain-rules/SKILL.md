@@ -98,14 +98,17 @@ has already reviewed without asking again.
 force-push in any agent instruction or code path. Issue closing is the
 user's.
 
-## 9. Deployment is Kustomize (ADR-008, `deployment/`)
+## 9. Deployment is Kustomize first, mirrored by one Helm chart (ADR-008, ADR-046, `deployment/`)
 
 Manifests are Kustomize (`deployment/kustomization.yaml`, per-component
-dirs, `deployment/overlays/`). No Helm charts; infrastructure changes
-update the overlays and prereq manifests together.
+dirs, `deployment/overlays/`) and are the source of truth. The Helm chart
+in `deployment/helm/sardeenz/` mirrors them and `make verify-helm-chart`
+proves it. Infrastructure changes update the bases, the chart and the
+prereq manifests together.
 
-**Check:** an infra diff adding a chart, a template engine, or editing
-one overlay while leaving `prereq/` inconsistent is a finding.
+**Check:** an infra diff that changes a base without the chart (or the
+reverse), adds a second chart or another template engine, or edits one
+overlay while leaving `prereq/` inconsistent is a finding.
 
 ## 10. Documentation is the project's memory (`AGENTS.md`, `docs/`)
 

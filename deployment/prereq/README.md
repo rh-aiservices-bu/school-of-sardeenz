@@ -142,7 +142,9 @@ curl -s "https://quay.io/api/v1/repository/sclorg/postgresql-16-c9s/tag/?specifi
 ```
 
 Edit the `image:` line in `valkey-deployment.yaml` / `postgres-deployment.yaml` with the new tag and
-its `sha256:` digest, then `oc apply -k deployment/prereq/` and confirm the rollout picks the pinned
+its `sha256:` digest, and the matching `valkey.image` / `postgresql.image` default in
+[`../helm/sardeenz/values.yaml`](../helm/sardeenz/values.yaml) (`make verify-helm-chart` fails when
+they differ), then `oc apply -k deployment/prereq/` and confirm the rollout picks the pinned
 reference. `imagePullPolicy: IfNotPresent` is intentional with an immutable digest: nodes never
 re-resolve the reference, so the running bytes are the pinned ones.
 `tests/container-images/verify-dependabot-coverage.mjs` (`make verify-dependabot-coverage`, a step of

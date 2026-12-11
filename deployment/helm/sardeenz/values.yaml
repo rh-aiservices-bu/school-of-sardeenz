@@ -1,0 +1,271 @@
+# Sardeenz Helm chart values.
+#
+# The defaults render the same stack as the Kustomize bases in deployment/ (the
+# tests/deployment/verify-helm-chart.mjs gate proves it), plus three conveniences Kustomize
+# leaves to the operator: generated Secrets, the dashboard Route, and namespace-aware URLs.
+#
+# Guide: docs/usage/installation.md. Every value is documented in this chart's README.md.
+
+# -- Target platform ------------------------------------------------------------------------
+openshift:
+  # OpenShift / OKD 4.17+ is the supported and tested target. `false` drops the OpenShift-only
+  # objects (SCC, Routes, service-ca annotations) so the chart renders on plain Kubernetes, but
+  # that path is EXPERIMENTAL and untested: you must then provide the control-plane serving
+  # certificate and CA bundle yourself (see "Plain Kubernetes" in the chart README).
+  enabled: true
+  # Create the cluster-scoped `sardeenz-sif-runner` SecurityContextConstraints. Set false when a
+  # cluster admin installs it separately (the worker still needs it).
+  createScc: true
+
+# -- Images -----------------------------------------------------------------------------------
+image:
+  # Registry + organisation that hosts the four platform images.
+  registry: quay.io/rh-aiservices-bu
+  # Tag applied to every platform image unless a component overrides it. `latest` follows the
+  # moving tag; pin a release tag or 7-char commit sha for reproducible installs.
+  tag: latest
+  # `Always` re-resolves mutable tags at every pod start. Use `IfNotPresent` only with a pinned
+  # digest (air-gapped clusters).
+  pullPolicy: Always
+  # Names of existing image pull Secrets, e.g. [{ name: my-pull-secret }].
+  pullSecrets: []
+
+# -- Secrets ----------------------------------------------------------------------------------
+secrets:
+  # true  = the chart creates the four Secrets below and generates any value left empty. Generated
+  #         values are read back from the cluster on upgrade, so they stay stable.
+  # false = you create the Secrets yourself before installing (GitOps / external secret managers;
+  #         required with Argo CD, which renders without cluster access). Names and keys are
+  #         listed in the chart README.
+  create: true
+  # Keep the generated Secrets on `helm uninstall`. Leave true while the database PVC is kept:
+  # a re-install would otherwise generate a new password the existing database rejects.
+  keepOnUninstall: true
+  # Service-to-service tokens (Secret `sardeenz-service-tokens`). Empty = generated.
+  apiToken: ''
+  workerToken: ''
+  weightsApiToken: ''
+  inferenceApiKey:
+    # Require `Authorization: Bearer <key>` on the proxy's inference port. Disable to leave the
+    # inference port open to anything the NetworkPolicies admit.
+    enabled: true
+    # Empty = generated. Comma-separate two keys to rotate without downtime.
+    value: ''
+  # Dashboard login (Secret `sardeenz-dashboard-auth`).
+  dashboard:
+    # simple = one admin account; oauth = OpenShift OAuth (docs/usage/openshift-rbac.md).
+    authMode: simple
+    adminUsername: admin
+    adminPassword: '' # empty = generated (simple mode)
+    jwtSecret: '' # empty = generated
+    oauth: # required when authMode is oauth
+      clientId: ''
+      clientSecret: ''
+      issuerUrl: '' # e.g. https://oauth-openshift.apps.example.com/oauth
+  # Bundled PostgreSQL / Valkey passwords. Empty = generated.
+  postgresPassword: ''
+  redisPassword: ''
+  # Connection strings for EXTERNAL data stores, used when postgresql.enabled / valkey.enabled
+  # is false. Example: postgresql://user:pass@db.example.com:5432/sardeenz?sslmode=verify-full
+  externalDatabaseUrl: ''
+  externalRedisUrl: ''
+
+# -- Bundled data stores (evaluation grade: single replica, no HA, no backups) ----------------
+postgresql:
+  enabled: true
+  image: quay.io/sclorg/postgresql-16-c9s:20261125@sha256:e8f74f91c4c4502c3311036ba9ab1efdf0739a0a707a6d8c63b1f0dbec3b4f1b
+  storage:
+    size: 10Gi
+    storageClassName: '' # empty = cluster default
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: '1', memory: 2Gi }
+
+valkey:
+  enabled: true
+  image: quay.io/sclorg/valkey-8-c10s:20261125@sha256:5ab722e95096a7d306e1236bc10920a451b5e1bacc23420ba697f547f3c8ea0b
+  storage:
+    size: 5Gi
+    storageClassName: ''
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: 500m, memory: 1Gi }
+
+# -- Shared storage (must be ReadWriteMany: every worker and the control plane mount both) ----
+storage:
+  # Keep all PersistentVolumeClaims on `helm uninstall` (models, runners and the database
+  # survive). Delete them by hand for a full wipe.
+  keepOnUninstall: true
+  modules: # runner SIF files
+    size: 50Gi
+    storageClassName: '' # e.g. ocs-storagecluster-cephfs; empty = cluster default
+  weights: # model weights
+    size: 100Gi
+    storageClassName: ''
+
+# -- Runner SIF signature verification --------------------------------------------------------
+sifVerification:
+  # true = the control plane verifies SIFs at import and workers verify at exec; the worker
+  # refuses to start without a public key. Set false ONLY for a trusted evaluation cluster
+  # running unsigned runners (docs/usage/runner-catalog.md#unsigned-sifs-experimentation-only).
+  enabled: true
+  # ASCII-armored public key. When set, the chart creates the `sardeenz-sif-signing-pubkey`
+  # ConfigMap (use --set-file sifVerification.publicKey=key.pub). Empty = bring your own ConfigMap.
+  publicKey: ''
+
+# -- Control plane ------------------------------------------------------------------------------
+controlPlane:
+  replicas: 2
+  image: { repository: sardeenz-control-plane, tag: '', digest: '' }
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: '2', memory: 2Gi }
+  tls:
+    # kubernetes.io/tls Secret for the API listener. On OpenShift the service-ca operator issues
+    # it; elsewhere create it yourself (SANs: sardeenz-control-plane.<namespace>.svc).
+    secretName: sardeenz-control-plane-serving-cert
+  # Tunables, rendered as plain environment variables. Add any other SARDEENZ_* setting from
+  # control-plane/src/config.ts here (e.g. SARDEENZ_RUNNER_CATALOG_URL). Values must be strings.
+  env:
+    SARDEENZ_SIF_IMPORTER: oras
+    SARDEENZ_COLOCATION_MAX_POOL_HEADROOM_PERCENT: '50'
+    SARDEENZ_POOL_PRESSURE_ENABLED: 'false'
+    SARDEENZ_POOL_PRESSURE_THRESHOLD_PERCENT: '90'
+    SARDEENZ_POOL_PRESSURE_RELEASE_TARGET_PERCENT: '75'
+    SARDEENZ_POOL_PRESSURE_DEBOUNCE_TICKS: '3'
+    # Automatic GPU rebalancing (docs/usage/operations.md#automatic-rebalancing). The mode is
+    # changed at runtime from the dashboard; this is only the default while none is stored.
+    SARDEENZ_REBALANCE_DEFAULT_MODE: 'off'
+    SARDEENZ_REBALANCE_MEMORY_THRESHOLD_PERCENT: '80'
+    SARDEENZ_REBALANCE_MEMORY_RELEASE_TARGET_PERCENT: '70'
+    SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT: '80'
+    SARDEENZ_REBALANCE_POOL_RELEASE_TARGET_PERCENT: '70'
+    SARDEENZ_REBALANCE_DEBOUNCE_TICKS: '3'
+    SARDEENZ_REBALANCE_MIN_ACTIVE_SECS: '300'
+    SARDEENZ_REBALANCE_MODEL_COOLDOWN_SECS: '900'
+    SARDEENZ_REBALANCE_FAILURE_COOLDOWN_SECS: '1800'
+    SARDEENZ_REBALANCE_BREAKER_THRESHOLD: '3'
+    SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS: '1800'
+    SARDEENZ_MODEL_IMPORT_MAX_MODELS: '50'
+    SARDEENZ_MODEL_IMPORT_MAX_DOCUMENT_BYTES: '1048576'
+  # Pod-level securityContext additions, e.g. { fsGroup: 1000 } when the weights volume's
+  # ownership stops the control plane from creating directories under /weights.
+  podSecurityContext: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -- Routing proxy ------------------------------------------------------------------------------
+proxy:
+  replicas: 2
+  image: { repository: sardeenz-proxy, tag: '', digest: '' }
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: '2', memory: 1Gi }
+  # Must be >= 5 + SARDEENZ_PARKING_TIMEOUT_SECS (default 120) + SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS.
+  terminationGracePeriodSeconds: 180
+  # Tunables from proxy/src/config.rs. Values must be strings.
+  env:
+    SARDEENZ_PROXY_MAX_BODY_BYTES: '33554432'
+    SARDEENZ_PROXY_MAX_BUFFERED_BYTES: '268435456'
+    SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS: '45'
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -- Admin dashboard ----------------------------------------------------------------------------
+dashboard:
+  replicas: 1
+  image: { repository: sardeenz-dashboard, tag: '', digest: '' }
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: '1', memory: 1Gi }
+  # Externally visible origin (scheme + host, no trailing slash), e.g.
+  # https://sardeenz.apps.example.com. Required for OAuth; recommended always (Secure cookies).
+  # deployment/install.sh fills it in from the Route automatically.
+  publicUrl: ''
+  prometheus:
+    # Metrics source for the dashboard charts. The default is OpenShift user-workload
+    # monitoring's Thanos Querier tenancy port.
+    url: https://thanos-querier.openshift-monitoring.svc:9092
+    # Send the pod's ServiceAccount token and the namespace tenancy parameter (Thanos Querier).
+    # Set false for a plain, unauthenticated Prometheus.
+    tenancy: true
+  env: {} # extra plain environment variables from dashboard/server/config.ts
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -- GPU worker ---------------------------------------------------------------------------------
+worker:
+  # One worker pod per GPU block. Scale up to add GPUs to the pool.
+  replicas: 1
+  image: { repository: sardeenz-worker, tag: '', digest: '' }
+  resources:
+    requests: { memory: 16Gi, cpu: '2' }
+    # `nvidia.com/gpu` is the number of GPUs one worker pod owns.
+    limits: { memory: 32Gi, nvidia.com/gpu: '1' }
+  # Runner port envelope. The worker NetworkPolicy is generated from these three values, so
+  # they can never drift apart: each runner gets a 4-port block (management, engine, gRPC,
+  # metrics) starting at runnerPortStart.
+  port: 9100
+  runnerPortStart: 9101
+  maxRunners: 32
+  # Runner families this worker may launch.
+  runnerTypes: vllm,mlserver
+  scratchSizeLimit: 50Gi
+  env: {} # extra plain environment variables from runners/dev-worker/src/config.ts
+  # GPU nodes are usually tainted — add the matching toleration here, e.g.
+  # tolerations: [{ key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }]
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -- Librarian (builds your own runner SIFs; the publishing Job itself runs out of band) -------
+librarian:
+  # Creates only the ServiceAccount and its RBAC (deployment/librarian/README.md).
+  enabled: true
+
+# -- External access ----------------------------------------------------------------------------
+routes:
+  # OpenShift edge-terminated Routes. Ignored when openshift.enabled is false.
+  dashboard:
+    enabled: true
+    host: '' # empty = cluster-assigned hostname
+  inference:
+    # Expose the proxy's inference port (OpenAI / OIP APIs) outside the cluster. Off by default:
+    # keep secrets.inferenceApiKey enabled, or front it with an authenticating gateway.
+    enabled: false
+    host: ''
+
+# -- Network policies ---------------------------------------------------------------------------
+networkPolicy:
+  # Namespace default-deny ingress plus one allow policy per flow
+  # (docs/usage/deployment-security.md). Disabling removes the primary isolation boundary.
+  enabled: true
+  # Namespaces whose pods may reach the dashboard and the inference port (the ingress router).
+  ingressNamespaceSelector:
+    matchLabels:
+      policy-group.network.openshift.io/ingress: ''
+  # Namespace allowed to scrape /metrics.
+  monitoringNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: openshift-user-workload-monitoring
+
+# -- Monitoring ---------------------------------------------------------------------------------
+monitoring:
+  # ServiceMonitors + the `sardeenz-alerts` PrometheusRule (needs the Prometheus Operator CRDs;
+  # present on OpenShift with user-workload monitoring enabled).
+  enabled: true
+
+# -- PVC write protection -----------------------------------------------------------------------
+moduleGuard:
+  # ValidatingAdmissionPolicies denying any pod except the control plane (and the librarian, for
+  # modules) a read-write mount of the modules / weights claims. Cluster-scoped: set false when
+  # a cluster admin installs them separately — never to simply go without.
+  enabled: true
+  # Which namespaces the policies apply to.
+  #   release = the release namespace, by name. Active with no extra step (the Helm default).
+  #   label   = namespaces labelled `sardeenz.io/module-guard: enforce` (what Kustomize ships;
+  #             you must label the namespace yourself or the guard matches nothing).
+  selector: release
