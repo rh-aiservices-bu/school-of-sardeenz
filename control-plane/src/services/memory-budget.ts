@@ -1,5 +1,9 @@
 import type { WorkerAgentComponents } from '@sardeenz/types';
-import { DeviceType, InstanceMemoryMeasurementAttribution } from '@sardeenz/types';
+import {
+  DeviceType,
+  InstanceMemoryMeasurementAttribution,
+  WorkerMemoryReportSource,
+} from '@sardeenz/types';
 import type { Redis } from '../clients/redis.js';
 import { redisKey } from '../clients/redis.js';
 
@@ -62,6 +66,11 @@ export interface WorkerBudget {
   stale: boolean;
   /** Per-instance measured bytes from this worker's last report. Telemetry only. */
   instanceMeasurements?: InstanceMeasurement[];
+  /** Where this worker's last report's device/instance figures came from (worker-agent
+   *  `WorkerMemoryReport.source`): `nvml` measured, `simulated` ledger fallback. Absent = unknown
+   *  (an older worker, or an unrecognised value). Telemetry metadata only — never read by budget
+   *  math; consumers decide "measured" through `isMeasured()` alone (ADR-045 Decision 1). */
+  measurementSource?: 'nvml' | 'simulated';
 }
 
 interface ClusterSummary {
@@ -346,6 +355,19 @@ export function sumInstanceMeasurementsByInstance(
     }
   }
   return byInstance;
+}
+
+/**
+ * The single "is this worker's telemetry a real measurement?" decision (ADR-045 Decision 1,
+ * #419). True only for an NVML-sourced report; `simulated`, unknown (absent) and a missing
+ * budget are all "not measured". Every consumer (#420 policy, #421 rebalancer, status route)
+ * must call this instead of comparing `measurementSource` itself. Freshness is NOT part of
+ * this check: consumers must also require the budget not be `stale` before trusting it.
+ */
+export function isMeasured(
+  budget: Pick<WorkerBudget, 'measurementSource'> | null | undefined,
+): boolean {
+  return budget?.measurementSource === 'nvml';
 }
 
 /**
@@ -780,6 +802,19 @@ export class MemoryBudgetService {
     const lastReportAt =
       typeof report.reportedAt === 'string' ? report.reportedAt : new Date().toISOString();
 
+    // Telemetry-tolerant provenance marker (#419): absent → unknown; an unrecognised value drops
+    // the FIELD with a warning and keeps the report (worker-agent contract: unknown = not measured).
+    let measurementSource: WorkerMemoryReportSource | undefined;
+    if (report.source !== undefined) {
+      if (isEnumValue(report.source, WorkerMemoryReportSource)) {
+        measurementSource = report.source;
+      } else {
+        console.warn(
+          `[memory-budget] parseReport dropped workerId=${workerId}: source — must be 'nvml' or 'simulated', core report kept`,
+        );
+      }
+    }
+
     const devices: DeviceBudget[] = validatedDevices.map((d) => {
       // "reservedBytes" here is the internal placement hold (see the doctrine note at the top of
       // the file) — it shifts availableBytes but is never exposed as a field. #405: the hold is
@@ -818,6 +853,7 @@ export class MemoryBudgetService {
             })),
           }
         : {}),
+      ...(measurementSource !== undefined ? { measurementSource } : {}),
     };
   }
 
@@ -1126,6 +1162,7 @@ export class MemoryBudgetService {
           ...(d.kvCache !== undefined ? { kvCache: d.kvCache } : {}),
         };
       }),
+      ...(b.measurementSource !== undefined ? { memorySource: b.measurementSource } : {}),
     }));
     return JSON.stringify({ workers, summary: { totalBytes, usedBytes, availableBytes } });
   }

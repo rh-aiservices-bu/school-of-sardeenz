@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Worker memory reports state their source (M29, #419).** The worker stamps each
+  `WorkerMemoryReport` with `source: nvml` only when its device fleet was itself detected by NVML
+  and every device's figure in that report came from an NVML sample; otherwise (configured fleet,
+  empty fleet, failed or partial NVML read) it is `simulated`, decided per report. The control plane
+  parses it into `WorkerBudget.measurementSource` (absent or unrecognised → unknown, report kept),
+  exposes `isMeasured()` as the single "real measurement" check for the upcoming balancer, and
+  returns `memorySource` on `GET /api/v1/cluster/memory` workers (and the BFF fallback snapshot)
+  when known.
+
 - **Contracts for automatic GPU rebalancing (M29, #415).** `control-plane.yaml` gains a
   `Rebalancing` tag with `GET /api/v1/rebalancing` (`RebalancingStatus`: settings, the
   `pressure-relief` policy's thresholds, breaker, pressured devices and recommendation history),

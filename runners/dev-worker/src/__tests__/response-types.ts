@@ -63,6 +63,8 @@ export interface WorkerMemoryReport {
   /** Always present post-doctrine: NVML-attributed in NVML mode, ledger-simulated otherwise. */
   instances: WorkerMemoryReportInstance[];
   reportedAt?: string;
+  /** Report-level provenance (#419): `nvml` only when every device was NVML-sampled. */
+  source?: 'nvml' | 'simulated';
 }
 
 // --- Runner stub: health / memory-report / capabilities / progress / sleep ---

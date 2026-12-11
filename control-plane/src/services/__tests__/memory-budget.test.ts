@@ -3,6 +3,7 @@ import type { Mock, MockInstance } from 'vitest';
 
 import {
   HOLDS_PROJECTION_TTL_SECS,
+  isMeasured,
   MemoryBudgetService,
   parseHoldsProjection,
   PUBLISH_SNAPSHOT_IF_HOLDS_UNCHANGED,
@@ -160,10 +161,12 @@ function workerMemoryReport(
     memoryUsedBytes: number;
     attribution?: 'runner' | 'device';
   }>,
+  source?: unknown,
 ): string {
   return JSON.stringify({
     devices,
     ...(instances !== undefined ? { instances } : {}),
+    ...(source !== undefined ? { source } : {}),
     reportedAt: reportedAt ?? new Date().toISOString(),
   });
 }
@@ -2823,5 +2826,103 @@ describe('MemoryBudgetService — shared hold projection (#405)', () => {
     for (const [raw, expected] of cases) {
       expect(parseHoldsProjection(raw), raw).toEqual(expected);
     }
+  });
+});
+
+describe('MemoryBudgetService — memory report source (#419)', () => {
+  let warnSpy: MockInstance<(...args: unknown[]) => void>;
+  const dev = [
+    { deviceIndex: 0, deviceType: 'CUDA', memoryUsedBytes: 1e9, memoryTotalBytes: 16e9 },
+  ];
+
+  beforeEach(() => {
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    warnSpy.mockRestore();
+  });
+
+  async function budgetFor(raw: string) {
+    const { redis } = makeMockRedis({ [workerKey('w1')]: raw });
+    return makeService(redis).refreshWorkerBudget('w1');
+  }
+
+  it('parses source "nvml" into measurementSource', async () => {
+    const budget = await budgetFor(workerMemoryReport(dev, undefined, undefined, 'nvml'));
+    expect(budget?.measurementSource).toBe('nvml');
+  });
+
+  it('parses source "simulated"', async () => {
+    const budget = await budgetFor(workerMemoryReport(dev, undefined, undefined, 'simulated'));
+    expect(budget?.measurementSource).toBe('simulated');
+  });
+
+  it('leaves measurementSource absent for an older worker report without source', async () => {
+    const budget = await budgetFor(workerMemoryReport(dev));
+    expect(budget).not.toBeNull();
+    expect('measurementSource' in budget!).toBe(false);
+    expect(warnSpy.mock.calls.some(([m]) => String(m).includes('source'))).toBe(false);
+  });
+
+  it('drops an unrecognised source value but keeps the report', async () => {
+    const budget = await budgetFor(workerMemoryReport(dev, undefined, undefined, 'gpu'));
+    expect(budget).not.toBeNull();
+    expect(budget!.devices).toHaveLength(1);
+    expect(budget!.measurementSource).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("source — must be 'nvml' or 'simulated'"),
+    );
+  });
+
+  it('drops a non-string source (42 / null) but keeps the report', async () => {
+    for (const bogus of [42, null]) {
+      const budget = await budgetFor(
+        JSON.stringify({ devices: dev, reportedAt: new Date().toISOString(), source: bogus }),
+      );
+      expect(budget).not.toBeNull();
+      expect(budget!.devices).toHaveLength(1);
+      expect(budget!.measurementSource).toBeUndefined();
+    }
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining("source — must be 'nvml' or 'simulated'"),
+    );
+  });
+
+  it('getAllBudgets carries measurementSource', async () => {
+    const { redis } = makeMockRedis({
+      [workerKey('w1')]: workerMemoryReport(dev, undefined, undefined, 'nvml'),
+    });
+    const service = makeService(redis);
+    await service.refreshAll();
+    expect(service.getAllBudgets()[0].measurementSource).toBe('nvml');
+  });
+
+  it('writes memorySource into the BFF fallback snapshot when known, omits it when unknown', async () => {
+    const { redis, set } = makeMockRedis({
+      [workerKey('w1')]: workerMemoryReport(dev, undefined, undefined, 'simulated'),
+      [workerKey('w2')]: workerMemoryReport(dev),
+    });
+    const service = makeService(redis);
+    await service.refreshAll(new Set(['w1', 'w2']));
+    const snapshot = JSON.parse(clusterMemoryWrites(set).at(-1)!) as {
+      workers: Array<{ workerId: string }>;
+    };
+    const w1 = snapshot.workers.find((w) => w.workerId === 'w1')!;
+    const w2 = snapshot.workers.find((w) => w.workerId === 'w2')!;
+    expect((w1 as Record<string, unknown>).memorySource).toBe('simulated');
+    expect('memorySource' in w2).toBe(false);
+  });
+});
+
+describe('isMeasured (#419)', () => {
+  it.each([
+    [{ measurementSource: 'nvml' as const }, true],
+    [{ measurementSource: 'simulated' as const }, false],
+    [{}, false],
+    [null, false],
+    [undefined, false],
+  ])('isMeasured(%j) is %s', (budget, expected) => {
+    expect(isMeasured(budget)).toBe(expected);
   });
 });

@@ -106,6 +106,7 @@ const registration = new WorkerRegistration(
   measuredProvider,
   ledgerInstancesProvider,
   kvCacheDeviceProvider,
+  deviceReport.source === 'nvml',
 );
 const runnerManager = new RunnerManager(
   config,

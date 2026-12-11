@@ -112,6 +112,10 @@ export function registerClusterRoutes(app: FastifyInstance, deps: RouteDeps): vo
           ...('kvCache' in d && d.kvCache !== undefined ? { kvCache: d.kvCache } : {}),
         })),
         models: workerModels,
+        // Report provenance (#419, ADR-045): present only when the worker's report stated it.
+        ...(budget?.measurementSource !== undefined
+          ? { memorySource: budget.measurementSource }
+          : {}),
       };
     });
 
