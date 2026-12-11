@@ -87,8 +87,10 @@ export function registerMetricsRoutes(app: FastifyInstance, deps: RouteDeps): vo
       const upstream = composeUpstreamSignal(deps.config.upstreamTimeoutMs, reply);
       try {
         const q = request.query as Record<string, string>;
+        // One series per served model: the raw counter also carries `endpoint` and `status`, so
+        // without the aggregation a single model renders as several indistinguishable lines.
         const result = await deps.prometheus.queryRange(
-          'rate(sardeenz_proxy_requests_total[5m])',
+          'sum by (model) (rate(sardeenz_proxy_requests_total[5m]))',
           q['start'] ?? defaultStart(),
           q['end'] ?? defaultEnd(),
           q['step'] ?? DEFAULT_STEP,

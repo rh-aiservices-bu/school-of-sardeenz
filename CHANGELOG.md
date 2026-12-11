@@ -786,6 +786,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The Metrics charts name their lines.** Every multi-series line and area panel now renders a
+  legend below the plot whose swatches use the same PatternFly scale as the series, so a two-model
+  throughput chart says which line is which model. Request Throughput is aggregated per served model
+  (`sum by (model)`), so one model can no longer appear as several lines carrying the same label, and
+  the device-memory-over-time series are labelled `worker · device (state)` instead of the generic
+  "series". Axis ticks drop the duplicated unit (`yLabel` already carries it), which stops the
+  y-axis title from being drawn over the tick values on narrow cards.
+
 - **The VRAM donut's center label follows the theme.** PatternFly's
   `--pf-v6-chart-donut--label--title--Fill` is a fixed dark value, so the "64%" disappeared on the
   dark card. The theme now maps the donut title/subtitle and global chart label fills to

@@ -9,6 +9,8 @@ import {
   DatePicker,
   EmptyState,
   EmptyStateBody,
+  Flex,
+  FlexItem,
   Grid,
   GridItem,
   HelperText,
@@ -122,8 +124,21 @@ interface ChartPoint {
 }
 
 function seriesLabel(metric: Record<string, string>, fallback = 'series'): string {
-  if (metric['model'] != null) return metric['model'];
-  if (metric['from'] != null && metric['to'] != null) return `${metric['from']}→${metric['to']}`;
+  // Truthiness, not `!= null`: a routed request the proxy could not attribute carries `model=""`,
+  // and an empty legend/tooltip label is worse than the next fallback.
+  const model = metric['model'];
+  if (model) return model;
+  const from = metric['from'];
+  const to = metric['to'];
+  if (from != null && to != null) return `${from}→${to}`;
+  const worker = metric['worker_id'];
+  const deviceIndex = metric['device_index'];
+  if (worker != null && deviceIndex != null) {
+    const state = metric['state'];
+    return state
+      ? `${worker} · device ${deviceIndex} (${state})`
+      : `${worker} · device ${deviceIndex}`;
+  }
   return metric['reason'] ?? metric['instance'] ?? metric['device'] ?? fallback;
 }
 
@@ -137,6 +152,69 @@ function parseRangeSeries(data: unknown): ChartPoint[][] {
       name,
     }));
   });
+}
+
+// PatternFly v6 chart design tokens: the multi-color *unordered* scale PF recommends for line and
+// area charts. Passing it explicitly keeps every series and its legend swatch on the same
+// index-based color (Victory cycles the scale by series index). Each var() carries the literal
+// fallback from @patternfly/react-tokens, so a missing token cannot blank a series.
+const SERIES_COLORS: string[] = [
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--100, #0066cc)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--200, #dca614)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--300, #63993d)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--400, #5e40be)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--500, #ca6c0f)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--600, #37a3a3)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--700, #c7c7c7)',
+  'var(--pf-v6-chart-theme--multi-color-unordered--ColorScale--800, #92c5f9)',
+];
+
+interface LegendEntry {
+  name: string;
+  color: string;
+}
+
+/** One entry per distinct series name, in series order, colored by the series' own index. */
+function buildLegend(seriesData: ChartPoint[][]): LegendEntry[] {
+  const entries: LegendEntry[] = [];
+  const seen = new Set<string>();
+  seriesData.forEach((points, index) => {
+    const name = points[0]?.name;
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    const color = SERIES_COLORS[index % SERIES_COLORS.length] ?? SERIES_COLORS[0] ?? 'currentColor';
+    entries.push({ name, color });
+  });
+  return entries;
+}
+
+/** Legend for multi-series charts; a single series is already named by the card title. */
+function SeriesLegend({ entries }: { entries: LegendEntry[] }) {
+  if (entries.length < 2) return null;
+  return (
+    <Flex
+      flexWrap={{ default: 'wrap' }}
+      spaceItems={{ default: 'spaceItemsSm' }}
+      style={{ marginTop: 'var(--pf-t--global--spacer--sm)' }}
+    >
+      {entries.map((entry) => (
+        <FlexItem key={entry.name}>
+          <span
+            aria-hidden="true"
+            style={{
+              display: 'inline-block',
+              width: '12px',
+              height: '3px',
+              backgroundColor: entry.color,
+              marginRight: 'var(--pf-t--global--spacer--xs)',
+              verticalAlign: 'middle',
+            }}
+          />
+          {entry.name}
+        </FlexItem>
+      ))}
+    </Flex>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +277,10 @@ interface LineChartCardProps {
   hasError: boolean;
   seriesData: ChartPoint[][];
   yLabel: string;
+  /** Tooltip value, units included. */
   formatY: (y: number) => string;
+  /** Axis ticks: values only, because `yLabel` already carries the unit. Defaults to `formatY`. */
+  formatTickY?: (y: number) => string;
 }
 
 function LineChartCard({
@@ -209,8 +290,12 @@ function LineChartCard({
   seriesData,
   yLabel,
   formatY,
+  formatTickY,
 }: LineChartCardProps) {
   const hasData = seriesData.length > 0 && seriesData.some((s) => s.length > 0);
+  const legend = useMemo(() => buildLegend(seriesData), [seriesData]);
+  const namedTooltips = legend.length > 1;
+  const tickY = formatTickY ?? formatY;
 
   return (
     <Card>
@@ -221,46 +306,53 @@ function LineChartCard({
         {isLoading && <MetricsCardLoading />}
         {!isLoading && (hasError || !hasData) && <MetricsEmptyState />}
         {!isLoading && !hasError && hasData && (
-          <div style={{ height: '300px' }}>
-            <Chart
-              ariaDesc={title}
-              ariaTitle={title}
-              containerComponent={
-                <ChartVoronoiContainer
-                  labels={({ datum }: { datum: ChartPoint }) =>
-                    `${datum.name}: ${formatY(datum.y)}\n${formatHHMM(datum.x)}`
-                  }
-                  constrainToVisibleArea
+          <>
+            <div style={{ height: '300px' }}>
+              <Chart
+                ariaDesc={title}
+                ariaTitle={title}
+                colorScale={SERIES_COLORS}
+                containerComponent={
+                  <ChartVoronoiContainer
+                    labels={({ datum }: { datum: ChartPoint }) =>
+                      namedTooltips
+                        ? `${datum.name}: ${formatY(datum.y)}\n${formatHHMM(datum.x)}`
+                        : `${formatY(datum.y)}\n${formatHHMM(datum.x)}`
+                    }
+                    voronoiDimension="x"
+                    constrainToVisibleArea
+                  />
+                }
+                height={300}
+                padding={{ bottom: 50, left: 80, right: 20, top: 20 }}
+                themeColor={ChartThemeColor.multiUnordered}
+                scale={{ x: 'time', y: 'linear' }}
+              >
+                <ChartAxis
+                  tickFormat={(t: Date | number) => {
+                    const d = t instanceof Date ? t : new Date(t);
+                    return formatHHMM(d);
+                  }}
+                  style={{ tickLabels: { fontSize: 10 } }}
                 />
-              }
-              height={300}
-              padding={{ bottom: 50, left: 70, right: 20, top: 20 }}
-              themeColor={ChartThemeColor.multi}
-              scale={{ x: 'time', y: 'linear' }}
-            >
-              <ChartAxis
-                tickFormat={(t: Date | number) => {
-                  const d = t instanceof Date ? t : new Date(t);
-                  return formatHHMM(d);
-                }}
-                style={{ tickLabels: { fontSize: 10 } }}
-              />
-              <ChartAxis
-                dependentAxis
-                label={yLabel}
-                tickFormat={(v: number) => formatY(v)}
-                style={{
-                  axisLabel: { fontSize: 11, padding: 55 },
-                  tickLabels: { fontSize: 10 },
-                }}
-              />
-              <ChartGroup>
-                {seriesData.map((series, idx) => (
-                  <ChartLine key={idx} data={series} x="x" y="y" />
-                ))}
-              </ChartGroup>
-            </Chart>
-          </div>
+                <ChartAxis
+                  dependentAxis
+                  label={yLabel}
+                  tickFormat={(v: number) => tickY(v)}
+                  style={{
+                    axisLabel: { fontSize: 11, padding: 60 },
+                    tickLabels: { fontSize: 10 },
+                  }}
+                />
+                <ChartGroup>
+                  {seriesData.map((series, idx) => (
+                    <ChartLine key={idx} data={series} x="x" y="y" />
+                  ))}
+                </ChartGroup>
+              </Chart>
+            </div>
+            <SeriesLegend entries={legend} />
+          </>
         )}
       </CardBody>
     </Card>
@@ -277,7 +369,10 @@ interface AreaChartCardProps {
   hasError: boolean;
   seriesData: ChartPoint[][];
   yLabel: string;
+  /** Tooltip value, units included. */
   formatY: (y: number) => string;
+  /** Axis ticks: values only, because `yLabel` already carries the unit. Defaults to `formatY`. */
+  formatTickY?: (y: number) => string;
 }
 
 function AreaChartCard({
@@ -287,8 +382,12 @@ function AreaChartCard({
   seriesData,
   yLabel,
   formatY,
+  formatTickY,
 }: AreaChartCardProps) {
   const hasData = seriesData.length > 0 && seriesData.some((s) => s.length > 0);
+  const legend = useMemo(() => buildLegend(seriesData), [seriesData]);
+  const namedTooltips = legend.length > 1;
+  const tickY = formatTickY ?? formatY;
 
   return (
     <Card>
@@ -299,46 +398,53 @@ function AreaChartCard({
         {isLoading && <MetricsCardLoading />}
         {!isLoading && (hasError || !hasData) && <MetricsEmptyState />}
         {!isLoading && !hasError && hasData && (
-          <div style={{ height: '300px' }}>
-            <Chart
-              ariaDesc={title}
-              ariaTitle={title}
-              containerComponent={
-                <ChartVoronoiContainer
-                  labels={({ datum }: { datum: ChartPoint }) =>
-                    `${datum.name}: ${formatY(datum.y)}\n${formatHHMM(datum.x)}`
-                  }
-                  constrainToVisibleArea
+          <>
+            <div style={{ height: '300px' }}>
+              <Chart
+                ariaDesc={title}
+                ariaTitle={title}
+                colorScale={SERIES_COLORS}
+                containerComponent={
+                  <ChartVoronoiContainer
+                    labels={({ datum }: { datum: ChartPoint }) =>
+                      namedTooltips
+                        ? `${datum.name}: ${formatY(datum.y)}\n${formatHHMM(datum.x)}`
+                        : `${formatY(datum.y)}\n${formatHHMM(datum.x)}`
+                    }
+                    voronoiDimension="x"
+                    constrainToVisibleArea
+                  />
+                }
+                height={300}
+                padding={{ bottom: 50, left: 80, right: 20, top: 20 }}
+                themeColor={ChartThemeColor.multiUnordered}
+                scale={{ x: 'time', y: 'linear' }}
+              >
+                <ChartAxis
+                  tickFormat={(t: Date | number) => {
+                    const d = t instanceof Date ? t : new Date(t);
+                    return formatHHMM(d);
+                  }}
+                  style={{ tickLabels: { fontSize: 10 } }}
                 />
-              }
-              height={300}
-              padding={{ bottom: 50, left: 80, right: 20, top: 20 }}
-              themeColor={ChartThemeColor.multi}
-              scale={{ x: 'time', y: 'linear' }}
-            >
-              <ChartAxis
-                tickFormat={(t: Date | number) => {
-                  const d = t instanceof Date ? t : new Date(t);
-                  return formatHHMM(d);
-                }}
-                style={{ tickLabels: { fontSize: 10 } }}
-              />
-              <ChartAxis
-                dependentAxis
-                label={yLabel}
-                tickFormat={(v: number) => formatY(v)}
-                style={{
-                  axisLabel: { fontSize: 11, padding: 65 },
-                  tickLabels: { fontSize: 10 },
-                }}
-              />
-              <ChartGroup>
-                {seriesData.map((series, idx) => (
-                  <ChartArea key={idx} data={series} x="x" y="y" />
-                ))}
-              </ChartGroup>
-            </Chart>
-          </div>
+                <ChartAxis
+                  dependentAxis
+                  label={yLabel}
+                  tickFormat={(v: number) => tickY(v)}
+                  style={{
+                    axisLabel: { fontSize: 11, padding: 65 },
+                    tickLabels: { fontSize: 10 },
+                  }}
+                />
+                <ChartGroup>
+                  {seriesData.map((series, idx) => (
+                    <ChartArea key={idx} data={series} x="x" y="y" />
+                  ))}
+                </ChartGroup>
+              </Chart>
+            </div>
+            <SeriesLegend entries={legend} />
+          </>
         )}
       </CardBody>
     </Card>
@@ -834,6 +940,7 @@ export function MetricsDashboard() {
                 seriesData={latencySeries}
                 yLabel={t('yLabels.latency')}
                 formatY={(v) => `${v.toFixed(3)} s`}
+                formatTickY={(v) => v.toFixed(2)}
               />
             </GridItem>
             <GridItem md={6}>
@@ -844,6 +951,7 @@ export function MetricsDashboard() {
                 seriesData={throughputSeries}
                 yLabel={t('yLabels.throughput')}
                 formatY={(v) => `${v.toFixed(2)} req/s`}
+                formatTickY={(v) => v.toFixed(1)}
               />
             </GridItem>
 
@@ -856,6 +964,7 @@ export function MetricsDashboard() {
                 seriesData={activeConnectionsSeries}
                 yLabel={t('yLabels.connections')}
                 formatY={(v) => v.toFixed(0)}
+                formatTickY={(v) => v.toFixed(0)}
               />
             </GridItem>
             <GridItem md={4}>
@@ -866,6 +975,7 @@ export function MetricsDashboard() {
                 seriesData={parkedConnectionsSeries}
                 yLabel={t('yLabels.connections')}
                 formatY={(v) => v.toFixed(0)}
+                formatTickY={(v) => v.toFixed(0)}
               />
             </GridItem>
             <GridItem md={4}>
@@ -876,6 +986,7 @@ export function MetricsDashboard() {
                 seriesData={parkingDurationSeries}
                 yLabel={t('yLabels.duration')}
                 formatY={(v) => `${v.toFixed(3)} s`}
+                formatTickY={(v) => v.toFixed(2)}
               />
             </GridItem>
 
@@ -888,6 +999,7 @@ export function MetricsDashboard() {
                 seriesData={wakeTriggersSeries}
                 yLabel={t('yLabels.triggers')}
                 formatY={(v) => `${v.toFixed(3)}/s`}
+                formatTickY={(v) => v.toFixed(3)}
               />
             </GridItem>
             <GridItem md={4}>
@@ -898,6 +1010,7 @@ export function MetricsDashboard() {
                 seriesData={stateTransitionsSeries}
                 yLabel={t('yLabels.transitions')}
                 formatY={(v) => `${v.toFixed(3)}/s`}
+                formatTickY={(v) => v.toFixed(3)}
               />
             </GridItem>
             <GridItem md={4}>
@@ -908,6 +1021,7 @@ export function MetricsDashboard() {
                 seriesData={evictionsSeries}
                 yLabel={t('yLabels.evictions')}
                 formatY={(v) => `${v.toFixed(3)}/s`}
+                formatTickY={(v) => v.toFixed(3)}
               />
             </GridItem>
 
