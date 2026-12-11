@@ -878,9 +878,10 @@ From M29 (implemented on `milestone-M29`):
 - **#426** (Fastify `FST_ERR_CTP_*` 4xx mapped to 500) and **#427** (weights-extract test flake)
   were filed in Backlog; **#429** collects the accepted rebalancer follow-ups: a refused automatic
   start retried every tick, a cached no-target reused for one tick, breaker announcements and a
-  stale pressured gauge while frozen, the `rebalance_mode` metric help text, DISMISSED→EXPIRED
-  double counting, debounce counts kept through an outage, two error lines per tick during an
-  outage, and stale comments at `reconciliation.ts:360-366` and `config.ts:595`.
+  stale pressured gauge while frozen, DISMISSED→EXPIRED double counting, debounce counts kept
+  through an outage, two error lines per tick during an outage, and a stale comment at
+  `config.ts:595` (the `rebalance_mode` help text and the `reconciliation.ts` comment were fixed
+  with the O27 ratification).
 - A `ModelDetail` test for both `allowAutoMove` branches and an e2e mock echoing `false`; the audit
   log does not record boolean flag changes on update (pre-existing).
 - #424 part 3 (the cluster gate) is owner-run, as above.
