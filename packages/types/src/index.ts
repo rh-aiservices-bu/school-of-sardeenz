@@ -39,6 +39,16 @@ export {
   ModelImportState,
   ModelImportAction,
   ModelImportOperationState,
+  MemorySource,
+  RebalancingMode,
+  RebalancingSettingsSource,
+  RebalanceSignal,
+  RebalanceRecommendationStatus,
+  RebalanceRecommendationMode,
+  PressuredDeviceRemedy,
+  RebalancingStatusPolicy,
+  RebalanceConflictReason,
+  RebalanceStateChangedReason,
 } from './generated/control-plane.js';
 
 export type {
@@ -50,4 +60,5 @@ export {
   RunnerByInstanceResponseState,
   RunnerProcessState,
   InstanceMemoryMeasurementAttribution,
+  WorkerMemoryReportSource,
 } from './generated/worker-agent.js';

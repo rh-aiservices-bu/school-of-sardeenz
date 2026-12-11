@@ -439,7 +439,7 @@ export type paths = {
          * @description Builds a `SardeenzModelList` document from the model records: configuration only
          *     (`modelName`, `displayName`, `servedModelName`, `runnerType`, `modelPath`,
          *     `requiredMemory`, `deviceType`, `tensorParallel`, `engineConfig`, `engineArgs`,
-         *     `runtimeModule`, `pinned`, `allowCoLocation`, `allowUnsafeWeights`). Lifecycle state,
+         *     `runtimeModule`, `pinned`, `allowCoLocation`, `allowUnsafeWeights`, `allowAutoMove`). Lifecycle state,
          *     instances, placement, measured memory and timestamps are never exported. Instance-only
          *     names (Redis instances with no configuration row) carry no configuration and are omitted.
          *
@@ -599,6 +599,126 @@ export type paths = {
         get: operations["getClusterMemory"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rebalancing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Rebalancing mode, thresholds, pressured devices and recommendations
+         * @description Returns the effective rebalancing settings, the active policy and its boot-time
+         *     thresholds, the circuit breaker, every device currently in a pressure episode, and
+         *     the recommendation history: every non-terminal record plus the most recent 50
+         *     terminal ones, newest first.
+         *
+         *     A read: any replica answers, including a follower. Not leader-gated. The settings
+         *     come from Postgres and the episodes/recommendations from the leader-written shared
+         *     ledger. When Postgres is unreachable the route answers `503` (`code:
+         *     DATABASE_ERROR`) rather than fabricating `source: default`. Consumers refetch on a
+         *     `REBALANCE_STATE_CHANGED` cluster event.
+         */
+        get: operations["getRebalancingStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rebalancing/mode": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the rebalancing mode (off, advisory, automatic)
+         * @description Stores the rebalancing mode in the runtime settings store and returns the new
+         *     settings (`source: stored`, with `updatedAt` and the asserted actor as
+         *     `updatedBy`, ADR-035). Every replica reads the stored value; the leader's tick
+         *     observes it within one reconciliation tick. Emits a `REBALANCE_STATE_CHANGED`
+         *     cluster event (`reason: mode-changed`) and an info notification, and is audited.
+         *
+         *     Not leader-gated: it is a Postgres write that any replica can serve (ADR-037
+         *     reserves the gate for leader-only work). When Postgres is unreachable the route
+         *     answers `503` (`code: DATABASE_ERROR`) and nothing is stored.
+         */
+        put: operations["setRebalancingMode"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rebalancing/recommendations/{recommendationId}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Recommendation id (`RebalanceRecommendation.id`). */
+                recommendationId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply a proposed recommendation by starting its move (leader only)
+         * @description Starts the recommended move through the ordinary move transaction (the same
+         *     initiation as `POST /api/v1/models/{modelName}/instances/{instanceId}/move`, which
+         *     re-validates everything) with the request's asserted actor, then marks the record
+         *     `APPLYING` (`initiatedBy` = that actor) and answers `202`. Poll
+         *     `GET /api/v1/rebalancing` or the model detail for progress; the record settles to
+         *     `APPLIED` or `FAILED`.
+         *
+         *     Leader-only: a `503 NOT_LEADER` is thrown before any work, so nothing moved and
+         *     the request is safe to retry (the dashboard BFF retries it, ADR-037). The id is
+         *     validated before any ledger read. Only a `PROPOSED` record can be applied
+         *     (`409`, `details.reason: recommendation-not-proposed`). A refusal from the move
+         *     initiation (for example `move-in-progress`, `identical-source-placement`,
+         *     `PLACEMENT_FAILED`) is passed through unchanged with its own status, code and
+         *     `details`, and the record stays `PROPOSED`.
+         */
+        post: operations["applyRebalanceRecommendation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rebalancing/recommendations/{recommendationId}/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Recommendation id (`RebalanceRecommendation.id`). */
+                recommendationId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Dismiss a proposed recommendation (leader only)
+         * @description Marks a `PROPOSED` record `DISMISSED`. A dismissal suppresses new proposals for that
+         *     device until its pressure episode closes. Audited with the asserted actor.
+         *
+         *     Leader-only: a `503 NOT_LEADER` is thrown before any work and the request is safe
+         *     to retry (ADR-037). The id is validated before any ledger read.
+         */
+        post: operations["dismissRebalanceRecommendation"];
         delete?: never;
         options?: never;
         head?: never;
@@ -992,6 +1112,14 @@ export type components = {
          *     - `WEIGHTS_PLACEMENT_{STARTED,PROGRESS,COMPLETED,FAILED,CANCELLED}` — one
          *       weights placement (ADR-042) changed state. `data` carries `id`, `name`,
          *       `reference`, `state`, `percentComplete` and, on failure, `error`.
+         *
+         *     - `REBALANCE_STATE_CHANGED` — the rebalancing state changed (ADR-045). `data` is
+         *       `RebalanceStateChangedData` (`reason`, `recommendationId?`, `workerId?`,
+         *       `deviceIndex?`); `recommendationId` is present for `recommendation-updated`,
+         *       and `workerId` / `deviceIndex` for the episode and `no-target` reasons. The
+         *       top-level `ClusterEvent.workerId` is unset for this event; `data.workerId` and
+         *       `data.deviceIndex` are authoritative. The event is a change signal only: consumers refetch
+         *       `GET /api/v1/rebalancing`.
          * @enum {string}
          */
         ClusterEventType: ClusterEventType;
@@ -1133,8 +1261,20 @@ export type components = {
              * @default false
              */
             allowUnsafeWeights: boolean;
+            /**
+             * @description Whether automatic rebalancing (ADR-045) may relocate this model's instances
+             *     to relieve memory pressure on a shared device. Independent of `pinned`:
+             *     pinning forbids eviction, while a move keeps the model serving. Default true.
+             *     When false the model is never a candidate for an automatic or recommended
+             *     move; a manual move through the move route is unaffected.
+             * @default true
+             */
+            allowAutoMove: boolean;
         };
-        /** @description Complete replacement for a stopped model's mutable configuration. */
+        /**
+         * @description Complete replacement for a stopped model's mutable configuration. `allowAutoMove`
+         *     is the one optional flag: when absent the stored value is kept.
+         */
         ModelConfigurationUpdateRequest: {
             displayName?: components["schemas"]["ModelDeploymentRequest"]["displayName"];
             servedModelName?: components["schemas"]["ModelDeploymentRequest"]["servedModelName"];
@@ -1149,6 +1289,8 @@ export type components = {
             pinned: components["schemas"]["ModelDeploymentRequest"]["pinned"];
             allowCoLocation: components["schemas"]["ModelDeploymentRequest"]["allowCoLocation"];
             allowUnsafeWeights: components["schemas"]["ModelDeploymentRequest"]["allowUnsafeWeights"];
+            /** @description Allow the automatic rebalancer to move this model (ADR-045). Absent keeps the stored value. */
+            allowAutoMove?: boolean;
         };
         /**
          * @description Response after a deployment request is accepted. The model is now
@@ -1229,6 +1371,7 @@ export type components = {
             pinned?: components["schemas"]["ModelDeploymentRequest"]["pinned"];
             allowCoLocation?: components["schemas"]["ModelDeploymentRequest"]["allowCoLocation"];
             allowUnsafeWeights?: components["schemas"]["ModelDeploymentRequest"]["allowUnsafeWeights"];
+            allowAutoMove?: components["schemas"]["ModelDeploymentRequest"]["allowAutoMove"];
         };
         /**
          * @description How an import treats the existing inventory.
@@ -1526,6 +1669,13 @@ export type components = {
              *     detail payload so the edit form can hydrate the switch.
              */
             allowUnsafeWeights?: boolean;
+            /**
+             * @description Whether automatic rebalancing may relocate this model
+             *     (see ModelDeploymentRequest.allowAutoMove). Present in the
+             *     detail payload so the edit form can hydrate the switch; readers
+             *     treat an absent value as true (the default).
+             */
+            allowAutoMove?: boolean;
             /** @description Ordered CLI tokens passed verbatim to the engine. */
             engineArgs?: string[];
             /**
@@ -1794,8 +1944,224 @@ export type components = {
                 devices: components["schemas"]["DeviceInfo"][];
                 /** @description Models consuming memory on this worker. */
                 models?: components["schemas"]["WorkerModelInfo"][];
+                memorySource?: components["schemas"]["MemorySource"];
             }[];
             summary: components["schemas"]["ClusterMemorySummary"];
+        };
+        /**
+         * @description Where a worker's device and instance memory figures came from, relayed from the
+         *     worker memory report's `source` (worker-agent contract). `nvml` — read from NVML;
+         *     `simulated` — derived from the worker's runner allocation ledger on a host without
+         *     NVML. Absent means unknown, and consumers must treat unknown as not measured
+         *     (ADR-045: a simulated or unknown figure never triggers automatic rebalancing).
+         * @enum {string}
+         */
+        MemorySource: MemorySource;
+        /**
+         * @description Runtime rebalancing mode (ADR-045 Decision 7). `off` — no detection side effects,
+         *     no recommendations, no moves; `advisory` — recommendations are recorded for an
+         *     administrator to apply or dismiss; `automatic` — the same recommendation is
+         *     created and executed immediately.
+         * @enum {string}
+         */
+        RebalancingMode: RebalancingMode;
+        /** @description Body of `PUT /api/v1/rebalancing/mode`. */
+        RebalancingModeUpdateRequest: {
+            mode: components["schemas"]["RebalancingMode"];
+        };
+        /** @description The effective rebalancing settings. */
+        RebalancingSettings: {
+            mode: components["schemas"]["RebalancingMode"];
+            /**
+             * @description `stored` — read from the runtime settings store. `default` — no stored value
+             *     exists, so the mode came from `SARDEENZ_REBALANCE_DEFAULT_MODE`.
+             * @enum {string}
+             */
+            source: RebalancingSettingsSource;
+            /**
+             * Format: date-time
+             * @description When the stored value was last written. Present only with `source: stored`.
+             */
+            updatedAt?: string;
+            /**
+             * @description Asserted actor that last wrote the stored value (ADR-035). Present only with
+             *     `source: stored`.
+             */
+            updatedBy?: string;
+        };
+        /**
+         * @description Measured signal that opened a pressure episode. `device-memory` — the device's NVML
+         *     `usedBytes/totalBytes`; `kv-pool` — the kvcached pool's
+         *     `kvCache.usedBytes/kvCache.totalBytes`.
+         * @enum {string}
+         */
+        RebalanceSignal: RebalanceSignal;
+        /** @description The measured figures and limits a recommendation was decided on. */
+        RebalanceTrigger: {
+            signal: components["schemas"]["RebalanceSignal"];
+            /** @description Worker hosting the pressured device. */
+            workerId: string;
+            /** @description Zero-based index of the pressured device. */
+            deviceIndex: number;
+            /**
+             * Format: int64
+             * @description Measured used bytes of the signal (device or pool) at decision time.
+             */
+            usedBytes: number;
+            /**
+             * Format: int64
+             * @description Total bytes of the signal (device or pool) at decision time.
+             */
+            totalBytes: number;
+            /** @description Move threshold of the signal, integer percent. */
+            thresholdPercent: number;
+            /** @description Release target of the signal, integer percent. */
+            releaseTargetPercent: number;
+        };
+        /**
+         * @description Lifecycle of a recommendation record. `PROPOSED` — recorded, awaiting apply,
+         *     dismissal or automatic execution; `APPLYING` — its move transaction is running;
+         *     `APPLIED` — the move completed; `FAILED` — the move started and failed (the source
+         *     kept serving); `DISMISSED` — an administrator dismissed it; `EXPIRED` — superseded,
+         *     its episode closed, or the mode turned `off`. `APPLIED`, `FAILED`, `EXPIRED` and
+         *     `DISMISSED` are all terminal for retention and listing: a `DISMISSED` record counts
+         *     toward the "most recent 50 terminal" cap of `RebalancingStatus.recommendations`.
+         *     Separately, a `DISMISSED` record suppresses new proposals for its device until the
+         *     episode closes.
+         * @enum {string}
+         */
+        RebalanceRecommendationStatus: RebalanceRecommendationStatus;
+        /** @description One recommended (and possibly executed) automatic move. */
+        RebalanceRecommendation: {
+            /**
+             * Format: uuid
+             * @description Recommendation identifier.
+             */
+            id: string;
+            status: components["schemas"]["RebalanceRecommendationStatus"];
+            /**
+             * Format: date-time
+             * @description When the record was created.
+             */
+            createdAt: string;
+            /**
+             * Format: date-time
+             * @description When the record last changed status.
+             */
+            updatedAt: string;
+            /**
+             * @description The rebalancing mode in effect when the record was created.
+             * @enum {string}
+             */
+            mode: RebalanceRecommendationMode;
+            trigger: components["schemas"]["RebalanceTrigger"];
+            /** @description Configuration name of the model to move. */
+            modelName: string;
+            /** @description Instance on the pressured device that the move relocates. */
+            sourceInstanceId: string;
+            /**
+             * Format: int64
+             * @description The source instance's runner-scope measured bytes on the pressured device
+             *     (ADR-027: device- or unknown-scope figures are never used).
+             */
+            footprintBytes: number;
+            /**
+             * @description Whether this one move is expected to bring the device to its release target.
+             *     False when no single candidate suffices and the largest placeable one was chosen.
+             */
+            sufficient: boolean;
+            /** @description Placement chosen for the replacement instance. */
+            target: {
+                /** @description Worker that will host the replacement instance. */
+                workerId: string;
+                /** @description Zero-based device indices for the replacement instance. */
+                deviceIndices: number[];
+            };
+            /**
+             * @description Who started the move: the asserted actor of an apply request (ADR-035) or
+             *     `system:rebalancer` for an automatic move. `system:rebalancer` is never a
+             *     client-asserted value (the `system:` prefix is reserved, see `ActorHeader`).
+             *     Absent until the move starts.
+             */
+            initiatedBy?: string;
+            /** @description The replacement instance created by the move. Absent until the move starts. */
+            replacementInstanceId?: string;
+            /** @description Why the move failed. Present only with status `FAILED`. */
+            failureReason?: string;
+        };
+        /** @description A device currently in an open pressure episode. */
+        PressuredDevice: {
+            /** @description Worker hosting the device. */
+            workerId: string;
+            /** @description Zero-based device index. */
+            deviceIndex: number;
+            signal: components["schemas"]["RebalanceSignal"];
+            /**
+             * Format: int64
+             * @description Latest measured used bytes of the episode's signal.
+             */
+            usedBytes: number;
+            /**
+             * Format: int64
+             * @description Latest total bytes of the episode's signal.
+             */
+            totalBytes: number;
+            /**
+             * Format: date-time
+             * @description When the episode opened.
+             */
+            since: string;
+            /**
+             * @description What the balancer is doing about the episode. `pending` — no decision yet;
+             *     `recommended` — a `PROPOSED` record exists; `moving` — its move is `APPLYING`;
+             *     `dismissed` — an administrator dismissed the proposal (suppressed until the
+             *     episode closes); `no-target` — no candidate could be placed.
+             * @enum {string}
+             */
+            remedy: PressuredDeviceRemedy;
+            /**
+             * Format: uuid
+             * @description The episode's current recommendation, when one exists.
+             */
+            recommendationId?: string;
+        };
+        /** @description Response of `GET /api/v1/rebalancing`. */
+        RebalancingStatus: {
+            settings: components["schemas"]["RebalancingSettings"];
+            /**
+             * @description Name of the active rebalancing policy (one implementation today).
+             * @enum {string}
+             */
+            policy: RebalancingStatusPolicy;
+            /** @description Boot-time policy thresholds (environment variables, not runtime-mutable). */
+            thresholds: {
+                /** @description Device-memory move threshold, integer percent. */
+                memoryThresholdPercent: number;
+                /** @description Device-memory release target, integer percent (below the threshold). */
+                memoryReleaseTargetPercent: number;
+                /** @description kvcached-pool move threshold, integer percent. */
+                poolThresholdPercent: number;
+                /** @description kvcached-pool release target, integer percent (below the threshold). */
+                poolReleaseTargetPercent: number;
+                /** @description Consecutive triggering leader ticks that open an episode. */
+                debounceTicks: number;
+            };
+            /** @description Circuit breaker that pauses automatic execution after consecutive failed moves. */
+            breaker: {
+                /** @description Whether automatic execution is paused. */
+                open: boolean;
+                /** @description Trailing run of failed system-initiated moves. */
+                consecutiveFailures: number;
+                /**
+                 * Format: date-time
+                 * @description When the breaker closes again. Present only while open.
+                 */
+                openUntil?: string;
+            };
+            /** @description Every device in an open pressure episode. */
+            pressuredDevices: components["schemas"]["PressuredDevice"][];
+            /** @description Every non-terminal record plus the most recent 50 terminal ones, newest first. */
+            recommendations: components["schemas"]["RebalanceRecommendation"][];
         };
         /**
          * @description Import state of a catalog entry relative to the shared module store.
@@ -2173,6 +2539,24 @@ export type components = {
             };
         };
         /**
+         * @description Why a `REBALANCE_STATE_CHANGED` event was emitted (ADR-045).
+         * @enum {string}
+         */
+        RebalanceStateChangedReason: RebalanceStateChangedReason;
+        /**
+         * @description Shape of `ClusterEvent.data` for `REBALANCE_STATE_CHANGED`. Documentation only:
+         *     `ClusterEvent.data` stays a generic object.
+         */
+        RebalanceStateChangedData: {
+            reason: components["schemas"]["RebalanceStateChangedReason"];
+            /** @description Present for `recommendation-updated`. */
+            recommendationId?: string;
+            /** @description Present for the episode and `no-target` reasons. */
+            workerId?: string;
+            /** @description Present for the episode and `no-target` reasons. */
+            deviceIndex?: number;
+        };
+        /**
          * @description A single captured line of runner output, streamed as the `data` of a
          *     `log` SSE frame from `GET /api/v1/models/{modelName}/logs`. Mirrors the
          *     worker-agent `RunnerLogLine` schema (the control plane proxies these
@@ -2291,6 +2675,28 @@ export type components = {
             };
         };
         /**
+         * @description Machine-readable `details.reason` of a `409` from the rebalancing recommendation
+         *     routes. Deliberately outside `ConflictReason`, which names model-lifecycle
+         *     operations in flight.
+         *
+         *     - `recommendation-not-proposed` — the record is not `PROPOSED` (already applying,
+         *       settled, dismissed or expired), so it cannot be applied or dismissed.
+         * @enum {string}
+         */
+        RebalanceConflictReason: RebalanceConflictReason;
+        /**
+         * @description 409 conflict response of the rebalancing recommendation routes. Same base shape as
+         *     `ErrorResponse`; `details.reason` is either a `RebalanceConflictReason` or, on apply,
+         *     a `ConflictReason` passed through unchanged from the move initiation.
+         */
+        RebalanceConflictErrorResponse: components["schemas"]["ErrorResponse"] & {
+            details?: {
+                reason?: components["schemas"]["ConflictReason"] | components["schemas"]["RebalanceConflictReason"];
+            } & {
+                [key: string]: unknown;
+            };
+        };
+        /**
          * @description Category of workload the runner can serve. Used by the control plane
          *     for runner type selection during workload placement.
          *
@@ -2327,7 +2733,7 @@ export type components = {
     };
     responses: never;
     parameters: {
-        /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+        /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
         ActorHeader: string;
         /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
         ActorRolesHeader: string;
@@ -2394,7 +2800,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -2527,7 +2933,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -2621,7 +3027,7 @@ export interface operations {
                 force?: boolean;
             };
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -2823,7 +3229,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -2901,7 +3307,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -2982,7 +3388,7 @@ export interface operations {
                 force?: boolean;
             };
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -3061,7 +3467,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -3149,7 +3555,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -3242,7 +3648,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -3322,7 +3728,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -3414,7 +3820,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -3494,7 +3900,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -3665,7 +4071,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -4004,6 +4410,313 @@ export interface operations {
             };
         };
     };
+    getRebalancingStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current rebalancing status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalancingStatus"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The shared rebalancing ledger could not be read */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The settings store (Postgres) is unreachable (`code` is `DATABASE_ERROR`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    setRebalancingMode: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RebalancingModeUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Mode stored; the effective settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalancingSettings"];
+                };
+            };
+            /** @description Missing body or `mode` not one of `off`, `advisory`, `automatic` (`code` is `INVALID_REQUEST`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal control plane error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The settings store (Postgres) is unreachable (`code` is `DATABASE_ERROR`); nothing was stored */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    applyRebalanceRecommendation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path: {
+                /** @description Recommendation id (`RebalanceRecommendation.id`). */
+                recommendationId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Move started; the record is now `APPLYING` */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalanceRecommendation"];
+                };
+            };
+            /**
+             * @description Malformed `recommendationId` (not a UUID; `code` is `INVALID_REQUEST`), or a
+             *     move-target validation refusal passed through from the move initiation (e.g.
+             *     `details.reason: identical-source-placement`).
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description No recommendation with that id (`code` is `REBALANCE_RECOMMENDATION_NOT_FOUND`),
+             *     or the model, source instance or target worker no longer exists (passed through
+             *     from the move initiation: `MODEL_NOT_FOUND`, `WORKER_NOT_FOUND`).
+             */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `code: INVALID_STATE`. Either the record is not `PROPOSED`
+             *     (`details.reason: recommendation-not-proposed`), or the move initiation refused
+             *     because the source is not active or another operation holds the model
+             *     (`details.reason` from `ConflictReason`, passed through unchanged).
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalanceConflictErrorResponse"];
+                };
+            };
+            /** @description The shared rebalancing ledger could not be read or written, or a corrupt active source endpoint */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+             *     work, so nothing moved and the request is safe to retry), or the target cannot
+             *     satisfy the placement without eviction (`code: PLACEMENT_FAILED`, passed through).
+             *     The dashboard BFF retries `NOT_LEADER` on a fresh connection after the shared
+             *     schedule's next delay (ADR-037); every other `503` code is returned to the caller.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    dismissRebalanceRecommendation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
+                "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
+                /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
+                "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
+            };
+            path: {
+                /** @description Recommendation id (`RebalanceRecommendation.id`). */
+                recommendationId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recommendation dismissed; the record is now `DISMISSED` */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalanceRecommendation"];
+                };
+            };
+            /** @description Malformed `recommendationId` (not a UUID; `code` is `INVALID_REQUEST`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description No recommendation with that id (`code` is `REBALANCE_RECOMMENDATION_NOT_FOUND`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The record is not `PROPOSED` (`code: INVALID_STATE`, `details.reason: recommendation-not-proposed`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebalanceConflictErrorResponse"];
+                };
+            };
+            /** @description The shared rebalancing ledger could not be read or written */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+             *     work, safe to retry; the dashboard BFF retries it, ADR-037).
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listCatalog: {
         parameters: {
             query?: never;
@@ -4055,7 +4768,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -4107,7 +4820,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -4176,7 +4889,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -4336,7 +5049,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -4455,7 +5168,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -4631,7 +5344,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -4681,7 +5394,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -4734,7 +5447,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -4784,7 +5497,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". */
+                /** @description Asserted acting user, forwarded by the dashboard BFF after JWT verification. Honoured only when the request authenticates with the service bearer token; otherwise ignored. Absent means "service". The `system:` prefix is reserved for control-plane-initiated actions: an asserted value starting with it (case-insensitive, after control and format characters are removed) is ignored and audited as `service`. */
                 "X-Sardeenz-Actor"?: components["parameters"]["ActorHeader"];
                 /** @description Comma-separated asserted roles of the acting user. Recorded as an assertion only, never used for authorization. Honoured only when the request authenticates with the service bearer token. */
                 "X-Sardeenz-Actor-Roles"?: components["parameters"]["ActorRolesHeader"];
@@ -4881,7 +5594,8 @@ export enum ClusterEventType {
     WEIGHTS_PLACEMENT_FAILED = "WEIGHTS_PLACEMENT_FAILED",
     WEIGHTS_PLACEMENT_CANCELLED = "WEIGHTS_PLACEMENT_CANCELLED",
     RUNNER_ORPHANED = "RUNNER_ORPHANED",
-    RECOVERY_STALLED = "RECOVERY_STALLED"
+    RECOVERY_STALLED = "RECOVERY_STALLED",
+    REBALANCE_STATE_CHANGED = "REBALANCE_STATE_CHANGED"
 }
 export enum NotificationVariant {
     success = "success",
@@ -4927,6 +5641,45 @@ export enum ModelImportOperationState {
     FAILED = "FAILED",
     SKIPPED = "SKIPPED"
 }
+export enum MemorySource {
+    nvml = "nvml",
+    simulated = "simulated"
+}
+export enum RebalancingMode {
+    off = "off",
+    advisory = "advisory",
+    automatic = "automatic"
+}
+export enum RebalancingSettingsSource {
+    default = "default",
+    stored = "stored"
+}
+export enum RebalanceSignal {
+    device_memory = "device-memory",
+    kv_pool = "kv-pool"
+}
+export enum RebalanceRecommendationStatus {
+    PROPOSED = "PROPOSED",
+    APPLYING = "APPLYING",
+    APPLIED = "APPLIED",
+    FAILED = "FAILED",
+    DISMISSED = "DISMISSED",
+    EXPIRED = "EXPIRED"
+}
+export enum RebalanceRecommendationMode {
+    advisory = "advisory",
+    automatic = "automatic"
+}
+export enum PressuredDeviceRemedy {
+    pending = "pending",
+    recommended = "recommended",
+    moving = "moving",
+    dismissed = "dismissed",
+    no_target = "no-target"
+}
+export enum RebalancingStatusPolicy {
+    pressure_relief = "pressure-relief"
+}
 export enum CatalogItemState {
     NOT_IMPORTED = "NOT_IMPORTED",
     IMPORTING = "IMPORTING",
@@ -4956,6 +5709,14 @@ export enum WeightsManifestHintsFormat {
     other = "other",
     none = "none"
 }
+export enum RebalanceStateChangedReason {
+    mode_changed = "mode-changed",
+    episode_opened = "episode-opened",
+    episode_closed = "episode-closed",
+    recommendation_updated = "recommendation-updated",
+    breaker_changed = "breaker-changed",
+    no_target = "no-target"
+}
 export enum RunnerLogLineStream {
     stdout = "stdout",
     stderr = "stderr"
@@ -4969,6 +5730,9 @@ export enum ConflictReason {
     move_ownership_lost = "move-ownership-lost",
     operation_in_progress = "operation-in-progress",
     stop_in_progress = "stop-in-progress"
+}
+export enum RebalanceConflictReason {
+    recommendation_not_proposed = "recommendation-not-proposed"
 }
 export enum ModelType {
     LLM = "LLM",

@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Contracts for automatic GPU rebalancing (M29, #415).** `control-plane.yaml` gains a
+  `Rebalancing` tag with `GET /api/v1/rebalancing` (`RebalancingStatus`: settings, the
+  `pressure-relief` policy's thresholds, breaker, pressured devices and recommendation history),
+  `PUT /api/v1/rebalancing/mode` (`off | advisory | automatic`, not leader-gated) and the
+  leader-gated `POST …/recommendations/{recommendationId}/apply` / `…/dismiss`; a model
+  configuration flag `allowAutoMove` (default true, independent of `pinned`; optional on update,
+  where absent keeps the stored value); the `REBALANCE_STATE_CHANGED` cluster event with a
+  documented `RebalanceStateChangedData` shape; and an optional `memorySource` (`nvml | simulated`)
+  on `GET /api/v1/cluster/memory` workers. `worker-agent.yaml`'s `WorkerMemoryReport` gains an
+  optional `source`, and the `X-Sardeenz-Actor` description reserves the `system:` prefix. All
+  additive; types are regenerated, and no route or behaviour exists yet (#416–#422). No Rust mirror
+  is affected.
+
 - **ADR-045 (proposed) records the design for automatic GPU rebalancing (M29).** When a shared GPU
   comes under measured memory pressure the control plane will relocate one model with the existing
   move transaction instead of waiting for the pool-pressure stop: NVML usage is the primary signal

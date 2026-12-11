@@ -40,6 +40,12 @@ tags:
     description: |
       Browse the shared model-weights directory (`SARDEENZ_WEIGHTS_DIR`) to
       pick a model path when deploying.
+  - name: Rebalancing
+    description: |
+      Automatic GPU rebalancing (ADR-045): the runtime mode (`off`, `advisory`,
+      `automatic`), the `pressure-relief` policy's thresholds, the devices under
+      memory pressure, the recommendation history, and the apply/dismiss actions
+      on one recommendation.
 
 paths:
   # ---------------------------------------------------------------------------
@@ -1199,7 +1205,7 @@ paths:
         Builds a `SardeenzModelList` document from the model records: configuration only
         (`modelName`, `displayName`, `servedModelName`, `runnerType`, `modelPath`,
         `requiredMemory`, `deviceType`, `tensorParallel`, `engineConfig`, `engineArgs`,
-        `runtimeModule`, `pinned`, `allowCoLocation`, `allowUnsafeWeights`). Lifecycle state,
+        `runtimeModule`, `pinned`, `allowCoLocation`, `allowUnsafeWeights`, `allowAutoMove`). Lifecycle state,
         instances, placement, measured memory and timestamps are never exported. Instance-only
         names (Redis instances with no configuration row) carry no configuration and are omitted.
 
@@ -1572,6 +1578,276 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
           description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  # ---------------------------------------------------------------------------
+  # Rebalancing (ADR-045)
+  # ---------------------------------------------------------------------------
+
+  /api/v1/rebalancing:
+    get:
+      operationId: getRebalancingStatus
+      summary: Rebalancing mode, thresholds, pressured devices and recommendations
+      description: |
+        Returns the effective rebalancing settings, the active policy and its boot-time
+        thresholds, the circuit breaker, every device currently in a pressure episode, and
+        the recommendation history: every non-terminal record plus the most recent 50
+        terminal ones, newest first.
+
+        A read: any replica answers, including a follower. Not leader-gated. The settings
+        come from Postgres and the episodes/recommendations from the leader-written shared
+        ledger. When Postgres is unreachable the route answers `503` (`code:
+        DATABASE_ERROR`) rather than fabricating `source: default`. Consumers refetch on a
+        `REBALANCE_STATE_CHANGED` cluster event.
+      tags:
+        - Rebalancing
+      responses:
+        "200":
+          description: Current rebalancing status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RebalancingStatus"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: The shared rebalancing ledger could not be read
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: The settings store (Postgres) is unreachable (`code` is `DATABASE_ERROR`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/rebalancing/mode:
+    put:
+      operationId: setRebalancingMode
+      summary: Set the rebalancing mode (off, advisory, automatic)
+      description: |
+        Stores the rebalancing mode in the runtime settings store and returns the new
+        settings (`source: stored`, with `updatedAt` and the asserted actor as
+        `updatedBy`, ADR-035). Every replica reads the stored value; the leader's tick
+        observes it within one reconciliation tick. Emits a `REBALANCE_STATE_CHANGED`
+        cluster event (`reason: mode-changed`) and an info notification, and is audited.
+
+        Not leader-gated: it is a Postgres write that any replica can serve (ADR-037
+        reserves the gate for leader-only work). When Postgres is unreachable the route
+        answers `503` (`code: DATABASE_ERROR`) and nothing is stored.
+      tags:
+        - Rebalancing
+      parameters:
+        - $ref: "#/components/parameters/ActorHeader"
+        - $ref: "#/components/parameters/ActorRolesHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RebalancingModeUpdateRequest"
+      responses:
+        "200":
+          description: Mode stored; the effective settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RebalancingSettings"
+        "400":
+          description: Missing body or `mode` not one of `off`, `advisory`, `automatic` (`code` is `INVALID_REQUEST`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal control plane error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: The settings store (Postgres) is unreachable (`code` is `DATABASE_ERROR`); nothing was stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/rebalancing/recommendations/{recommendationId}/apply:
+    parameters:
+      - name: recommendationId
+        in: path
+        required: true
+        description: Recommendation id (`RebalanceRecommendation.id`).
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: applyRebalanceRecommendation
+      summary: Apply a proposed recommendation by starting its move (leader only)
+      description: |
+        Starts the recommended move through the ordinary move transaction (the same
+        initiation as `POST /api/v1/models/{modelName}/instances/{instanceId}/move`, which
+        re-validates everything) with the request's asserted actor, then marks the record
+        `APPLYING` (`initiatedBy` = that actor) and answers `202`. Poll
+        `GET /api/v1/rebalancing` or the model detail for progress; the record settles to
+        `APPLIED` or `FAILED`.
+
+        Leader-only: a `503 NOT_LEADER` is thrown before any work, so nothing moved and
+        the request is safe to retry (the dashboard BFF retries it, ADR-037). The id is
+        validated before any ledger read. Only a `PROPOSED` record can be applied
+        (`409`, `details.reason: recommendation-not-proposed`). A refusal from the move
+        initiation (for example `move-in-progress`, `identical-source-placement`,
+        `PLACEMENT_FAILED`) is passed through unchanged with its own status, code and
+        `details`, and the record stays `PROPOSED`.
+      tags:
+        - Rebalancing
+      parameters:
+        - $ref: "#/components/parameters/ActorHeader"
+        - $ref: "#/components/parameters/ActorRolesHeader"
+      responses:
+        "202":
+          description: Move started; the record is now `APPLYING`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RebalanceRecommendation"
+        "400":
+          description: |
+            Malformed `recommendationId` (not a UUID; `code` is `INVALID_REQUEST`), or a
+            move-target validation refusal passed through from the move initiation (e.g.
+            `details.reason: identical-source-placement`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: |
+            No recommendation with that id (`code` is `REBALANCE_RECOMMENDATION_NOT_FOUND`),
+            or the model, source instance or target worker no longer exists (passed through
+            from the move initiation: `MODEL_NOT_FOUND`, `WORKER_NOT_FOUND`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: |
+            `code: INVALID_STATE`. Either the record is not `PROPOSED`
+            (`details.reason: recommendation-not-proposed`), or the move initiation refused
+            because the source is not active or another operation holds the model
+            (`details.reason` from `ConflictReason`, passed through unchanged).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RebalanceConflictErrorResponse"
+        "500":
+          description: The shared rebalancing ledger could not be read or written, or a corrupt active source endpoint
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: |
+            The serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+            work, so nothing moved and the request is safe to retry), or the target cannot
+            satisfy the placement without eviction (`code: PLACEMENT_FAILED`, passed through).
+            The dashboard BFF retries `NOT_LEADER` on a fresh connection after the shared
+            schedule's next delay (ADR-037); every other `503` code is returned to the caller.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/rebalancing/recommendations/{recommendationId}/dismiss:
+    parameters:
+      - name: recommendationId
+        in: path
+        required: true
+        description: Recommendation id (`RebalanceRecommendation.id`).
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: dismissRebalanceRecommendation
+      summary: Dismiss a proposed recommendation (leader only)
+      description: |
+        Marks a `PROPOSED` record `DISMISSED`. A dismissal suppresses new proposals for that
+        device until its pressure episode closes. Audited with the asserted actor.
+
+        Leader-only: a `503 NOT_LEADER` is thrown before any work and the request is safe
+        to retry (ADR-037). The id is validated before any ledger read.
+      tags:
+        - Rebalancing
+      parameters:
+        - $ref: "#/components/parameters/ActorHeader"
+        - $ref: "#/components/parameters/ActorRolesHeader"
+      responses:
+        "200":
+          description: Recommendation dismissed; the record is now `DISMISSED`
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RebalanceRecommendation"
+        "400":
+          description: Malformed `recommendationId` (not a UUID; `code` is `INVALID_REQUEST`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No recommendation with that id (`code` is `REBALANCE_RECOMMENDATION_NOT_FOUND`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: "The record is not `PROPOSED` (`code: INVALID_STATE`, `details.reason: recommendation-not-proposed`)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RebalanceConflictErrorResponse"
+        "500":
+          description: The shared rebalancing ledger could not be read or written
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: |
+            The serving replica is not the leader (`code: NOT_LEADER`, thrown before any
+            work, safe to retry; the dashboard BFF retries it, ADR-037).
           content:
             application/json:
               schema:
@@ -2284,7 +2560,10 @@ components:
       description: >-
         Asserted acting user, forwarded by the dashboard BFF after JWT
         verification. Honoured only when the request authenticates with the
-        service bearer token; otherwise ignored. Absent means "service".
+        service bearer token; otherwise ignored. Absent means "service". The
+        `system:` prefix is reserved for control-plane-initiated actions: an
+        asserted value starting with it (case-insensitive, after control and
+        format characters are removed) is ignored and audited as `service`.
       schema:
         type: string
         maxLength: 256
@@ -2410,6 +2689,14 @@ components:
         - `WEIGHTS_PLACEMENT_{STARTED,PROGRESS,COMPLETED,FAILED,CANCELLED}` — one
           weights placement (ADR-042) changed state. `data` carries `id`, `name`,
           `reference`, `state`, `percentComplete` and, on failure, `error`.
+
+        - `REBALANCE_STATE_CHANGED` — the rebalancing state changed (ADR-045). `data` is
+          `RebalanceStateChangedData` (`reason`, `recommendationId?`, `workerId?`,
+          `deviceIndex?`); `recommendationId` is present for `recommendation-updated`,
+          and `workerId` / `deviceIndex` for the episode and `no-target` reasons. The
+          top-level `ClusterEvent.workerId` is unset for this event; `data.workerId` and
+          `data.deviceIndex` are authoritative. The event is a change signal only: consumers refetch
+          `GET /api/v1/rebalancing`.
       enum:
         - MODEL_STATE_CHANGED
         - MODEL_DEPLOYED
@@ -2433,6 +2720,7 @@ components:
         - WEIGHTS_PLACEMENT_CANCELLED
         - RUNNER_ORPHANED
         - RECOVERY_STALLED
+        - REBALANCE_STATE_CHANGED
 
     NotificationVariant:
       type: string
@@ -2609,10 +2897,21 @@ components:
             ONNX, GGUF and XGBoost .bst are unaffected. Persisted on the model
             record so every later start keeps the opt-in, and delivered to the
             runner as SARDEENZ_ALLOW_UNSAFE_WEIGHTS=1.
+        allowAutoMove:
+          type: boolean
+          default: true
+          description: |
+            Whether automatic rebalancing (ADR-045) may relocate this model's instances
+            to relieve memory pressure on a shared device. Independent of `pinned`:
+            pinning forbids eviction, while a move keeps the model serving. Default true.
+            When false the model is never a candidate for an automatic or recommended
+            move; a manual move through the move route is unaffected.
 
     ModelConfigurationUpdateRequest:
       type: object
-      description: Complete replacement for a stopped model's mutable configuration.
+      description: |
+        Complete replacement for a stopped model's mutable configuration. `allowAutoMove`
+        is the one optional flag: when absent the stored value is kept.
       required:
         - runnerType
         - modelPath
@@ -2648,6 +2947,11 @@ components:
           $ref: "#/components/schemas/ModelDeploymentRequest/properties/allowCoLocation"
         allowUnsafeWeights:
           $ref: "#/components/schemas/ModelDeploymentRequest/properties/allowUnsafeWeights"
+        allowAutoMove:
+          type: boolean
+          description: >-
+            Allow the automatic rebalancer to move this model (ADR-045). Absent keeps
+            the stored value.
 
     ModelDeploymentResponse:
       type: object
@@ -2774,6 +3078,8 @@ components:
           $ref: "#/components/schemas/ModelDeploymentRequest/properties/allowCoLocation"
         allowUnsafeWeights:
           $ref: "#/components/schemas/ModelDeploymentRequest/properties/allowUnsafeWeights"
+        allowAutoMove:
+          $ref: "#/components/schemas/ModelDeploymentRequest/properties/allowAutoMove"
 
     ModelImportMode:
       type: string
@@ -3241,6 +3547,13 @@ components:
             Whether the model opted in to pickle-based (unsafe) weight formats
             (see ModelDeploymentRequest.allowUnsafeWeights). Present in the
             detail payload so the edit form can hydrate the switch.
+        allowAutoMove:
+          type: boolean
+          description: |
+            Whether automatic rebalancing may relocate this model
+            (see ModelDeploymentRequest.allowAutoMove). Present in the
+            detail payload so the edit form can hydrate the switch; readers
+            treat an absent value as true (the default).
         engineArgs:
           type: array
           items:
@@ -3669,8 +3982,372 @@ components:
                 items:
                   $ref: "#/components/schemas/WorkerModelInfo"
                 description: Models consuming memory on this worker.
+              memorySource:
+                $ref: "#/components/schemas/MemorySource"
         summary:
           $ref: "#/components/schemas/ClusterMemorySummary"
+
+    MemorySource:
+      type: string
+      description: |
+        Where a worker's device and instance memory figures came from, relayed from the
+        worker memory report's `source` (worker-agent contract). `nvml` — read from NVML;
+        `simulated` — derived from the worker's runner allocation ledger on a host without
+        NVML. Absent means unknown, and consumers must treat unknown as not measured
+        (ADR-045: a simulated or unknown figure never triggers automatic rebalancing).
+      enum:
+        - nvml
+        - simulated
+
+    # -------------------------------------------------------------------------
+    # Rebalancing (ADR-045)
+    # -------------------------------------------------------------------------
+
+    RebalancingMode:
+      type: string
+      description: |
+        Runtime rebalancing mode (ADR-045 Decision 7). `off` — no detection side effects,
+        no recommendations, no moves; `advisory` — recommendations are recorded for an
+        administrator to apply or dismiss; `automatic` — the same recommendation is
+        created and executed immediately.
+      enum:
+        - "off"
+        - advisory
+        - automatic
+
+    RebalancingModeUpdateRequest:
+      type: object
+      description: Body of `PUT /api/v1/rebalancing/mode`.
+      required:
+        - mode
+      properties:
+        mode:
+          $ref: "#/components/schemas/RebalancingMode"
+
+    RebalancingSettings:
+      type: object
+      description: The effective rebalancing settings.
+      required:
+        - mode
+        - source
+      properties:
+        mode:
+          $ref: "#/components/schemas/RebalancingMode"
+        source:
+          type: string
+          enum:
+            - default
+            - stored
+          description: |
+            `stored` — read from the runtime settings store. `default` — no stored value
+            exists, so the mode came from `SARDEENZ_REBALANCE_DEFAULT_MODE`.
+        updatedAt:
+          type: string
+          format: date-time
+          description: "When the stored value was last written. Present only with `source: stored`."
+        updatedBy:
+          type: string
+          maxLength: 256
+          description: |
+            Asserted actor that last wrote the stored value (ADR-035). Present only with
+            `source: stored`.
+
+    RebalanceSignal:
+      type: string
+      description: |
+        Measured signal that opened a pressure episode. `device-memory` — the device's NVML
+        `usedBytes/totalBytes`; `kv-pool` — the kvcached pool's
+        `kvCache.usedBytes/kvCache.totalBytes`.
+      enum:
+        - device-memory
+        - kv-pool
+
+    RebalanceTrigger:
+      type: object
+      description: The measured figures and limits a recommendation was decided on.
+      required:
+        - signal
+        - workerId
+        - deviceIndex
+        - usedBytes
+        - totalBytes
+        - thresholdPercent
+        - releaseTargetPercent
+      properties:
+        signal:
+          $ref: "#/components/schemas/RebalanceSignal"
+        workerId:
+          type: string
+          description: Worker hosting the pressured device.
+        deviceIndex:
+          type: integer
+          minimum: 0
+          description: Zero-based index of the pressured device.
+        usedBytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Measured used bytes of the signal (device or pool) at decision time.
+        totalBytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total bytes of the signal (device or pool) at decision time.
+        thresholdPercent:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: Move threshold of the signal, integer percent.
+        releaseTargetPercent:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: Release target of the signal, integer percent.
+
+    RebalanceRecommendationStatus:
+      type: string
+      description: |
+        Lifecycle of a recommendation record. `PROPOSED` — recorded, awaiting apply,
+        dismissal or automatic execution; `APPLYING` — its move transaction is running;
+        `APPLIED` — the move completed; `FAILED` — the move started and failed (the source
+        kept serving); `DISMISSED` — an administrator dismissed it; `EXPIRED` — superseded,
+        its episode closed, or the mode turned `off`. `APPLIED`, `FAILED`, `EXPIRED` and
+        `DISMISSED` are all terminal for retention and listing: a `DISMISSED` record counts
+        toward the "most recent 50 terminal" cap of `RebalancingStatus.recommendations`.
+        Separately, a `DISMISSED` record suppresses new proposals for its device until the
+        episode closes.
+      enum:
+        - PROPOSED
+        - APPLYING
+        - APPLIED
+        - FAILED
+        - DISMISSED
+        - EXPIRED
+
+    RebalanceRecommendation:
+      type: object
+      description: One recommended (and possibly executed) automatic move.
+      required:
+        - id
+        - status
+        - createdAt
+        - updatedAt
+        - mode
+        - trigger
+        - modelName
+        - sourceInstanceId
+        - footprintBytes
+        - sufficient
+        - target
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Recommendation identifier.
+        status:
+          $ref: "#/components/schemas/RebalanceRecommendationStatus"
+        createdAt:
+          type: string
+          format: date-time
+          description: When the record was created.
+        updatedAt:
+          type: string
+          format: date-time
+          description: When the record last changed status.
+        mode:
+          type: string
+          enum:
+            - advisory
+            - automatic
+          description: The rebalancing mode in effect when the record was created.
+        trigger:
+          $ref: "#/components/schemas/RebalanceTrigger"
+        modelName:
+          type: string
+          description: Configuration name of the model to move.
+        sourceInstanceId:
+          type: string
+          description: Instance on the pressured device that the move relocates.
+        footprintBytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: |
+            The source instance's runner-scope measured bytes on the pressured device
+            (ADR-027: device- or unknown-scope figures are never used).
+        sufficient:
+          type: boolean
+          description: |
+            Whether this one move is expected to bring the device to its release target.
+            False when no single candidate suffices and the largest placeable one was chosen.
+        target:
+          type: object
+          description: Placement chosen for the replacement instance.
+          required:
+            - workerId
+            - deviceIndices
+          properties:
+            workerId:
+              type: string
+              description: Worker that will host the replacement instance.
+            deviceIndices:
+              type: array
+              minItems: 1
+              uniqueItems: true
+              items:
+                type: integer
+                minimum: 0
+              description: Zero-based device indices for the replacement instance.
+        initiatedBy:
+          type: string
+          maxLength: 256
+          description: |
+            Who started the move: the asserted actor of an apply request (ADR-035) or
+            `system:rebalancer` for an automatic move. `system:rebalancer` is never a
+            client-asserted value (the `system:` prefix is reserved, see `ActorHeader`).
+            Absent until the move starts.
+        replacementInstanceId:
+          type: string
+          description: The replacement instance created by the move. Absent until the move starts.
+        failureReason:
+          type: string
+          description: Why the move failed. Present only with status `FAILED`.
+
+    PressuredDevice:
+      type: object
+      description: A device currently in an open pressure episode.
+      required:
+        - workerId
+        - deviceIndex
+        - signal
+        - usedBytes
+        - totalBytes
+        - since
+        - remedy
+      properties:
+        workerId:
+          type: string
+          description: Worker hosting the device.
+        deviceIndex:
+          type: integer
+          minimum: 0
+          description: Zero-based device index.
+        signal:
+          $ref: "#/components/schemas/RebalanceSignal"
+        usedBytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Latest measured used bytes of the episode's signal.
+        totalBytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Latest total bytes of the episode's signal.
+        since:
+          type: string
+          format: date-time
+          description: When the episode opened.
+        remedy:
+          type: string
+          enum:
+            - pending
+            - recommended
+            - moving
+            - dismissed
+            - no-target
+          description: |
+            What the balancer is doing about the episode. `pending` — no decision yet;
+            `recommended` — a `PROPOSED` record exists; `moving` — its move is `APPLYING`;
+            `dismissed` — an administrator dismissed the proposal (suppressed until the
+            episode closes); `no-target` — no candidate could be placed.
+        recommendationId:
+          type: string
+          format: uuid
+          description: The episode's current recommendation, when one exists.
+
+    RebalancingStatus:
+      type: object
+      description: Response of `GET /api/v1/rebalancing`.
+      required:
+        - settings
+        - policy
+        - thresholds
+        - breaker
+        - pressuredDevices
+        - recommendations
+      properties:
+        settings:
+          $ref: "#/components/schemas/RebalancingSettings"
+        policy:
+          type: string
+          enum:
+            - pressure-relief
+          description: Name of the active rebalancing policy (one implementation today).
+        thresholds:
+          type: object
+          description: Boot-time policy thresholds (environment variables, not runtime-mutable).
+          required:
+            - memoryThresholdPercent
+            - memoryReleaseTargetPercent
+            - poolThresholdPercent
+            - poolReleaseTargetPercent
+            - debounceTicks
+          properties:
+            memoryThresholdPercent:
+              type: integer
+              minimum: 1
+              maximum: 100
+              description: Device-memory move threshold, integer percent.
+            memoryReleaseTargetPercent:
+              type: integer
+              minimum: 1
+              maximum: 100
+              description: Device-memory release target, integer percent (below the threshold).
+            poolThresholdPercent:
+              type: integer
+              minimum: 1
+              maximum: 100
+              description: kvcached-pool move threshold, integer percent.
+            poolReleaseTargetPercent:
+              type: integer
+              minimum: 1
+              maximum: 100
+              description: kvcached-pool release target, integer percent (below the threshold).
+            debounceTicks:
+              type: integer
+              minimum: 1
+              maximum: 60
+              description: Consecutive triggering leader ticks that open an episode.
+        breaker:
+          type: object
+          description: Circuit breaker that pauses automatic execution after consecutive failed moves.
+          required:
+            - open
+            - consecutiveFailures
+          properties:
+            open:
+              type: boolean
+              description: Whether automatic execution is paused.
+            consecutiveFailures:
+              type: integer
+              minimum: 0
+              description: Trailing run of failed system-initiated moves.
+            openUntil:
+              type: string
+              format: date-time
+              description: When the breaker closes again. Present only while open.
+        pressuredDevices:
+          type: array
+          items:
+            $ref: "#/components/schemas/PressuredDevice"
+          description: Every device in an open pressure episode.
+        recommendations:
+          type: array
+          items:
+            $ref: "#/components/schemas/RebalanceRecommendation"
+          description: |
+            Every non-terminal record plus the most recent 50 terminal ones, newest first.
 
     # -------------------------------------------------------------------------
     # Runner catalog
@@ -4226,6 +4903,38 @@ components:
           description: Event-specific data.
           additionalProperties: true
 
+    RebalanceStateChangedReason:
+      type: string
+      description: Why a `REBALANCE_STATE_CHANGED` event was emitted (ADR-045).
+      enum:
+        - mode-changed
+        - episode-opened
+        - episode-closed
+        - recommendation-updated
+        - breaker-changed
+        - no-target
+
+    RebalanceStateChangedData:
+      type: object
+      description: |
+        Shape of `ClusterEvent.data` for `REBALANCE_STATE_CHANGED`. Documentation only:
+        `ClusterEvent.data` stays a generic object.
+      required:
+        - reason
+      properties:
+        reason:
+          $ref: "#/components/schemas/RebalanceStateChangedReason"
+        recommendationId:
+          type: string
+          description: Present for `recommendation-updated`.
+        workerId:
+          type: string
+          description: Present for the episode and `no-target` reasons.
+        deviceIndex:
+          type: integer
+          minimum: 0
+          description: Present for the episode and `no-target` reasons.
+
     RunnerLogLine:
       type: object
       description: |
@@ -4398,3 +5107,33 @@ components:
               properties:
                 reason:
                   $ref: "#/components/schemas/ConflictReason"
+
+    RebalanceConflictReason:
+      type: string
+      description: |
+        Machine-readable `details.reason` of a `409` from the rebalancing recommendation
+        routes. Deliberately outside `ConflictReason`, which names model-lifecycle
+        operations in flight.
+
+        - `recommendation-not-proposed` — the record is not `PROPOSED` (already applying,
+          settled, dismissed or expired), so it cannot be applied or dismissed.
+      enum:
+        - recommendation-not-proposed
+
+    RebalanceConflictErrorResponse:
+      description: |
+        409 conflict response of the rebalancing recommendation routes. Same base shape as
+        `ErrorResponse`; `details.reason` is either a `RebalanceConflictReason` or, on apply,
+        a `ConflictReason` passed through unchanged from the move initiation.
+      allOf:
+        - $ref: "#/components/schemas/ErrorResponse"
+        - type: object
+          properties:
+            details:
+              type: object
+              additionalProperties: true
+              properties:
+                reason:
+                  anyOf:
+                    - $ref: "#/components/schemas/ConflictReason"
+                    - $ref: "#/components/schemas/RebalanceConflictReason"

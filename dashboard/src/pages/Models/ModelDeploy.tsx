@@ -348,6 +348,8 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
     const body: ModelDeploymentRequest = {
       ...configuration,
       modelName: form.modelName.trim(),
+      // Generated type makes defaulted fields required; keep the form value (#418), else the contract default true.
+      allowAutoMove: configuration.allowAutoMove ?? true,
     };
 
     deployModel.mutate(body, {
