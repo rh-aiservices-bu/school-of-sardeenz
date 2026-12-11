@@ -44,3 +44,4 @@
 - [ADR-042](adr-042-weights-placement.md) — The Control Plane Is the Only Writer of the Weights Claim, Through a Digest-Pinned Single-Layer Tar _(amends ADR-022; extends ADR-032)_
 - [ADR-043](adr-043-proven-vanished-worker-row-retirement.md) — A Proven-Vanished Worker Retires Its Instances' Ledger Rows _(amends ADR-038; applied by ADR-044)_
 - [ADR-044](adr-044-owned-error-teardown-scope.md) — Vanished-Worker Teardown Admits Only the ERROR Records It Owns; Ownership Is Instance-Scoped _(refines ADR-019; applies ADR-043)_
+- [ADR-045](adr-045-pressure-driven-automatic-moves.md) — Memory Pressure on a Shared GPU Is Relieved by Moving a Model First; the Mode Is a Runtime Setting _(proposed; extends ADR-011/ADR-019; amends ADR-029)_
