@@ -18,3 +18,4 @@
 - CHANGELOG prettier nit at the #417 entry line ~56 (pre-existing; fix at wrap-up consolidation).
 - (#420 accept → #421) fix DetectorResult doc comment (rebalance-policy.ts ~:80-82): survivor may be in `closed` on the same tick; document "first row per device in input order survives".
 - (#420 accept → #423 + lead) upgrade note: installs with SARDEENZ_POOL_PRESSURE_ENABLED=true and threshold ≤80 fail to boot until SARDEENZ_REBALANCE_POOL_THRESHOLD_PERCENT is lowered; qualify ADR-045 line ~116 "an upgrade changes no behaviour".
+- (#421 r1, deferred) DISMISSED→EXPIRED on episode close double-counts metrics and loses dismissal history (LOW-3); apply-in-off for ≤1 tick (L3); refused automatic start retried each tick adds an audit line per tick (L4 → #423 ops doc); Postgres-outage behaviour (O27) → #423 ops doc; advisory flapping risk → #423 ops doc.

@@ -24,7 +24,7 @@ or a workstation if the original environment is lost. It is refreshed as work pr
 | #418  | integrated, accepted                                              | `d38c6a2`                    |
 | #420  | integrated (3 review rounds); verification + acceptance pending   | `5cab1d7`                    |
 | #422  | review passed (round 2); integrates after #421                    | `wip-422.patch` vs `d0b209e` |
-| #421  | implemented (5fd820a, local), review round 1 in progress          | `wip-421.patch` vs `5cab1d7` |
+| #421  | review round 1 done (3 mediums), fix round 1 in progress; O27–O29 | `wip-421.patch` vs `5cab1d7` |
 | #423  | not started (needs #421)                                          | —                            |
 | #424  | not started (parts 1–2 after #421; part 3 owner-run on a cluster) | —                            |
 
