@@ -2279,6 +2279,13 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   per-runner pools only take effect once the runner SIFs are republished and the kvcached
   co-tenancy gate (spike Gate 9d) is re-run.
 
+- **One command to publish a runner SIF.** `scripts/publish-runner-sif.sh <runner> <version>`
+  (`vllm 0.21|0.24|0.26`, `mlserver 1.7.1`) resolves the Containerfile and Quay destinations,
+  submits the librarian Job for the current commit, follows it, and prints the SIF digest plus the
+  `runners.yaml` `image`/`shimSource` pair. `--dry-run` renders the Job offline; `--ref`, `--tag`,
+  `--sign`, `--builder-image`, `--namespace` and `--no-follow` cover the rest. Tests in
+  `tests/deployment/test-publish-runner-sif.sh` run with a fake `oc` (no cluster, no network).
+
 ## [0.2.1] - 2026-10-29
 
 Records what had accumulated in `[Unreleased]` when the application version was bumped to 0.2.1
