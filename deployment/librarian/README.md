@@ -180,6 +180,11 @@ registry needs a Docker config in the publish-sif container.
 
 ## Run the pipeline
 
+For a known runner/version, `scripts/publish-runner-sif.sh <runner> <version>` resolves the
+Containerfile and Quay destinations, submits the Job for the current commit, follows it, and
+prints the SIF digest and the `runners.yaml` entry (`--dry-run` renders the Job offline, `--help`
+lists the options). The parameter-file path below remains the general form.
+
 Use a unique `PIPELINE_NAME` for every attempt. This example builds the vLLM runner from a feature
 branch, publishes an explicitly tagged OCI image, and publishes an unsigned pre-release SIF:
 
