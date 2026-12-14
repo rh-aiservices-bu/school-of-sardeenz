@@ -7,6 +7,7 @@ proxy; this shim only implements the Sardeenz runner-contract management API.
 
 from __future__ import annotations
 
+import logging
 import os
 import signal
 import subprocess
@@ -16,6 +17,8 @@ import httpx
 
 from .cli import RunnerArgs, build_vllm_command
 from . import kvcached_pools
+
+logger = logging.getLogger(__name__)
 
 
 class VllmEngine:
@@ -38,12 +41,21 @@ class VllmEngine:
         # instance (it carries that instance's limit and usage counters, and the instance
         # unlinks it on exit), so co-located runners must not share a name; they share the GPU
         # through kvcached's own free-memory check. /memory-report reads this segment back.
-        ipc_name = env.get("KVCACHED_IPC_NAME") or kvcached_pools.kvcached_ipc_name_for_env(
+        # An operator-pinned KVCACHED_IPC_NAME still wins, but its figures are reported
+        # unscoped: the name may be shared, and the worker must count such a segment once.
+        external_name = env.get("KVCACHED_IPC_NAME") or None
+        ipc_name = external_name or kvcached_pools.kvcached_ipc_name_for_env(
             os.environ.get("SARDEENZ_DEVICE_INDICES"), self._args.port
         )
         if ipc_name:
             env["KVCACHED_IPC_NAME"] = ipc_name
-        kvcached_pools.set_runner_ipc_name(ipc_name)
+        if external_name:
+            logger.warning(
+                "KVCACHED_IPC_NAME is operator-set to %r; reporting its kvcached pool figures "
+                "unscoped so co-located runners sharing the name are counted once, not summed",
+                external_name,
+            )
+        kvcached_pools.set_runner_ipc_name(ipc_name, own=external_name is None)
         env["VLLM_SERVER_DEV_MODE"] = "1"
         cmd = build_vllm_command(self._args)
         # New process group so we can signal the whole vLLM tree on stop.

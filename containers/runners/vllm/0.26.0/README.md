@@ -15,7 +15,7 @@ container directly.
 | Python               | `3.12`                                                                    | Version supplied by the base                        |
 | CUDA toolkit         | `13.0.2` (torch `2.11.0+cu130`)                                           | Versions supplied by the base                       |
 | CUDA driver stub RPM | `cuda-driver-devel-13-0-13.0.96-1`                                        | Matches the base's CUDA 13.0 component build        |
-| kvcached commit      | `2235a9ecbcdeb79f805c48b051d8d536d06c427f` (v0.1.6)                       | First release supporting vLLM 0.26+                 |
+| kvcached commit      | `92c512d6970b1cbe0dc858ca9c64c6711e161481`                                | unified pin; post-v0.1.6                            |
 | posix_ipc / wrapt    | `1.3.2` / `2.4.0`                                                         | kvcached runtime deps the 0.26 base no longer ships |
 
 The base contains the matching CUDA compiler and headers, C/C++ toolchain, Ninja, and Python

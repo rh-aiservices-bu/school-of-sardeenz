@@ -32,7 +32,7 @@ stripped to just the runtime (no Node/app):
 | Input                | Value                                      | Note                                 |
 | -------------------- | ------------------------------------------ | ------------------------------------ |
 | base image           | `quay.io/vllm/vllm-cuda:0.21.0_rhaiv.8`    | vetted RHAIV vLLM                    |
-| `KVCACHED_VERSION`   | `094481f3f77c53ad2edc13369b84eb42bbf082a1` | pinned ovg-project commit            |
+| `KVCACHED_VERSION`   | `92c512d6970b1cbe0dc858ca9c64c6711e161481` | unified pin; vLLM ≥0.20 support      |
 | CUDA -devel versions | `13.0.*`                                   | **must match the base image's CUDA** |
 
 On any bump, re-run the kvcached co-tenancy gate (spike Gate 9d) before publishing — kvcached

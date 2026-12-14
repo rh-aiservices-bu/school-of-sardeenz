@@ -2,13 +2,15 @@
 
 ## Status
 
-Proposed. Implemented on `fix/kvcached-per-runner-pools`; acceptance is the owner's at merge.
-Applies the physical-usage clamp that [ADR-029](adr-029-colocation-hold-and-pressure-stop.md)
-Decision 3 pre-authorised, and removes the gap
-[ADR-045](adr-045-pressure-driven-automatic-moves.md) recorded as "the pool total is virtual and
-not net of weights". Verified against kvcached v0.1.6 (`2235a9e`, the commit the vLLM 0.26 runner
-image pins) by reading its source; **not yet verified on a GPU**: the runner SIFs must be
-republished and the co-tenancy gate (spike Gate 9d) re-run.
+Accepted (2026-12-14), implemented by
+[#442](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/442) (`a9d1924`), with the
+runner images pinning kvcached `92c512d` on all three vLLM versions. Applies the physical-usage
+clamp that [ADR-029](adr-029-colocation-hold-and-pressure-stop.md) Decision 3 pre-authorised, and
+removes the gap [ADR-045](adr-045-pressure-driven-automatic-moves.md) recorded as "the pool total
+is virtual and not net of weights". Verified against kvcached `92c512d` by reading its source
+(the control segment keeps the 24-byte payload and appends a `KVCOFD01` protocol trailer); **not
+yet verified on a GPU**: the runner SIFs must be republished and the co-tenancy gate (spike Gate
+9d) re-run.
 
 ## Context
 
@@ -54,10 +56,15 @@ full.
    runners. An operator-set `KVCACHED_IPC_NAME` still wins. The shim removes its own segments once
    its engine has exited, because a killed engine cannot.
 2. **A runner reports only its own pool.** `KVCachePoolStats` in the engine-runner contract gains
-   an optional `scope: runner`; the block is the runner's limit and counters, safe to sum.
+   an optional `scope: runner`; the block is the runner's limit and counters, safe to sum. The
+   block is tagged only when the shim derived the segment name: an operator-pinned
+   `KVCACHED_IPC_NAME` may be shared by co-located runners, so its block stays unscoped and the
+   worker counts it once. The `KVCOFD01` control-segment trailer kvcached writes keeps the same
+   24-byte payload; the shim reads both the 24-byte and the 32-byte forms.
 3. **The worker sums per device.** `usedBytes` and `preallocBytes` are physical pages and add up
-   exactly. Blocks without a scope come from runner images that predate this ADR, where every
-   runner on a device read the same shared segment; they are counted once, not summed.
+   exactly. Blocks without a scope come from runner images that predate this ADR, or from a runner
+   whose `KVCACHED_IPC_NAME` an operator pinned; in both cases every runner on a device describes
+   the same segment and it is counted once, not summed.
 4. **The worker bounds the sum by the device's memory.** In the report it publishes,
    `freeBytes = min(Σ remaining limits, device free − 5% of device total)` and
    `totalBytes = usedBytes + preallocBytes + freeBytes`. The device figures are the ones in the
@@ -96,6 +103,10 @@ full.
   own pool: one runner's figures, virtual total — no worse than what it showed already.
 - **Runner images must be republished** for the per-runner segment to take effect; the worker
   and dashboard changes alone only correct the capacity figure.
+- **A mixed rollout leaves legacy segments behind.** Old runner images share one per-GPU
+  segment; a killed one leaves `kvcached_vllm_GPU<n>` in `/dev/shm`, which the new runners do not
+  own and do not remove. `/dev/shm` is pod-local, so restarting the worker pod clears them;
+  otherwise remove the files only after confirming no runner uses them.
 - **`kvctl` can address one model.** Each runner's limit is now a separate segment, so
   `kvctl limit kvcached_vllm_GPU0_p<port> <size>` caps one model's KV cache at runtime without
   touching its co-tenants. Nothing in Sardeenz writes limits yet.

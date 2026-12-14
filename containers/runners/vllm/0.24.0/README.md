@@ -15,7 +15,7 @@ container directly.
 | Python               | `3.12`                                                                    | Version supplied by the base                 |
 | CUDA toolkit         | `13.0.2`                                                                  | Version supplied by the base                 |
 | CUDA driver stub RPM | `cuda-driver-devel-13-0-13.0.96-1`                                        | Matches the base's CUDA 13.0 component build |
-| kvcached commit      | `60cad949389af6bbf1d65c4eddf325113df5a9eb`                                | Includes vLLM 0.24/0.25 compatibility fixes  |
+| kvcached commit      | `92c512d6970b1cbe0dc858ca9c64c6711e161481`                                | unified pin; vLLM ≥0.20 support              |
 
 The base contains the matching CUDA compiler and headers, C/C++ toolchain, Ninja, and Python
 development files needed to compile kvcached, but it omits the `libcuda.so` link-time stub. The
