@@ -16,6 +16,8 @@ export interface ApptainerConfig {
   stopGraceMs: number;
   advertiseHost: string;
   mlserverParallelWorkers?: number;
+  /** Mirror runner stdout/stderr to the worker's stdout (SARDEENZ_RUNNER_LOGS_TO_STDOUT). */
+  mirrorRunnerLogs?: boolean;
 }
 
 export interface DevWorkerConfig {
@@ -38,6 +40,12 @@ export interface DevWorkerConfig {
   wakeDelayMs: number;
   inferenceDelayMs: number;
   heartbeatIntervalMs: number;
+  /**
+   * Mirror every runner's stdout/stderr, startup and runtime, into the worker's own stdout (the
+   * pod log), one attributed line per output line (#437). SARDEENZ_RUNNER_LOGS_TO_STDOUT, default
+   * true. Absent means on; only an explicit `false` disables it.
+   */
+  mirrorRunnerLogs?: boolean;
   apptainer: ApptainerConfig;
   workerToken: string;
   catalogUrl: string;
@@ -138,6 +146,9 @@ export function loadConfig(): DevWorkerConfig {
         '(e.g. SARDEENZ_RUNNER_ENTRYPOINT="python3,-m,sardeenz_vllm_runner").',
     );
   }
+  // Runtime engine output (errors, tracebacks, OOM) is otherwise visible nowhere once a runner has
+  // started (#437); off only to quiet chatty per-request access logs under load.
+  const mirrorRunnerLogs = envBool('SARDEENZ_RUNNER_LOGS_TO_STDOUT', true);
   return {
     mode: resolveMode(),
     redisUrl: envStr('SARDEENZ_REDIS_URL', 'redis://localhost:6379'),
@@ -160,6 +171,7 @@ export function loadConfig(): DevWorkerConfig {
     wakeDelayMs: envInt('SARDEENZ_WAKE_DELAY_MS', 1500),
     inferenceDelayMs: envInt('SARDEENZ_INFERENCE_DELAY_MS', 200),
     heartbeatIntervalMs: envInt('SARDEENZ_HEARTBEAT_INTERVAL_MS', 5000),
+    mirrorRunnerLogs,
     apptainer: {
       apptainerBin: envStr('SARDEENZ_APPTAINER_BIN', 'apptainer'),
       modulesDir: envStr('SARDEENZ_MODULES_DIR', '/modules'),
@@ -180,6 +192,7 @@ export function loadConfig(): DevWorkerConfig {
       // Sardeenz already isolates one model per runner process. MLServer 1.7.1's optional child
       // inference pool also crashes under Python 3.12 + uvloop before it can load the model.
       mlserverParallelWorkers: envInt('SARDEENZ_MLSERVER_PARALLEL_WORKERS', 0),
+      mirrorRunnerLogs,
     },
     workerToken,
     catalogUrl: envStr('SARDEENZ_RUNNER_CATALOG_URL', DEFAULT_CATALOG_URL),

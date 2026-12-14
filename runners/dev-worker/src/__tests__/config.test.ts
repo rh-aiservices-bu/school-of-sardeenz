@@ -11,6 +11,7 @@ describe('loadConfig', () => {
     'SARDEENZ_RUNNER_CATALOG_URL',
     'SARDEENZ_ALLOW_INSECURE_CATALOG',
     'SARDEENZ_SERVICE_CA_PATH',
+    'SARDEENZ_RUNNER_LOGS_TO_STDOUT',
   ];
 
   beforeEach(() => {
@@ -126,5 +127,20 @@ describe('loadConfig', () => {
     process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
     process.env['SARDEENZ_SERVICE_CA_PATH'] = '/etc/sardeenz/service-ca/service-ca.crt';
     expect(loadConfig().serviceCaPath).toBe('/etc/sardeenz/service-ca/service-ca.crt');
+  });
+
+  it('defaults SARDEENZ_RUNNER_LOGS_TO_STDOUT to on, for both launchers', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    const config = loadConfig();
+    expect(config.mirrorRunnerLogs).toBe(true);
+    expect(config.apptainer.mirrorRunnerLogs).toBe(true);
+  });
+
+  it('disables runner log mirroring with SARDEENZ_RUNNER_LOGS_TO_STDOUT=false', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_RUNNER_LOGS_TO_STDOUT'] = 'false';
+    const config = loadConfig();
+    expect(config.mirrorRunnerLogs).toBe(false);
+    expect(config.apptainer.mirrorRunnerLogs).toBe(false);
   });
 });

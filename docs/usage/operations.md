@@ -950,6 +950,35 @@ A failed catalog import is not a routing problem and stays documented on its own
 procedure for a bad runner image is
 [there too](runner-catalog.md#republishing-a-runner-and-recording-its-shim-source).
 
+## Runner logs
+
+Everything a runner prints, from its first startup line until it stops, is written to the **worker
+pod's log**, one line per runner output line, prefixed with the runner id, the model name and the
+stream:
+
+```text
+[runner 3f9c2a1e-… llama-3-8b stderr] torch.OutOfMemoryError: CUDA out of memory. Tried to allocate …
+```
+
+Several runners share one worker, so filter on the model name or the runner id:
+
+```bash
+oc logs deploy/sardeenz-worker -n "$SARDEENZ_NAMESPACE" | grep '^\[runner [^ ]* llama-3-8b '
+# Errors only, live:
+oc logs -f deploy/sardeenz-worker -n "$SARDEENZ_NAMESPACE" | grep '^\[runner .* stderr\]'
+```
+
+This is where to look for engine errors at runtime: vLLM request failures, tracebacks, CUDA or
+kvcached out-of-memory messages, an engine that died. Cluster log collection picks these lines up
+with the rest of the pod log. The dashboard's "View starting logs" still shows only the startup
+output and stops once the model is serving.
+
+The access-log lines of the control-plane polls (`/health`, `/progress` and the other runner control
+endpoints) and of the shim's `/metrics` scrapes are left out. Per-request access lines, such as
+`POST /v1/chat/completions`, are kept, and can be chatty under load. Set
+`SARDEENZ_RUNNER_LOGS_TO_STDOUT=false` on the worker to turn the mirror off (default `true`), for
+example through the chart's `worker.env` map; runner output after startup is then visible nowhere.
+
 ## Following a request id
 
 Every Sardeenz request carries one `x-request-id` from the client to the runner, echoed on every
@@ -977,7 +1006,8 @@ oc logs deploy/sardeenz-worker -n "$SARDEENZ_NAMESPACE" | grep "requestId=$ID"
 
 The field names differ per component and are fixed: proxy `request_id`, control plane `requestId`,
 worker agent `requestId=` inside its `[worker] …` line, runner shims `request_id=` inside their
-message text. The runner shims' own logs carry the same id when the control plane called them.
+message text. The runner shims' own logs carry the same id when the control plane called them; they
+appear in the worker pod log as `[runner …]` lines ([Runner logs](#runner-logs)).
 
 For a wake triggered by a herd, exactly one `wake correlation` line is emitted per episode on the
 proxy: `request_id` is the first parked request's id, `piggyback_requests` (at most 8) and

@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Runner output in the worker pod log (#437, Part 1).** The worker now mirrors every runner's
+  stdout/stderr, startup and runtime, to its own stdout as
+  `[runner <runnerId> <modelName> <stdout|stderr>] <line>`, so engine errors, tracebacks and
+  out-of-memory messages after startup show up in `oc logs` on the worker pod instead of being
+  dropped. Chunks are re-assembled into whole lines per stream, the control-endpoint poll lines and
+  the shim's engine `/metrics` scrape lines are filtered, and `SARDEENZ_RUNNER_LOGS_TO_STDOUT=false`
+  turns it off (default `true`). Stub mode mirrors its simulated startup lines the same way. The
+  launch-log stream ("View starting logs") is unchanged and still ends at startup. Where to look:
+  [Runner logs](docs/usage/operations.md#runner-logs).
+
 - **Documentation site: "How it works" section and in-browser films.** Five new pages under
   `docs/how-it-works/` explain the mechanisms for newcomers — the wasted corner, packing by size,
   one front door, sleep/park/swap, and a who-is-who glossary — illustrated with stills from the

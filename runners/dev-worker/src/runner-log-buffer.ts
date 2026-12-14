@@ -20,8 +20,14 @@ export const MAX_RETAINED = 20;
 // watching a launch. Drop those access-log lines (e.g. uvicorn's
 // `INFO: 127.0.0.1:52012 - "GET /health HTTP/1.1" 200 OK`) at capture time so they never reach the
 // buffer, replay, or live stream. Real engine/startup logs (which don't match this shape) pass through.
+// Exported (via isPollNoise) so the pod-log mirror in runner-pod-log.ts applies the same filter.
 const POLL_NOISE_RE =
   /-\s+"(?:GET|POST|HEAD)\s+\/(?:health|progress|memory-report|sleep-status|capabilities)\b/;
+
+/** True for a control-endpoint poll access-log line (see POLL_NOISE_RE). */
+export function isPollNoise(line: string): boolean {
+  return POLL_NOISE_RE.test(line);
+}
 
 type LogListener = (line: RunnerLogLine) => void;
 type EndListener = () => void;
@@ -57,7 +63,7 @@ export class RunnerLogBuffer {
     const listeners = this.logListeners.get(runnerId);
 
     for (const raw of lines) {
-      if (POLL_NOISE_RE.test(raw)) continue; // control-endpoint poll spam — never buffer or emit it
+      if (isPollNoise(raw)) continue; // control-endpoint poll spam — never buffer or emit it
       const line: RunnerLogLine = {
         ts: new Date().toISOString(),
         stream: stream as RunnerLogLine['stream'],
