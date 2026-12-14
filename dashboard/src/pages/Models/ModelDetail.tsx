@@ -49,12 +49,14 @@ import {
 import { ApiError } from '../../api/client';
 import { StateLabel } from '../../components/StateLabel';
 import { DeployLogsModal } from '../../components/DeployLogsModal';
+import { RuntimeLogsModal } from '../../components/RuntimeLogsModal';
 import { formatBytes, formatRelativeTime, formatDateTime } from '../../utils/format';
 import { useAuth } from '../../contexts/AuthContext';
 import { useConfig } from '../../hooks/useConfig';
 import { useCatalog } from '../../hooks/useCatalog';
 import { buildChatCurl, buildV2InferCurl, runnerProtocol } from '../../utils/inference';
 import { canDeleteModelDetail, canDeleteInstanceRow } from './deleteGating';
+import { hasLiveRuntimeLogs } from './runtimeLogs';
 
 export function ModelDetail() {
   const { t } = useTranslation('models');
@@ -85,6 +87,7 @@ export function ModelDetail() {
   const [engineConfigExpanded, setEngineConfigExpanded] = useState(false);
   const [engineArgsExpanded, setEngineArgsExpanded] = useState(false);
   const [logsInstanceId, setLogsInstanceId] = useState<string | null>(null);
+  const [runtimeLogsInstanceId, setRuntimeLogsInstanceId] = useState<string | null>(null);
   const [deleteInstanceId, setDeleteInstanceId] = useState<string | null>(null);
   const [curlCopied, setCurlCopied] = useState(false);
 
@@ -629,7 +632,7 @@ export function ModelDetail() {
                 <Th>{t('detail.instances.columns.memory')}</Th>
                 <Th>{t('detail.instances.columns.endpoint')}</Th>
                 <Th>{t('detail.instances.columns.created')}</Th>
-                <Th>{t('detail.instances.columns.startupLogs')}</Th>
+                <Th>{t('detail.instances.columns.logs')}</Th>
                 {isAdmin && (
                   <Th aria-label={t('detail.instances.columns.actions')}>
                     <span className="pf-v6-screen-reader">
@@ -677,14 +680,33 @@ export function ModelDetail() {
                     <Td dataLabel={t('detail.instances.columns.created')}>
                       {instance.createdAt ? formatDateTime(instance.createdAt) : '—'}
                     </Td>
-                    <Td dataLabel={t('detail.instances.columns.startupLogs')}>
-                      <Button
-                        variant="link"
-                        isInline
-                        onClick={() => setLogsInstanceId(instance.instanceId)}
+                    <Td dataLabel={t('detail.instances.columns.logs')}>
+                      <Flex
+                        direction={{ default: 'column' }}
+                        gap={{ default: 'gapXs' }}
+                        alignItems={{ default: 'alignItemsFlexStart' }}
                       >
-                        {t('detail.viewLogs.button')}
-                      </Button>
+                        <FlexItem>
+                          <Button
+                            variant="link"
+                            isInline
+                            onClick={() => setLogsInstanceId(instance.instanceId)}
+                          >
+                            {t('detail.viewLogs.button')}
+                          </Button>
+                        </FlexItem>
+                        {hasLiveRuntimeLogs(instance) && (
+                          <FlexItem>
+                            <Button
+                              variant="link"
+                              isInline
+                              onClick={() => setRuntimeLogsInstanceId(instance.instanceId)}
+                            >
+                              {t('detail.liveLogs.button')}
+                            </Button>
+                          </FlexItem>
+                        )}
+                      </Flex>
                     </Td>
                     {isAdmin && (
                       <Td dataLabel={t('detail.instances.columns.actions')} isActionCell>
@@ -921,7 +943,17 @@ export function ModelDetail() {
         </ModalFooter>
       </Modal>
 
-      {/* Live logs modal */}
+      {/* Live runtime output (#437) */}
+      {runtimeLogsInstanceId && (
+        <RuntimeLogsModal
+          modelName={model.modelName}
+          instanceId={runtimeLogsInstanceId}
+          isOpen={runtimeLogsInstanceId !== null}
+          onClose={() => setRuntimeLogsInstanceId(null)}
+        />
+      )}
+
+      {/* Startup logs modal */}
       {logsInstanceId && (
         <DeployLogsModal
           modelName={model.modelName}

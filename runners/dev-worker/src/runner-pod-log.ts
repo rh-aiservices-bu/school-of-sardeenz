@@ -36,20 +36,16 @@ function collapseCarriageReturns(text: string): string {
   return segments.length > 0 ? segments[segments.length - 1] : '';
 }
 
-export class RunnerPodLog {
-  private readonly partial: Record<LogStream, string> = { stdout: '', stderr: '' };
-  private readonly prefix: Record<LogStream, string>;
+/** Receives one complete, filtered runner output line (no trailing newline). */
+export type LineSink = (stream: LogStream, line: string) => void;
 
-  constructor(
-    runnerId: string,
-    modelName: string,
-    private readonly writer: PodLogWriter = defaultWriter,
-  ) {
-    this.prefix = {
-      stdout: `[runner ${runnerId} ${modelName} stdout] `,
-      stderr: `[runner ${runnerId} ${modelName} stderr] `,
-    };
-  }
+// Re-assembles raw stdio chunks into whole lines and hands each non-noise line to `onLine`. Shared
+// by the pod-log mirror below and the runtime-log buffer (#437 Part 2), so both see exactly the
+// same lines.
+export class RunnerLineSplitter {
+  private readonly partial: Record<LogStream, string> = { stdout: '', stderr: '' };
+
+  constructor(private readonly onLine: LineSink) {}
 
   // Accepts one raw stdio chunk. Chunks do not align with lines: complete lines are emitted, the
   // unterminated tail is held per stream until its newline arrives or flush() is called.
@@ -77,6 +73,26 @@ export class RunnerPodLog {
   private emit(stream: LogStream, raw: string): void {
     const line = collapseCarriageReturns(raw);
     if (line.trim().length === 0 || isPodLogNoise(line)) return;
-    this.writer(this.prefix[stream] + line);
+    this.onLine(stream, line);
+  }
+}
+
+/** The pod-log line sink: prefixes each line with runner id, model name and stream. */
+export function podLogSink(
+  runnerId: string,
+  modelName: string,
+  writer: PodLogWriter = defaultWriter,
+): LineSink {
+  const prefix: Record<LogStream, string> = {
+    stdout: `[runner ${runnerId} ${modelName} stdout] `,
+    stderr: `[runner ${runnerId} ${modelName} stderr] `,
+  };
+  return (stream, line) => writer(prefix[stream] + line);
+}
+
+/** A line splitter that writes to the pod log. */
+export class RunnerPodLog extends RunnerLineSplitter {
+  constructor(runnerId: string, modelName: string, writer: PodLogWriter = defaultWriter) {
+    super(podLogSink(runnerId, modelName, writer));
   }
 }

@@ -65,7 +65,7 @@ function make404Response(): Response {
 }
 
 interface Mocks {
-  lifecycle: { getInstancesForModel: Mock };
+  lifecycle: { getInstancesForModel: Mock; getInstance: Mock };
   modelRepository: { findByName: Mock };
   workerPool: { getWorker: Mock };
   createWorkerClient: Mock;
@@ -73,7 +73,7 @@ interface Mocks {
 
 function createMocks(): Mocks {
   return {
-    lifecycle: { getInstancesForModel: vi.fn() },
+    lifecycle: { getInstancesForModel: vi.fn(), getInstance: vi.fn() },
     modelRepository: { findByName: vi.fn() },
     workerPool: { getWorker: vi.fn() },
     createWorkerClient: vi.fn(),
@@ -372,5 +372,150 @@ describe('durable instance startup logs', () => {
     expect(response.statusCode).toBe(400);
     expect(response.json()).toMatchObject({ code: 'INVALID_REQUEST' });
     expect(find).not.toHaveBeenCalled();
+  });
+});
+
+describe('GET /api/v1/models/:modelName/instances/:instanceId/runtime-logs (#437)', () => {
+  let app: FastifyInstance;
+  const url = '/api/v1/models/test-model/instances/inst-000000000001/runtime-logs';
+
+  afterEach(async () => {
+    if (app) await app.close();
+  });
+
+  function running(): Mocks {
+    const mocks = createMocks();
+    mocks.lifecycle.getInstance.mockResolvedValue(
+      makeState({ workerId: 'worker-1', state: ModelLifecycleState.ACTIVE }),
+    );
+    mocks.workerPool.getWorker.mockReturnValue(makeWorker());
+    return mocks;
+  }
+
+  it('rejects a malformed model name or instance id with 400 before any lookup', async () => {
+    const mocks = createMocks();
+    app = await buildTestApp(toDeps(mocks));
+
+    const badInstance = await app.inject({
+      method: 'GET',
+      url: '/api/v1/models/test-model/instances/foo%3Abar/runtime-logs',
+    });
+    const badModel = await app.inject({
+      method: 'GET',
+      url: '/api/v1/models/bad%20name/instances/inst-1/runtime-logs',
+    });
+
+    expect(badInstance.statusCode).toBe(400);
+    expect(badModel.statusCode).toBe(400);
+    expect(mocks.lifecycle.getInstance).not.toHaveBeenCalled();
+    expect(mocks.createWorkerClient).not.toHaveBeenCalled();
+  });
+
+  it('answers 404 MODEL_NOT_FOUND for an unknown instance without calling a worker', async () => {
+    const mocks = createMocks();
+    mocks.lifecycle.getInstance.mockResolvedValue(null);
+    app = await buildTestApp(toDeps(mocks));
+
+    const res = await app.inject({ method: 'GET', url });
+
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toMatchObject({ code: 'MODEL_NOT_FOUND' });
+    expect(mocks.createWorkerClient).not.toHaveBeenCalled();
+  });
+
+  it('answers 404 RUNNER_UNAVAILABLE when the instance is not placed on a worker', async () => {
+    const mocks = createMocks();
+    mocks.lifecycle.getInstance.mockResolvedValue(makeState({ workerId: null }));
+    app = await buildTestApp(toDeps(mocks));
+
+    const res = await app.inject({ method: 'GET', url });
+
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toMatchObject({ code: 'RUNNER_UNAVAILABLE' });
+  });
+
+  it('maps a worker 404 to 404 and an unreachable worker to 502, before hijacking', async () => {
+    const mocks = running();
+    const streamRunnerRuntimeLogsByInstance = vi
+      .fn()
+      .mockResolvedValueOnce(make404Response())
+      .mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    mocks.createWorkerClient.mockReturnValue({ streamRunnerRuntimeLogsByInstance });
+    app = await buildTestApp(toDeps(mocks));
+
+    const notRunning = await app.inject({ method: 'GET', url });
+    const unreachable = await app.inject({ method: 'GET', url });
+
+    expect(notRunning.statusCode).toBe(404);
+    expect(notRunning.json()).toMatchObject({
+      code: 'RUNNER_UNAVAILABLE',
+      details: { reason: 'runner is not running' },
+    });
+    expect(unreachable.statusCode).toBe(502);
+    expect(unreachable.json()).toMatchObject({ code: 'RUNNER_UNAVAILABLE' });
+  });
+
+  it('relays the worker runtime stream verbatim, addressed by instance id', async () => {
+    const mocks = running();
+    const streamRunnerRuntimeLogsByInstance = vi
+      .fn()
+      .mockResolvedValue(
+        makeUpstreamResponse([
+          'event: log\ndata: {"ts":"2026-12-14T00:00:00.000Z","stream":"stderr","content":"engine dead"}\n\n',
+          'event: end\ndata: {}\n\n',
+        ]),
+      );
+    mocks.createWorkerClient.mockReturnValue({ streamRunnerRuntimeLogsByInstance });
+    app = await buildTestApp(toDeps(mocks));
+
+    const res = await app.inject({ method: 'GET', url });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toBe('text/event-stream');
+    expect(res.body).toContain('"content":"engine dead"');
+    expect(res.body).toContain('event: end');
+    expect(mocks.createWorkerClient).toHaveBeenCalledWith(
+      'http://worker-1:8080',
+      expect.any(String),
+    );
+    expect(streamRunnerRuntimeLogsByInstance).toHaveBeenCalledWith(
+      'inst-000000000001',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('aborts the worker connection when the client disconnects', async () => {
+    const mocks = running();
+    let upstreamSignal: AbortSignal | undefined;
+    let upstreamCancelled = false;
+    const streamRunnerRuntimeLogsByInstance = vi.fn((_id: string, signal: AbortSignal) => {
+      upstreamSignal = signal;
+      // A stream that never ends on its own, like a running runner's.
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(': ping\n\n'));
+        },
+        cancel() {
+          upstreamCancelled = true;
+        },
+      });
+      return Promise.resolve({ ok: true, status: 200, body } as unknown as Response);
+    });
+    mocks.createWorkerClient.mockReturnValue({ streamRunnerRuntimeLogsByInstance });
+    app = await buildTestApp(toDeps(mocks));
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+
+    const client = new AbortController();
+    const res = await fetch(`${address}${url}`, { signal: client.signal });
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    await reader.read();
+    client.abort();
+
+    await vi.waitFor(() => {
+      expect(upstreamSignal?.aborted).toBe(true);
+      expect(upstreamCancelled).toBe(true);
+    });
+    expect(app.hijackedResponses.size).toBe(0);
   });
 });

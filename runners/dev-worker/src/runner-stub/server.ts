@@ -34,13 +34,33 @@ export interface RunnerStubConfig {
 export interface RunnerStub {
   server: ReturnType<typeof Fastify>;
   stateMachine: RunnerStateMachine;
-  start: (onLog?: LogSink, onStartupComplete?: () => void) => Promise<void>;
+  /**
+   * `onRuntimeLog` (dev only, #437) receives one uvicorn-style access line per inference request
+   * served after startup, so stub mode has runtime output for the pod log and the live log view.
+   */
+  start: (onLog?: LogSink, onStartupComplete?: () => void, onRuntimeLog?: LogSink) => Promise<void>;
   stop: () => Promise<void>;
 }
 
 export function createRunnerStub(config: RunnerStubConfig): RunnerStub {
   const stateMachine = new RunnerStateMachine();
   const server = Fastify({ logger: false });
+
+  // Dev-only runtime output (#437): a real engine logs every request it serves; the stub's Fastify
+  // logger is off, so emit one uvicorn-shaped access line per inference request once startup is
+  // complete. Control-endpoint polls are not inference routes, so nothing is emitted for them.
+  let runtimeLog: LogSink | undefined;
+  server.addHook('onResponse', (req, reply, done) => {
+    const path = req.url.split('?', 1)[0];
+    if (runtimeLog && (path.startsWith('/v1/') || /^\/v2\/models\/[^/]+\/infer$/.test(path))) {
+      runtimeLog(
+        reply.statusCode >= 500 ? 'stderr' : 'stdout',
+        `INFO:     ${req.ip} - "${req.method} ${path} HTTP/1.1" ${reply.statusCode} ` +
+          `(runner-stub, model ${config.modelName})`,
+      );
+    }
+    done();
+  });
 
   registerHealthRoutes(server, stateMachine);
   registerMemoryRoutes(server, stateMachine, {
@@ -75,13 +95,16 @@ export function createRunnerStub(config: RunnerStubConfig): RunnerStub {
   return {
     server,
     stateMachine,
-    async start(onLog?: LogSink, onStartupComplete?: () => void) {
+    async start(onLog?: LogSink, onStartupComplete?: () => void, onRuntimeLog?: LogSink) {
       await server.listen({ port: config.port, host: '0.0.0.0' });
       // simulateStartup resolves when the stub reaches READY (all startup log lines emitted), which
       // is the stub's "startup complete" — mirror the real launcher and notify then. Swallow a
       // rejection (e.g. the stub is destroyed mid-startup) so it never becomes an unhandled promise.
       void stateMachine.simulateStartup(config.startupDelayMs, onLog).then(
-        () => onStartupComplete?.(),
+        () => {
+          runtimeLog = onRuntimeLog;
+          onStartupComplete?.();
+        },
         () => {},
       );
     },

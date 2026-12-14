@@ -8,15 +8,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **Runner output in the worker pod log (#437, Part 1).** The worker now mirrors every runner's
-  stdout/stderr, startup and runtime, to its own stdout as
-  `[runner <runnerId> <modelName> <stdout|stderr>] <line>`, so engine errors, tracebacks and
-  out-of-memory messages after startup show up in `oc logs` on the worker pod instead of being
+- **Runner output after startup: in the worker pod log and as a live view in the dashboard
+  (#437).** The worker now mirrors every runner's stdout/stderr, startup and runtime, to its own
+  stdout as `[runner <runnerId> <modelName> <stdout|stderr>] <line>`, so engine errors, tracebacks
+  and out-of-memory messages after startup show up in `oc logs` on the worker pod instead of being
   dropped. Chunks are re-assembled into whole lines per stream, the control-endpoint poll lines and
   the shim's engine `/metrics` scrape lines are filtered, and `SARDEENZ_RUNNER_LOGS_TO_STDOUT=false`
-  turns it off (default `true`). Stub mode mirrors its simulated startup lines the same way. The
-  launch-log stream ("View starting logs") is unchanged and still ends at startup. Where to look:
-  [Runner logs](docs/usage/operations.md#runner-logs).
+  turns the mirror off (default `true`). On a model's detail page, a running instance (`ACTIVE`,
+  `SLEEPING`, `DRAINING`) now also offers **Live logs**: a live tail of the runner's output after
+  startup, replayed from a bounded per-runner buffer on the worker (last 1000 lines,
+  `SARDEENZ_RUNNER_RUNTIME_LOG_LINES`; 16 KiB per line; dropped when the runner stops) and then
+  followed live. Nothing is streamed unless the view is open: the worker's new
+  `GET /runners/by-instance/{instanceId}/runtime-logs` is relayed by the control plane's
+  `GET /api/v1/models/{modelName}/instances/{instanceId}/runtime-logs` and the BFF's
+  `GET /api/models/:name/instances/:instanceId/runtime-logs` only while a browser holds it, and
+  closing the view tears the chain down. Admin roles only, like the startup logs, since runtime
+  output can contain prompt fragments. Contracts change additively (one new route in
+  `worker-agent.yaml` and in `control-plane.yaml`); no NetworkPolicy change. Stub mode mirrors its
+  simulated startup lines and, dev only, prints one access line per inference request so the live
+  view has data locally. The launch-log stream ("View starting logs") is unchanged and still ends at
+  startup. Where to look: [Runner logs](docs/usage/operations.md#runner-logs).
 
 - **Documentation site: "How it works" section and in-browser films.** Five new pages under
   `docs/how-it-works/` explain the mechanisms for newcomers — the wasted corner, packing by size,

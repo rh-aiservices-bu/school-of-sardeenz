@@ -100,6 +100,11 @@ export interface LaunchHandle {
 // route.
 export type LogSink = (stream: 'stdout' | 'stderr', content: string) => void;
 export type LaunchHandleSink = (handle: LaunchHandle) => void;
+/**
+ * Receives one complete runner output line produced AFTER startup (#437 Part 2): already split into
+ * lines, poll/scrape noise removed, newline stripped. Feeds the worker's runtime-log buffer.
+ */
+export type RuntimeLogSink = (stream: 'stdout' | 'stderr', line: string) => void;
 
 export interface RunnerLauncher {
   /**
@@ -129,6 +134,10 @@ export interface RunnerLauncher {
    *
    * `onLaunchHandle`, when provided, is called as soon as the process or stub can be stopped,
    * before startup health checks complete. This makes an in-progress launch cancellable.
+   *
+   * `onRuntimeLog`, when provided, receives every output line the runner produces after
+   * `onStartupComplete` has fired — the complement of `onLog` (#437 Part 2). It is fed whatever
+   * the pod-log mirror setting is.
    */
   start(
     spec: LaunchSpec,
@@ -136,5 +145,6 @@ export interface RunnerLauncher {
     onStartupComplete?: () => void,
     onExit?: () => void,
     onLaunchHandle?: LaunchHandleSink,
+    onRuntimeLog?: RuntimeLogSink,
   ): Promise<LaunchHandle>;
 }

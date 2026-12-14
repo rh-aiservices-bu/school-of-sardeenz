@@ -167,6 +167,43 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/models/{modelName}/instances/{instanceId}/runtime-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Follow one running instance's live runtime output
+         * @description Server-Sent Events (SSE) relay of the worker's
+         *     `GET /runners/by-instance/{instanceId}/runtime-logs`: what the instance's
+         *     runner prints **after** startup (engine request errors, tracebacks,
+         *     out-of-memory messages), replayed from the worker's bounded per-runner
+         *     buffer and then followed live. Opened on demand by the dashboard's live
+         *     log view; the worker connection exists only while a caller holds this
+         *     stream, and is closed when the caller disconnects. Any replica serves it.
+         *
+         *     Unlike the startup-log routes, nothing here is persisted, and the stream
+         *     does not end at startup: it ends when the runner stops.
+         *
+         *     Event frames (passed through verbatim from the worker):
+         *     - `log` — one runtime line; `data` is a `RunnerLogLine` JSON object.
+         *     - `end` — the runner stopped or exited; the stream will close.
+         *
+         *     Runtime output can contain request content (prompt fragments, paths)
+         *     depending on the engine's log level; the dashboard restricts the view to
+         *     admin roles.
+         */
+        get: operations["streamInstanceRuntimeLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/models/{modelName}/sleep": {
         parameters: {
             query?: never;
@@ -2561,7 +2598,8 @@ export type components = {
         };
         /**
          * @description A single captured line of runner output, streamed as the `data` of a
-         *     `log` SSE frame from `GET /api/v1/models/{modelName}/logs`. Mirrors the
+         *     `log` SSE frame from `GET /api/v1/models/{modelName}/logs` (and the
+         *     instance startup-log and runtime-log streams). Mirrors the
          *     worker-agent `RunnerLogLine` schema (the control plane proxies these
          *     frames through verbatim).
          */
@@ -3219,6 +3257,80 @@ export interface operations {
             };
             /** @description No startup-log session exists for this model and instance */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    streamInstanceRuntimeLogs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The model name (routing key) */
+                modelName: string;
+                /** @description The instance whose runner output to follow */
+                instanceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description SSE runtime log stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["RunnerLogLine"];
+                };
+            };
+            /** @description Invalid model name or instance id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The model or instance does not exist (`code: MODEL_NOT_FOUND`), or the
+             *     instance has no launching or running runner on its worker
+             *     (`code: RUNNER_UNAVAILABLE`: not placed, stopped, or its launch failed).
+             */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal control plane error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The instance's worker could not be reached or answered an error (`code: RUNNER_UNAVAILABLE`) */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

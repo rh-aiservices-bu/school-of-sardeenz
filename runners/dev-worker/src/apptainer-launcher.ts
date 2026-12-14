@@ -7,8 +7,9 @@ import type {
   LaunchSpec,
   LogSink,
   RunnerLauncher,
+  RuntimeLogSink,
 } from './launcher.js';
-import { RunnerPodLog, type PodLogWriter } from './runner-pod-log.js';
+import { RunnerLineSplitter, podLogSink, type PodLogWriter } from './runner-pod-log.js';
 
 // Flags the platform owns via dedicated StartRunnerRequest fields / shim args. A user-supplied
 // copy in engineArgs would collide (last-flag-wins could move the engine to the wrong port, or
@@ -414,6 +415,7 @@ export class ApptainerLauncher implements RunnerLauncher {
     onStartupComplete?: () => void,
     onExit?: () => void,
     onLaunchHandle?: LaunchHandleSink,
+    onRuntimeLog?: RuntimeLogSink,
   ): Promise<LaunchHandle> {
     const plan = await this.buildExecPlan(spec);
 
@@ -442,26 +444,35 @@ export class ApptainerLauncher implements RunnerLauncher {
     //
     // Independently of `capturing`, every line (startup and runtime) is mirrored to the worker's
     // own stdout so the pod log shows engine output for the runner's whole life (#437). That is the
-    // only place runner output is printed, so nothing is written twice. Each stream's held partial
-    // line is flushed when that stream ends (the process exited and its pipe closed).
-    const podLog =
+    // only place runner output is printed, so nothing is written twice. Lines completed after
+    // startup also go to `onRuntimeLog` (the runtime-log buffer behind the live view), whatever the
+    // mirror setting. Each stream's held partial line is flushed when that stream ends (the process
+    // exited and its pipe closed).
+    const podLine =
       this.config.mirrorRunnerLogs === false
         ? undefined
-        : new RunnerPodLog(spec.runnerId, spec.modelName, this.podLogWriter);
+        : podLogSink(spec.runnerId, spec.modelName, this.podLogWriter);
     let capturing = true;
+    const lines =
+      podLine || onRuntimeLog
+        ? new RunnerLineSplitter((stream, line) => {
+            podLine?.(stream, line);
+            if (!capturing) onRuntimeLog?.(stream, line);
+          })
+        : undefined;
     child.stdout?.on('data', (chunk: Buffer) => {
       const text = chunk.toString();
-      podLog?.write('stdout', text);
+      lines?.write('stdout', text);
       if (capturing && onLog) onLog('stdout', text);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString();
-      podLog?.write('stderr', text);
+      lines?.write('stderr', text);
       if (capturing && onLog) onLog('stderr', text);
     });
-    if (podLog) {
-      child.stdout?.on('end', () => podLog.flush('stdout'));
-      child.stderr?.on('end', () => podLog.flush('stderr'));
+    if (lines) {
+      child.stdout?.on('end', () => lines.flush('stdout'));
+      child.stderr?.on('end', () => lines.flush('stderr'));
     }
 
     // If the exec dies before becoming healthy, surface it instead of hanging on the health poll.
@@ -494,7 +505,8 @@ export class ApptainerLauncher implements RunnerLauncher {
     }
 
     // Runner is serving and its startup output is fully captured — stop forwarding further output
-    // (request logs) to the launch-log buffer (the pod-log mirror above keeps going) and signal the manager to seal/end the launch-log stream. vLLM's
+    // (request logs) to the launch-log buffer (the pod-log mirror keeps going, and later lines go to
+    // `onRuntimeLog`) and signal the manager to seal/end the launch-log stream. vLLM's
     // "Application startup complete" prints before its /health returns 200, so it's already buffered.
     capturing = false;
     onStartupComplete?.();

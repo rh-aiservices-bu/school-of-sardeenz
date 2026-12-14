@@ -977,7 +977,32 @@ The access-log lines of the control-plane polls (`/health`, `/progress` and the 
 endpoints) and of the shim's `/metrics` scrapes are left out. Per-request access lines, such as
 `POST /v1/chat/completions`, are kept, and can be chatty under load. Set
 `SARDEENZ_RUNNER_LOGS_TO_STDOUT=false` on the worker to turn the mirror off (default `true`), for
-example through the chart's `worker.env` map; runner output after startup is then visible nowhere.
+example through the chart's `worker.env` map; runner output after startup is then visible only in
+the dashboard's live view below.
+
+### Live runner output in the dashboard
+
+On a model's detail page, each instance whose runner is up (`ACTIVE`, `SLEEPING` or `DRAINING`)
+offers **Live logs** next to "View starting logs". It opens a live tail of that runner's output
+after startup: the worker first replays the most recent lines it holds, then follows new lines as
+the engine prints them. The view ends with "Runner stopped" when the runner stops.
+
+- **Nothing is streamed unless the view is open.** Opening it starts one stream from the worker
+  through the control plane and the dashboard to the browser; closing it ends the whole chain. No
+  log traffic reaches the control plane or the dashboard otherwise.
+- **The worker keeps a bounded history per runner**: the last 1000 lines
+  (`SARDEENZ_RUNNER_RUNTIME_LOG_LINES`, `0` keeps none so the view shows only new lines), each cut
+  at 16 KiB, dropped when the runner stops. It is kept whatever `SARDEENZ_RUNNER_LOGS_TO_STDOUT`
+  says, and filtered the same way as the pod log.
+- **It is not a log store.** Nothing is persisted; after a worker restart or once the runner has
+  stopped, the pod log (and your cluster log collection) is the record.
+- **Admin roles only.** Depending on the engine's log level, runtime output can contain request
+  content such as prompt fragments or file paths, so the view, like the startup logs, needs the
+  `admin` or `admin-readonly` role on the dashboard. Treat access to it like access to the requests
+  themselves.
+
+The stream reuses the existing dashboard → control plane → worker connections, so it needs no
+NetworkPolicy change.
 
 ## Following a request id
 

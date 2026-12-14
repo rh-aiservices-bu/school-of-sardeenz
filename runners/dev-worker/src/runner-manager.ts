@@ -1,11 +1,22 @@
 import type { DevWorkerConfig } from './config.js';
 import type { WorkerRegistration } from './registration.js';
-import type { LaunchHandle, LogSink, RunnerLauncher } from './launcher.js';
+import type { LaunchHandle, LogSink, RunnerLauncher, RuntimeLogSink } from './launcher.js';
 import { StubLauncher } from './stub-launcher.js';
 import { MAX_RETAINED, RunnerLogBuffer } from './runner-log-buffer.js';
 import { RunnerProcessState, type WorkerAgentComponents } from '@sardeenz/types';
 import { randomUUID } from 'node:crypto';
 import { createServer as netCreateServer } from 'node:net';
+
+/** Default line cap of each runner's runtime-log ring buffer (SARDEENZ_RUNNER_RUNTIME_LOG_LINES). */
+export const DEFAULT_RUNTIME_LOG_LINES = 1000;
+/** A runtime line longer than this is truncated, so the ring buffer's memory stays bounded. */
+export const MAX_RUNTIME_LOG_LINE_CHARS = 16 * 1024;
+/**
+ * After an unexpected exit, how long the runtime-log stream stays open before its `end` frame: the
+ * process's 'exit' can fire before its pipes are drained, and the last lines of a crash are the
+ * ones an operator opened the live view for.
+ */
+export const RUNTIME_LOG_EXIT_GRACE_MS = 2_000;
 
 /**
  * One row of `GET /runners` (worker-agent contract `RunnerSummary`, #286). Typed against the
@@ -230,6 +241,14 @@ export class RunnerManager {
   >();
   private readonly launcher: RunnerLauncher;
   private readonly logBuffer: RunnerLogBuffer;
+  // Runtime (post-startup) output of each running runner, for the on-demand live view (#437 Part
+  // 2). Separate from the sealed launch-log buffer above so "View starting logs" is unchanged.
+  // Bounded per runner (line cap + per-line truncation) and dropped when the runner goes away.
+  private readonly runtimeLogBuffer: RunnerLogBuffer;
+  // Runners whose runtime-log stream is still open — set when the launch begins, cleared by
+  // endRuntimeLog(). Lines arriving for a runner not in this set are discarded, so late output
+  // after the drop can never recreate (and leak) a buffer.
+  private readonly runtimeLogOpen = new Set<string>();
   private readonly usedPorts = new Set<number>();
   private readonly probePort?: (port: number) => Promise<boolean>;
   // Serializes cold-starts when the launcher requires it (real engine cold-starts spike host RAM
@@ -246,11 +265,41 @@ export class RunnerManager {
   ) {
     this.launcher = launcher ?? new StubLauncher(config);
     this.logBuffer = logBuffer ?? new RunnerLogBuffer();
+    this.runtimeLogBuffer = new RunnerLogBuffer(
+      config.runtimeLogLines ?? DEFAULT_RUNTIME_LOG_LINES,
+    );
     this.probePort = probePort;
   }
 
   getLogBuffer(): RunnerLogBuffer {
     return this.logBuffer;
+  }
+
+  getRuntimeLogBuffer(): RunnerLogBuffer {
+    return this.runtimeLogBuffer;
+  }
+
+  /** Whether `runnerId`'s runtime-log stream is open (launching or running, not yet gone). */
+  isRuntimeLogOpen(runnerId: string): boolean {
+    return this.runtimeLogOpen.has(runnerId);
+  }
+
+  private runtimeLogSink(runnerId: string): RuntimeLogSink {
+    return (stream, line) => {
+      if (!this.runtimeLogOpen.has(runnerId)) return;
+      const content =
+        line.length > MAX_RUNTIME_LOG_LINE_CHARS
+          ? `${line.slice(0, MAX_RUNTIME_LOG_LINE_CHARS)} …[truncated]`
+          : line;
+      this.runtimeLogBuffer.append(runnerId, stream, content);
+    };
+  }
+
+  // End a runner's runtime-log stream (connected viewers get `end`) and free its buffer.
+  private endRuntimeLog(runnerId: string): void {
+    if (!this.runtimeLogOpen.delete(runnerId)) return;
+    this.runtimeLogBuffer.markEnded(runnerId);
+    this.runtimeLogBuffer.drop(runnerId);
   }
 
   /**
@@ -424,10 +473,14 @@ export class RunnerManager {
         }
         this.logBuffer.markEnded(runnerId);
         this.logBuffer.retain(runnerId);
+        const grace = setTimeout(() => this.endRuntimeLog(runnerId), RUNTIME_LOG_EXIT_GRACE_MS);
+        grace.unref();
         console.log(
           `[worker] Runner ${runnerId} (${params.modelName}/${params.instanceId}) exited unexpectedly — cleaned up`,
         );
       };
+
+      this.runtimeLogOpen.add(runnerId);
 
       const handle = await this.launch(
         {
@@ -461,6 +514,7 @@ export class RunnerManager {
           pending.handle = handle;
           if (pending.cancelRequested) void handle.stop().catch(() => {});
         },
+        this.runtimeLogSink(runnerId),
       );
 
       if (pending.cancelRequested) {
@@ -513,6 +567,7 @@ export class RunnerManager {
       // drop() it, so without retain() the failure logs (and their listeners) would leak forever.
       this.logBuffer.markEnded(runnerId);
       this.logBuffer.retain(runnerId);
+      this.endRuntimeLog(runnerId);
       if (
         !this.failedInstanceLogRunners.has(params.instanceId) &&
         this.failedInstanceLogRunners.size >= MAX_RETAINED
@@ -596,12 +651,20 @@ export class RunnerManager {
     onStartupComplete?: () => void,
     onExit?: () => void,
     onLaunchHandle?: (handle: LaunchHandle) => void,
+    onRuntimeLog?: RuntimeLogSink,
   ): Promise<LaunchHandle> {
     const start = (): Promise<LaunchHandle> => {
       if (this.pendingRunners.get(spec.runnerId)?.cancelRequested) {
         return Promise.reject(new Error(`Runner start cancelled for ${spec.runnerId}`));
       }
-      return this.launcher.start(spec, onLog, onStartupComplete, onExit, onLaunchHandle);
+      return this.launcher.start(
+        spec,
+        onLog,
+        onStartupComplete,
+        onExit,
+        onLaunchHandle,
+        onRuntimeLog,
+      );
     };
     if (!this.launcher.serializeColdStarts) {
       return start();
@@ -667,6 +730,7 @@ export class RunnerManager {
     // otherwise a client's `end` frame would race a listener set already cleared by drop().
     this.logBuffer.markEnded(runnerId);
     this.logBuffer.drop(runnerId);
+    this.endRuntimeLog(runnerId);
 
     console.log(`[worker] Stopped runner ${runnerId} (${record.modelName}/${record.instanceId})`);
   }

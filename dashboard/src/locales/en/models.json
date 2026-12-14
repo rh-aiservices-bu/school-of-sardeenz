@@ -253,6 +253,7 @@
         "endpoint": "Endpoint",
         "created": "Created",
         "startupLogs": "Startup logs",
+        "logs": "Logs",
         "actions": "Actions"
       }
     },
@@ -311,6 +312,9 @@
     "viewLogs": {
       "button": "View starting logs"
     },
+    "liveLogs": {
+      "button": "Live logs"
+    },
     "inference": {
       "title": "Inference",
       "description": "Paste-ready request using this model's routing name (the model field clients send).",
@@ -333,7 +337,13 @@
     "successTitle": "Model started successfully",
     "successBody": "The model is now active.",
     "failureTitle": "Model failed to start",
-    "failureBodyFallback": "The model entered an error state. Check the logs above for details."
+    "failureBodyFallback": "The model entered an error state. Check the logs above for details.",
+    "runtime": {
+      "modalTitle": "Live runner output",
+      "description": "What the runner prints after startup, followed live: request errors, tracebacks, out-of-memory messages. Recent lines are replayed first. Depending on the engine log level this output can include request content, such as prompt fragments. The stream ends when the runner stops.",
+      "ended": "Runner stopped",
+      "noOutput": "The runner printed nothing before it stopped."
+    }
   },
   "export": {
     "menuLabel": "Export models",

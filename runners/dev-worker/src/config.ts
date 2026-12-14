@@ -46,6 +46,12 @@ export interface DevWorkerConfig {
    * true. Absent means on; only an explicit `false` disables it.
    */
   mirrorRunnerLogs?: boolean;
+  /**
+   * Line cap of each running runner's runtime-log ring buffer, the replay behind the on-demand live
+   * log view (#437 Part 2). SARDEENZ_RUNNER_RUNTIME_LOG_LINES, default 1000; 0 keeps no history
+   * (a viewer then sees only lines produced while it is open). Absent means the default.
+   */
+  runtimeLogLines?: number;
   apptainer: ApptainerConfig;
   workerToken: string;
   catalogUrl: string;
@@ -149,6 +155,13 @@ export function loadConfig(): DevWorkerConfig {
   // Runtime engine output (errors, tracebacks, OOM) is otherwise visible nowhere once a runner has
   // started (#437); off only to quiet chatty per-request access logs under load.
   const mirrorRunnerLogs = envBool('SARDEENZ_RUNNER_LOGS_TO_STDOUT', true);
+  // Fed whatever SARDEENZ_RUNNER_LOGS_TO_STDOUT says: that switch only concerns the pod log.
+  const runtimeLogLines = envInt('SARDEENZ_RUNNER_RUNTIME_LOG_LINES', 1000);
+  if (runtimeLogLines < 0) {
+    throw new Error(
+      `Invalid SARDEENZ_RUNNER_RUNTIME_LOG_LINES: ${runtimeLogLines} (expected 0 or more)`,
+    );
+  }
   return {
     mode: resolveMode(),
     redisUrl: envStr('SARDEENZ_REDIS_URL', 'redis://localhost:6379'),
@@ -172,6 +185,7 @@ export function loadConfig(): DevWorkerConfig {
     inferenceDelayMs: envInt('SARDEENZ_INFERENCE_DELAY_MS', 200),
     heartbeatIntervalMs: envInt('SARDEENZ_HEARTBEAT_INTERVAL_MS', 5000),
     mirrorRunnerLogs,
+    runtimeLogLines,
     apptainer: {
       apptainerBin: envStr('SARDEENZ_APPTAINER_BIN', 'apptainer'),
       modulesDir: envStr('SARDEENZ_MODULES_DIR', '/modules'),

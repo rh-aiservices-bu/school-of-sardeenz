@@ -35,16 +35,18 @@ function isPublicRoute(url: string): boolean {
  *   - GET /api/events                                  (server/routes/events.ts)
  *   - GET /api/models/:name/logs                       (server/routes/model-logs.ts)
  *   - GET /api/models/:name/instances/:id/startup-logs (server/routes/model-logs.ts)
+ *   - GET /api/models/:name/instances/:id/runtime-logs (server/routes/model-logs.ts, #437)
  *
  * Matched segment-wise on the query-stripped path; `*` wildcards one
  * segment (model/instance ids are percent-encoded single segments — even
  * `my%2Fmodel` — so the segment count is stable and id content is
- * irrelevant). A fourth SSE route adds one entry to SSE_TOKEN_PATHS.
+ * irrelevant). A fifth SSE route adds one entry to SSE_TOKEN_PATHS.
  */
 const SSE_TOKEN_PATHS: string[][] = [
   ['api', 'events'],
   ['api', 'models', '*', 'logs'],
   ['api', 'models', '*', 'instances', '*', 'startup-logs'],
+  ['api', 'models', '*', 'instances', '*', 'runtime-logs'],
 ];
 
 function isSseQueryTokenRoute(url: string): boolean {
@@ -65,7 +67,7 @@ function isSseQueryTokenRoute(url: string): boolean {
  * Behaviour depends on `AUTH_MODE`:
  *   - `none`  — decorators are no-ops; every request passes.
  *   - `simple` / `oauth` — JWT is required on protected routes.
- *     Only the three SSE routes accept `?token=…` as a fallback
+ *     Only the four SSE routes accept `?token=…` as a fallback
  *     (EventSource cannot set headers); on every other route a query
  *     token is ignored and the request 401s.
  */

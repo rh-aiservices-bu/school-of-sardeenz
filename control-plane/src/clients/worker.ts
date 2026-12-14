@@ -304,6 +304,26 @@ export class WorkerClient {
   }
 
   /**
+   * Open the worker's runtime-log SSE stream for an instance's running runner (worker-agent
+   * contract `streamRunnerRuntimeLogsByInstance`, #437). Like {@link streamRunnerLogsByInstance},
+   * returns the raw Response without throwing on a non-2xx status and applies no default timeout:
+   * the stream stays open for as long as the caller holds it; abort it through `signal`.
+   */
+  async streamRunnerRuntimeLogsByInstance(
+    instanceId: string,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    return fetch(
+      `${this.baseUrl}/runners/by-instance/${encodeURIComponent(instanceId)}/runtime-logs`,
+      {
+        headers: { Accept: 'text/event-stream', ...this.baseHeaders() },
+        signal,
+        redirect: 'error',
+      },
+    );
+  }
+
+  /**
    * Liveness probe for one runner (worker-agent contract `getRunner`): resolves `true` when a
    * runner with this id is running on the worker, `false` when it is not (404 — never started,
    * already stopped, or exited and reaped). Any other failure (network error, 5xx, …) rejects —

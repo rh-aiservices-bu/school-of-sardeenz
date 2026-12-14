@@ -5,7 +5,8 @@ import type { RouteDeps } from './deps.js';
 import { hijackedStreamClosers } from './hijacked-streams.js';
 
 /**
- * Streams legacy live model logs or durable instance startup logs to the browser.
+ * Streams legacy live model logs, durable instance startup logs, or a running instance's live
+ * runtime output (#437) to the browser.
  *
  * This is the BFF's first *streaming* proxy — every other route buffers the
  * control plane response via `.json()`. Here we take the raw upstream
@@ -123,5 +124,13 @@ export function registerModelLogRoutes(app: FastifyInstance, deps: RouteDeps): v
     '/api/models/:name/instances/:instanceId/startup-logs',
     (name, instanceId) =>
       `/api/v1/models/${encodeURIComponent(name)}/instances/${encodeURIComponent(instanceId ?? '')}/startup-logs`,
+  );
+  // Live runtime output (#437). Same relay, same admin role gate as the launch-log routes: runtime
+  // lines can carry prompt fragments. The control plane holds the worker connection only while this
+  // stream is open; closing the browser view destroys the upstream body, which ends that chain.
+  registerStream(
+    '/api/models/:name/instances/:instanceId/runtime-logs',
+    (name, instanceId) =>
+      `/api/v1/models/${encodeURIComponent(name)}/instances/${encodeURIComponent(instanceId ?? '')}/runtime-logs`,
   );
 }

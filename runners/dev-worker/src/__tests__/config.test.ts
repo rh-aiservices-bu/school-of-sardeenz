@@ -12,6 +12,7 @@ describe('loadConfig', () => {
     'SARDEENZ_ALLOW_INSECURE_CATALOG',
     'SARDEENZ_SERVICE_CA_PATH',
     'SARDEENZ_RUNNER_LOGS_TO_STDOUT',
+    'SARDEENZ_RUNNER_RUNTIME_LOG_LINES',
   ];
 
   beforeEach(() => {
@@ -142,5 +143,24 @@ describe('loadConfig', () => {
     const config = loadConfig();
     expect(config.mirrorRunnerLogs).toBe(false);
     expect(config.apptainer.mirrorRunnerLogs).toBe(false);
+  });
+
+  it('defaults SARDEENZ_RUNNER_RUNTIME_LOG_LINES to 1000 and reads an override', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    expect(loadConfig().runtimeLogLines).toBe(1000);
+    process.env['SARDEENZ_RUNNER_RUNTIME_LOG_LINES'] = '0';
+    expect(loadConfig().runtimeLogLines).toBe(0);
+  });
+
+  it('keeps the runtime-log buffer when the pod-log mirror is off', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_RUNNER_LOGS_TO_STDOUT'] = 'false';
+    expect(loadConfig().runtimeLogLines).toBe(1000);
+  });
+
+  it('rejects a negative SARDEENZ_RUNNER_RUNTIME_LOG_LINES', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_RUNNER_RUNTIME_LOG_LINES'] = '-1';
+    expect(() => loadConfig()).toThrow('Invalid SARDEENZ_RUNNER_RUNTIME_LOG_LINES');
   });
 });

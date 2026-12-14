@@ -126,6 +126,7 @@ const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve)
 async function startApptainer(configOverrides: Partial<ApptainerLauncherConfig> = {}) {
   const child = new StdioChild();
   const podLines: string[] = [];
+  const runtimeLines: string[] = [];
   const buffer = new RunnerLogBuffer();
   const spec = makeSpec();
   // Health stays STARTING until the test releases it, so startup output can be written first.
@@ -147,11 +148,15 @@ async function startApptainer(configOverrides: Partial<ApptainerLauncherConfig> 
     spec,
     (stream, content) => buffer.append(spec.runnerId, stream, content),
     () => buffer.markEnded(spec.runnerId),
+    undefined,
+    undefined,
+    (stream, line) => runtimeLines.push(`${stream} ${line}`),
   );
   await tick();
   return {
     child,
     podLines,
+    runtimeLines,
     buffer,
     becomeReady: async () => {
       ready = true;
@@ -213,6 +218,33 @@ describe('ApptainerLauncher pod-log mirror', () => {
       'INFO Starting vLLM engine',
     ]);
   });
+});
+
+describe('ApptainerLauncher runtime-log feed (#437 Part 2)', () => {
+  it.each([true, false])(
+    'feeds only post-startup whole lines, noise removed (mirrorRunnerLogs=%s)',
+    async (mirrorRunnerLogs) => {
+      const { child, runtimeLines, becomeReady } = await startApptainer({ mirrorRunnerLogs });
+      child.stdout.write('INFO Starting vLLM engine\n');
+      await tick();
+      await becomeReady();
+
+      child.stderr.write('ERROR request failed: ');
+      child.stderr.write('CUDA out of memory\n');
+      child.stdout.write(
+        `${UVICORN_METRICS}\n${UVICORN_HEALTH}\nINFO "POST /v1/completions HTTP/1.1" 500\n`,
+      );
+      child.stderr.write('RuntimeError: engine dead');
+      child.stderr.end();
+      await tick();
+
+      expect(runtimeLines).toEqual([
+        'stderr ERROR request failed: CUDA out of memory',
+        'stdout INFO "POST /v1/completions HTTP/1.1" 500',
+        'stderr RuntimeError: engine dead',
+      ]);
+    },
+  );
 });
 
 describe('StubLauncher pod-log mirror', () => {
