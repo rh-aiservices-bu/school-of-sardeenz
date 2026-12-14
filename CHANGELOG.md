@@ -2236,6 +2236,17 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   existing worker pods kept the old agent — runner output stayed out of `oc logs` and the dashboard's
   Live logs reached a worker route that did not exist. Those paths now map to the worker image.
 
+### Changed
+
+- **`scripts/load-test.sh` asks for the request shape and has `--help`.** The interactive generator
+  now prompts for prompt size (`WORDS`), `max_tokens` and the per-request timeout (`TIMEOUT`) —
+  previously only the parallelism was asked and the rest came from the environment — with the
+  environment value (or 2000/1024/300) as the default answer, and repeats all three in the start
+  banner. `--help`/`-h` prints the environment defaults, prompts, log format and examples; any
+  other argument exits 2. Non-2xx response bodies are now appended to each log line (truncated to
+  400 characters) and echoed once to the terminal, so an engine error such as the context-length
+  400 is visible where the request fails.
+
 ## [0.2.1] - 2026-10-29
 
 Records what had accumulated in `[Unreleased]` when the application version was bumped to 0.2.1
