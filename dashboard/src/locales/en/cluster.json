@@ -111,7 +111,8 @@
       "gpu": {
         "utilTemp": "{{util}}% util · {{temp}}°C",
         "vramLine": "{{used}} / {{total}} — {{percent}}%",
-        "kvCacheLine": "KVCache: {{used}} / {{total}}"
+        "kvCacheLine": "KVCache: {{used}} used · {{prealloc}} preallocated · {{free}} room to grow",
+        "kvCacheHint": "KV cache memory of the models on this GPU. Used and preallocated memory is already counted in the GPU memory above; room to grow is how much more the cache can take, limited by the free GPU memory."
       },
       "totalFree": "Total system free GPU memory: {{value}} across {{count}} GPU",
       "totalFree_one": "Total system free GPU memory: {{value}} across {{count}} GPU",

@@ -644,9 +644,13 @@ export type components = {
              */
             temperatureC?: number;
             /**
-             * @description Measured state of the kvcached elastic KV-cache pool on this
-             *     device, relayed verbatim from this device's runner's
-             *     `GET /memory-report` `kvCache` block (engine-runner contract).
+             * @description State of the kvcached elastic KV-cache pools on this device, in
+             *     physical memory. Every runner owns its pool and reports it in
+             *     `GET /memory-report` (engine-runner contract); the worker sums the
+             *     blocks of the runners on the device and bounds the result by the
+             *     device's memory in this report. The four figures form a partition
+             *     (`totalBytes = usedBytes + preallocBytes + freeBytes`) and each is
+             *     memory the device holds or can still provide.
              *     Since Phase 5, two placement consumers read it: the elastic
              *     co-location branch reads `freeBytes`/`preallocBytes` as bounded
              *     headroom (see `allowCoLocation` on ModelDeploymentRequest in the
@@ -661,8 +665,10 @@ export type components = {
             kvCache?: {
                 /**
                  * Format: int64
-                 * @description Pool's reserved virtual capacity in bytes (the pool's initial
-                 *     limit; it does not change as the pool elastically resizes).
+                 * @description KV capacity the device's pools can reach, in bytes:
+                 *     `usedBytes + preallocBytes + freeBytes`. It moves with the
+                 *     device's memory use, and `usedBytes / totalBytes` reaches 1 when
+                 *     kvcached can map no further page.
                  */
                 totalBytes: number;
                 /**
@@ -679,8 +685,9 @@ export type components = {
                 preallocBytes: number;
                 /**
                  * Format: int64
-                 * @description Virtual capacity not yet backed by physical memory
-                 *     (`totalBytes - usedBytes - preallocBytes`).
+                 * @description KV memory the pools can still grow into: the smaller of their
+                 *     remaining limits and the device's free memory less kvcached's
+                 *     reserve (5% of the device total).
                  */
                 freeBytes: number;
             };

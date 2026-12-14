@@ -167,9 +167,12 @@ Each `DeviceMemoryUsage` entry includes:
   reporting runner, co-located processes included; such figures MUST NOT be summed across runners
   or treated as a per-runner delta. Optional for compatibility with runner images that do not
   declare a scope; consumers treat an absent value as unknown.
-- `kvCache` (optional) — per-device kvcached elastic-pool stats (#165), present only when the
-  runner participates in a pool; the four figures form the partition
-  `totalBytes = usedBytes + preallocBytes + freeBytes`. Since Phase 5 the control plane reads
+- `kvCache` (optional) — stats of the kvcached pool(s) the runner owns on the device (#165),
+  with `scope: "runner"`; the four figures form the partition
+  `totalBytes = usedBytes + preallocBytes + freeBytes`. Every runner has its own pool segment and
+  reports only that: `totalBytes`/`freeBytes` are the pool's limit, not device memory. The worker
+  sums the runners' blocks per device and bounds the sum by the device's memory before reporting
+  it (ADR-047). Since Phase 5 the control plane reads
   these figures in exactly two placement paths: the elastic co-location branch (headroom from
   `freeBytes`/`preallocBytes`, capped — #276) and the shared-pool pressure evaluator
   (`usedBytes`/`totalBytes` against the pressure threshold — #277, off by default); every

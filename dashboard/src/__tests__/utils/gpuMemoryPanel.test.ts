@@ -244,6 +244,42 @@ describe('buildKvcacheData (issue #165)', () => {
     expect(bar!.totalBytes).toBe(kvCache.totalBytes);
   });
 
+  it('never shows more room to grow than the GPU has free (worker reporting pool limits)', () => {
+    // Two engines' limits summed (~21 GiB "free") on a 15 GiB card with 5.5 GiB free.
+    const GIB = 1024 ** 3;
+    const bar = buildKvcacheData(
+      makeDevice({
+        memoryTotalBytes: 15 * GIB,
+        memoryUsedBytes: 9.5 * GIB,
+        kvCache: {
+          totalBytes: 21 * GIB + 1.1 * GIB,
+          usedBytes: 1.1 * GIB,
+          preallocBytes: 0,
+          freeBytes: 21 * GIB,
+        },
+      }),
+      true,
+    );
+    expect(bar!.freeBytes).toBe(5.5 * GIB);
+    expect(bar!.totalBytes).toBe(1.1 * GIB + 5.5 * GIB);
+    expect(bar!.segments.find((s) => s.key === 'Free')!.bytes).toBe(5.5 * GIB);
+    expect(bar!.totalBytes).toBe(bar!.usedBytes + bar!.preallocBytes + bar!.freeBytes);
+  });
+
+  it('keeps showing used KV memory when the GPU has nothing left to grow into', () => {
+    const GIB = 1024 ** 3;
+    const bar = buildKvcacheData(
+      makeDevice({
+        memoryTotalBytes: 16 * GIB,
+        memoryUsedBytes: 16 * GIB,
+        kvCache: { totalBytes: 2 * GIB, usedBytes: 2 * GIB, preallocBytes: 0, freeBytes: 0 },
+      }),
+      true,
+    );
+    expect(bar!.freeBytes).toBe(0);
+    expect(bar!.totalBytes).toBe(2 * GIB);
+  });
+
   it('returns null when the device has no kvCache block (absent means absent)', () => {
     expect(buildKvcacheData(makeDevice(), true)).toBeNull();
   });

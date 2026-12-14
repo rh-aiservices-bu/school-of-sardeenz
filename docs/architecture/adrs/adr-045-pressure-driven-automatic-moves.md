@@ -37,6 +37,8 @@ Three facts make that signal insufficient as the platform's only pressure sensor
   90% of the device regardless of the weights loaded, so physical memory can be exhausted while the
   pool ratio is far below its threshold. (An inference from that run's numbers, not a measured
   saturation; the stress evidence ADR-029 asks for is still outstanding.)
+  [ADR-047](adr-047-per-runner-kvcached-pools-physical-device-figures.md) has since made the
+  reported pool total physical: the worker bounds it by the device's memory.
 
 A second gap is operational: every policy knob in the control plane is a boot-time environment
 variable. An administrator cannot turn a behaviour on or off without a rollout, and there is no

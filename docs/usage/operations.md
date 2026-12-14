@@ -625,6 +625,14 @@ whose KV-pool `usedBytes/totalBytes` stays at or above the threshold for the deb
 eviction wave. Stale worker reports never trigger — absent or stale pool telemetry is treated as
 absent, never as zero.
 
+`usedBytes` and `totalBytes` are physical memory. Every model has its own kvcached pool; the worker
+adds up the pools on a GPU and bounds the result by the GPU's memory, so `totalBytes` is the KV
+memory the pools hold plus what they can still grow into (free GPU memory less kvcached's 5%
+reserve). The ratio reaches 100% when kvcached can map no further page — which also happens when
+the GPU fills up for any other reason, even with little KV cache in use. The dashboard's GPU card
+shows the same figures as _used · preallocated · room to grow_
+([ADR-047](../architecture/adrs/adr-047-per-runner-kvcached-pools-physical-device-figures.md)).
+
 Evidence: `sardeenz_control_plane_evictions_total{reason}`,
 `sardeenz_control_plane_eviction_duration_seconds`, and the `EVICTION_TRIGGERED` cluster event. The
 ratio itself is not a metric. It is worker telemetry, and the value the evaluator acted on is
@@ -642,8 +650,10 @@ readable two ways today:
   and the victims it selected.
 
 `sardeenz_control_plane_device_memory_bytes` is **not** that ratio: it exports NVML device memory,
-the physical device's total/used/available, which moves independently of the kvcached pool — a
-device can sit near full on NVML with a half-empty pool, or the reverse. Waves are capped by
+the physical device's total/used/available. The two are related — the pool's `totalBytes` is
+bounded by the device's free memory — but not the same: a device can sit at 60% on NVML with a
+pool that is nearly full, because most of what is left is inside kvcached's reserve or the pools
+have reached their own limits. Waves are capped by
 `SARDEENZ_EVICTION_MAX_PER_CYCLE` (default 3) per tick.
 
 Two distinctions that trip people up. Device memory is **NVML-measured** — that is the truth —

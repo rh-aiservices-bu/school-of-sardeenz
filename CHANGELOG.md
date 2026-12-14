@@ -847,6 +847,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **kvcached: every runner owns its pool, and the GPU card shows physical KV memory (ADR-047).**
+  Sardeenz pinned one kvcached segment name per GPU so that co-located runners "shared a pool".
+  kvcached's segment is one engine instance's control block, so two runners on one name overwrote
+  each other's usage figures, resized each other's pools (each instance treats the segment's total
+  as its own limit) and lost the segment when either stopped; the worker then relayed the first
+  runner's block, whose total is a virtual limit sized against the whole device (10.6 GiB of
+  "pool" on a 15 GiB T4 with 5.5 GiB free). Now the vLLM shim names its segment
+  `kvcached_vllm_GPU<indices>_p<management port>`, reports only its own pool
+  (`kvCache.scope: "runner"`, additive in `engine-runner.yaml`) and removes its segment after a
+  killed engine; the worker sums the runners' pools per device and bounds the sum by the device's
+  memory, so `kvCache.totalBytes` is the KV memory the pools hold plus what they can still grow
+  into (free memory less kvcached's 5% reserve) and `usedBytes/totalBytes` reaches 100% when
+  kvcached can map no further page. The dashboard's KVCache line reads
+  _used · preallocated · room to grow_ and never shows more room than the GPU has free. The four
+  `kvCache` fields are unchanged in `worker-agent.yaml` and `control-plane.yaml`; their
+  descriptions now say physical. **Behaviour to review:** the co-location headroom
+  (`SARDEENZ_COLOCATION_MAX_POOL_HEADROOM_PERCENT`) is now a percentage of the reachable pool, so
+  it admits less; with `SARDEENZ_POOL_PRESSURE_ENABLED=true` or rebalancing on, the pool ratio
+  now rises as the GPU fills and can trigger where it never could (both default off), and the
+  `SardeenzControlPlanePoolPressure` alert follows the same ratio. **Runner images must be
+  republished** for per-runner segments to take effect (re-run the co-tenancy gate first); older
+  images keep working, their shared segment counted once. Not yet verified on a GPU.
+
 - **The throughput chart names its model-less series.** `sum by (model)` turns every failed
   inference request into one `model=""` series (the proxy only sets the label on a successful
   outcome), which the chart labelled "series" next to real model names. That legend entry now reads

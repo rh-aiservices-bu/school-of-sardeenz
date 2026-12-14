@@ -5,9 +5,16 @@ import { StubLauncher } from './stub-launcher.js';
 import { MAX_RETAINED, RunnerLogBuffer } from './runner-log-buffer.js';
 import { RunnerProcessState, type WorkerAgentComponents } from '@sardeenz/types';
 import { randomUUID } from 'node:crypto';
+import {
+  aggregateRunnerPools,
+  type KVCacheDeviceStats,
+  type RunnerKVCacheStats,
+} from './kvcache-pool.js';
 import { createServer as netCreateServer } from 'node:net';
 
 /** Default line cap of each runner's runtime-log ring buffer (SARDEENZ_RUNNER_RUNTIME_LOG_LINES). */
+export type { KVCacheDeviceStats } from './kvcache-pool.js';
+
 export const DEFAULT_RUNTIME_LOG_LINES = 1000;
 /** A runtime line longer than this is truncated, so the ring buffer's memory stays bounded. */
 export const MAX_RUNTIME_LOG_LINE_CHARS = 16 * 1024;
@@ -37,21 +44,12 @@ export interface LedgerInstanceShare {
   attribution?: 'runner' | 'device';
 }
 
-/** One kvcached pool block as relayed from a runner's /memory-report (engine-runner contract
- * `KVCachePoolStats`); absent when the runner reports no pool for the device. */
-export interface KVCacheDeviceStats {
-  totalBytes: number;
-  usedBytes: number;
-  preallocBytes: number;
-  freeBytes: number;
-}
-
 /** One device entry of a runner's /memory-report body (engine-runner contract
  * `DeviceMemoryUsage`); only the fields the worker consumes are modeled. */
 interface RunnerMemoryReportDevice {
   deviceIndex: number;
   memoryUsedBytes: number;
-  kvCache?: KVCacheDeviceStats;
+  kvCache?: RunnerKVCacheStats;
   attribution?: 'runner' | 'device';
 }
 
@@ -911,18 +909,28 @@ export class RunnerManager {
     );
   }
 
-  // Per-device kvcached pool stats relayed from the runners' own /memory-report kvCache blocks
-  // (issue #165) — the NVML-active path needs them too since NVML has no pool-level figures.
-  // Co-located runners that share a pool segment (same GPU) report the same numbers; a device
-  // with no reported pool is simply absent from the result (absent means absent, not zero).
+  // Per-device kvcached pool stats from the runners' own /memory-report kvCache blocks (issue
+  // #165) — the NVML-active path needs them too since NVML has no pool-level figures. Every
+  // runner owns its pool segment and reports only that, so a device's figure is the sum over
+  // the runners on it (aggregateRunnerPools; blocks from older images that shared one segment
+  // per device are counted once). Still pool limits here: buildMemoryReport bounds the result
+  // by the device's memory. A device with no reported pool is absent from the result (absent
+  // means absent, not zero) — including a co-tenant whose query failed, which then simply does
+  // not contribute.
   async getKvCacheDeviceStats(): Promise<Map<number, KVCacheDeviceStats>> {
-    const stats = new Map<number, KVCacheDeviceStats>();
+    const blocksByDevice = new Map<number, RunnerKVCacheStats[]>();
     for (const { body } of await this.fetchMemoryReports()) {
       for (const device of body.devices ?? []) {
-        if (device.kvCache && !stats.has(device.deviceIndex)) {
-          stats.set(device.deviceIndex, device.kvCache);
-        }
+        if (!device.kvCache) continue;
+        const blocks = blocksByDevice.get(device.deviceIndex);
+        if (blocks) blocks.push(device.kvCache);
+        else blocksByDevice.set(device.deviceIndex, [device.kvCache]);
       }
+    }
+    const stats = new Map<number, KVCacheDeviceStats>();
+    for (const [deviceIndex, blocks] of blocksByDevice) {
+      const pool = aggregateRunnerPools(blocks);
+      if (pool) stats.set(deviceIndex, pool);
     }
     return stats;
   }

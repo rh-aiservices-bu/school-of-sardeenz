@@ -46,9 +46,13 @@ export const KVCACHE_COLORS: Record<'Prealloc' | 'Used' | 'Free', string> = {
 export interface KvcacheBarData {
   /** Prealloc → Used → Free, in render order (v1 buildKvcacheData port, #165). */
   segments: StackedBarSegment[];
+  /** KV capacity the device's pools can reach: used + prealloc + free. */
   totalBytes: number;
+  /** Physical memory pinned by in-use KV blocks (part of the device's used memory). */
   usedBytes: number;
+  /** Physical memory pinned by preallocated pages (part of the device's used memory). */
   preallocBytes: number;
+  /** KV memory the pools can still grow into (never more than the device has free). */
   freeBytes: number;
 }
 
@@ -57,10 +61,20 @@ export interface KvcacheBarData {
  * port). Renders only when the device carries a kvcached pool report with capacity > 0 AND the
  * worker actually has models on it (a pool with nothing serving is not interesting — same
  * guard as v1). Returns null when the sub-bar should be omitted.
+ *
+ * Every figure is physical memory. The worker reports the pools on the device summed and
+ * bounded by the device's memory, so `freeBytes` is room the KV cache can really grow into.
+ * The bound is re-applied here against the device figures on the same card: a worker that
+ * predates it reports the pools' virtual limit, and a "free" larger than the GPU's own free
+ * memory is not headroom.
  */
 export function buildKvcacheData(device: DeviceInfo, hasModels: boolean): KvcacheBarData | null {
   const kvcache = device.kvCache;
   if (!kvcache || kvcache.totalBytes <= 0 || !hasModels) return null;
+  const deviceFreeBytes = Math.max(0, device.memoryTotalBytes - device.memoryUsedBytes);
+  const freeBytes = Math.min(kvcache.freeBytes, deviceFreeBytes);
+  const totalBytes = kvcache.usedBytes + kvcache.preallocBytes + freeBytes;
+  if (totalBytes <= 0) return null;
   return {
     segments: [
       {
@@ -70,12 +84,12 @@ export function buildKvcacheData(device: DeviceInfo, hasModels: boolean): Kvcach
         sleeping: false,
       },
       { key: 'Used', bytes: kvcache.usedBytes, color: KVCACHE_COLORS.Used, sleeping: false },
-      { key: 'Free', bytes: kvcache.freeBytes, color: KVCACHE_COLORS.Free, sleeping: false },
+      { key: 'Free', bytes: freeBytes, color: KVCACHE_COLORS.Free, sleeping: false },
     ],
-    totalBytes: kvcache.totalBytes,
+    totalBytes,
     usedBytes: kvcache.usedBytes,
     preallocBytes: kvcache.preallocBytes,
-    freeBytes: kvcache.freeBytes,
+    freeBytes,
   };
 }
 

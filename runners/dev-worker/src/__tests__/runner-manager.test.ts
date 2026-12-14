@@ -1937,9 +1937,15 @@ describe('getKvCacheDeviceStats', () => {
     return vi.fn((url: unknown) => impl(url as string)) as unknown as typeof fetch;
   }
 
-  const KV = { totalBytes: 8_000, usedBytes: 3_000, preallocBytes: 1_000, freeBytes: 4_000 };
+  const KV = {
+    totalBytes: 8_000,
+    usedBytes: 3_000,
+    preallocBytes: 1_000,
+    freeBytes: 4_000,
+    scope: 'runner' as const,
+  };
 
-  it('relays the runner-reported kvCache block per device, first-wins across co-located runners', async () => {
+  it('sums the runner-scope kvCache blocks of co-located runners per device', async () => {
     const fetchFn = makeFetchFn((url) =>
       url.includes('19301')
         ? Promise.resolve({
@@ -1956,10 +1962,14 @@ describe('getKvCacheDeviceStats', () => {
             ok: true,
             json: () =>
               Promise.resolve({
-                // Co-located on device 0 (shared pool segment) — the second report must not
-                // clobber the first.
+                // Co-located on device 0: each runner owns its pool segment and reports only
+                // that, so the device figure is the sum of the two.
                 devices: [
-                  { deviceIndex: 0, memoryUsedBytes: 700, kvCache: { ...KV, usedBytes: 999 } },
+                  {
+                    deviceIndex: 0,
+                    memoryUsedBytes: 700,
+                    kvCache: { ...KV, usedBytes: 999, freeBytes: 6_001 },
+                  },
                 ],
               }),
           }),
@@ -1993,7 +2003,13 @@ describe('getKvCacheDeviceStats', () => {
 
     const stats = await mgr.getKvCacheDeviceStats();
     expect([...stats.keys()]).toEqual([0]);
-    expect(stats.get(0)).toEqual(KV); // device 1 never appears (absent, not zero)
+    // device 1 never appears (absent, not zero)
+    expect(stats.get(0)).toEqual({
+      totalBytes: 16_000,
+      usedBytes: 3_999,
+      preallocBytes: 2_000,
+      freeBytes: 10_001,
+    });
     // Both runners' /memory-report were polled (the shared fetch path, with the 2s timeout).
     expect(fetchFn).toHaveBeenCalledTimes(2);
     const calls = (fetchFn as unknown as { mock: { calls: Array<[unknown, unknown]> } }).mock.calls;
