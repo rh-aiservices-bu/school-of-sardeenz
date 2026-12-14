@@ -15,6 +15,9 @@ name: Publish impacted images
 #   dashboard/**    or containers/dashboard/**   → dashboard
 #   packages/**, package.json, package-lock.json,
 #   tsconfig*.json (shared code)                 → control-plane + dashboard
+#   runners/dev-worker/**, packages/types/**,
+#   package.json, package-lock.json,
+#   tsconfig*.json (worker build inputs)         → worker (the agent it compiles)
 #   containers/worker-base/**                    → worker-base, then worker
 #   containers/worker/**                         → worker (from last worker-base)
 #   nothing matching (docs, CI, CHANGELOG only)  → no build, job exits green
@@ -171,6 +174,13 @@ jobs:
           if has '^(packages/|package\.json$|package-lock\.json$|tsconfig[^/]*\.json$)'; then
             control_plane=true
             dashboard=true
+          fi
+
+          # The worker image compiles runners/dev-worker against packages/types and the root
+          # npm/tsconfig graph (containers/worker/Containerfile COPY graph) — a change to the
+          # agent itself is a worker change even when containers/worker/ is untouched.
+          if has '^(runners/dev-worker/|packages/types/|package\.json$|package-lock\.json$|tsconfig[^/]*\.json$)'; then
+            worker=true
           fi
 
           if has '^containers/worker-base/'; then

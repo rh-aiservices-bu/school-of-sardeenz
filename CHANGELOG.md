@@ -2228,6 +2228,14 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   per-device attribution as the card view, so an empty GPU renders just its Free bar. The
   worker-level bar builder and its tests are gone with the aggregate row.
 
+- **A worker-agent change now republishes the worker image.** The per-merge `publish-images.yml`
+  impact map watched `containers/worker/**` and `containers/worker-base/**` only, while the worker
+  image compiles `runners/dev-worker/**` against `packages/types` and the root npm/tsconfig files.
+  The #437 worker commits (the runner pod-log mirror and `GET /runners/by-instance/{id}/runtime-logs`)
+  therefore produced no worker tag: the merge published only the dashboard and control plane, so
+  existing worker pods kept the old agent — runner output stayed out of `oc logs` and the dashboard's
+  Live logs reached a worker route that did not exist. Those paths now map to the worker image.
+
 ## [0.2.1] - 2026-10-29
 
 Records what had accumulated in `[Unreleased]` when the application version was bumped to 0.2.1
