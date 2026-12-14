@@ -43,8 +43,9 @@ function nonNegative(value: number): number {
 
 /**
  * Sum the pool blocks the runners on one device reported. Runner-scope blocks add up. Blocks
- * without a scope come from older runner images sharing one segment per device: they all
- * describe that one file, so only the first is counted. Returns undefined for no blocks.
+ * without a scope come from older runner images sharing one segment per device, or from a runner
+ * whose KVCACHED_IPC_NAME the operator pinned (which may also be shared): they all describe that
+ * one file, so only the first is counted. Returns undefined for no blocks.
  */
 export function aggregateRunnerPools(
   blocks: readonly RunnerKVCacheStats[],

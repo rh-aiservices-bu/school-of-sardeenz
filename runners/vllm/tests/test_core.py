@@ -214,8 +214,11 @@ def test_memory_report_reports_whole_device_usage_with_device_attribution(
 # ---------------------------------------------------------------------------
 
 
-def _write_segment(dir_path: Path, name: str, total: int, used: int, prealloc: int) -> None:
-    (dir_path / name).write_bytes(struct.pack("<qqq", total, used, prealloc))
+def _write_segment(
+    dir_path: Path, name: str, total: int, used: int, prealloc: int, *, marked: bool = True
+) -> None:
+    payload = struct.pack("<qqq", total, used, prealloc)
+    (dir_path / name).write_bytes(payload + (kp._CONTROL_SEGMENT_MARKER if marked else b""))
 
 
 @pytest.fixture
@@ -223,6 +226,7 @@ def shm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An empty stand-in for /dev/shm, with no runner segment name claimed."""
     monkeypatch.setattr(kp, "SHM_DIR", str(tmp_path))
     monkeypatch.setattr(kp, "_runner_ipc_name", None)
+    monkeypatch.setattr(kp, "_runner_ipc_name_own", True)
     return tmp_path
 
 
@@ -261,6 +265,42 @@ def test_read_kvcached_pools_reads_own_segment(shm: Path):
             "preallocBytes": 100_000,
             "freeBytes": 500_000,
             "scope": "runner",
+        }
+    }
+
+
+def test_read_kvcached_pools_reads_legacy_unmarked_segment(shm: Path):
+    # kvcached before the KVCOFD01 protocol wrote the 24-byte payload only.
+    _write_segment(shm, "kvcached_vllm_GPU3_p8100", 1_000_000, 400_000, 100_000, marked=False)
+    kp.set_runner_ipc_name("kvcached_vllm_GPU3_p8100")
+    assert kp.read_kvcached_pools([3]) == {
+        3: {
+            "totalBytes": 1_000_000,
+            "usedBytes": 400_000,
+            "preallocBytes": 100_000,
+            "freeBytes": 500_000,
+            "scope": "runner",
+        }
+    }
+
+
+def test_read_kvcached_pools_rejects_an_unknown_trailer(shm: Path):
+    (shm / "kvcached_vllm_GPU0_p8100").write_bytes(struct.pack("<qqq", 8, 3, 2) + b"NOTKYVC!")
+    kp.set_runner_ipc_name("kvcached_vllm_GPU0_p8100")
+    assert kp.read_kvcached_pools([0]) == {}
+
+
+def test_operator_pinned_name_reports_an_unscoped_block(shm: Path):
+    # An operator-set name may be shared by co-located runners; without `scope` the
+    # worker counts the segment once instead of summing it per runner.
+    _write_segment(shm, "custom-pool", 1_000, 400, 100)
+    kp.set_runner_ipc_name("custom-pool", own=False)
+    assert kp.read_kvcached_pools([5]) == {
+        5: {
+            "totalBytes": 1_000,
+            "usedBytes": 400,
+            "preallocBytes": 100,
+            "freeBytes": 500,
         }
     }
 
@@ -387,6 +427,11 @@ def test_engine_start_gives_each_runner_its_own_segment_name(
     VllmEngine(parse_args(["--model", "/weights/m", "--port", "8108"])).start()
     assert launched[-1]["KVCACHED_IPC_NAME"] == "custom-pool"
     assert kp.runner_ipc_name() == "custom-pool"
+    # A pinned name may be shared by co-located runners, so its block is unscoped.
+    _write_segment(shm, "custom-pool", 8, 3, 2)
+    assert kp.read_kvcached_pools([0]) == {
+        0: {"totalBytes": 8, "usedBytes": 3, "preallocBytes": 2, "freeBytes": 3}
+    }
 
 
 def test_memory_report_attaches_kvcache_block(monkeypatch: pytest.MonkeyPatch, shm: Path):

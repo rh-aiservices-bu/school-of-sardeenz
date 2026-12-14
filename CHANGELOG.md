@@ -2270,6 +2270,15 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   400 characters) and echoed once to the terminal, so an engine error such as the context-length
   400 is visible where the request fails.
 
+- **All vLLM runner images share one kvcached pin (`92c512d`).** The 0.21, 0.24 and 0.26 images
+  previously pinned different kvcached commits; they now build the same one, which supports vLLM
+  ≥0.20 (tested to 0.34) and writes the `KVCOFD01` control-segment protocol. Its 24-byte payload
+  is unchanged and the shim reads both the 24-byte and 32-byte forms. A runner whose
+  `KVCACHED_IPC_NAME` is set by the operator now reports its pool unscoped: that name may be
+  shared by co-located runners, so the worker counts it once instead of summing it. The
+  per-runner pools only take effect once the runner SIFs are republished and the kvcached
+  co-tenancy gate (spike Gate 9d) is re-run.
+
 ## [0.2.1] - 2026-10-29
 
 Records what had accumulated in `[Unreleased]` when the application version was bumped to 0.2.1

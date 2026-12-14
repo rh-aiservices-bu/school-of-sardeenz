@@ -60,7 +60,10 @@ sardeenz_vllm_runner/
   one engine instance's limit and usage counters, so co-located runners never share one; they share
   the GPU through kvcached's own free-memory check. `/memory-report` reads back only this runner's
   segment(s), and `stop()` removes them once the engine has exited. `kvtop` and `kvctl` on the
-  worker list one segment per runner.
+  worker list one segment per runner. All three vLLM images pin the same kvcached commit
+  (`92c512d`), whose control segment keeps the 24-byte payload and appends a `KVCOFD01` trailer;
+  the shim reads both forms. A shim-derived name is reported as `scope: runner`; an
+  operator-pinned `KVCACHED_IPC_NAME` stays unscoped, because that name may be shared.
 - **kvcached sleep levels:** the contract defines only `L1_HOST_RAM` (v0.1) → vLLM sleep level 1.
 - **Weights-format refusal (#336):** `weights.py` scans the model directory at startup (app
   lifespan) and refuses pickle-based weight files (`.bin`, `.pt`, `.pth`, `.ckpt`, `.pkl`,

@@ -368,8 +368,9 @@ export type components = {
              * @description What the block covers. `runner` — the reporting runner's own
              *     pool(s) only; safe to sum across the runners on a device.
              *     Optional for compatibility with runner images that shared one
-             *     segment per device: their unscoped blocks all describe that one
-             *     segment and MUST NOT be summed across runners.
+             *     segment per device, and for a runner whose `KVCACHED_IPC_NAME` an
+             *     operator pinned (that name may be shared): their unscoped blocks
+             *     all describe one segment and MUST NOT be summed across runners.
              * @enum {string}
              */
             scope?: KVCachePoolStatsScope;

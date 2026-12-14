@@ -27,7 +27,7 @@ RUN microdnf -y update && microdnf clean all && rm -rf /var/cache/yum/*
 FROM vllm-base AS kvcached-builder
 
 # Pinned kvcached commit (carries the KV-cache reshape patch adapted up to recent vLLM).
-ARG KVCACHED_VERSION=094481f3f77c53ad2edc13369b84eb42bbf082a1
+ARG KVCACHED_VERSION=92c512d6970b1cbe0dc858ca9c64c6711e161481
 
 # CUDA -devel package versions — MUST match the base image's CUDA (13.0 here).
 ENV NV_CUDA_LIB_VERSION=13.0.3-1 \
