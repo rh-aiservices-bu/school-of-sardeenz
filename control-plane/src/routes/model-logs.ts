@@ -101,6 +101,87 @@ export function registerModelLogRoutes(app: FastifyInstance, deps: RouteDeps): v
     },
   );
 
+  // Live runtime output of one running instance (#437 Part 2): a pure relay of the worker's
+  // runtime-log SSE stream. Every precondition is checked BEFORE hijacking so the browser
+  // EventSource gets a real HTTP error (and stops) instead of a stream that dies. A read relay with
+  // no state, so any replica serves it (no leader gate, like the launch-log relay above). The
+  // worker connection lives exactly as long as the caller's: the caller disconnecting aborts it,
+  // so no log traffic flows when no view is open.
+  app.get<{ Params: { modelName: string; instanceId: string } }>(
+    '/api/v1/models/:modelName/instances/:instanceId/runtime-logs',
+    async (request, reply) => {
+      const { modelName, instanceId } = request.params;
+      assertValidModelName(modelName);
+      assertValidInstanceId(instanceId);
+
+      const instance = await deps.lifecycle.getInstance(modelName, instanceId);
+      if (!instance || instance.modelName !== modelName) {
+        throw ControlPlaneError.modelNotFound(`${modelName}/${instanceId}`);
+      }
+      const runnerUnavailable = (status: 404 | 502, reason: string): ControlPlaneError =>
+        new ControlPlaneError(
+          status,
+          'RUNNER_UNAVAILABLE',
+          `No live runtime logs for ${modelName}/${instanceId}: ${reason}`,
+          { modelName, instanceId, reason },
+        );
+      const worker = instance.workerId ? deps.workerPool.getWorker(instance.workerId) : undefined;
+      if (!worker) throw runnerUnavailable(404, 'instance is not placed on a known worker');
+
+      const abortController = new AbortController();
+      // Covers the window before the hijack too: a caller that gives up while the worker is being
+      // dialled must not leave that connection open.
+      const abortUpstream = (): void => abortController.abort();
+      request.raw.on('close', abortUpstream);
+
+      let upstream: Response;
+      try {
+        upstream = await deps
+          .createWorkerClient(worker.managementUrl, request.id)
+          .streamRunnerRuntimeLogsByInstance(instanceId, abortController.signal);
+      } catch {
+        request.raw.off('close', abortUpstream);
+        throw runnerUnavailable(502, 'worker unreachable');
+      }
+      if (!upstream.ok || !upstream.body) {
+        request.raw.off('close', abortUpstream);
+        abortController.abort();
+        if (upstream.status === 404) throw runnerUnavailable(404, 'runner is not running');
+        throw runnerUnavailable(502, `worker returned ${upstream.status}`);
+      }
+      if (abortController.signal.aborted) return;
+
+      await reply.hijack();
+      app.hijackedResponses.add(reply.raw);
+      reply.raw.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      reply.raw.flushHeaders();
+
+      const upstreamStream = Readable.fromWeb(
+        upstream.body as unknown as NodeWebReadableStream<Uint8Array>,
+      );
+      let ended = false;
+      const cleanup = (): void => {
+        if (ended) return;
+        ended = true;
+        abortController.abort();
+        upstreamStream.destroy();
+        app.hijackedResponses.delete(reply.raw);
+        if (!reply.raw.writableEnded) reply.raw.end();
+      };
+      request.raw.on('close', cleanup);
+      request.raw.on('error', cleanup);
+      // The worker writes its own `end` frame when the runner stops; pass it through and close.
+      upstreamStream.on('end', cleanup);
+      upstreamStream.on('error', cleanup);
+      upstreamStream.pipe(reply.raw, { end: false });
+    },
+  );
+
   app.get<{ Params: { modelName: string } }>(
     '/api/v1/models/:modelName/logs',
     async (request, reply) => {

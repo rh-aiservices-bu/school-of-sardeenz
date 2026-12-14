@@ -8,6 +8,18 @@ const RECONNECT_INTERVAL_NORMAL = 5_000;
 const FAILURE_THRESHOLD = 5;
 const MAX_LOG_LINES = 1_000;
 
+/**
+ * Which instance log stream to open: the durable `startup` history (ends at startup readiness), or
+ * the `runtime` live tail of a running instance's output (#437), which ends when the runner stops.
+ */
+export type ModelLogKind = 'startup' | 'runtime';
+
+/** BFF SSE URL of one instance's startup-log or runtime-log stream. */
+export function modelLogsUrl(modelName: string, instanceId: string, kind: ModelLogKind): string {
+  const suffix = kind === 'runtime' ? 'runtime-logs' : 'startup-logs';
+  return `${BASE_URL}/models/${encodeURIComponent(modelName)}/instances/${encodeURIComponent(instanceId)}/${suffix}`;
+}
+
 export interface UseModelLogsResult {
   logs: RunnerLogLine[];
   isConnected: boolean;
@@ -18,7 +30,8 @@ export interface UseModelLogsResult {
 }
 
 /**
- * Opens a transient SSE connection to one instance's durable startup-log history.
+ * Opens a transient SSE connection to one instance's durable startup-log history, or (with
+ * `kind: 'runtime'`) to its live runtime output. Nothing is streamed unless a view holds it open.
  *
  * This is deliberately NOT merged into the app-scope event stream (`useEventStream` module) — every
  * consumer (deploy modal, "View logs" action) mounts its own connection scoped to a single
@@ -29,6 +42,7 @@ export function useModelLogs(
   modelName: string | null,
   instanceId: string | null,
   enabled: boolean,
+  kind: ModelLogKind = 'startup',
 ): UseModelLogsResult {
   const [logs, setLogs] = useState<RunnerLogLine[]>([]);
   const [isConnected, setIsConnected] = useState(false);
@@ -59,8 +73,9 @@ export function useModelLogs(
       eventSourceRef.current.close();
     }
 
-    const url = `${BASE_URL}/models/${encodeURIComponent(modelName)}/instances/${encodeURIComponent(instanceId)}/startup-logs`;
-    const es = new EventSource(url, { withCredentials: true });
+    const es = new EventSource(modelLogsUrl(modelName, instanceId, kind), {
+      withCredentials: true,
+    });
     eventSourceRef.current = es;
 
     es.onopen = () => {
@@ -101,7 +116,7 @@ export function useModelLogs(
       }
       reconnectTimeoutRef.current = setTimeout(connect, RECONNECT_INTERVAL_NORMAL);
     };
-  }, [modelName, instanceId, disconnect]);
+  }, [modelName, instanceId, kind, disconnect]);
 
   const clear = useCallback(() => {
     setLogs([]);
@@ -131,7 +146,7 @@ export function useModelLogs(
     return () => {
       disconnect();
     };
-  }, [enabled, modelName, instanceId, connect, disconnect]);
+  }, [enabled, modelName, instanceId, kind, connect, disconnect]);
 
   return { logs, isConnected, ended, failed, reconnect, clear };
 }

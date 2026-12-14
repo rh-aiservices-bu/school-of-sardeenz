@@ -10,6 +10,10 @@ interface LogViewerProps {
   isConnected: boolean;
   ended?: boolean;
   failed?: boolean;
+  /** Status label once the stream has ended (default: "Recorded", for the startup history). */
+  endedLabel?: string;
+  /** Placeholder for an ended stream with no lines (default: no startup output recorded). */
+  emptyEndedLabel?: string;
 }
 
 // How close to the bottom (in px) the pane must be for auto-scroll to keep tracking new lines.
@@ -21,7 +25,14 @@ const AUTO_SCROLL_THRESHOLD_PX = 24;
  * `@patternfly/react-log-viewer` is not a dependency of this project, so this is a plain
  * `<div>`-based viewer styled with PF6 semantic tokens rather than a new dependency.
  */
-export function LogViewer({ logs, isConnected, ended, failed }: LogViewerProps) {
+export function LogViewer({
+  logs,
+  isConnected,
+  ended,
+  failed,
+  endedLabel,
+  emptyEndedLabel,
+}: LogViewerProps) {
   const { t } = useTranslation('models');
   const containerRef = useRef<HTMLDivElement>(null);
   const isAtBottomRef = useRef(true);
@@ -57,7 +68,7 @@ export function LogViewer({ logs, isConnected, ended, failed }: LogViewerProps) 
             </Label>
           ) : ended ? (
             <Label color="grey" isCompact>
-              {t('logs.recorded')}
+              {endedLabel ?? t('logs.recorded')}
             </Label>
           ) : (
             <Label color={isConnected ? 'green' : 'grey'} isCompact>
@@ -87,7 +98,7 @@ export function LogViewer({ logs, isConnected, ended, failed }: LogViewerProps) 
       >
         {logs.length === 0 ? (
           <Content component="small" style={{ color: 'var(--pf-t--global--text--color--subtle)' }}>
-            {ended ? t('logs.noOutputRecorded') : t('logs.waiting')}
+            {ended ? (emptyEndedLabel ?? t('logs.noOutputRecorded')) : t('logs.waiting')}
           </Content>
         ) : (
           logs.map((line, index) => (

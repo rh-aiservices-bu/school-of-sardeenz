@@ -234,6 +234,55 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/runners/by-instance/{instanceId}/runtime-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream a running runner's runtime output, addressed by instance id
+         * @description Server-Sent Events (SSE) endpoint that streams what a runner prints
+         *     **after** it has finished starting (engine request errors, tracebacks,
+         *     out-of-memory messages), for an on-demand live log view. The control
+         *     plane relays it only while an operator has the view open; nothing is
+         *     streamed otherwise.
+         *
+         *     Separate from the launch-log stream (`GET /runners/{runnerId}/logs` and
+         *     its `by-model`/`by-instance` variants), which still ends at startup and
+         *     is unchanged. Runtime lines come from their own bounded ring buffer per
+         *     runner (`SARDEENZ_RUNNER_RUNTIME_LOG_LINES` lines, default 1000; a line
+         *     longer than 16 KiB is truncated), filled whatever
+         *     `SARDEENZ_RUNNER_LOGS_TO_STDOUT` says and dropped when the runner stops.
+         *     Lines are whole lines; the control-endpoint poll and engine `/metrics`
+         *     scrape access-log lines are left out.
+         *
+         *     On connect, the worker replays the buffered runtime lines (oldest
+         *     surviving line first), then streams new lines live. A runner that is
+         *     still starting is accepted: its runtime lines begin once startup
+         *     completes.
+         *
+         *     Event frames:
+         *     - `log` — a single runtime line; `data` is a `RunnerLogLine` JSON object.
+         *     - `end` — the runner stopped or exited; the stream will close.
+         *
+         *     A `: ping` comment is sent every 30 seconds to keep the connection
+         *     alive. Returns `404` when no launching or running runner exists for the
+         *     instance on this worker (never started, stopped, or its launch failed).
+         *
+         *     Runtime output can contain request content (prompt fragments, paths)
+         *     depending on the engine's log level.
+         */
+        get: operations["streamRunnerRuntimeLogsByInstance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 };
 export type webhooks = Record<string, never>;
 export type components = {
@@ -349,7 +398,8 @@ export type components = {
         };
         /**
          * @description A single captured line of runner output, streamed as the `data` of a
-         *     `log` SSE frame from `GET /runners/{runnerId}/logs`.
+         *     `log` SSE frame from `GET /runners/{runnerId}/logs` (launch logs) or
+         *     `GET /runners/by-instance/{instanceId}/runtime-logs` (runtime output).
          */
         RunnerLogLine: {
             /**
@@ -1082,6 +1132,50 @@ export interface operations {
                 };
             };
             /** @description No runner for this instance (not started yet) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal worker error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    streamRunnerRuntimeLogsByInstance: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Correlation id of the originating client request. Optional; a caller that omits it still gets a response. See docs/usage/request-ids.md. */
+                "x-request-id"?: components["parameters"]["RequestIdHeader"];
+            };
+            path: {
+                /** @description Instance identifier whose runner's runtime output to stream. */
+                instanceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description SSE runtime log stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["RunnerLogLine"];
+                };
+            };
+            /** @description No launching or running runner for this instance */
             404: {
                 headers: {
                     [name: string]: unknown;

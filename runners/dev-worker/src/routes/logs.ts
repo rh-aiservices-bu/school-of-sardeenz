@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { RunnerManager } from '../runner-manager.js';
-import type { RunnerLogLine } from '../runner-log-buffer.js';
+import type { RunnerLogBuffer, RunnerLogLine } from '../runner-log-buffer.js';
 
 // SSE endpoints the control plane proxies to the dashboard so operators can watch a runner's
 // launch logs (e.g. vLLM weight loading) in real time. Mirrors the SSE pattern in
@@ -15,12 +15,24 @@ import type { RunnerLogLine } from '../runner-log-buffer.js';
 //                     which is too late to watch startup. Keying by model lets it attach during
 //                     cold-start, since the worker knows the model→runner mapping the instant the
 //                     start command arrives.
+//
+// A third, sibling route serves a running runner's RUNTIME output (#437 Part 2) from a separate
+// bounded ring buffer: `GET /runners/by-instance/:instanceId/runtime-logs`. Same SSE framing, but
+// the stream stays open while the runner runs and ends only when it stops. Nothing is sent to
+// anyone unless a client has this route open. The launch-log routes above are unchanged.
 export function registerLogRoutes(app: FastifyInstance, runnerManager: RunnerManager): void {
   const logBuffer = runnerManager.getLogBuffer();
+  const runtimeLogBuffer = runnerManager.getRuntimeLogBuffer();
 
-  // Hijack the socket and stream a runner's buffered-then-live log lines. Assumes the caller has
-  // already validated that the runnerId is known (so a 404 can still be sent as normal JSON).
-  const stream = (req: FastifyRequest, reply: FastifyReply, runnerId: string): void => {
+  // Hijack the socket and stream a runner's buffered-then-live log lines from `buffer` (the
+  // launch-log buffer unless stated otherwise). Assumes the caller has already validated that the
+  // runnerId is known (so a 404 can still be sent as normal JSON).
+  const stream = (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    runnerId: string,
+    buffer: RunnerLogBuffer = logBuffer,
+  ): void => {
     reply.hijack();
 
     reply.raw.writeHead(200, {
@@ -39,11 +51,11 @@ export function registerLogRoutes(app: FastifyInstance, runnerManager: RunnerMan
     };
 
     // Replay what's already buffered, then subscribe for live lines.
-    for (const line of logBuffer.getBuffer(runnerId)) {
+    for (const line of buffer.getBuffer(runnerId)) {
       writeLog(line);
     }
 
-    const unsubscribeLog = logBuffer.onLog(runnerId, writeLog);
+    const unsubscribeLog = buffer.onLog(runnerId, writeLog);
 
     const pingInterval = setInterval(() => {
       if (!reply.raw.writableEnded) {
@@ -69,12 +81,12 @@ export function registerLogRoutes(app: FastifyInstance, runnerManager: RunnerMan
     // produce another line. This is the "View starting logs" reopen path (and the failed-launch
     // late-attach path): the sealed logs replay, then the stream closes cleanly. Deferred to a
     // microtask so `cleanup` (which reads `unsubscribeEnd`) is fully assigned first.
-    if (logBuffer.isEnded(runnerId)) {
+    if (buffer.isEnded(runnerId)) {
       write('end', '{}');
       queueMicrotask(cleanup);
     }
 
-    unsubscribeEnd = logBuffer.onEnd(runnerId, () => {
+    unsubscribeEnd = buffer.onEnd(runnerId, () => {
       write('end', '{}');
       cleanup();
     });
@@ -136,6 +148,26 @@ export function registerLogRoutes(app: FastifyInstance, runnerManager: RunnerMan
       }
 
       stream(req, reply, runnerId);
+    },
+  );
+
+  app.get<{ Params: { instanceId: string } }>(
+    '/runners/by-instance/:instanceId/runtime-logs',
+    async (req, reply) => {
+      const { instanceId } = req.params;
+
+      // Only a runner that is launching or running has a runtime-log stream: a failed launch (whose
+      // id getRunnerIdForInstance still answers for its sealed launch logs) or a stopped runner is
+      // a 404, sent before hijacking. A runner still starting is accepted — its runtime lines begin
+      // once startup completes.
+      const runnerId = runnerManager.getRunnerIdForInstance(instanceId);
+      if (!runnerId || !runnerManager.isRuntimeLogOpen(runnerId)) {
+        return reply
+          .status(404)
+          .send({ error: `No running runner for instance ${instanceId}`, code: 'NOT_FOUND' });
+      }
+
+      stream(req, reply, runnerId, runtimeLogBuffer);
     },
   );
 }

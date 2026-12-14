@@ -255,11 +255,11 @@ only be deployed within a trusted network boundary**.
 
 Any caller with network access to a worker agent can:
 
-| Operation        | Endpoint                                                               | Impact                                          |
-| ---------------- | ---------------------------------------------------------------------- | ----------------------------------------------- |
-| Start a runner   | `POST /runners`                                                        | Launches an engine process, consumes GPU memory |
-| Stop a runner    | `DELETE /runners/:runnerId`                                            | Kills an in-flight runner                       |
-| Read runner logs | `GET /runners/:runnerId/logs`, `GET /runners/by-model/:modelName/logs` | Reveals model/engine operational data           |
+| Operation        | Endpoint                                                                                                            | Impact                                                                          |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Start a runner   | `POST /runners`                                                                                                     | Launches an engine process, consumes GPU memory                                 |
+| Stop a runner    | `DELETE /runners/:runnerId`                                                                                         | Kills an in-flight runner                                                       |
+| Read runner logs | `GET /runners/:runnerId/logs`, `GET /runners/by-model/:modelName/logs`, `GET /runners/by-instance/:id/runtime-logs` | Reveals model/engine operational data; runtime output can carry request content |
 
 ### Recommended deployment constraints
 

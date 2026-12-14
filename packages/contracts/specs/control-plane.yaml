@@ -513,6 +513,82 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/models/{modelName}/instances/{instanceId}/runtime-logs:
+    get:
+      operationId: streamInstanceRuntimeLogs
+      summary: Follow one running instance's live runtime output
+      description: |
+        Server-Sent Events (SSE) relay of the worker's
+        `GET /runners/by-instance/{instanceId}/runtime-logs`: what the instance's
+        runner prints **after** startup (engine request errors, tracebacks,
+        out-of-memory messages), replayed from the worker's bounded per-runner
+        buffer and then followed live. Opened on demand by the dashboard's live
+        log view; the worker connection exists only while a caller holds this
+        stream, and is closed when the caller disconnects. Any replica serves it.
+
+        Unlike the startup-log routes, nothing here is persisted, and the stream
+        does not end at startup: it ends when the runner stops.
+
+        Event frames (passed through verbatim from the worker):
+        - `log` — one runtime line; `data` is a `RunnerLogLine` JSON object.
+        - `end` — the runner stopped or exited; the stream will close.
+
+        Runtime output can contain request content (prompt fragments, paths)
+        depending on the engine's log level; the dashboard restricts the view to
+        admin roles.
+      tags: [Models]
+      parameters:
+        - name: modelName
+          in: path
+          required: true
+          description: The model name (routing key)
+          schema: { type: string }
+        - name: instanceId
+          in: path
+          required: true
+          description: The instance whose runner output to follow
+          schema: { type: string }
+      responses:
+        "200":
+          description: SSE runtime log stream
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/RunnerLogLine"
+        "400":
+          description: Invalid model name or instance id
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: |
+            The model or instance does not exist (`code: MODEL_NOT_FOUND`), or the
+            instance has no launching or running runner on its worker
+            (`code: RUNNER_UNAVAILABLE`: not placed, stopped, or its launch failed).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal control plane error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: "The instance's worker could not be reached or answered an error (`code: RUNNER_UNAVAILABLE`)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid API token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/models/{modelName}/sleep:
     post:
       operationId: sleepModel
@@ -4944,7 +5020,8 @@ components:
       type: object
       description: |
         A single captured line of runner output, streamed as the `data` of a
-        `log` SSE frame from `GET /api/v1/models/{modelName}/logs`. Mirrors the
+        `log` SSE frame from `GET /api/v1/models/{modelName}/logs` (and the
+        instance startup-log and runtime-log streams). Mirrors the
         worker-agent `RunnerLogLine` schema (the control plane proxies these
         frames through verbatim).
       required:

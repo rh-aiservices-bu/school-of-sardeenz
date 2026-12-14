@@ -232,6 +232,8 @@ export class MockControlPlane {
   private _port = 0;
   private placementSeq = 0;
   private importSeq = 0;
+  /** Runtime-log SSE connections currently open (#437) — read by specs via openRuntimeLogStreams(). */
+  private runtimeLogStreams = 0;
 
   constructor() {
     this.app = Fastify({ logger: false });
@@ -872,6 +874,53 @@ export class MockControlPlane {
       return reply.send({ notifications: this.state.notifications.slice(offset, offset + limit) });
     });
 
+    // Live runtime output of one instance (#437). Mirrors the real relay's preconditions loosely:
+    // 404 RUNNER_UNAVAILABLE unless the instance exists and is placed, then a replay of two canned
+    // runtime lines and an open stream until the client disconnects. The open-connection count lets
+    // a spec prove that closing the view closes the stream (no standing load).
+    app.get<{ Params: { name: string; instanceId: string } }>(
+      '/api/v1/models/:name/instances/:instanceId/runtime-logs',
+      async (req, reply) => {
+        const instance = this.instancesFor(req.params.name).find(
+          (i) => i.instanceId === req.params.instanceId,
+        );
+        if (!instance?.workerId) {
+          return reply
+            .code(404)
+            .send({ error: 'runner is not running', code: 'RUNNER_UNAVAILABLE' });
+        }
+        reply.hijack();
+        reply.raw.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        reply.raw.flushHeaders();
+        this.runtimeLogStreams += 1;
+        const ts = new Date().toISOString();
+        for (const [stream, content] of [
+          ['stdout', 'INFO:     10.0.0.7:41000 - "POST /v1/chat/completions HTTP/1.1" 200 OK'],
+          ['stderr', 'ERROR Engine core proc EngineCore_0 died unexpectedly'],
+        ]) {
+          reply.raw.write(`event: log\ndata: ${JSON.stringify({ ts, stream, content })}\n\n`);
+        }
+
+        let cleanedUp = false;
+        const cleanup = () => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          this.runtimeLogStreams -= 1;
+          reply.raw.end();
+        };
+        req.raw.on('close', cleanup);
+        req.raw.on('error', cleanup);
+        await new Promise<void>((resolve) => {
+          req.raw.on('close', resolve);
+          req.raw.on('error', resolve);
+        });
+      },
+    );
+
     // SSE — push events from sseEmitter
     app.get('/api/v1/events', async (req, reply) => {
       reply.hijack();
@@ -1167,6 +1216,11 @@ export class MockControlPlane {
    */
   lastImport(): MockModelImport | undefined {
     return this.state.imports[0];
+  }
+
+  /** Number of runtime-log streams (#437) currently held open by clients. */
+  openRuntimeLogStreams(): number {
+    return this.runtimeLogStreams;
   }
 
   /** Reset to default empty state. */

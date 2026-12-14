@@ -497,6 +497,47 @@ test.describe('Model Management', () => {
     });
   });
 
+  test.describe('Model Detail — live runtime logs (#437)', () => {
+    test('Live logs streams runtime output and closing the view closes the stream', async ({
+      page,
+      bffPort,
+      mockControlPlane,
+    }) => {
+      mockControlPlane.setModels([ACTIVE_MODEL]);
+      mockControlPlane.setInstances(ACTIVE_MODEL.modelName, [
+        { instanceId: 'inst-alpha', state: 'ACTIVE', workerId: 'worker-a1b2' },
+        { instanceId: 'inst-beta', state: 'STARTING', workerId: 'worker-a1b2' },
+      ]);
+
+      const encodedName = encodeURIComponent(ACTIVE_MODEL.modelName);
+      await page.goto(bffUrl(bffPort, `/models/${encodedName}`));
+
+      const instancesGrid = page.getByRole('grid', { name: 'Instances' });
+      const alphaRow = instancesGrid.getByRole('row').filter({ hasText: 'inst-alpha' });
+      const betaRow = instancesGrid.getByRole('row').filter({ hasText: 'inst-beta' });
+      // Offered for the running instance only; a starting one has "View starting logs" alone.
+      await expect(betaRow.getByRole('button', { name: 'View starting logs' })).toBeVisible();
+      await expect(betaRow.getByRole('button', { name: 'Live logs' })).toHaveCount(0);
+      expect(mockControlPlane.openRuntimeLogStreams()).toBe(0);
+
+      await alphaRow.getByRole('button', { name: 'Live logs' }).click();
+
+      const dialog = page.getByRole('dialog', { name: 'Live runner output' });
+      await expect(dialog).toBeVisible();
+      const log = dialog.getByRole('log');
+      await expect(
+        log.getByText('ERROR Engine core proc EngineCore_0 died unexpectedly'),
+      ).toBeVisible();
+      await expect(log.getByText('"POST /v1/chat/completions HTTP/1.1" 200 OK')).toBeVisible();
+      await expect(dialog.getByText('Connected')).toBeVisible();
+      await expect.poll(() => mockControlPlane.openRuntimeLogStreams()).toBe(1);
+
+      await dialog.getByRole('button', { name: 'Close' }).last().click();
+      await expect(dialog).toBeHidden();
+      await expect.poll(() => mockControlPlane.openRuntimeLogStreams()).toBe(0);
+    });
+  });
+
   test.describe('Display Name', () => {
     test('deploying with a display name shows it primary in the list and detail header, with modelName as the secondary identifier', async ({
       page,

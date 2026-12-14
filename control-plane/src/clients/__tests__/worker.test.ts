@@ -499,8 +499,12 @@ describe('WorkerClient', () => {
       await client.streamRunnerLogs('r-1');
       await client.streamRunnerLogsByModel('m');
       await client.streamRunnerLogsByInstance('inst-1');
+      await client.streamRunnerRuntimeLogsByInstance('inst-1');
 
-      expect(mockFetch).toHaveBeenCalledTimes(8);
+      expect(mockFetch).toHaveBeenCalledTimes(9);
+      expect((mockFetch.mock.calls[8] as [string])[0]).toBe(
+        'http://worker-1:8080/runners/by-instance/inst-1/runtime-logs',
+      );
       for (const call of mockFetch.mock.calls) {
         expect(((call as [string, RequestInit])[1] as Record<string, unknown>).redirect).toBe(
           'error',
