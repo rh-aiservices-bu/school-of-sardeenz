@@ -109,8 +109,8 @@ runners:
     engine: vLLM
     runnerType: vllm
     version: '0.26'
-    image: oras://quay.io/rh-aiservices-bu/sardeenz-runners/vllm:0.26-rc1@sha256:075b3057000fca8122a4c059c66087bb4ed15aa240ca64b8ef953ccc048fa52b
-    shimSource: 337e0aeba53554c42b5e920011ed592fd4f30e8b
+    image: oras://quay.io/rh-aiservices-bu/sardeenz-runners/vllm:0.26-ci-63126a0@sha256:a862a461006128a061600692123e8f69ff7fd8ead68ef36af547fd668c0ae7e5
+    shimSource: 63126a0b940223f5abdbbae321dcc76da345685b
     sifName: vllm-0.26
     protocol: openai
     tags: [llm, cuda, kvcached, openai]
