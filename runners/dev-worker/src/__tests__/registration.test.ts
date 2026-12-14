@@ -905,7 +905,7 @@ describe('WorkerRegistration', () => {
       return vi.fn(() => Promise.resolve(map));
     }
 
-    it('relays the per-device kvCache block verbatim; devices without a pool omit it', async () => {
+    it('reports a pool that fits the device unchanged; devices without a pool omit it', async () => {
       const kvCacheDeviceProvider = kvProvider(new Map([[0, kvStats]]));
       registration = new WorkerRegistration(
         mockRedis as never,
@@ -966,6 +966,48 @@ describe('WorkerRegistration', () => {
       // Device 1 is ledger-fallback (no NVML sample) but still carries its pool stats.
       expect(report.devices[1].memoryUsedBytes).toBe(0);
       expect(report.devices[1].kvCache).toEqual(kvStats);
+    });
+
+    it('bounds the pool by the device memory the pools can still be backed with', async () => {
+      // Two runners' limits summed: far more virtual capacity than the device has free.
+      const total = config.deviceMemoryBytes;
+      const used = Math.floor(total * 0.6);
+      const summed: KVCacheStats = {
+        totalBytes: 2 * total,
+        usedBytes: 1_000,
+        preallocBytes: 200,
+        freeBytes: 2 * total - 1_200,
+      };
+      const sample: MeasuredMemorySample = {
+        devices: [{ deviceIndex: 0, memoryUsedBytes: used }],
+        instances: [],
+      };
+      registration = new WorkerRegistration(
+        mockRedis as never,
+        config,
+        undefined,
+        undefined,
+        undefined,
+        vi.fn(() => Promise.resolve(sample)),
+        undefined,
+        kvProvider(new Map([[0, summed]])),
+      );
+
+      await registration.register();
+
+      const memoryCall = mockRedis._pipelineCalls.find(
+        (c) => c.method === 'set' && (c.args[0] as string).endsWith(':memory'),
+      );
+      const report = JSON.parse(memoryCall!.args[1] as string) as WorkerMemoryReport;
+      // Growable = device free minus kvcached's 5% reserve; used/prealloc pass through and the
+      // block stays a partition.
+      const growable = total - used - Math.ceil(total * 0.05);
+      expect(report.devices[0].kvCache).toEqual({
+        totalBytes: 1_200 + growable,
+        usedBytes: 1_000,
+        preallocBytes: 200,
+        freeBytes: growable,
+      });
     });
 
     it('includes kvCache in no-NVML (ledger) mode too', async () => {

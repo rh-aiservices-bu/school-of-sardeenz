@@ -80,7 +80,7 @@ function ledgerInstancesProvider(): Promise<MeasuredInstanceSample[]> {
   );
 }
 
-// kvcached pool telemetry (#165): relayed verbatim from the runners' own /memory-report
+// kvcached pool telemetry (#165): summed per device from the runners' own /memory-report
 // kvCache blocks in every mode (NVML and no-NVML alike — NVML has no pool-level figures).
 function kvCacheDeviceProvider(): Promise<Map<number, KVCacheDeviceStats> | null> {
   if (!runnerManagerRef.current) return Promise.resolve(null);

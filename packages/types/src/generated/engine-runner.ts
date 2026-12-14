@@ -318,22 +318,29 @@ export type components = {
             kvCache?: components["schemas"]["KVCachePoolStats"];
         };
         /**
-         * @description Measured state of the kvcached elastic KV-cache pool for this device,
-         *     read from the pool's IPC/shared-memory segment (the same struct
-         *     `kvtop` displays). The four figures form a partition:
+         * @description State of the kvcached elastic KV-cache pool(s) this runner owns on this
+         *     device, read from the runner's own shared-memory segment (the same
+         *     struct `kvtop` displays). The four figures form a partition:
          *     `totalBytes = usedBytes + preallocBytes + freeBytes`.
          *
-         *     Under kvcached co-tenancy several runners' pools can coexist on one
-         *     device; the runner reports the sum of the pools it participates in on
-         *     this device. Absent when the runner does not use a kvcached-backed KV
-         *     pool on this device (e.g. kvcached disabled, no GPU, or the pool's
-         *     segment is not yet readable).
+         *     A kvcached pool belongs to one engine instance: every runner has its
+         *     own segment and reports only its own pool(s), never a co-located
+         *     runner's. The worker sums the blocks of the runners on a device.
+         *     `totalBytes` and `freeBytes` describe the pool's limit, which the
+         *     engine sizes against the whole device; they are not memory the device
+         *     can necessarily back, and the worker bounds them by measured device
+         *     memory before reporting. Absent when the runner does not use a
+         *     kvcached-backed KV pool on this device (e.g. kvcached disabled, no GPU,
+         *     or the pool's segment is not yet readable).
          */
         KVCachePoolStats: {
             /**
              * Format: int64
-             * @description Pool's reserved virtual capacity in bytes (the pool's initial
-             *     limit; it does not change as the pool elastically resizes).
+             * @description The pool's limit in bytes: the virtual KV capacity the engine
+             *     reserved at startup (device total times its GPU memory utilization,
+             *     less its own weights and activation peak). It is not net of
+             *     co-located runners. kvcached resizes the pool when the limit is
+             *     rewritten (`kvctl limit`).
              */
             totalBytes: number;
             /**
@@ -351,11 +358,21 @@ export type components = {
             preallocBytes: number;
             /**
              * Format: int64
-             * @description Virtual capacity not yet backed by physical memory
-             *     (`totalBytes - usedBytes - preallocBytes`) — the headroom the pool
-             *     can elastically grow into.
+             * @description Limit not yet backed by physical memory
+             *     (`totalBytes - usedBytes - preallocBytes`). An upper bound on the
+             *     pool's growth, not available memory: the device's free memory is
+             *     the binding limit.
              */
             freeBytes: number;
+            /**
+             * @description What the block covers. `runner` — the reporting runner's own
+             *     pool(s) only; safe to sum across the runners on a device.
+             *     Optional for compatibility with runner images that shared one
+             *     segment per device: their unscoped blocks all describe that one
+             *     segment and MUST NOT be summed across runners.
+             * @enum {string}
+             */
+            scope?: KVCachePoolStatsScope;
         };
         /**
          * @description Aggregate memory consumption across all devices used by this runner.
@@ -882,4 +899,7 @@ export enum LoadingPhase {
 export enum DeviceMemoryUsageAttribution {
     runner = "runner",
     device = "device"
+}
+export enum KVCachePoolStatsScope {
+    runner = "runner"
 }

@@ -68,6 +68,10 @@ answered together, and answering any one of them in isolation produces a wrong s
    [`phase5.md`](../../project/phase5.md) §Gate 9b step 7) is the acceptance evidence that
    decides whether a physical-usage clamp must replace the telemetry-only formula. Until that
    evidence exists, no code change is warranted.
+   _Update:_ [ADR-047](adr-047-per-runner-kvcached-pools-physical-device-figures.md) applies
+   the physical-usage clamp at the worker, so `freeBytes` and `totalBytes` are now bounded by
+   the device's memory; the formula and the cap are unchanged and the Gate 9b evidence is still
+   owed.
 4. **Pressure victims are STOPPED, never slept, and the stop is deliberately drain-free.** When
    the pool-pressure evaluator fires (usage-ratio threshold held for N consecutive ticks,
    `SARDEENZ_POOL_PRESSURE_{ENABLED,THRESHOLD_PERCENT,RELEASE_TARGET_PERCENT,DEBOUNCE_TICKS}`,

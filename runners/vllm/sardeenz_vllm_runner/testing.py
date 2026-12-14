@@ -81,6 +81,7 @@ def _fake_memory_report(device_type: str = "CUDA") -> dict[str, Any]:
                     "usedBytes": 1_500,
                     "preallocBytes": 500,
                     "freeBytes": 2_000,
+                    "scope": "runner",
                 },
             }
         ]

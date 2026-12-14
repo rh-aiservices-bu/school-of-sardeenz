@@ -669,6 +669,8 @@ function GpuCard({
         KVCache mini-bar (issue #165, v1 parity): renders when the worker reports a kvcached
         pool for this device (DeviceInfo.kvCache) and the worker has models — otherwise omitted
         entirely, exactly like the device stats above (absent means absent, not an empty bar).
+        All three figures are physical memory: used and preallocated pages are already inside
+        the VRAM bar above, and "room to grow" is bounded by this GPU's free memory.
       */}
       {kvcache && (
         <div
@@ -685,10 +687,13 @@ function GpuCard({
               marginBottom: '2px',
             }}
           >
-            {t('overview.modelsPlacement.gpu.kvCacheLine', {
-              used: formatBytes(kvcache.usedBytes),
-              total: formatBytes(kvcache.totalBytes),
-            })}
+            <span title={t('overview.modelsPlacement.gpu.kvCacheHint')}>
+              {t('overview.modelsPlacement.gpu.kvCacheLine', {
+                used: formatBytes(kvcache.usedBytes),
+                prealloc: formatBytes(kvcache.preallocBytes),
+                free: formatBytes(kvcache.freeBytes),
+              })}
+            </span>
           </div>
           <StackedBar segments={kvcache.segments} height={12} cornerRadius={3} />
         </div>

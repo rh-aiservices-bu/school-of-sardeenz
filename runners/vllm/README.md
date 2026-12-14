@@ -21,14 +21,14 @@ engine-agnostic (ADR-010, [phase4.md](../../docs/project/phase4.md) Task 5).
   through a direct Service, Ingress, or Route.
 - Serves the runner-contract management API on `--port`:
 
-  | Endpoint                             | Behaviour                                                                                                                                       |
-  | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `GET /health`                        | `STARTING` (with loading `progress`) → `READY` once vLLM serves; `ERROR` if it dies                                                             |
-  | `GET /capabilities`                  | Static declaration; sets `features.kvCacheElasticSharing` when kvcached is on                                                                   |
-  | `GET /memory-report`                 | Whole-device memory per device, `attribution: "device"` (409 while `STARTING`); per-device `kvCache` pool block when a kvcached pool is visible |
-  | `POST /sleep`                        | Maps `L1_HOST_RAM` → vLLM `/sleep?level=1` (weights → host RAM)                                                                                 |
-  | `POST /wake`                         | vLLM `/wake_up`                                                                                                                                 |
-  | `GET /sleep-status`, `GET /progress` | State introspection                                                                                                                             |
+  | Endpoint                             | Behaviour                                                                                                                                                          |
+  | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `GET /health`                        | `STARTING` (with loading `progress`) → `READY` once vLLM serves; `ERROR` if it dies                                                                                |
+  | `GET /capabilities`                  | Static declaration; sets `features.kvCacheElasticSharing` when kvcached is on                                                                                      |
+  | `GET /memory-report`                 | Whole-device memory per device, `attribution: "device"` (409 while `STARTING`); per-device `kvCache` block for this runner's own kvcached pool (`scope: "runner"`) |
+  | `POST /sleep`                        | Maps `L1_HOST_RAM` → vLLM `/sleep?level=1` (weights → host RAM)                                                                                                    |
+  | `POST /wake`                         | vLLM `/wake_up`                                                                                                                                                    |
+  | `GET /sleep-status`, `GET /progress` | State introspection                                                                                                                                                |
 
   The management endpoint is unauthenticated. `SARDEENZ_WORKER_TOKEN` protects the worker agent
   only, not this shim or its engine. vLLM does not bind the gRPC or metrics ports reserved in the
@@ -47,7 +47,7 @@ sardeenz_vllm_runner/
 ├── engine.py     # vLLM subprocess lifecycle + dev-endpoint (/sleep, /wake_up) client
 ├── memory.py     # best-effort device memory report
 ├── metrics.py    # pure Prometheus text-exposition parser (drain signal)
-├── kvcached_pools.py  # kvcached pool stats from the pool's shm segment (#165)
+├── kvcached_pools.py  # this runner's kvcached segment: name, stats, cleanup (#165, ADR-047)
 ├── state.py      # RunnerState machine + contract-shape response builders (pure)
 ├── weights.py    # pickle-weights refusal at startup (#336; see the security guide's trust boundary)
 └── testing.py    # test-only adapter: fakes the engine/memory seams for the conformance suite
@@ -55,6 +55,12 @@ sardeenz_vllm_runner/
 
 ## Notes
 
+- **kvcached pool segment (ADR-047):** the shim sets `KVCACHED_IPC_NAME` to
+  `kvcached_vllm_GPU<indices>_p<management port>` unless the variable is already set. A segment is
+  one engine instance's limit and usage counters, so co-located runners never share one; they share
+  the GPU through kvcached's own free-memory check. `/memory-report` reads back only this runner's
+  segment(s), and `stop()` removes them once the engine has exited. `kvtop` and `kvctl` on the
+  worker list one segment per runner.
 - **kvcached sleep levels:** the contract defines only `L1_HOST_RAM` (v0.1) → vLLM sleep level 1.
 - **Weights-format refusal (#336):** `weights.py` scans the model directory at startup (app
   lifespan) and refuses pickle-based weight files (`.bin`, `.pt`, `.pth`, `.ckpt`, `.pkl`,

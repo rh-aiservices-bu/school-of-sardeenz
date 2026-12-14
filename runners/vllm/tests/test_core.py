@@ -218,106 +218,182 @@ def _write_segment(dir_path: Path, name: str, total: int, used: int, prealloc: i
     (dir_path / name).write_bytes(struct.pack("<qqq", total, used, prealloc))
 
 
-def test_kvcached_ipc_name_sorts_and_dedups_devices():
-    assert kp.build_kvcached_ipc_name([3]) == "kvcached_vllm_GPU3"
-    assert kp.build_kvcached_ipc_name([1, 0]) == "kvcached_vllm_GPU0_GPU1"
-    assert kp.build_kvcached_ipc_name([2, 2, 1]) == "kvcached_vllm_GPU1_GPU2"
+@pytest.fixture
+def shm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An empty stand-in for /dev/shm, with no runner segment name claimed."""
+    monkeypatch.setattr(kp, "SHM_DIR", str(tmp_path))
+    monkeypatch.setattr(kp, "_runner_ipc_name", None)
+    return tmp_path
+
+
+def test_kvcached_ipc_name_is_unique_per_runner_port():
+    assert kp.build_kvcached_ipc_name([3], 8100) == "kvcached_vllm_GPU3_p8100"
+    assert kp.build_kvcached_ipc_name([1, 0], 8100) == "kvcached_vllm_GPU0_GPU1_p8100"
+    assert kp.build_kvcached_ipc_name([2, 2, 1], 8104) == "kvcached_vllm_GPU1_GPU2_p8104"
+    # Two runners on the same GPU never share a segment: kvcached treats a segment as one
+    # engine instance's limit + counters, so a shared name clobbers both.
+    assert kp.build_kvcached_ipc_name([0], 8100) != kp.build_kvcached_ipc_name([0], 8104)
+
+
+def test_kvcached_ipc_name_keeps_the_port_when_too_long_for_kvcached():
+    # kvcached keeps 64 characters of an explicit name; a truncated port would collide.
+    name = kp.build_kvcached_ipc_name(list(range(10, 26)), 8100)
+    assert name == "kvcached_vllm_p8100"
+    assert len(kp.build_kvcached_ipc_name(list(range(8)), 65535)) <= 64
 
 
 def test_kvcached_ipc_name_for_env():
-    assert kp.kvcached_ipc_name_for_env("3") == "kvcached_vllm_GPU3"
-    assert kp.kvcached_ipc_name_for_env("1,0") == "kvcached_vllm_GPU0_GPU1"
-    assert kp.kvcached_ipc_name_for_env("") is None
-    assert kp.kvcached_ipc_name_for_env(None) is None
-    assert kp.kvcached_ipc_name_for_env("bogus") is None
-    assert kp.kvcached_ipc_name_for_env(",,") is None
+    assert kp.kvcached_ipc_name_for_env("3", 8100) == "kvcached_vllm_GPU3_p8100"
+    assert kp.kvcached_ipc_name_for_env("1,0", 8100) == "kvcached_vllm_GPU0_GPU1_p8100"
+    assert kp.kvcached_ipc_name_for_env("", 8100) is None
+    assert kp.kvcached_ipc_name_for_env(None, 8100) is None
+    assert kp.kvcached_ipc_name_for_env("bogus", 8100) is None
+    assert kp.kvcached_ipc_name_for_env(",,", 8100) is None
 
 
-def test_read_kvcached_pools_reads_own_segment(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    _write_segment(tmp_path, "kvcached_vllm_GPU3", 1_000_000, 400_000, 100_000)
-    monkeypatch.setattr(kp, "SHM_DIR", str(tmp_path))
-    pools = kp.read_kvcached_pools([3])
-    assert pools == {
+def test_read_kvcached_pools_reads_own_segment(shm: Path):
+    _write_segment(shm, "kvcached_vllm_GPU3_p8100", 1_000_000, 400_000, 100_000)
+    kp.set_runner_ipc_name("kvcached_vllm_GPU3_p8100")
+    assert kp.read_kvcached_pools([3]) == {
         3: {
             "totalBytes": 1_000_000,
             "usedBytes": 400_000,
             "preallocBytes": 100_000,
             "freeBytes": 500_000,
+            "scope": "runner",
         }
     }
 
 
-def test_read_kvcached_pools_ignores_foreign_segments(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    _write_segment(tmp_path, "kvcached_vllm_GPU3", 1_000_000, 400_000, 100_000)
-    # A pool on a device this runner does not own: ignored.
-    _write_segment(tmp_path, "kvcached_vllm_GPU7", 999, 1, 1)
-    # A non-pool file of the right size but wrong name shape: ignored.
-    _write_segment(tmp_path, "unrelated", 5, 0, 0)
-    # A pool segment with zero total (not yet initialized): ignored.
-    _write_segment(tmp_path, "kvcached_vllm_GPU3_g1", 0, 0, 0)
-    monkeypatch.setattr(kp, "SHM_DIR", str(tmp_path))
-    # Only the device-3 pool is reported — and the zero-total _g1 twin is excluded
-    # from it, so the numbers are the single initialized pool's.
+def test_read_kvcached_pools_ignores_co_tenant_and_foreign_segments(shm: Path):
+    _write_segment(shm, "kvcached_vllm_GPU3_p8100", 1_000_000, 400_000, 100_000)
+    # A co-located runner's pool on the same GPU: its own to report, never ours.
+    _write_segment(shm, "kvcached_vllm_GPU3_p8104", 2_000_000, 700_000, 0)
+    # A name that merely starts with ours (port 81000) is a different runner.
+    _write_segment(shm, "kvcached_vllm_GPU3_p81000", 999, 1, 1)
+    # The pre-fix shared per-GPU segment and an unrelated file: ignored.
+    _write_segment(shm, "kvcached_vllm_GPU3", 555, 5, 5)
+    _write_segment(shm, "unrelated", 5, 0, 0)
+    # Our own second pool, not yet initialized (zero total): excluded from the sum.
+    _write_segment(shm, "kvcached_vllm_GPU3_p8100_g1", 0, 0, 0)
+    kp.set_runner_ipc_name("kvcached_vllm_GPU3_p8100")
     assert kp.read_kvcached_pools([3]) == {
-        3: {"totalBytes": 1_000_000, "usedBytes": 400_000, "preallocBytes": 100_000, "freeBytes": 500_000}
-    }
-    # A runner on device 7 sees only the device-7 pool.
-    assert kp.read_kvcached_pools([7]) == {
-        7: {"totalBytes": 999, "usedBytes": 1, "preallocBytes": 1, "freeBytes": 997}
+        3: {
+            "totalBytes": 1_000_000,
+            "usedBytes": 400_000,
+            "preallocBytes": 100_000,
+            "freeBytes": 500_000,
+            "scope": "runner",
+        }
     }
     assert kp.read_kvcached_pools([]) == {}
 
 
-def test_read_kvcached_pools_skips_wrong_size_and_zero_total(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    (tmp_path / "kvcached_vllm_GPU0").write_bytes(b"short")
-    monkeypatch.setattr(kp, "SHM_DIR", str(tmp_path))
+def test_read_kvcached_pools_without_a_claimed_name_is_empty(shm: Path):
+    _write_segment(shm, "kvcached_vllm_GPU0_p8100", 8, 3, 2)
+    assert kp.read_kvcached_pools([0]) == {}
+
+
+def test_read_kvcached_pools_skips_wrong_size(shm: Path):
+    (shm / "kvcached_vllm_GPU0_p8100").write_bytes(b"short")
+    kp.set_runner_ipc_name("kvcached_vllm_GPU0_p8100")
     assert kp.read_kvcached_pools([0]) == {}
 
 
 def test_read_kvcached_pools_missing_shm_dir_is_empty(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(kp, "SHM_DIR", "/nonexistent/shm/dir")
+    monkeypatch.setattr(kp, "_runner_ipc_name", "kvcached_vllm_GPU0_p8100")
     assert kp.read_kvcached_pools([0]) == {}
 
 
-def test_read_kvcached_pools_missing_segment_is_absent_not_zero(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(kp, "SHM_DIR", str(tmp_path))
+def test_read_kvcached_pools_missing_segment_is_absent_not_zero(shm: Path):
+    kp.set_runner_ipc_name("kvcached_vllm_GPU0_p8100")
     assert kp.read_kvcached_pools([0]) == {}
 
 
-def test_read_kvcached_pools_sums_multiple_groups_on_one_device(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    # Two pools on the same GPU (e.g. hybrid attention groups _g1/_g2): per-device
-    # figure is their sum.
-    _write_segment(tmp_path, "kvcached_vllm_GPU0", 1_000, 300, 100)
-    _write_segment(tmp_path, "kvcached_vllm_GPU0_g1", 2_000, 500, 200)
-    monkeypatch.setattr(kp, "SHM_DIR", str(tmp_path))
+def test_read_kvcached_pools_sums_this_runners_pool_groups(shm: Path):
+    # Two pools in one engine (e.g. hybrid attention groups): the runner's figure is their sum.
+    _write_segment(shm, "kvcached_vllm_GPU0_p8100", 1_000, 300, 100)
+    _write_segment(shm, "kvcached_vllm_GPU0_p8100_g1", 2_000, 500, 200)
+    kp.set_runner_ipc_name("kvcached_vllm_GPU0_p8100")
     assert kp.read_kvcached_pools([0]) == {
-        0: {"totalBytes": 3_000, "usedBytes": 800, "preallocBytes": 300, "freeBytes": 1_900}
+        0: {
+            "totalBytes": 3_000,
+            "usedBytes": 800,
+            "preallocBytes": 300,
+            "freeBytes": 1_900,
+            "scope": "runner",
+        }
     }
 
 
-def test_read_kvcached_pools_tp_segment_counts_per_rank_not_split(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-):
+def test_read_kvcached_pools_tp_segment_counts_per_rank_not_split(shm: Path):
     # A tensor-parallel segment is written by every rank; each rank's allocator
     # tracks its own device's pages, so each owned device carries the full value.
-    _write_segment(tmp_path, "kvcached_vllm_GPU0_GPU1", 1_000, 400, 100)
-    monkeypatch.setattr(kp, "SHM_DIR", str(tmp_path))
+    _write_segment(shm, "kvcached_vllm_GPU0_GPU1_p8100", 1_000, 400, 100)
+    kp.set_runner_ipc_name("kvcached_vllm_GPU0_GPU1_p8100")
     pools = kp.read_kvcached_pools([0, 1])
-    assert pools[0] == {"totalBytes": 1_000, "usedBytes": 400, "preallocBytes": 100, "freeBytes": 500}
+    assert pools[0] == {
+        "totalBytes": 1_000,
+        "usedBytes": 400,
+        "preallocBytes": 100,
+        "freeBytes": 500,
+        "scope": "runner",
+    }
     assert pools[1] == pools[0]
 
 
-def test_memory_report_attaches_kvcache_block(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+def test_read_kvcached_pools_honours_an_operator_set_name(shm: Path):
+    # A name that carries no GPU tokens still maps onto the runner's devices.
+    _write_segment(shm, "custom-pool", 1_000, 400, 100)
+    kp.set_runner_ipc_name("custom-pool")
+    assert set(kp.read_kvcached_pools([5])) == {5}
+
+
+def test_remove_runner_segments_unlinks_only_this_runners_files(shm: Path):
+    _write_segment(shm, "kvcached_vllm_GPU0_p8100", 8, 3, 2)
+    _write_segment(shm, "kvcached_vllm_GPU0_p8100_g1", 8, 3, 2)
+    _write_segment(shm, "kvcached_vllm_GPU0_p8104", 8, 3, 2)
+    kp.set_runner_ipc_name("kvcached_vllm_GPU0_p8100")
+    kp.remove_runner_segments()
+    assert sorted(f.name for f in shm.iterdir()) == ["kvcached_vllm_GPU0_p8104"]
+    kp.remove_runner_segments()  # idempotent
+
+
+def test_engine_start_gives_each_runner_its_own_segment_name(
+    shm: Path, monkeypatch: pytest.MonkeyPatch
+):
+    launched: list[dict[str, str]] = []
+
+    def _fake_popen(cmd, env, start_new_session):  # noqa: ANN001, ANN202
+        del cmd, start_new_session
+        launched.append(env)
+        return types.SimpleNamespace(pid=1, poll=lambda: None)
+
+    monkeypatch.setattr("sardeenz_vllm_runner.engine.subprocess.Popen", _fake_popen)
+    monkeypatch.setenv("SARDEENZ_DEVICE_INDICES", "0")
+    monkeypatch.delenv("KVCACHED_IPC_NAME", raising=False)
+
+    VllmEngine(parse_args(["--model", "/weights/m", "--port", "8100"])).start()
+    assert launched[-1]["KVCACHED_IPC_NAME"] == "kvcached_vllm_GPU0_p8100"
+    assert kp.runner_ipc_name() == "kvcached_vllm_GPU0_p8100"
+
+    # A co-located runner on the same GPU gets a different segment.
+    VllmEngine(parse_args(["--model", "/weights/m", "--port", "8104"])).start()
+    assert launched[-1]["KVCACHED_IPC_NAME"] == "kvcached_vllm_GPU0_p8104"
+
+    # An operator-set name wins and is the one read back.
+    monkeypatch.setenv("KVCACHED_IPC_NAME", "custom-pool")
+    VllmEngine(parse_args(["--model", "/weights/m", "--port", "8108"])).start()
+    assert launched[-1]["KVCACHED_IPC_NAME"] == "custom-pool"
+    assert kp.runner_ipc_name() == "custom-pool"
+
+
+def test_memory_report_attaches_kvcache_block(monkeypatch: pytest.MonkeyPatch, shm: Path):
     _install_fake_torch(monkeypatch, device_count=2)
-    monkeypatch.setenv("SARDEENZ_DEVICE_INDICES", "3,7")
-    _write_segment(tmp_path, "kvcached_vllm_GPU3", 8, 3, 2)
-    monkeypatch.setattr(kp, "SHM_DIR", str(tmp_path))
+    monkeypatch.setenv("SARDEENZ_DEVICE_INDICES", "3")
+    _write_segment(shm, "kvcached_vllm_GPU3_p8100", 8, 3, 2)
+    kp.set_runner_ipc_name("kvcached_vllm_GPU3_p8100")
     report = mem.memory_report()
     by_index = {d["deviceIndex"]: d for d in report["devices"]}
     assert by_index[3]["kvCache"] == {
@@ -325,16 +401,17 @@ def test_memory_report_attaches_kvcache_block(monkeypatch: pytest.MonkeyPatch, t
         "usedBytes": 3,
         "preallocBytes": 2,
         "freeBytes": 3,
+        "scope": "runner",
     }
-    # Device without a pool keeps no kvCache key — absent, not zero.
-    assert "kvCache" not in by_index[7]
+    # A device the runner does not run on keeps no kvCache key — absent, not zero.
+    assert "kvCache" not in by_index[1]
 
 
-def test_memory_report_no_kvcache_without_device_indices(monkeypatch: pytest.MonkeyPatch, tmp_path):
+def test_memory_report_no_kvcache_without_device_indices(monkeypatch: pytest.MonkeyPatch, shm: Path):
     _install_fake_torch(monkeypatch, device_count=1)
     monkeypatch.delenv("SARDEENZ_DEVICE_INDICES", raising=False)
-    _write_segment(tmp_path, "kvcached_vllm_GPU0", 8, 3, 2)
-    monkeypatch.setattr(kp, "SHM_DIR", str(tmp_path))
+    _write_segment(shm, "kvcached_vllm_GPU0_p8100", 8, 3, 2)
+    kp.set_runner_ipc_name("kvcached_vllm_GPU0_p8100")
     report = mem.memory_report()
     assert "kvCache" not in report["devices"][0]
 
