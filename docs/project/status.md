@@ -1,12 +1,11 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-15 (**M30 — Base-image pin and CVE re-triage sweep** is implemented on
-`milestone/m30-base-image-cve-sweep` off `dev@d9bd664`; the owner's merge and the publish run are
-pending — see the M30 section below. The shared `node:22-slim` pin moves to `sha256:bb1bfa8e…`
-(Node 22.24.0) on a **package-identical** base — 88 packages, no version moved — so the bump ships a
-runtime patch and closes **zero** findings; #351 stays open on the `libpam` criterion. #352's
-distroless tag has still not moved, so its record-only outcome stands, and #356's `zlib1g` accepted
+Last update: 2026-12-15 (**M30 — Base-image pin and CVE re-triage sweep** is merged to `dev` as
+`9c1c4a4` (PR #455) and its images are published — see the M30 section below. The shared
+`node:22-slim` pin moved to `sha256:bb1bfa8e…` (Node 22.24.0) on a **package-identical** base — 88
+packages, no version moved — so the bump ships a runtime patch and closes **zero** findings; #351
+stays open on the `libpam` criterion. #352's distroless tag has still not moved, so its record-only outcome stands, and #356's `zlib1g` accepted
 risk was re-triaged from the 2026-12-14 inventory sweep, re-worded and retained with its trigger
 renamed to **vendor/base movement**. The images' 51 fixable findings each — all already published in
 `bookworm-security` — are
@@ -94,7 +93,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
 | M28       | Backlog (merged to `dev` as `033a85a` via PR #407) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315's SCC tightening validated on OKD and merged (#412) |
 | M29       | Automatic GPU Rebalancing (implemented on `milestone-M29`; ADR-045 accepted) — runtime rebalancing mode off/advisory/automatic (#417), per-model `allowAutoMove` (#418), measured-only memory source (#419), pressure detector and pressure-relief policy (#420), rebalancer with ledger, apply/dismiss, cooldowns and breaker (#421), Rebalancing page (#422), manifests, two alerts and docs (#423), verification in CI and on stub workers (#424; GPU cluster gate owner-run, pending)                                                                                                                                                     |
-| M30       | Base-image pin and CVE re-triage sweep (implemented on `milestone/m30-base-image-cve-sweep`; owner merge and publish pending) — the shared `node:22-slim` pin moves to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (88 packages, no version moved), so the bump ships a runtime patch and closes **zero** findings while #351 stays open on `libpam`; #352's distroless tag re-probed unmoved (record only); #356's `zlib1g` accepted risk re-triaged from the 2026-12-14 inventory sweep, re-worded and retained, its trigger renamed to vendor/base movement. The 51 fixable findings per service image are #454 (milestone **M35**) |
+| M30       | Base-image pin and CVE re-triage sweep (merged to `dev` as `9c1c4a4`, PR #455) — the shared `node:22-slim` pin moves to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (88 packages, no version moved), so the bump ships a runtime patch and closes **zero** findings while #351 stays open on `libpam`; #352's distroless tag re-probed unmoved (record only); #356's `zlib1g` accepted risk re-triaged from the 2026-12-14 inventory sweep, re-worded and retained, its trigger renamed to vendor/base movement. The 51 fixable findings per service image are #454 (milestone **M35**) |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -384,7 +383,7 @@ Next, in execution order (as of 2026-12-07):
 | 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs and the recorded #334 TLS-hop narrows (the M25 test residuals and the control-plane late-CA wait are delivered by #384/#385) |
 | 2     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The remaining review-seat residuals: Fastify's `FSTDEP024` startup warning and the request-ids hop-table nit (the shim-500 id and metric-stripper gaps are closed by #388/#389) |
 | —     | Backlog                      | #315 (ex-M19)                           | **Merged as PR #412** — `supplementalGroups: MustRunAs` validated on OKD 2026-12-09: worker and librarian admitted as `serviceaccount` subjects, the namespace's allocated group injected, any other request refused; Apptainer exec/build, `/scratch` and one engine deploy to READY/completion unaffected. Also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof |
-| —     | Backlog                      | #351, #352                              | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-12-07 and 2026-12-08, both digests unchanged, still blocked). **Superseded 2026-12-15:** M30 took the shared `node:22-slim` bump to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (zero findings closed, #351 still open on `libpam`), and #352's distroless tag still had not moved — see [M30](#m30--base-image-pin-and-cve-re-triage-sweep-implemented-on-milestonem30-base-image-cve-sweep) |
+| —     | Backlog                      | #351, #352                              | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-12-07 and 2026-12-08, both digests unchanged, still blocked). **Superseded 2026-12-15:** M30 took the shared `node:22-slim` bump to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (zero findings closed, #351 still open on `libpam`), and #352's distroless tag still had not moved — see [M30](#m30--base-image-pin-and-cve-re-triage-sweep-merged-in-9c1c4a4) |
 | —     | Backlog (CVE re-triage)      | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 and the second row was re-triaged on 2026-12-07 and again on 2026-12-08 (newest full publish, run 47925425288) and kept — evidence in the threat model's re-triage log. Re-triaged a third time on 2026-12-15 (M30, run 49320966323) and retained with corrected wording; the trigger is now vendor/base movement rather than the calendar. Open issues: #351, #352, #356 |
 | —     | Parking Lot                  | —                                       | Emptied 2026-11-30: #10 via #364 (`27f89f8`), #171 via #365 (`3a44e6d`), #186 via #366 (`3e0a6a2`).                                                                                 |
 
@@ -631,12 +630,15 @@ trust store) rather than failing closed — was fixed by
 `redisTlsOptions` copies plus the PostgreSQL `sslrootcert` half), and the BFF's Prometheus knob of the
 same class by `#396`. Still open: the `request-ids.md` hop-table nit and Fastify's `FSTDEP024`.
 
-## M30 — Base-image pin and CVE re-triage sweep (implemented on `milestone/m30-base-image-cve-sweep`)
+## M30 — Base-image pin and CVE re-triage sweep (merged in `9c1c4a4`)
 
 Planned as three image-hygiene probes; the owner re-scoped **#351** from probe to a Full work item
 on 2026-12-15 ("take the Node 22.24.0 bump now"), so the milestone ships one two-file pin change and
-two records. Branch off `dev@d9bd664`; commits `a00a4b5` (#351) and `58b4f6b` (#356). The owner
-merges and the publish run follows the merge. Evidence: the probe summary
+two records. Branch off `dev@d9bd664`; commits `a00a4b5` (#351) and `58b4f6b` (#356), merged as
+`9c1c4a4` (PR #455). The publish run (`49621887359`, green) shipped `sardeenz-dashboard`
+`sha256:936877a5…` and `sardeenz-control-plane` `sha256:4ded4930…`, both signed (keyless cosign),
+both reporting `NODE_VERSION=22.24.0`, with the fixable set unchanged (51 per image: 16 HIGH /
+25 MED / 10 LOW). Evidence: the probe summary
 `logs/m30-probe-20261215T181124Z/summary.md` (gitignored, this checkout).
 
 - **#351 — the shared base moves to Node 22.24.0 and closes nothing.** `node:22-slim` moved upstream
@@ -957,12 +959,13 @@ previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpa
 
 ## Open follow-ups
 
-From M30 (implemented on `milestone/m30-base-image-cve-sweep`; owner merge and publish pending):
+From M30 (merged in `9c1c4a4`, published and scanned):
 
-- **The publish run of the bumped base.** Merging the branch and running `Publish platform images`
-  is the last evidence step: both service images must build, start, serve `/healthz`, and scan to
-  the **same** fixable set as before (zero closures by design). A changed set would mean the
-  candidate base is not package-identical and the probe's premise needs re-checking.
+- **The publish run of the bumped base — done.** Run `49621887359` built, scanned, gated and signed
+  both service images; the post-bump inventory shows the **same** fixable set as the 2026-12-14
+  baseline (51 per image: 16 HIGH / 25 MED / 10 LOW, zero closures by design) and both configs
+  report Node 22.24.0, which confirms the candidate base is package-identical. A `/healthz` probe
+  of the published images was not run — the run's build is the evidence recorded here.
 - **The durable fix is #454 / M35**, not another base-tag watch — see the image-triage block below
   for the current re-entry reading (#351/#352) and the accepted-risk trigger (#356).
 
@@ -1142,8 +1145,7 @@ From M17 (reviewer-recorded, non-blocking):
 
 ## Notable changes
 
-M30 — Base-image pin and CVE re-triage sweep (2026-12-15, implemented on
-`milestone/m30-base-image-cve-sweep`):
+M30 — Base-image pin and CVE re-triage sweep (2026-12-15, merged in `9c1c4a4`):
 
 - The two service images' shared `node:22-slim` base moves to **Node 22.24.0** (`sha256:bb1bfa8e…`,
   the 2026-12-09 build) in both

@@ -113,15 +113,15 @@ from consecutive completed `info`-key scans (`SARDEENZ_WORKER_VANISHED_AFTER_TIC
 while #351 (the Node 22.24.0 base roll shipped in M30; the `libpam` alerts stay upstream-blocked),
 #352 (distroless base blocked upstream) and #356 (accepted-risk CVE re-triage, kept open as the
 revisit trigger) stay open; #315 (cluster-only SCC evaluation) closed via #412. **M30 "Base-image
-pin and CVE re-triage sweep"** is implemented on `milestone/m30-base-image-cve-sweep` (owner merge
-and publish pending): the shared `node:22-slim` pin moves to Node 22.24.0 on a package-identical
-base, so it closes zero findings, and the images' 51 fixable findings each are #454 (milestone
+pin and CVE re-triage sweep"** is merged to `dev` as `9c1c4a4` (PR #455): the shared `node:22-slim`
+pin moved to Node 22.24.0 on a package-identical base, so it closed zero findings (publish run
+`49621887359` scanned to the same fixable set), and the images' 51 fixable findings each are #454 (milestone
 **M35**). M29 "Automatic GPU Rebalancing" (#415–#424) is merged to `dev` as `e112ca1` (PR #431) with
 [ADR-045](docs/architecture/adrs/adr-045-pressure-driven-automatic-moves.md) accepted: a leader-only
 rebalancer relieves measured memory pressure on a shared GPU by moving one model with the existing move
 transaction — a runtime mode `off`/`advisory`/`automatic` (default `off`), never a stop or eviction
-([operator guide](docs/usage/operations.md#automatic-rebalancing)); verified in CI and on stub workers by #424, GPU cluster gate owner-run, pending. Next: the vLLM/MLServer SIF republishes and the four M28 issues still open (#351/#352, #356, #315),
-plus the M23 follow-ups recorded in [`docs/project/status.md`](docs/project/status.md) (cluster-gated
+([operator guide](docs/usage/operations.md#automatic-rebalancing)); verified in CI and on stub workers by #424, GPU cluster gate owner-run, pending. Next: the vLLM/MLServer SIF republishes and the three M28 issues still open (#351/#352, #356), plus
+the M23 follow-ups recorded in [`docs/project/status.md`](docs/project/status.md) (cluster-gated
 failover TTR and UWM alert load test, the accepted-CVE re-triage).
 Details and history: [`docs/project/status.md`](docs/project/status.md); full plan:
 [`docs/project/overall-plan.md`](docs/project/overall-plan.md).
