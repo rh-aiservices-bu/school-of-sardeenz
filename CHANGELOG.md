@@ -594,6 +594,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   procedure with the time-to-recover measured. ADR-037 records why a leader-only Service and a
   redirect were rejected.
 
+- **The `node:22-slim` base moves to Node 22.24.0 (#351).** Both service images' shared line-1 pin
+  moves from `sha256:be979e55…` to `sha256:bb1bfa8e…` (the 2026-12-09 `node:22-slim` index build).
+  That base is package-identical to the one it replaces — 88 packages, all versions unchanged, the
+  four `libpam*` packages still `1.5.2-6+deb12u2` — so the bump ships the Node 22.23.5 → 22.24.0
+  runtime patch and clears none of the images' fixable findings. #351's `libpam` re-entry condition
+  is unchanged: bookworm main still ships `deb12u2`.
+
 ### Added
 
 - **Weights discovery, a Weights page, and a filesystem-backed `modelPath` check (#370).**
