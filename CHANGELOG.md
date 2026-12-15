@@ -1574,6 +1574,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   parallel `make test`; it now declares a 30-second timeout of its own. The test, its fixture, the
   bound and its message are unchanged.
 
+- **A migration file whose version is missing below the highest recorded one is now applied (#428).**
+  The runner used to apply only versions above `schema_migrations`' maximum, so a database that had
+  recorded a later migration first — a shared development or test database that ran a feature
+  branch's file — skipped the lower file forever and created, in M29, a `settings` table without
+  `updated_by`. It now reads every recorded version, selects every file whose version is absent,
+  sorts numerically and applies each in its own transaction under the same advisory lock, warning
+  once per gap-filled file with the file name, its version and the highest recorded version. A
+  migration is now a `.sql` file named `NNN-slug.sql`: a `.sql` file that does not follow that form
+  (`012b-foo.sql`) was applied by accident under its leading digits (`parseInt('012b')` is `12`) and
+  is now ignored with a warning; a non-`.sql` file is ignored silently, as before. Two *pending*
+  files sharing a version stop startup with both names and the version before either runs, where a
+  pending duplicate used to fail on the `schema_migrations` primary key mid-transaction; a stray
+  second file for an already-recorded version stays inert, and recorded versions with no file stay
+  ignored. A gap fill runs an older file against a
+  newer schema, so migration files must be idempotent (`docs/usage/operations.md`, "Upgrade and
+  migration order").
+
 ### Security
 
 - **The worker/librarian SCC no longer permits arbitrary supplemental groups (#315).**
