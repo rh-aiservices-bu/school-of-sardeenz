@@ -258,7 +258,8 @@ describe('control plane error envelopes', () => {
     });
     await app.close();
 
-    // text/plain is a default parser (200), so the 415 case must use a media type no parser accepts.
+    // text/plain is a default parser (it delivers a string to the handler), so the 415 case must use
+    // a media type no parser accepts.
     expect(res.statusCode).toBe(415);
     const body = res.json<{ error: string; code: string }>();
     expect(body.code).toBe('INVALID_REQUEST');
