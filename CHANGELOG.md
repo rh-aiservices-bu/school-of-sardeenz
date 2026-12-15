@@ -1568,6 +1568,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Placement admission, eviction, and the documented meaning of available memory (capacity net of
   in-flight holds) are unchanged, and the API contract gains no field.
 
+- **The control-plane unit suite no longer flakes on the 10 001-entry weights-extract case (#427).**
+  That case builds an archive of 10 001 entries to prove the extractor's 10 000-entry bound, which
+  takes a few seconds on a loaded machine and used to hit Vitest's 5-second default during a
+  parallel `make test`; it now declares a 30-second timeout of its own. The test, its fixture, the
+  bound and its message are unchanged.
+
 ### Security
 
 - **The worker/librarian SCC no longer permits arbitrary supplemental groups (#315).**
