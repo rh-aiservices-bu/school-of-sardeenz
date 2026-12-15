@@ -49,6 +49,16 @@ Two layers, two rules — do not mix them:
   [Pin a tag or digest](../deployment/README.md#pin-a-tag-or-digest). The base manifests keep
   `:latest` on purpose (#247).
 
+A moved tag is not by itself a base change that helps. `node:22-slim` tracks bookworm **main**, so a
+security-only version in `bookworm-security` reaches the image only when a point release promotes it
+into main — a rebuild can be package-identical. Before pinning a new digest, read the candidate
+base's **package versions**: resolve the index to its `linux/amd64` child and read
+`var/lib/dpkg/status` from the last layer that carries it (distroless has one file per package under
+`/var/lib/dpkg/status.d/`), and compare index digests to index digests, never an index to a child
+manifest. 2026-12-15: a moved `node:22-slim` tag carried Node 22.24.0 and not one package version
+change, so nothing closed; [#454](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/454)
+owns the security-refresh policy.
+
 Freshness is Dependabot's job: the existing `docker` entries cover every pinned directory
 ([`.github/dependabot.yml`](../.github/dependabot.yml); the fetcher recognises `Containerfile` too).
 That registry and the catalog closure are executed by

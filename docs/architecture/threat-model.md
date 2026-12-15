@@ -49,11 +49,13 @@ someone trusted; a cluster administrator is outside the model.
 ### Re-triage log
 
 Every accepted risk has a revisit trigger; [#356](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/356)
-runs the image-CVE re-triage quarterly and whenever a base digest moves. Each entry records what the
-shipped images were scanned for, what the vendor said, and whether the row changed. The evidence
-source is the **unfiltered all-severity inventory scan** of a full publish — never the code-scanning
-board, which by [ADR-036](adrs/adr-036-fixable-only-code-scanning.md) shows only findings that have
-an upstream fix.
+runs the image-CVE re-triage on **vendor/base movement** — a new or moved base image, a Debian point
+release, or a fixed package appearing in the tracker — with a quarterly sweep as a backstop. A moved
+tag digest alone is not a trigger: a rebuilt base can be package-identical and cannot change a row
+(2026-12-15, #351). Each entry records what the shipped images were scanned for, what the vendor
+said, and whether the row changed. The evidence source is the **unfiltered all-severity inventory
+scan** of a full publish — never the code-scanning board, which by
+[ADR-036](adrs/adr-036-fixable-only-code-scanning.md) shows only findings that have an upstream fix.
 
 | Date       | Row                                       | Evidence                                                                                                                                                                                                                                                                                                                                      | Outcome   |
 | ---------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
