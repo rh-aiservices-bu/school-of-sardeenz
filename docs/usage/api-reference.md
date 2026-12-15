@@ -64,7 +64,7 @@ parser accepts. A body refused by the transport length limit answers `413` with 
 `details`. The one exception predates the rule: an over-size document submitted to
 `POST /api/v1/model-imports` answers that operation's own `400 IMPORT_DOCUMENT_INVALID` with
 `details.reason: too-large`, not a `413` (see
-[model export and import](model-export-import.md#validation-and-the-400--409-split)).
+[model export and import](model-export-import.md#validation-and-the-400-409-split)).
 
 ## Proxy request limits
 

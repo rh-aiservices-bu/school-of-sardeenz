@@ -1581,7 +1581,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `updated_by`. It now reads every recorded version, selects every file whose version is absent,
   sorts numerically and applies each in its own transaction under the same advisory lock, warning
   once per gap-filled file with the file name, its version and the highest recorded version. A
-  migration is now a `.sql` file named `NNN-slug.sql`: a `.sql` file that does not follow that form
+  migration is now a `.sql` file whose name starts with its version and a hyphen (`NNN-slug.sql`): a `.sql` file without that prefix
   (`012b-foo.sql`) was applied by accident under its leading digits (`parseInt('012b')` is `12`) and
   is now ignored with a warning; a non-`.sql` file is ignored silently, as before. Two _pending_
   files sharing a version stop startup with both names and the version before either runs, where a

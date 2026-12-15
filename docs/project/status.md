@@ -671,7 +671,7 @@ test-comment precision), awaiting its PR.
   the whole-4xx rule and the `POST /api/v1/model-imports` over-size exception, and the generated
   types changed only in that JSDoc.
 
-Verification on the branch (final head `da08c4f`): typecheck clean, root `vitest run` and the
+Verification on the branch (final code head `da08c4f`; the docs sync follows it): typecheck clean, root `vitest run` and the
 control-plane unit suite green, `make test-integration` executed **92/92** against local Postgres +
 Valkey (proved with `verify-integration-report.mjs`, not a self-skipping exit), `make lint` green
 after `eslint.config.js` gained a `**/.venv/` ignore, specs valid and `make codegen` reproducing only
