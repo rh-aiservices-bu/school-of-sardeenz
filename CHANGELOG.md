@@ -601,6 +601,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   runtime patch and clears none of the images' fixable findings. #351's `libpam` re-entry condition
   is unchanged: bookworm main still ships `deb12u2`.
 
+- **The `zlib1g` `CVE-2023-45853` accepted risk is re-triaged and retained, and its threat-model row wording
+  corrected (#356).** The 2026-12-14 five-role inventory sweep (run 49320966323, `3da6fb3`) still reports one
+  CRITICAL `CVE-2023-45853` on `zlib1g 1:1.2.13.dfsg-1` with an empty fixed version in both the dashboard and
+  control-plane images, and that run's headSha pinned the `node:22-slim` digest those images shipped with
+  (`sha256:be979e55…`); #351 has since moved the pin to the package-identical `sha256:bb1bfa8e…` (88 packages,
+  empty diff), so the scan still describes the shipped package set. Debian's tracker (fetched 2026-12-15) still
+  marks bookworm `zlib` vulnerable in both `bookworm` and `bookworm-security` (`nodsa_reason=ignored`; fixed in
+  trixie/sid only). The row no longer claims "no fixed `zlib1g` exists for bookworm": bookworm-security's
+  `1:1.2.13.dfsg-1+deb12u1` fixes a different pair of CVEs on the same package (`CVE-2026-85091`, HIGH, and
+  `CVE-2026-27171`, MEDIUM) but not `CVE-2023-45853`. A dated re-triage-log row records the evidence; the row
+  stays until the vendor fixes it or the images leave bookworm.
+
 ### Added
 
 - **Weights discovery, a Weights page, and a filesystem-backed `modelPath` check (#370).**
