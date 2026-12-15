@@ -18,7 +18,9 @@ Backlog** as `033a85a` via
 [PR #407](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/407) with
 [ADR-043](../architecture/adrs/adr-043-proven-vanished-worker-row-retirement.md) and
 [ADR-044](../architecture/adrs/adr-044-owned-error-teardown-scope.md) accepted. M19, M23, M24 and
-M25 are closed and recorded below. Next: #454/M35, the M28 cluster-side proofs and the M29 GPU
+M25 are closed and recorded below. The **Helm chart and installer** ship alongside the Kustomize
+bases as the second install path
+([ADR-046](../architecture/adrs/adr-046-helm-chart-alongside-kustomize.md), proposed; PR #434). Next: #454/M35, the M28 cluster-side proofs and the M29 GPU
 cluster gate, and the vLLM/MLServer SIF republishes — see
 [Open follow-ups](#open-follow-ups).)
 
@@ -92,7 +94,6 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
 | M28       | Backlog (merged to `dev` as `033a85a` via PR #407) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315's SCC tightening validated on OKD and merged (#412) |
 | M29       | Automatic GPU Rebalancing (implemented on `milestone-M29`; ADR-045 accepted) — runtime rebalancing mode off/advisory/automatic (#417), per-model `allowAutoMove` (#418), measured-only memory source (#419), pressure detector and pressure-relief policy (#420), rebalancer with ledger, apply/dismiss, cooldowns and breaker (#421), Rebalancing page (#422), manifests, two alerts and docs (#423), verification in CI and on stub workers (#424; GPU cluster gate owner-run, pending)                                                                                                                                                     |
-
 | M30       | Base-image pin and CVE re-triage sweep (implemented on `milestone/m30-base-image-cve-sweep`; owner merge and publish pending) — the shared `node:22-slim` pin moves to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (88 packages, no version moved), so the bump ships a runtime patch and closes **zero** findings while #351 stays open on `libpam`; #352's distroless tag re-probed unmoved (record only); #356's `zlib1g` accepted risk re-triaged from the 2026-12-14 inventory sweep, re-worded and retained, its trigger renamed to vendor/base movement. The 51 fixable findings per service image are #454 (milestone **M35**) |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
@@ -655,8 +656,9 @@ merges and the publish run follows the merge. Evidence: the probe summary
 - **#352 — the distroless tag still has not moved; its four findings are inventory-only.**
   `gcr.io/distroless/static-debian12:nonroot`'s **index** digest is still `sha256:afa5c872…`, equal
   to `proxy/Dockerfile:61`; the 2026-12-09 comment's `sha256:52dcfba…` is the linux/amd64 **child**
-  of that same index, not a tag move. `tzdata` stays `2026b-0+deb12u1` (bookworm main is already
-  `2026f-0+deb12u1`; the distroless image simply has not rebuilt) and `ca-certificates` stays
+  of that same index, not a tag move. `tzdata` stays `2026b-0+deb12u1` — bookworm main still ships
+  `2026b-0+deb12u1`, the fixed `2026f-0+deb12u1` is in `bookworm-security` (which the `node` base
+  applies at build time and the distroless image has not rebuilt onto) — and `ca-certificates` stays
   `20250419~deb12u1`. The four DLA rows are severity **UNKNOWN**, which the report scan never
   uploads (`CRITICAL,HIGH` only per
   [ADR-036](../architecture/adrs/adr-036-fixable-only-code-scanning.md)), so they never reach the
@@ -669,7 +671,7 @@ merges and the publish run follows the merge. Evidence: the probe summary
   replacement base is package-identical, so the scans still describe the shipped package set.
   Debian (tracker fetched 2026-12-15) marks bookworm main `1:1.2.13.dfsg-1` **and**
   bookworm-security `1:1.2.13.dfsg-1+deb12u1` vulnerable to this CVE (`nodsa_reason=ignored`, fixed
-  in trixie/sid only), while that same security build does fix `CVE-2026-85091` (HIGH) and
+  in trixie and later only), while that same security build does fix `CVE-2026-85091` (HIGH) and
   `CVE-2026-27171` (MEDIUM) on the same package — a different pair of CVEs, so the row's old "no
   fixed `zlib1g` exists for bookworm" wording was wrong and is replaced. The issue stays open as the
   revisit trigger, now keyed to **vendor/base movement** (a new or moved base image, a Debian point
