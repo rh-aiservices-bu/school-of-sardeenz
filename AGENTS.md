@@ -120,8 +120,8 @@ pin moved to Node 22.24.0 on a package-identical base, so it closed zero finding
 [ADR-045](docs/architecture/adrs/adr-045-pressure-driven-automatic-moves.md) accepted: a leader-only
 rebalancer relieves measured memory pressure on a shared GPU by moving one model with the existing move
 transaction — a runtime mode `off`/`advisory`/`automatic` (default `off`), never a stop or eviction
-([operator guide](docs/usage/operations.md#automatic-rebalancing)); verified in CI and on stub workers by #424, GPU cluster gate owner-run, pending. Next: the vLLM/MLServer SIF republishes and the four M28 issues still open (#351/#352, #356, #315),
-plus the M23 follow-ups recorded in [`docs/project/status.md`](docs/project/status.md) (cluster-gated
+([operator guide](docs/usage/operations.md#automatic-rebalancing)); verified in CI and on stub workers by #424, GPU cluster gate owner-run, pending. Next: the vLLM/MLServer SIF republishes and the three M28 issues still open (#351/#352, #356), plus
+the M23 follow-ups recorded in [`docs/project/status.md`](docs/project/status.md) (cluster-gated
 failover TTR and UWM alert load test, the accepted-CVE re-triage).
 Details and history: [`docs/project/status.md`](docs/project/status.md); full plan:
 [`docs/project/overall-plan.md`](docs/project/overall-plan.md).
