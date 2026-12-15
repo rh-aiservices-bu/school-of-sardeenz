@@ -1591,6 +1591,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   newer schema, so migration files must be idempotent (`docs/usage/operations.md`, "Upgrade and
   migration order").
 
+- **A request body the content-type parser rejects is answered as a client error (#426).** An empty
+  or malformed JSON body, a `__proto__`/`constructor`-poisoned body, a `Content-Length` mismatch and
+  an unsupported media type all fell through the global error handler to `500 INTERNAL_ERROR` with
+  an "Unhandled error" line, on every JSON route — including `POST /api/v1/models`, whose contract
+  already promised a `400`. The handler now answers the parser's own 4xx status in the project
+  envelope: `400`, or `415` for a media type no parser accepts, with the parser's fixed message in
+  `error`, `code: INVALID_REQUEST` and no `details`, logged at `warn` under the request id.
+  `POST /api/v1/model-imports` keeps its own `400 IMPORT_DOCUMENT_INVALID`/`too-large` for an
+  over-size document; the parser's 500s (`FST_ERR_CTP_INVALID_PARSE_TYPE`,
+  `FST_ERR_CTP_INVALID_HANDLER`) still reach the "Unhandled error" branch. `ErrorResponse`'s
+  contract description records the rule and the import exception.
+
 ### Security
 
 - **The worker/librarian SCC no longer permits arbitrary supplemental groups (#315).**
