@@ -120,9 +120,7 @@ pin moved to Node 22.24.0 on a package-identical base, so it closed zero finding
 [ADR-045](docs/architecture/adrs/adr-045-pressure-driven-automatic-moves.md) accepted: a leader-only
 rebalancer relieves measured memory pressure on a shared GPU by moving one model with the existing move
 transaction — a runtime mode `off`/`advisory`/`automatic` (default `off`), never a stop or eviction
-([operator guide](docs/usage/operations.md#automatic-rebalancing)); verified in CI and on stub workers by #424, GPU cluster gate owner-run, pending. Next: the vLLM/MLServer SIF republishes and the three M28 issues still open (#351/#352, #356), plus
-the M23 follow-ups recorded in [`docs/project/status.md`](docs/project/status.md) (cluster-gated
-failover TTR and UWM alert load test, the accepted-CVE re-triage).
+([operator guide](docs/usage/operations.md#automatic-rebalancing)); verified in CI and on stub workers by #424, GPU cluster gate owner-run, pending. **M31 "Control-plane correctness and test hygiene"** is implemented on `milestone/m31-cp-correctness` and awaits its PR: the migration runner applies a file whose version is missing below the highest recorded one (#428), parser-rejected request bodies answer their own 4xx status in the project envelope (#426), and the 10 001-entry weights-extract test declares a 30-second timeout (#427). Next: **M35** (#454: apply Debian security updates in the platform images), then M32 → M33 → M34 in that order (M32 and M33 both edit `reconciliation.ts` and must not run concurrently); the three image issues stay open as re-entry triggers (#351's `libpam` criterion, #352's distroless base, #356's accepted-risk row), plus the vLLM/MLServer SIF republishes and the cluster-gated proofs recorded in [`docs/project/status.md`](docs/project/status.md).
 Details and history: [`docs/project/status.md`](docs/project/status.md); full plan:
 [`docs/project/overall-plan.md`](docs/project/overall-plan.md).
 

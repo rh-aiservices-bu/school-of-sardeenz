@@ -36,6 +36,12 @@ recorded version. Because a gap fill re-runs an older file against a newer schem
 must be idempotent: `IF NOT EXISTS` on every `CREATE`/`ALTER` statement and never a bare `CREATE`,
 `ALTER` or DDL that would fail on the second run.
 
+A migration file is named `NNN-slug.sql` — a leading number, a hyphen, then a slug. A `.sql` file
+that does not follow that form (for example `012b-foo.sql`) is ignored with a warning naming it; a
+non-`.sql` file in the directory is ignored silently. Two **pending** files that declare the same
+version stop startup with an error naming both files and the version, before either runs; a stray
+second file for an already-recorded version is inert and ignored.
+
 The evidence that a pod started on a current schema. Both replicas run the migration step, so read
 all of them — a label selector with `--prefix`, never `deploy/…`, which resolves to one pod per
 call:
