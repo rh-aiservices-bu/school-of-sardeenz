@@ -416,9 +416,8 @@ infrastructure) merged via #324, M20 (Dashboard Performance & Resilience) via #3
 (Failure-Mode Resilience) via #345, M22 (Security Posture & Supply Chain) via #344, M23 (High
 Availability & Operability) via #360 and M24 (Encrypted Internal Hops & Weights Lifecycle) via
 #374…#380. M25 (Backlog Hardening) merged via #391, M28 (Backlog) via #407 → `033a85a`, and M29
-(Automatic GPU Rebalancing) via #431 → `e112ca1`. M30 (Base-image pin and CVE re-triage sweep) is
-implemented on `milestone/m30-base-image-cve-sweep`, awaiting the owner's merge and the publish run;
-the base-refresh follow-up it surfaced is #454 in milestone M35. The
+(Automatic GPU Rebalancing) via #431 → `e112ca1`, and M30 (Base-image pin and CVE re-triage sweep)
+via #455 → `9c1c4a4`; the base-refresh follow-up it surfaced is #454 in milestone M35. The
 list of themes and what each delivered is maintained in [`status.md`](status.md).
 
 ---
