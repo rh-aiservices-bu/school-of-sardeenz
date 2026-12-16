@@ -96,6 +96,17 @@ struct InferenceOutcome {
     forward_start: Option<std::time::Instant>,
 }
 
+/// The parts of an admission-approved inference request that every later stage needs. Bundled so
+/// the resolve→(callback | park)→forward core stays under the argument-count lint and a callback
+/// response can move the whole request into its forward future in one step.
+struct InferenceRequest {
+    model_name: String,
+    parts: axum::http::request::Parts,
+    body_bytes: bytes::Bytes,
+    protocol: Protocol,
+    request_id: String,
+}
+
 /// Parse a declared Content-Length; absent, non-UTF8 or unparseable → None.
 fn declared_content_length(parts: &axum::http::request::Parts) -> Option<u64> {
     parts
@@ -287,17 +298,9 @@ async fn handle_inference_inner(
         .unwrap_or_default();
     let guards = RequestGuards { _active: active_guard, _budget: budget_guard };
 
-    run_inference(
-        state,
-        model_name,
-        parts,
-        body_bytes,
-        Protocol::Openai,
-        request_id,
-        wants_stream,
-        guards,
-    )
-    .await
+    let request =
+        InferenceRequest { model_name, parts, body_bytes, protocol: Protocol::Openai, request_id };
+    run_inference(state, request, wants_stream, guards).await
 }
 
 /// V2 (OIP) inference: `POST /oip/v2/models/{model}/infer`. The model name
@@ -363,17 +366,9 @@ async fn handle_oip_infer_inner(
         .unwrap_or_default();
     let guards = RequestGuards { _active: active_guard, _budget: budget_guard };
 
-    run_inference(
-        state,
-        model_name,
-        parts,
-        body_bytes,
-        Protocol::Oip,
-        request_id,
-        wants_stream,
-        guards,
-    )
-    .await
+    let request =
+        InferenceRequest { model_name, parts, body_bytes, protocol: Protocol::Oip, request_id };
+    run_inference(state, request, wants_stream, guards).await
 }
 
 /// 503 for a request declined by an admission check. Status and error `type`
@@ -390,16 +385,11 @@ fn not_ready_error(state: &AppState) -> ProxyError {
 }
 
 /// Resolve→(callback | park)→forward core shared by the openai and oip infer handlers.
-/// `protocol` is the family of the surface the request arrived on; both admission checks use it.
-/// `wants_stream` is this request's own `"stream": true` (ADR-049).
-#[allow(clippy::too_many_arguments)]
+/// `request.protocol` is the family of the surface the request arrived on; both admission checks
+/// use it. `wants_stream` is this request's own `"stream": true` (ADR-049).
 async fn run_inference(
     state: AppState,
-    model_name: String,
-    parts: axum::http::request::Parts,
-    body_bytes: bytes::Bytes,
-    protocol: Protocol,
-    request_id: String,
+    request: InferenceRequest,
     wants_stream: bool,
     guards: RequestGuards,
 ) -> Result<InferenceOutcome, ProxyError> {
@@ -410,7 +400,7 @@ async fn run_inference(
         return Err(not_ready_error(&state));
     }
 
-    let resolution = state.resolver.resolve(&model_name, protocol).await?;
+    let resolution = state.resolver.resolve(&request.model_name, request.protocol).await?;
 
     // `Some(fire_wake)` when this request must wait for a wake; `None` for an active model.
     let fire_wake = match &resolution {
@@ -425,40 +415,28 @@ async fn run_inference(
         // non-streaming request (or `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS=0`) keeps today's
         // silent park and its ordinary 503.
         if wants_stream && state.config.parking.callback_interval > Duration::ZERO {
-            return Ok(callback_outcome(
-                state, model_name, parts, body_bytes, protocol, request_id, fire_wake, guards,
-            ));
+            return Ok(callback_outcome(state, request, fire_wake, guards));
         }
-        state.parking.park(&model_name, fire_wake, body_bytes.len(), &request_id).await?;
+        state
+            .parking
+            .park(&request.model_name, fire_wake, request.body_bytes.len(), &request.request_id)
+            .await?;
     }
 
     // Captured after parking resolves so the recorded duration excludes any
     // time spent waiting for a sleeping/starting model to wake.
-    forward_after_park(
-        state,
-        model_name,
-        parts,
-        body_bytes,
-        protocol,
-        request_id,
-        std::time::Instant::now(),
-    )
-    .await
+    forward_after_park(state, request, std::time::Instant::now()).await
 }
 
 /// Everything after the park resolves: forwarding permit, routing lease, drain/protocol/state
 /// rechecks, endpoint pick, forward, breaker accounting, and the lease pinned into the body.
 /// Unchanged behaviour; it is a function so a callback response can own it as its second stage.
-#[allow(clippy::too_many_arguments)]
 async fn forward_after_park(
     state: AppState,
-    model_name: String,
-    parts: axum::http::request::Parts,
-    body_bytes: bytes::Bytes,
-    protocol: Protocol,
-    request_id: String,
+    request: InferenceRequest,
     forward_start: std::time::Instant,
 ) -> Result<InferenceOutcome, ProxyError> {
+    let InferenceRequest { model_name, parts, body_bytes, protocol, request_id } = request;
     // Reserve a forwarding permit AFTER parking resolves (so a parked request
     // never holds one while it waits for a sleeping model to wake — see
     // ForwardingLimiter docs) and BEFORE endpoint selection/forwarding. Held
@@ -579,48 +557,35 @@ async fn forward_after_park(
 /// `200`, `content-type: text/event-stream`, `cache-control: no-cache`, `x-accel-buffering: no`,
 /// body = `CallbackBody` owning (a) the park future, (b) the whole forwarding step, (c) the
 /// request's RAII guards. `x-request-id` is added by `correlation_layer`, which runs outermost.
-#[allow(clippy::too_many_arguments)]
 fn callback_outcome(
     state: AppState,
-    model_name: String,
-    parts: axum::http::request::Parts,
-    body_bytes: bytes::Bytes,
-    protocol: Protocol,
-    request_id: String,
+    request: InferenceRequest,
     fire_wake: bool,
     guards: RequestGuards,
 ) -> InferenceOutcome {
     let interval = state.config.parking.callback_interval;
-    let body_len = body_bytes.len();
+    let body_len = request.body_bytes.len();
 
     // The park future owns clones so it can outlive this handler: the response body owns it now.
     let parking = state.parking.clone();
-    let park_model = model_name.clone();
-    let park_request_id = request_id.clone();
+    let park_model = request.model_name.clone();
+    let park_request_id = request.request_id.clone();
     let park: BoxFuture<'static, Result<(), ProxyError>> =
         Box::pin(
             async move { parking.park(&park_model, fire_wake, body_len, &park_request_id).await },
         );
 
-    // Both labels are clones taken while `model_name` still lives here: the forward future below
+    // Both labels are clones taken while `request` still lives here: the forward future below
     // takes ownership of it.
-    let label_model = model_name.clone(); // the metrics `model` label
-    let comment_model = model_name.clone(); // the wire comment (CallbackBody sanitises it)
+    let label_model = request.model_name.clone(); // the metrics `model` label
+    let comment_model = request.model_name.clone(); // the wire comment (CallbackBody sanitises it)
 
     // The post-park step, built here so `InferenceOutcome`'s metric labels stay private to this
     // module: the body only ever sees the `Response`.
     let forward: BoxFuture<'static, Result<Response, ProxyError>> = Box::pin(async move {
-        forward_after_park(
-            state,
-            model_name,
-            parts,
-            body_bytes,
-            protocol,
-            request_id,
-            std::time::Instant::now(),
-        )
-        .await
-        .map(|outcome| outcome.response)
+        forward_after_park(state, request, std::time::Instant::now())
+            .await
+            .map(|outcome| outcome.response)
     });
 
     let mut response =

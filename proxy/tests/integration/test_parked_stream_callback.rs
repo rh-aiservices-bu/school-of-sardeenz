@@ -11,6 +11,7 @@ use reqwest::StatusCode;
 use sardeenz_proxy::routing::RoutingMapCache;
 
 use crate::common::mock_control_plane::MockControlPlane;
+use crate::common::poll_until;
 use crate::common::proxy_builder::TestProxyConfig;
 use crate::common::{
     insert_sleeping_model, insert_sleeping_oip_model, MockControlPlaneBuilder, MockRunner,
@@ -18,20 +19,6 @@ use crate::common::{
 };
 
 const MODEL: &str = "wake/model-a";
-
-/// Poll a synchronous predicate until it is true or `timeout` elapses.
-async fn poll_until<F: Fn() -> bool>(f: F, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if f() {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
 
 /// The value of an unlabelled metric in rendered Prometheus text, if present.
 fn metric_value(rendered: &str, name: &str) -> Option<f64> {

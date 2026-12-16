@@ -15,6 +15,7 @@ use reqwest::StatusCode;
 use sardeenz_proxy::routing::RoutingMapCache;
 
 use crate::common::mock_control_plane::MockControlPlane;
+use crate::common::poll_until;
 use crate::common::proxy_builder::TestProxyConfig;
 use crate::common::{
     insert_active_model, insert_sleeping_model, MockControlPlaneBuilder, MockRunner, RunnerState,
@@ -33,20 +34,6 @@ fn padded_chat_payload(model: &str, total_len: usize) -> Vec<u8> {
     let padding = total_len - body.len();
     body.extend(std::iter::repeat_n(b' ', padding));
     body
-}
-
-/// Poll a synchronous predicate until it is true or `timeout` elapses.
-async fn poll_until<F: Fn() -> bool>(f: F, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if f() {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
 }
 
 /// The value of [`GAUGE`] in rendered Prometheus text, if present.

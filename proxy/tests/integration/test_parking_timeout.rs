@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 
+use crate::common::poll_until;
 use crate::common::proxy_builder::TestProxyConfig;
 use crate::common::{insert_sleeping_model, MockControlPlaneBuilder, TestProxy};
 
@@ -52,21 +53,6 @@ async fn test_parking_timeout_503() {
 
     let body: serde_json::Value = resp.json().await.expect("response not JSON");
     assert_eq!(body["error"]["type"], "parking_timeout", "error type should be parking_timeout");
-}
-
-/// Poll a synchronous predicate until it is true or `timeout` elapses.
-/// Returns the last observed value of the predicate.
-async fn poll_until<F: Fn() -> bool>(f: F, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if f() {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
 }
 
 // test_parking_rewakes_after_concurrent_mass_cancel: when the entire herd of

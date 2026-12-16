@@ -317,7 +317,11 @@ export async function streamChatCompletion(
         }
       }
     }
-    onDone(fullText.join(''), usage);
+    // End of body with no `data: [DONE]`: the proxy ends every failed parked stream with a
+    // `: sardeenz:error` comment (ADR-049), so an unterminated stream died mid-turn. Report a
+    // failed turn — a truncated reply must never render as a finished one.
+    if (signal.aborted) return;
+    onError(new ApiError(502, 'stream ended without data: [DONE]'));
   } catch (err) {
     if (isAbortError(err)) return;
     onError(err instanceof Error ? err : new Error(String(err)));

@@ -22,6 +22,10 @@ const WAKING_PREFIX: &str = ": sardeenz:waking ";
 const KEEPALIVE_FRAME: &[u8] = b": sardeenz:keepalive\n\n";
 /// Terminal frame of a failed callback; the stream then closes with no `data: [DONE]`.
 const ERROR_PREFIX: &str = ": sardeenz:error ";
+/// Upper bound for a keepalive deadline `Instant + Duration` cannot represent. Mirrors
+/// `tokio::time::sleep`, which degrades an unrepresentable delay the same way (its "far future"
+/// is ~30 years out); a parked stream never waits a fraction of it.
+const MAX_KEEPALIVE_DELAY: Duration = Duration::from_secs(30 * 365 * 86_400);
 
 /// Replaces every character outside `[A-Za-z0-9._:/-]` with `?`.
 ///
@@ -140,12 +144,21 @@ impl CallbackBody {
     /// Polls the keepalive timer; resets it when it fires.
     fn keepalive_fired(&mut self, cx: &mut Context<'_>) -> bool {
         if self.keepalive.as_mut().poll(cx).is_ready() {
-            self.keepalive.as_mut().reset(tokio::time::Instant::now() + self.interval);
+            self.keepalive
+                .as_mut()
+                .reset(keepalive_deadline(tokio::time::Instant::now(), self.interval));
             true
         } else {
             false
         }
     }
+}
+
+/// The next keepalive's deadline: `now + interval`, saturating instead of panicking when the
+/// interval is not representable (`SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` parses up to
+/// `u64::MAX`; `Instant + Duration` panics on overflow).
+fn keepalive_deadline(now: tokio::time::Instant, interval: Duration) -> tokio::time::Instant {
+    now.checked_add(interval).unwrap_or_else(|| now + MAX_KEEPALIVE_DELAY)
 }
 
 impl http_body::Body for CallbackBody {
@@ -195,12 +208,22 @@ impl http_body::Body for CallbackBody {
                         // The committed stream cannot carry a JSON body: a non-success status or a
                         // non-SSE content type is reported as a stream event, never spliced in.
                         // The breaker already recorded a 5xx inside `forward_after_park`.
-                        let is_sse = response
+                        let status = response.status();
+                        let content_type = response
                             .headers()
                             .get(axum::http::header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .is_some_and(|v| v.contains("text/event-stream"));
-                        if !response.status().is_success() || !is_sse {
+                            .and_then(|v| v.to_str().ok());
+                        let is_sse = content_type.is_some_and(|v| v.contains("text/event-stream"));
+                        if !status.is_success() || !is_sse {
+                            // The client learns only the fixed `upstream_error` code and this
+                            // outcome carries no `reason` series, so the status and content type
+                            // exist server-side only. Never the runner's body or endpoint URL.
+                            tracing::warn!(
+                                model = %this.model,
+                                status = status.as_u16(),
+                                content_type = content_type.unwrap_or("<none>"),
+                                "parked stream: runner answered a non-SSE or non-success response"
+                            );
                             this.stage = Stage::Terminal(this.upstream_error_frame());
                         } else {
                             counter!(
@@ -318,6 +341,16 @@ mod tests {
         let error = next_frame(&mut body);
         assert_eq!(error, Bytes::from_static(b": sardeenz:error parking_timeout\n\n"));
         assert!(!error.contains(&b'\r'), "a CR would corrupt the SSE frame");
+    }
+
+    #[test]
+    fn keepalive_deadline_saturates_instead_of_panicking_on_an_absurd_interval() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(keepalive_deadline(now, Duration::from_secs(5)), now + Duration::from_secs(5));
+        // `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` accepts `u64::MAX`; a plain `now + interval`
+        // would panic here.
+        let saturated = keepalive_deadline(now, Duration::from_secs(u64::MAX));
+        assert!(saturated > now);
     }
 
     #[tokio::test]

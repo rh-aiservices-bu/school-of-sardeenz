@@ -283,6 +283,32 @@ describe('api.inference.chat', () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  it('a stream that ends without [DONE] fails the turn instead of completing it', async () => {
+    mockFetch.mockResolvedValueOnce(
+      makeStreamResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'Partial' } }] })}\n\n`,
+      ]),
+    );
+
+    const onChunk = vi.fn();
+    const onDone = vi.fn();
+    const onError = vi.fn();
+    const controller = new AbortController();
+
+    await api.inference.chat(
+      { model: 'llama-3', messages: [] },
+      { onChunk, onDone, onError },
+      controller.signal,
+    );
+
+    expect(onChunk).toHaveBeenCalledWith('Partial');
+    expect(onDone).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    const error = onError.mock.calls[0][0] as { message?: string; status?: number };
+    expect(error.status).toBe(502);
+    expect(error.message).toBe('stream ended without data: [DONE]');
+  });
+
   it('a non-401 upstream error calls onError WITHOUT dispatching auth:unauthorized', async () => {
     mockFetch.mockResolvedValueOnce({
       ok: false,

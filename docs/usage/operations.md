@@ -596,7 +596,7 @@ proxy also counts every admission rejection on
 `sardeenz_proxy_request_rejections_total{reason}`: `reason` is one of those five values plus
 `body_budget` (`SARDEENZ_PROXY_MAX_BUFFERED_BYTES`), a fixed set — never a model or endpoint name.
 Every rejection is still counted as `status="503"` on `sardeenz_proxy_requests_total`; alert on the
-`reason` series.
+`reason` series — with the parked-stream exception stated below.
 
 A **streaming** request (`"stream": true`) no longer gets that `503` for a wake it has to wait for.
 It gets `200 text/event-stream` immediately, then `: sardeenz:waking <model>`, then
@@ -606,7 +606,11 @@ to `data: [DONE]` or `: sardeenz:error <code>` and a close
 ([ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md)). So for these requests
 `sardeenz_proxy_requests_total{status="200"}` no longer implies a completed completion — the outcome
 is `sardeenz_proxy_parked_callback_total{result}` — and
-`sardeenz_proxy_request_duration_seconds` has no sample for them.
+`sardeenz_proxy_request_duration_seconds` has no sample for them. Unlike an admission `503`, a
+stream that ends with `: sardeenz:error upstream_error`, `internal_error` or `model_not_found` is
+**not** counted on `sardeenz_proxy_request_rejections_total`: those codes are failures, not
+admission rejections, and never carried a `reason` series, so an alert on `reason` alone does not
+see them — cover them from `sardeenz_proxy_parked_callback_total{result}`.
 
 Where to look:
 
