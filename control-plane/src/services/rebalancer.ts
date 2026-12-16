@@ -838,7 +838,8 @@ export class Rebalancer implements RebalancerTickStep {
   /**
    * Adopt the notices one mutation staged (replacing any earlier entry for the same device and
    * episode) and, when that write persisted, announce the ones the shared episode still carries.
-   * Called only after a mutation returns normally; a throw clears the stash instead.
+   * Called only after a mutation returns normally; a throw discards only the staged entries, and
+   * the stash itself is dropped only when the ledger's local copy was discarded (`!isLoaded`).
    */
   private commitStaged(staged: readonly StashEntry[], persisted: boolean): void {
     for (const entry of staged) {
