@@ -163,7 +163,7 @@ export class Rebalancer implements RebalancerTickStep {
    * Refusal notices whose backoff has not reached the shared ledger yet, keyed by
    * `${device}|${since}`. At most one per episode, always describing that episode's newest
    * unannounced refusal, and emitted only when the shared episode carries exactly that
-   * `refusalBackoff` (`flushRefusalNotices`). Cleared on a leadership change and whenever a mutation
+   * `refusalBackoff` (`commitStaged`). Cleared on a leadership change and whenever a mutation
    * discards this leader's epoch or local copy — never for a route's own 404/409, which leaves the
    * dirty draft (and the flag that spends the quota) publishable by the next mutation.
    */
@@ -661,7 +661,7 @@ export class Rebalancer implements RebalancerTickStep {
       // Only a discarded epoch takes the stash with it: a rejection from inside the callback leaves
       // the dirty draft — and the `refusalNotified`/`refusalBackoff` the notice describes — for the
       // next mutation to publish and announce.
-      if (this.isDiscardedEpoch(error)) this.pendingRefusalNotices.clear();
+      this.dropStashIfDiscarded();
       throw error;
     }
 
@@ -763,7 +763,7 @@ export class Rebalancer implements RebalancerTickStep {
         return structuredClone(r);
       }, now));
     } catch (err) {
-      if (this.isDiscardedEpoch(err)) this.pendingRefusalNotices.clear();
+      this.dropStashIfDiscarded();
       if (!started) throw err; // start() itself refused (or nothing ran): the contract's "nothing moved"
       // The move is running but the record could not be committed (lost leadership, CAS conflict,
       // ...). A retryable 503 would lie ("nothing moved"), so surface a non-retryable 500.
@@ -816,7 +816,7 @@ export class Rebalancer implements RebalancerTickStep {
         return structuredClone(r);
       }, now));
     } catch (error) {
-      if (this.isDiscardedEpoch(error)) this.pendingRefusalNotices.clear();
+      this.dropStashIfDiscarded();
       throw error;
     }
     // This route's write can be the one that shares a dirty refusal episode (see the tick).
@@ -842,46 +842,56 @@ export class Rebalancer implements RebalancerTickStep {
     for (const entry of staged) {
       this.pendingRefusalNotices.set(refusalNoticeKey(entry.device, entry.since), entry);
     }
-    if (persisted) this.flushRefusalNotices();
+    // Prune on every normal return, persisted or not: an entry whose episode no longer carries the
+    // exact backoff it describes (closed, superseded by a start, replaced by a newer refusal) can
+    // never be announced, and keeping it would let failed-write close/reopen cycles accumulate keys.
+    const matching = this.matchingNotices();
+    for (const key of this.pendingRefusalNotices.keys()) {
+      if (!matching.has(key)) this.pendingRefusalNotices.delete(key);
+    }
+    if (!persisted) return;
+    // Emission is one shot, and only for a refusal the shared ledger now holds.
+    for (const pending of matching.values()) this.notify(pending.notice);
+    this.pendingRefusalNotices.clear();
   }
 
   /**
-   * True when a failed mutation discarded this leader's local copy — a lost leader verdict or a
-   * ledger CAS conflict — so the `refusalNotified`/`refusalBackoff` fields a pending notice describes
-   * went with it. A callback rejection (a route's 404/409) rejects only the new draft: the earlier
-   * dirty copy, and the quota it spends, remain publishable.
+   * Drop the stash when the ledger discarded its local copy — a lost leader verdict (the ledger drops
+   * it before throwing `NOT_LEADER`), a CAS conflict, or an epoch already dropped — since the
+   * `refusalNotified`/`refusalBackoff` fields a pending notice describes went with it. A callback
+   * rejection (a route's 404/409) rejects only the new draft: the earlier dirty copy, and the quota
+   * it spends, remain publishable, so its notice must survive.
    */
-  private isDiscardedEpoch(error: unknown): boolean {
-    if (!this.deps.ledger.isLoaded) return true;
-    return error instanceof ControlPlaneError && error.code === 'NOT_LEADER';
+  private dropStashIfDiscarded(): void {
+    if (!this.deps.ledger.isLoaded) this.pendingRefusalNotices.clear();
   }
 
   /**
-   * Emit a pending notice only when the shared ledger carries exactly the refusal it describes — the
-   * same open episode (device and `since`) whose `refusalBackoff` has the entry's `attempts` and
-   * `retryAfter` — and drop every other entry: emission is one shot. A continuing refusal run has
-   * already refreshed its entry in this same mutation, a successful start refunded and deleted its
-   * key, and an episode that closed or was superseded can never match again, so a mismatch means
-   * nothing current is pending. Guarantee: at most one notice per eligible refusal run and episode,
-   * always describing the backoff the shared ledger holds; a successful start that supersedes an
-   * unannounced notice re-arms the episode's one notice; a close drops it.
+   * The pending notices the current episodes carry exactly — the same open episode (device and
+   * `since`) whose `refusalBackoff` has the entry's `attempts` and `retryAfter` — keyed as in the
+   * stash. Everything else is moot: a continuing refusal run refreshed its entry in this mutation, a
+   * successful start deleted its key, and a closed or superseded episode can never match again.
+   * Guarantee: at most one notice per eligible refusal run and episode, always describing the
+   * backoff the shared ledger holds; a successful start that supersedes an unannounced notice re-arms
+   * the episode's one notice; a close drops it.
    */
-  private flushRefusalNotices(): void {
-    if (this.pendingRefusalNotices.size === 0) return;
+  private matchingNotices(): Map<string, StashEntry> {
+    const matching = new Map<string, StashEntry>();
+    if (this.pendingRefusalNotices.size === 0) return matching;
     const open = new Map<string, LedgerEpisode>();
     for (const ep of this.deps.ledger.snapshot().episodes) {
       open.set(deviceKey(ep.workerId, ep.deviceIndex), ep);
     }
-    for (const pending of this.pendingRefusalNotices.values()) {
+    for (const [key, pending] of this.pendingRefusalNotices) {
       const ep = open.get(pending.device);
       const backoff = ep?.refusalBackoff;
       if (ep?.since !== pending.since || !backoff) continue;
       if (backoff.attempts !== pending.attempts || backoff.retryAfter !== pending.retryAfter) {
         continue;
       }
-      this.notify(pending.notice);
+      matching.set(key, pending);
     }
-    this.pendingRefusalNotices.clear();
+    return matching;
   }
 
   private notify(params: NotificationParams): void {

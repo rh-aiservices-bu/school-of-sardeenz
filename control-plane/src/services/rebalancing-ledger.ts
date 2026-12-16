@@ -525,7 +525,12 @@ export class RebalancingLedger {
     fn: (draft: RebalancingLedgerState) => T | Promise<T>,
     now: Date,
   ): Promise<{ result: T; changed: boolean; persisted: boolean }> {
-    if (!this.isLeader()) throw ControlPlaneError.notLeader();
+    if (!this.isLeader()) {
+      // A lost verdict means the local copy is no longer this leader's to publish: drop it, so
+      // `isLoaded` tells every caller that nothing it holds may reach the shared ledger.
+      this.dropLocal();
+      throw ControlPlaneError.notLeader();
+    }
     if (!this.loaded) await this.load();
 
     const draft = structuredClone(this.local);
@@ -535,8 +540,12 @@ export class RebalancingLedger {
     if (changed) applyRetention(draft, now, this.config);
 
     if (changed || this.dirty) {
-      // The live verdict gates the write itself: a lease lost while `fn` ran must not land.
-      if (!this.isLeader()) throw ControlPlaneError.notLeader();
+      // The live verdict gates the write itself: a lease lost while `fn` ran must not land, and the
+      // dirty draft it produced must not stay publishable by a later mutation on this instance.
+      if (!this.isLeader()) {
+        this.dropLocal();
+        throw ControlPlaneError.notLeader();
+      }
       const payload = {
         v: LEDGER_FORMAT_VERSION,
         rev: this.persistedRev + 1,

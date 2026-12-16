@@ -1858,3 +1858,57 @@ describe('acceptance round 7 (#429)', () => {
     expect(JSON.stringify(notice?.[0])).toContain('after 30 s');
   });
 });
+
+describe('acceptance round 8 (#429)', () => {
+  it('a NOT_LEADER verdict drops the dirty copy, so its spent quota is never published silently', async () => {
+    let leader = true;
+    const s = setup({ leader: () => leader });
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // the episode and its PROPOSED record are shared
+    const id = (await s.recs())[0].id;
+
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // refused; the write fails -> dirty copy + held notice
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    // A mutation observes NOT_LEADER: the dirty copy it would have published goes with the epoch.
+    leader = false;
+    await expect(s.rebalancer.dismissRecommendation(id)).rejects.toMatchObject({
+      code: 'NOT_LEADER',
+    });
+
+    // The same instance reacquires leadership with no leadership-change reset sampled in between.
+    leader = true;
+    await s.rebalancer.dismissRecommendation(id);
+    const state = await s.rebalancer.readShared();
+    expect(state.recommendations.find((r) => r.id === id)?.status).toBe(S.DISMISSED);
+    expect(state.episodes[0]?.refusalNotified).toBeUndefined();
+    expect(state.episodes[0]?.refusalBackoff).toBeUndefined();
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+  });
+
+  it('a failed-write close prunes the held notice, and repeated cycles do not accumulate', async () => {
+    const s = setup();
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    const stash = (s.rebalancer as unknown as { pendingRefusalNotices: Map<string, unknown> })
+      .pendingRefusalNotices;
+
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      s.truth.push(ep('w1', 0, 60));
+      s.evalFn.mockRejectedValueOnce(new Error('set down'));
+      await s.rebalancer.evaluate(automatic); // refused; the write fails, so the notice is held
+      expect(stash.size).toBe(1);
+
+      s.truth.length = 0;
+      s.evalFn.mockRejectedValueOnce(new Error('set down'));
+      tick(30);
+      await s.rebalancer.evaluate(automatic); // the episode closes; this write fails too
+      expect(stash.size).toBe(0); // pruned with its episode, never left for a later write
+      tick(30);
+    }
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+  });
+});
