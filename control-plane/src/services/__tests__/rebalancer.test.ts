@@ -1912,3 +1912,64 @@ describe('acceptance round 8 (#429)', () => {
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
   });
 });
+
+describe('acceptance round 9 (#429)', () => {
+  it('a dismissal already mid-CAS when the leader changes publishes its notice, not a spent quota', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // the episode and its PROPOSED record are shared
+    const id = (await s.recs())[0].id;
+
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // refused; the write fails -> dirty copy + held notice
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    // Hold the dismissal's CAS, promote while it waits, then let the write land.
+    const realEval = s.evalFn.getMockImplementation();
+    if (!realEval) throw new Error('the fake Redis eval has no implementation');
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    s.evalFn.mockImplementationOnce(
+      async (_s: string, _n: number, k: string, expected: string, value: string) => {
+        await held;
+        return realEval(_s, _n, k, expected, value);
+      },
+    );
+    const dismissal = s.rebalancer.dismissRecommendation(id);
+    await new Promise((resolve) => setImmediate(resolve));
+    s.rebalancer.resetForLeadershipChange();
+    release();
+    await dismissal;
+
+    // The notice describes the backoff this write did put in the shared ledger: exactly one.
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+    const state = await s.rebalancer.readShared();
+    expect(state.recommendations.find((r) => r.id === id)?.status).toBe(S.DISMISSED);
+    expect(state.episodes[0]?.refusalNotified).toBe(true);
+    expect(state.episodes[0]?.refusalBackoff).toMatchObject({ attempts: 1 });
+  });
+
+  it('a leadership change emits nothing when the shared episode has no matching backoff', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory);
+    const id = (await s.recs())[0].id;
+
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // refused; the write fails, so the notice is held
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    s.rebalancer.resetForLeadershipChange(); // the stash survives, its claim does not
+    await s.rebalancer.dismissRecommendation(id); // persists; the shared episode carries no backoff
+    const state = await s.rebalancer.readShared();
+    expect(state.episodes).toHaveLength(1);
+    expect(state.episodes[0]?.refusalBackoff).toBeUndefined();
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+  });
+});
