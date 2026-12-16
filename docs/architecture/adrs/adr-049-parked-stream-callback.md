@@ -36,26 +36,29 @@ same episode.
    Everything else — every non-streaming request, on both surfaces — keeps today's contract
    untouched: it parks silently and answers its ordinary `503` before any byte.
 2. **Comments, never synthetic chunks.** The frames are `: sardeenz:waking <model>`, then
-   `: sardeenz:keepalive` on the configured cadence, and finally — while the runner's first
-   frame has not yet been spliced — `: sardeenz:error <code>` on a failure. The model field
+   `: sardeenz:keepalive` on the configured cadence, and finally — until the proxy accepts the
+   runner's response (point 4) — `: sardeenz:error <code>` on a failure. The model field
    _in the comment copy_ is whitelist-sanitised (`[A-Za-z0-9._:/-]`, everything else `?`,
    ADR-033) because the frame terminator is `\n` and the name is external input to a wire
-   format; the metric label (`sardeenz_proxy_parked_callback_total{result}` and
-   `sardeenz_proxy_requests_total{model}`) and the structured logs use the resolved model name
-   unchanged (`handlers.rs:579-580,605`).
+   format; `sardeenz_proxy_requests_total{model}` and the structured logs use the resolved model
+   name unchanged (`handlers.rs:239,584`), while `sardeenz_proxy_parked_callback_total{result}`
+   labels the outcome, not the model.
 3. **The cadence is one knob.** `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS`, default `5`; `0` disables
    the callback entirely and restores the silent-park/`503` contract. There is no separate
    `_ENABLED` boolean: the interval is the on/off switch.
-4. **Everything after the commit is a stream event, and the proxy comments only until the runner's
-   first frame.** A failure _before_ that frame — the wake trigger failing, the parking
-   deadline, an up-front refusal such as a dead endpoint set — is
+4. **Everything after the commit is a stream event, and the proxy comments only until it has
+   accepted the runner's response.** A failure _before_ acceptance — the wake trigger failing, the
+   parking deadline, an up-front refusal such as a dead endpoint set, or an answer that is not a
+   2xx `text/event-stream` with an identity `Content-Encoding` (point 6) — is
    `: sardeenz:error <code>` + close: never a second status code, never a spliced JSON body, never
    `data: [DONE]`. That includes failures that would have been admission `503`s, because the status
    is already on the wire. A pre-commit capacity peek was rejected as an option: it duplicates the
-   cap's source of truth and races it. Once the runner's own bytes have begun, there is no frame
-   the proxy can add without fabricating content: an upstream body error or an EOF truncates the
-   stream as it stands, with no comment, and a client must treat a close that does not end with
-   `data: [DONE]` as a failed turn (the dashboard's reader does).
+   cap's source of truth and races it. Once the response is accepted the proxy delegates its body
+   unchanged: an upstream body error or an EOF — including one on the very first body poll, before
+   any `data:` frame — truncates the stream as it stands, with no comment, and a client must treat
+   a close that does not end with `data: [DONE]` as a failed turn (the dashboard's reader does).
+   The boundary is acceptance, not the first frame: a 2xx `text/event-stream` answer can fail on
+   its first body read, and no comment can be added to a body the proxy has handed over.
 5. **Non-streaming parks keep the `503` contract unchanged**, byte for byte: the same `error.type`
    values (`parking_timeout`, `model_unavailable`, …) and the same envelope.
 6. **The proxy assumes a runner honouring `stream: true` answers `text/event-stream` with an
@@ -83,10 +86,11 @@ same episode.
   response's lifetime.
 - **SSE-aware intermediaries now see traffic every 5 s.** A gateway that buffers SSE remains a
   deployment concern — documented, not solved here.
-- **Clients that ignore comments lose nothing.** A failure **before** the runner's first frame
-  is a `: sardeenz:error <code>` comment + close; **after** it, a failure or EOF truncates the
-  stream without a comment, so a client must treat a close without `data: [DONE]` as a failed
-  turn. The dashboard's reader does exactly that.
+- **Clients that ignore comments lose nothing.** A failure **before the proxy accepts the runner's
+  response** is a `: sardeenz:error <code>` comment + close; **after** acceptance — even when no
+  `data:` frame has arrived yet — a failure or EOF truncates the stream without a comment, so a
+  client must treat a close without `data: [DONE]` as a failed turn. The dashboard's reader does
+  exactly that.
 - **A future "waking" progress channel could replace this**, at the cost of a second source of truth
   for the same state; the comments exist because they reuse the one response the proxy already
   writes.

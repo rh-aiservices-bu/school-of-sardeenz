@@ -19,7 +19,8 @@ use crate::error::ProxyError;
 
 /// First frame of every callback response, before the park future is polled at all.
 const WAKING_PREFIX: &str = ": sardeenz:waking ";
-/// Emitted every configured interval while parked; never after the runner's first frame.
+/// Emitted every configured interval while the park future is still pending; the forwarding step
+/// and the runner's stream emit none.
 const KEEPALIVE_FRAME: &[u8] = b": sardeenz:keepalive\n\n";
 /// Terminal frame of a failed callback; the stream then closes with no `data: [DONE]`.
 const ERROR_PREFIX: &str = ": sardeenz:error ";
@@ -116,19 +117,20 @@ fn is_sse_media_type(headers: &HeaderMap) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
-/// Absent, empty, or every comma-separated token is `identity` (the committed response carries
-/// no `Content-Encoding` header, so anything else would splice opaque bytes after the plain
-/// comments).
+/// Absent, empty, or every comma-separated token of **every** `Content-Encoding` field value is
+/// `identity` (the committed response carries no `Content-Encoding` header, so anything else
+/// would splice opaque bytes after the plain comments). `HeaderMap::get` would read only the
+/// first field — `Content-Encoding: identity` plus `Content-Encoding: gzip` would pass it — so
+/// every field value is checked.
 fn is_identity_encoding(headers: &HeaderMap) -> bool {
-    match headers.get(CONTENT_ENCODING) {
-        None => true,
-        Some(value) => value.to_str().is_ok_and(|v| {
+    headers.get_all(CONTENT_ENCODING).iter().all(|value| {
+        value.to_str().is_ok_and(|v| {
             v.split(',').all(|token| {
                 let t = token.trim();
                 t.is_empty() || t.eq_ignore_ascii_case("identity")
             })
-        }),
-    }
+        })
+    })
 }
 
 pub struct CallbackBody {
@@ -278,13 +280,23 @@ impl http_body::Body for CallbackBody {
                                     .headers()
                                     .get(CONTENT_TYPE)
                                     .and_then(|v| v.to_str().ok());
-                                let content_encoding = response
-                                    .headers()
-                                    .get(CONTENT_ENCODING)
-                                    .and_then(|v| v.to_str().ok());
                                 let is_sse = is_sse_media_type(response.headers());
                                 let is_identity = is_identity_encoding(response.headers());
                                 if !status.is_success() || !is_sse || !is_identity {
+                                    // Every field value, not just the first: the rejection can come
+                                    // from a later `Content-Encoding` value, and the log must name
+                                    // what the guard actually saw.
+                                    let encoding_values: Vec<_> = response
+                                        .headers()
+                                        .get_all(CONTENT_ENCODING)
+                                        .iter()
+                                        .map(|v| v.to_str().unwrap_or("<non-ascii>"))
+                                        .collect();
+                                    let content_encoding = if encoding_values.is_empty() {
+                                        "<none>".to_string()
+                                    } else {
+                                        encoding_values.join(", ")
+                                    };
                                     // The client learns only the fixed `upstream_error` code and
                                     // this outcome carries no `reason` series, so the status and
                                     // the headers exist server-side only. Never the runner's body
@@ -293,7 +305,7 @@ impl http_body::Body for CallbackBody {
                                         model = %this.model,
                                         status = status.as_u16(),
                                         content_type = content_type.unwrap_or("<none>"),
-                                        content_encoding = content_encoding.unwrap_or("<none>"),
+                                        content_encoding = %content_encoding,
                                         "parked stream: runner answered a non-SSE, non-success or encoded response"
                                     );
                                     this.stage = Stage::Terminal(this.upstream_error_frame());
@@ -671,6 +683,120 @@ mod tests {
             rendered.contains(r#"sardeenz_proxy_parked_callback_total{result="upstream_error"}"#),
             "expected the upstream_error outcome, got: {rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn every_content_encoding_field_is_checked_not_only_the_first() {
+        // A runner (or a front end in front of it) that sends `Content-Encoding` twice — the
+        // plaintext-marking `identity` first, then `gzip` — is still encoded. The committed
+        // response carries no `Content-Encoding`, so splicing the second field's bytes would put
+        // opaque gzip after the plaintext comments.
+
+        const GZIP_MAGIC: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x03\x00";
+
+        let recorder = prometheus_builder().build_recorder();
+        let mut response = Response::new(Body::from(GZIP_MAGIC));
+        response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        response.headers_mut().append(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        response.headers_mut().append(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+
+        let mut body = CallbackBody::new(
+            "m".to_string(),
+            Duration::from_secs(5),
+            Box::pin(async { Ok(()) }),
+            Box::pin(async move { Ok(response) }),
+            no_guards(),
+        );
+
+        // Mutation killed: `headers.get(CONTENT_ENCODING)`, which reads only the first field.
+        // That mutation accepts `identity` here, splices the gzip body after the waking comment
+        // and never emits `upstream_error`.
+        let mut collected = Vec::new();
+        metrics::with_local_recorder(&recorder, || {
+            collected.extend_from_slice(&next_frame(&mut body)); // waking
+            collected.extend_from_slice(&next_frame(&mut body)); // terminal
+            assert!(matches!(poll_frame(&mut body), Poll::Ready(None)));
+        });
+        let text = String::from_utf8(collected).expect("error comment is ASCII");
+        assert!(
+            text.contains(": sardeenz:error upstream_error\n\n"),
+            "a second encoded field must become upstream_error, got: {text:?}"
+        );
+        assert!(
+            !text.as_bytes().windows(2).any(|w| *w == GZIP_MAGIC[..2]),
+            "the gzip bytes must never reach the wire: {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_comma_list_of_encodings_is_checked_token_by_token() {
+        // One field, two codings: `Content-Encoding: identity, gzip` (RFC 9110 allows the list).
+        // Only an every-token check catches it.
+
+        const GZIP_MAGIC: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x03\x00";
+
+        let recorder = prometheus_builder().build_recorder();
+        let mut response = Response::new(Body::from(GZIP_MAGIC));
+        response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        response.headers_mut().insert(CONTENT_ENCODING, HeaderValue::from_static("identity, gzip"));
+
+        let mut body = CallbackBody::new(
+            "m".to_string(),
+            Duration::from_secs(5),
+            Box::pin(async { Ok(()) }),
+            Box::pin(async move { Ok(response) }),
+            no_guards(),
+        );
+
+        // Mutation killed: a predicate that inspects only the first comma-separated token
+        // (`v.split(',').next()`), which reads `identity` and accepts the gzip body.
+        let mut collected = Vec::new();
+        metrics::with_local_recorder(&recorder, || {
+            collected.extend_from_slice(&next_frame(&mut body)); // waking
+            collected.extend_from_slice(&next_frame(&mut body)); // terminal
+            assert!(matches!(poll_frame(&mut body), Poll::Ready(None)));
+        });
+        let text = String::from_utf8(collected).expect("error comment is ASCII");
+        assert!(
+            text.contains(": sardeenz:error upstream_error\n\n"),
+            "a later coding in the same field must become upstream_error, got: {text:?}"
+        );
+        assert!(
+            !text.as_bytes().windows(2).any(|w| *w == GZIP_MAGIC[..2]),
+            "the gzip bytes must never reach the wire: {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_identity_content_encoding_is_still_streamed() {
+        // The honest case: a runner that spells out `Content-Encoding: identity` is unencoded
+        // and must be spliced verbatim, not turned into an error.
+
+        let recorder = prometheus_builder().build_recorder();
+        let payload = "data: {\"a\":1}\n\ndata: [DONE]\n\n";
+        let mut response = Response::new(Body::from(payload));
+        response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        response.headers_mut().insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+
+        let mut body = CallbackBody::new(
+            "m".to_string(),
+            Duration::from_secs(5),
+            Box::pin(async { Ok(()) }),
+            Box::pin(async move { Ok(response) }),
+            no_guards(),
+        );
+
+        // Mutation killed: a guard that rejects whenever `Content-Encoding` is present at all.
+        // That mutation would replace this stream with `: sardeenz:error upstream_error`.
+        metrics::with_local_recorder(&recorder, || {
+            next_frame(&mut body); // waking
+            let mut collected = Vec::new();
+            while let Poll::Ready(Some(Ok(frame))) = poll_frame(&mut body) {
+                collected.extend_from_slice(&frame.into_data().expect("a data frame"));
+            }
+            assert_eq!(String::from_utf8(collected).unwrap(), payload);
+            assert!(matches!(poll_frame(&mut body), Poll::Ready(None)));
+        });
     }
 
     #[tokio::test]

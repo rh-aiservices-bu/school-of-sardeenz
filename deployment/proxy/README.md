@@ -57,11 +57,13 @@ accepting while live connections finish, bounded by an in-process deadline:
 period is a literal and can.
 
 Because the deadline is parking timeout plus a margin, a request parked on a wake always resolves
-first: it is either served or — for a **streaming** request whose failure happens before the runner's
-first frame — resolves as an `: sardeenz:error <code>` comment on the already-committed
-`200 text/event-stream` ([ADR-049](../../docs/architecture/adrs/adr-049-parked-stream-callback.md));
-once the runner's own frames have started, a failure or EOF truncates without a comment. Such a
-stream is therefore cut by the deadline only like any other long stream;
+first: it is either served or — for a **streaming** request whose failure happens at or before the
+proxy accepts the runner's response — resolves as an `: sardeenz:error <code>` comment on the
+already-committed `200 text/event-stream`
+([ADR-049](../../docs/architecture/adrs/adr-049-parked-stream-callback.md)); once that response is
+accepted its body is passed through unchanged, so a failure or EOF — even before any `data:` frame
+— truncates without a comment. Such a stream is therefore cut by the deadline only like any other
+long stream;
 `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default `5`, `0` disables the callback) sets its keepalive
 cadence. A non-streaming parked request returns its ordinary parking `503`. Requests still streaming
 when the deadline expires are **cut** — the process exits, the client sees a connection reset (not a

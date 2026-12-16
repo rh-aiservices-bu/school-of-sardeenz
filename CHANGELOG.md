@@ -14,11 +14,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with `: sardeenz:waking <model>`, repeats `: sardeenz:keepalive` every
   `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5 s, `0` turns the callback off and restores the
   old silent park), and then either carries the runner's tokens through to `data: [DONE]` or — when the failure
-  happens before the runner's first frame — closes with `: sardeenz:error <code>` (`model_unavailable`,
-  `parking_timeout`, `upstream_error`, …); a compressed runner body or a non-`text/event-stream`
-  answer that would have to be decoded is refused the same way, and a failure or EOF once the runner's
-  own frames have started truncates the stream without a comment — so a client must treat a close
-  without `data: [DONE]` as a failed turn, which the reader does. The committed stream holds only
+  happens at or before the proxy accepts the runner's response — closes with `: sardeenz:error <code>`
+  (`model_unavailable`, `parking_timeout`, `upstream_error`, …); a compressed runner body or a
+  non-`text/event-stream` answer that would have to be decoded is refused the same way, and not only
+  the first `Content-Encoding` field is checked. Once that response is accepted its body is passed
+  through as-is, so a failure or EOF — even before any `data:` frame — truncates the stream without a
+  comment, and a client must treat a close without `data: [DONE]` as a failed turn, which the reader does. The committed stream holds only
   the buffered-body budget until the request is handed off (an ordinary request dropped it at handler
   return; the callback releases it at the forward transition), not for the response's lifetime. Every
   outcome after the commit is a stream event, never a second status code. Comments are
