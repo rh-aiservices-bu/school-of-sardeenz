@@ -77,11 +77,12 @@ pool, so a retry could reuse the dead leader's socket, and neither retried at al
    — and the failure was a `NOT_LEADER` refusal, the loop therefore issues **one clamped
    final attempt** whenever at least the 50 ms floor plus the margin remains, sleeping
    `max(0, remaining − 5 s − margin)`: as late as the remainder funds and never later. Its
-   ceiling is whatever the formula above allows from the remainder — a full 5 s when the
-   schedule ended at 37 s (the attempt starts at 44 s at the 50 s default, so a leader
-   elected at 44.5 s answers), a clamped ~4.75 s when a slow fifth attempt refused at 44.25 s
-   and the attempt must go out at once, and as little as the 50 ms floor when the remainder
-   is nearly gone.
+   ceiling is whatever the formula above allows from the remainder: a full 5 s when the
+   schedule ended at 37 s (the attempt goes out at 44 s at the 50 s default), a clamped
+   ~4.75 s when a slow fifth attempt refused at 44.25 s and the attempt must go out at once,
+   and as little as the 50 ms floor when the remainder is nearly gone. The client tests script
+   a served answer on that attempt to prove it is issued and that its answer — not a BFF
+   timeout — is relayed; no test simulates an election.
 
    What that does and does not promise: a leader-gated `NOT_LEADER` refusal is retried until
    the budget is spent, so the call keeps trying past the 40 s leaderless bound for as long
@@ -128,7 +129,7 @@ pool, so a retry could reuse the dead leader's socket, and neither retried at al
   | Client                             | Attempt starts    | Final attempt                                                    | Bound on the total wait                                                                              |
   | ---------------------------------- | ----------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
   | BFF, `not-leader` on apply/dismiss | 0, 2, 7, 17, 37 s | one clamped attempt in the remainder (44 s, 5 s, at the default) | leader budget, 50 s by default (never exceeded)                                                      |
-  | BFF, any other call or class       | 0, 2, 7, 17 s     | none                                                             | 20 s of admission (`upstreamTimeoutMs`); an admitted attempt may run to its 5 s ceiling (≤22 s seen) |
+  | BFF, any other call or class       | 0, 2, 7, 17 s     | none                                                             | `upstreamTimeoutMs` of admission (20 s by default); the last admitted attempt may still run to its ≤5 s ceiling, so a call can end up to ~25 s after it started |
   | Proxy wake trigger                 | 0, 2, 7, 17, 37 s | none (its budget already exceeds the window)                     | parking budget, 120 s by default                                                                     |
 
   The two leader-gated rebalancing mutations compose their route disconnect signal with the same
