@@ -949,10 +949,11 @@ freeze also resets both gauges to `0`, and the first non-frozen tick re-evaluate
 - A refused automatic start (for example the target no longer fits) is retried after an exponentially
   growing delay — 30 s doubling to a 15 min cap, so at most 8 attempts in the first hour at the
   shipped 30 s tick. Each attempt logs one `system:rebalancer` audit line with the refusal and one
-  `Automatic move refused; backing off` line carrying `attempts` and `retryAfterMs`, and the
-  administrator gets one `Automatic move refused` warning per episode, not per attempt: a successful
-  start restarts the retry delay but does not re-arm the notice, and a notice waits for the backoff
-  it describes to reach the shared ledger.
+  `Automatic move refused; backing off` line carrying `attempts` and `retryAfterMs`. The
+  administrator gets one `Automatic move refused` warning per episode, not per attempt: it is raised
+  only for a backoff that reached the shared ledger (a route's own rejection never consumes it), a
+  successful start that supersedes an unannounced notice re-arms the episode's one notice, and a
+  closed episode drops a notice that was never announced.
 - In `advisory`, when the best decision for a device changes between ticks (the emptiest target
   changes, or a candidate becomes busy or enters a cooldown), the standing proposal expires and a new
   one is proposed, each with its own notification.

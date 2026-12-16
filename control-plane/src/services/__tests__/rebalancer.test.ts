@@ -1773,6 +1773,9 @@ describe('acceptance round 6 (#429)', () => {
     const episode = (await s.rebalancer.readShared()).episodes[0];
     expect(episode?.refusalBackoff).toBeUndefined(); // the held notice describes no shared backoff
     expect(episode?.refusalNotified).toBeUndefined(); // refunded in the same draft
+    const stash = (s.rebalancer as unknown as { pendingRefusalNotices: Map<string, unknown> })
+      .pendingRefusalNotices;
+    expect(stash.size).toBe(0); // superseded by the start, so nothing is left to emit
 
     // The started move fails while the pressure holds: the later refusal may warn after all.
     s.start.mockRejectedValue(EXISTING_REFUSAL);
@@ -1796,6 +1799,9 @@ describe('acceptance round 6 (#429)', () => {
     await s.rebalancer.evaluate(automatic); // the episode closes and this write lands
     expect(s.evalFn).toHaveBeenCalledTimes(2);
     expect((await s.rebalancer.readShared()).episodes).toEqual([]);
+    const stash = (s.rebalancer as unknown as { pendingRefusalNotices: Map<string, unknown> })
+      .pendingRefusalNotices;
+    expect(stash.size).toBe(0); // dropped, not merely suppressed
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
   });
 
@@ -1820,5 +1826,35 @@ describe('acceptance round 6 (#429)', () => {
     await s.rebalancer.evaluate(automatic);
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
     expect((await s.rebalancer.readShared()).episodes[0]?.refusalBackoff).toBeUndefined();
+  });
+});
+
+describe('acceptance round 7 (#429)', () => {
+  it('a rejected route keeps the pending notice for the mutation that publishes its backoff', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // a standing PROPOSED record on the device
+    const id = (await s.recs())[0].id;
+
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // 5b refused; the write fails, so the notice is held
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    // A routine rejection (404) discards only the route's own clone: the dirty draft — and the
+    // `refusalNotified` flag that spends the quota — stays publishable.
+    await expect(s.rebalancer.dismissRecommendation('no-such-id')).rejects.toMatchObject({
+      statusCode: 404,
+    });
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    // The next mutation publishes the same attempt-1 backoff, so the notice goes out with it.
+    await s.rebalancer.dismissRecommendation(id);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+    const notice = s.createNotification.mock.calls.find(
+      (c) => (c[0] as { title: string }).title === 'Automatic move refused',
+    );
+    expect(JSON.stringify(notice?.[0])).toContain('after 30 s');
   });
 });

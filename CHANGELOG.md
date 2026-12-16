@@ -2432,10 +2432,10 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   automatic start now backs off per episode instead of retrying every tick — 30 s doubling to a
   15 min cap, so at most 8 attempts and 8 `system:rebalancer` audit lines in the first hour against
   120 before — and the administrator gets one `Automatic move refused` warning per episode instead
-  of none (a successful start restarts the retry delay, not the notice, and the notice waits for the
-  backoff to reach the shared ledger); the backoff rides the shared episode, so a promoted leader
-  does not reset it, and a ledger written before the episode marker existed keeps an existing
-  dismissal in force on upgrade instead of proposing again.
+  of none (it is raised only for a backoff that reached the shared ledger, and a successful start
+  restarts the retry delay — re-arming the notice if it had not been announced yet); the backoff
+  rides the shared episode, so a promoted leader does not reset it, and a ledger written before the
+  episode marker existed keeps an existing dismissal in force on upgrade instead of proposing again.
   Step 5 no longer reuses a step-4 decision: a `no-target` computed under an exclusion the same tick
   lifted is not reused, so there is no false "no model could be relocated" warning, no false
   `no_target` count, and no burnt once-per-episode notice, at the cost of one `policy.decide` per

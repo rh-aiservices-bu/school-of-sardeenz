@@ -164,7 +164,8 @@ export class Rebalancer implements RebalancerTickStep {
    * `${device}|${since}`. At most one per episode, always describing that episode's newest
    * unannounced refusal, and emitted only when the shared episode carries exactly that
    * `refusalBackoff` (`flushRefusalNotices`). Cleared on a leadership change and whenever a mutation
-   * throws, since then this leader's epoch or its draft is gone.
+   * discards this leader's epoch or local copy — never for a route's own 404/409, which leaves the
+   * dirty draft (and the flag that spends the quota) publishable by the next mutation.
    */
   private readonly pendingRefusalNotices = new Map<string, StashEntry>();
   /** undefined = not yet derived this leadership epoch. */
@@ -657,9 +658,10 @@ export class Rebalancer implements RebalancerTickStep {
     try {
       ({ persisted } = await mutation);
     } catch (error) {
-      // Any throw means this leader's epoch is over or its draft is gone: nothing it staged (or held
-      // from an earlier mutation) may be replayed.
-      this.pendingRefusalNotices.clear();
+      // Only a discarded epoch takes the stash with it: a rejection from inside the callback leaves
+      // the dirty draft — and the `refusalNotified`/`refusalBackoff` the notice describes — for the
+      // next mutation to publish and announce.
+      if (this.isDiscardedEpoch(error)) this.pendingRefusalNotices.clear();
       throw error;
     }
 
@@ -761,7 +763,7 @@ export class Rebalancer implements RebalancerTickStep {
         return structuredClone(r);
       }, now));
     } catch (err) {
-      this.pendingRefusalNotices.clear();
+      if (this.isDiscardedEpoch(err)) this.pendingRefusalNotices.clear();
       if (!started) throw err; // start() itself refused (or nothing ran): the contract's "nothing moved"
       // The move is running but the record could not be committed (lost leadership, CAS conflict,
       // ...). A retryable 503 would lie ("nothing moved"), so surface a non-retryable 500.
@@ -814,7 +816,7 @@ export class Rebalancer implements RebalancerTickStep {
         return structuredClone(r);
       }, now));
     } catch (error) {
-      this.pendingRefusalNotices.clear();
+      if (this.isDiscardedEpoch(error)) this.pendingRefusalNotices.clear();
       throw error;
     }
     // This route's write can be the one that shares a dirty refusal episode (see the tick).
@@ -844,12 +846,25 @@ export class Rebalancer implements RebalancerTickStep {
   }
 
   /**
-   * Emit a pending notice only when the shared ledger carries exactly the refusal it describes: the
+   * True when a failed mutation discarded this leader's local copy — a lost leader verdict or a
+   * ledger CAS conflict — so the `refusalNotified`/`refusalBackoff` fields a pending notice describes
+   * went with it. A callback rejection (a route's 404/409) rejects only the new draft: the earlier
+   * dirty copy, and the quota it spends, remain publishable.
+   */
+  private isDiscardedEpoch(error: unknown): boolean {
+    if (!this.deps.ledger.isLoaded) return true;
+    return error instanceof ControlPlaneError && error.code === 'NOT_LEADER';
+  }
+
+  /**
+   * Emit a pending notice only when the shared ledger carries exactly the refusal it describes — the
    * same open episode (device and `since`) whose `refusalBackoff` has the entry's `attempts` and
-   * `retryAfter`, then drop that entry. A successful start clears the backoff and an episode close
-   * drops the episode, so both make an unannounced refusal moot; a later refusal replaces the
-   * backoff, so a stale entry no longer matches. Guarantee: at most one notice per episode, always
-   * describing the backoff the shared ledger holds.
+   * `retryAfter` — and drop every other entry: emission is one shot. A continuing refusal run has
+   * already refreshed its entry in this same mutation, a successful start refunded and deleted its
+   * key, and an episode that closed or was superseded can never match again, so a mismatch means
+   * nothing current is pending. Guarantee: at most one notice per eligible refusal run and episode,
+   * always describing the backoff the shared ledger holds; a successful start that supersedes an
+   * unannounced notice re-arms the episode's one notice; a close drops it.
    */
   private flushRefusalNotices(): void {
     if (this.pendingRefusalNotices.size === 0) return;
@@ -857,16 +872,16 @@ export class Rebalancer implements RebalancerTickStep {
     for (const ep of this.deps.ledger.snapshot().episodes) {
       open.set(deviceKey(ep.workerId, ep.deviceIndex), ep);
     }
-    for (const [key, pending] of this.pendingRefusalNotices) {
+    for (const pending of this.pendingRefusalNotices.values()) {
       const ep = open.get(pending.device);
       const backoff = ep?.refusalBackoff;
-      if (!ep || ep.since !== pending.since || !backoff) continue;
+      if (ep?.since !== pending.since || !backoff) continue;
       if (backoff.attempts !== pending.attempts || backoff.retryAfter !== pending.retryAfter) {
         continue;
       }
       this.notify(pending.notice);
-      this.pendingRefusalNotices.delete(key);
     }
+    this.pendingRefusalNotices.clear();
   }
 
   private notify(params: NotificationParams): void {

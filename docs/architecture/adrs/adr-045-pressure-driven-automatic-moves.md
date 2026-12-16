@@ -130,8 +130,10 @@ place to add further operator-selectable policies.
    shipped tick (30 s) and doubles to a 15 min cap, so the refusals of a persistent determinism cost
    at most 8 attempts in the first hour and 100 in the first day. The backoff lives on the shared
    episode, so a promoted leader does not reset it, and the administrator is notified once per
-   episode, never once per attempt: a successful start restarts the delay but does not re-arm the
-   notice. A refusal is never a stop. A move that starts and fails is
+   episode, never once per attempt: the notice is raised only for a backoff the shared ledger holds,
+   a successful start that supersedes an unannounced notice re-arms that episode's one notice (the
+   delay itself restarts at 30 s), and a closed episode drops a notice that was never announced. A
+   refusal is never a stop. A move that starts and fails is
    cleaned up by the existing transaction with the source still serving;
    the model/target-device pair enters a cooldown, and a run of consecutive failures of
    balancer-initiated moves (administrator-applied moves do not count) opens a breaker that
