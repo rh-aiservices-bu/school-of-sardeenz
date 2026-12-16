@@ -132,7 +132,15 @@ blanket `upgrade`, then the purge), the two publish workflows pass `no-cache-fil
 refresh re-runs on every publish rather than being served from the layer cache, and
 [ADR-048](docs/architecture/adrs/adr-048-build-time-security-updates.md) amends ADR-030's provenance
 claim — the 51 fixable Debian findings per image are zero, and #351 closed on the published
-`libpam 1.5.2-6+deb12u3`. Next: **M32 → M33 → M34** in that order (M32 and M33 both edit
+`libpam 1.5.2-6+deb12u3`. **#465 "Wake on a parked stream and Playground retention"** merged to `dev`
+as `7cc015a` (PR #466) with
+[ADR-049](docs/architecture/adrs/adr-049-parked-stream-callback.md): a `"stream": true` chat
+completion sent to a sleeping or starting model is answered at once with `200 text/event-stream` —
+`: sardeenz:waking <model>`, a keepalive every `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5 s,
+`0` disables), then the runner's tokens or a terminal `: sardeenz:error <code>` — while a
+non-streaming request keeps the silent park and `503`, and the Playground keeps its pane and history
+across a model's transient states instead of deleting them on the next list poll. Next:
+**M32 → M33 → M34** in that order (M32 and M33 both edit
 `reconciliation.ts` and must not run concurrently); #352 (distroless base) and #356 (accepted-risk
 CVE row) stay open as re-entry triggers, joined by #461 (guard the workflows' cache bypass) and #462
 (npm `semver` advisory), plus the vLLM/MLServer SIF republishes and the cluster-gated proofs recorded
