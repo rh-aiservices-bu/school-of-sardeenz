@@ -106,6 +106,8 @@ export interface RebalancerTickStep {
 
 type NotificationParams = Parameters<NotificationService['createNotification']>[0];
 type StateData = { recommendationId?: string; workerId?: string; deviceIndex?: number };
+/** A refusal notice waiting for its episode's state to reach the shared ledger. */
+type PendingRefusalNotice = { device: string; since: string; notice: NotificationParams };
 
 const { PROPOSED, APPLYING, APPLIED, FAILED, DISMISSED, EXPIRED } = RebalanceRecommendationStatus;
 const Reason = RebalanceStateChangedReason;
@@ -138,6 +140,13 @@ export class Rebalancer implements RebalancerTickStep {
   private readonly detector: PressureDetector;
   private readonly policy: RebalancePolicy;
   private readonly finishes = new Map<string, { success: boolean; message: string | undefined }>();
+  /**
+   * Refusal notices whose ledger write has not persisted yet, keyed by device and episode `since`.
+   * Emitted by the mutation (tick or route) that shares their episode's state, never replayed after
+   * a leadership change, and dropped whenever the ledger discards the local copy those notices
+   * describe (`dropStashedNoticesIfDiscarded`).
+   */
+  private readonly pendingRefusalNotices = new Map<string, PendingRefusalNotice>();
   /** undefined = not yet derived this leadership epoch. */
   private breakerOpen: boolean | undefined;
 
@@ -154,6 +163,9 @@ export class Rebalancer implements RebalancerTickStep {
   resetForLeadershipChange(): void {
     this.detector.reset();
     this.deps.ledger.invalidate();
+    // A promoted leader never observed the attempts a stashed notice describes, and its own later
+    // refusal is the first shared one.
+    this.pendingRefusalNotices.clear();
     this.breakerOpen = undefined;
     rebalancePressuredDevices.set(0);
     rebalanceBreakerOpen.set(0);
@@ -223,7 +235,7 @@ export class Rebalancer implements RebalancerTickStep {
       );
     };
 
-    await this.deps.ledger.mutate(async (draft) => {
+    const mutation = this.deps.ledger.mutate(async (draft) => {
       // Phase A: every fallible read, before any start() call.
       const applying = draft.recommendations.filter((r) => r.status === APPLYING);
       const settleInputs: Array<{
@@ -340,6 +352,7 @@ export class Rebalancer implements RebalancerTickStep {
           remedy: prev?.remedy ?? 'pending',
           noTargetNotified: prev?.noTargetNotified ?? false,
           ...(prev?.refusalBackoff ? { refusalBackoff: prev.refusalBackoff } : {}),
+          ...(prev?.refusalNotified === true ? { refusalNotified: true } : {}),
           ...(prev?.dismissedRecordId ? { dismissedRecordId: prev.dismissedRecordId } : {}),
         };
       });
@@ -454,16 +467,24 @@ export class Rebalancer implements RebalancerTickStep {
             attempts,
             retryAfter: new Date(now.getTime() + delayMs).toISOString(),
           };
-          // One notice per refusal run, not per attempt: the field was absent before this attempt.
-          if (attempts === 1) {
-            effects.push(() =>
-              this.notify({
+          // One notice per episode, not per attempt: a successful start clears the retry delay but
+          // not this flag, so a later refusal in the same episode stays silent. The notice is queued
+          // apart from `effects` because it describes shared episode state: `flushRefusalNotices`
+          // emits it in whichever mutation (this tick, or a route that re-persists the dirty draft)
+          // first reaches Redis.
+          if (!ep.refusalNotified) {
+            ep.refusalNotified = true;
+            const device = deviceKey(ep.workerId, ep.deviceIndex);
+            this.pendingRefusalNotices.set(`${device}|${ep.since}`, {
+              device,
+              since: ep.since,
+              notice: {
                 title: 'Automatic move refused',
                 description: `Move ${rec.modelName} → ${rec.target.workerId} GPU ${rec.target.deviceIndices.join(', ')} was refused (${code}: ${String(reason)}); the next attempt is due after ${Math.round(delayMs / 1000)} s`,
                 variant: 'warning',
                 source: { type: 'model', name: rec.modelName },
-              }),
-            );
+              },
+            });
           }
           this.deps.logger.info(
             {
@@ -599,8 +620,16 @@ export class Rebalancer implements RebalancerTickStep {
         }
       }
     }, now);
+    let persisted: boolean;
+    try {
+      ({ persisted } = await mutation);
+    } catch (error) {
+      this.dropStashedNoticesIfDiscarded();
+      throw error;
+    }
 
     // After the (single) write: side effects, breaker transition, gauges.
+    if (persisted) this.flushRefusalNotices();
     for (const run of effects) run();
     for (const [reason, { data, message }] of reasons) this.publish(reason, data, message, nowIso);
 
@@ -663,8 +692,9 @@ export class Rebalancer implements RebalancerTickStep {
     // Set once `start()` has resolved: from then on the move exists and cannot be undone.
     let started: { replacementInstanceId: string; modelName: string } | undefined;
     let result: RebalanceRecommendation;
+    let persisted = false;
     try {
-      ({ result } = await this.deps.ledger.mutate(async (draft) => {
+      ({ result, persisted } = await this.deps.ledger.mutate(async (draft) => {
         const r = draft.recommendations.find((x) => x.id === id);
         if (!r) throw ControlPlaneError.rebalanceRecommendationNotFound(id);
         if (r.status !== PROPOSED) throw ControlPlaneError.recommendationNotProposed(id, r.status);
@@ -695,6 +725,7 @@ export class Rebalancer implements RebalancerTickStep {
         return structuredClone(r);
       }, now));
     } catch (err) {
+      this.dropStashedNoticesIfDiscarded();
       if (!started) throw err; // start() itself refused (or nothing ran): the contract's "nothing moved"
       // The move is running but the record could not be committed (lost leadership, CAS conflict,
       // ...). A retryable 503 would lie ("nothing moved"), so surface a non-retryable 500.
@@ -711,6 +742,9 @@ export class Rebalancer implements RebalancerTickStep {
       );
       throw ControlPlaneError.rebalanceMoveStartedRecordNotUpdated(started.replacementInstanceId);
     }
+    // This route's write can be the one that shares a dirty refusal episode; announce it here so the
+    // notice and the flag land in the same call.
+    if (persisted) this.flushRefusalNotices();
     this.publish(
       Reason.recommendation_updated,
       { recommendationId: id },
@@ -726,19 +760,28 @@ export class Rebalancer implements RebalancerTickStep {
    */
   async dismissRecommendation(id: string): Promise<RebalanceRecommendation> {
     const now = this.now();
-    const { result } = await this.deps.ledger.mutate((draft) => {
-      const r = draft.recommendations.find((x) => x.id === id);
-      if (!r) throw ControlPlaneError.rebalanceRecommendationNotFound(id);
-      if (r.status !== PROPOSED) throw ControlPlaneError.recommendationNotProposed(id, r.status);
-      r.status = DISMISSED;
-      r.updatedAt = now.toISOString();
-      const ep = draft.episodes.find(
-        (e) => deviceKey(e.workerId, e.deviceIndex) === recordDeviceKey(r),
-      );
-      // No episode: nothing to suppress, and the record is still dismissed.
-      if (ep) ep.dismissedRecordId = r.id;
-      return structuredClone(r);
-    }, now);
+    let result: RebalanceRecommendation;
+    let persisted: boolean;
+    try {
+      ({ result, persisted } = await this.deps.ledger.mutate((draft) => {
+        const r = draft.recommendations.find((x) => x.id === id);
+        if (!r) throw ControlPlaneError.rebalanceRecommendationNotFound(id);
+        if (r.status !== PROPOSED) throw ControlPlaneError.recommendationNotProposed(id, r.status);
+        r.status = DISMISSED;
+        r.updatedAt = now.toISOString();
+        const ep = draft.episodes.find(
+          (e) => deviceKey(e.workerId, e.deviceIndex) === recordDeviceKey(r),
+        );
+        // No episode: nothing to suppress, and the record is still dismissed.
+        if (ep) ep.dismissedRecordId = r.id;
+        return structuredClone(r);
+      }, now));
+    } catch (error) {
+      this.dropStashedNoticesIfDiscarded();
+      throw error;
+    }
+    // This route's write can be the one that shares a dirty refusal episode (see the tick).
+    if (persisted) this.flushRefusalNotices();
     recordRebalanceOutcome(result.trigger.signal, 'dismissed');
     this.publish(
       Reason.recommendation_updated,
@@ -750,6 +793,33 @@ export class Rebalancer implements RebalancerTickStep {
   }
 
   // ---------------------------------------------------------------------------------------------
+
+  /**
+   * A discarded local copy (leadership lost, CAS conflict) takes the stash with it: the notices
+   * describe `refusalNotified`/`refusalBackoff` fields that copy held, and a later write would share
+   * neither. A mutation whose callback merely threw keeps the copy, so the stash survives. Called on
+   * every mutation that can discard the copy: the tick, apply and dismiss.
+   */
+  private dropStashedNoticesIfDiscarded(): void {
+    if (!this.deps.ledger.isLoaded) this.pendingRefusalNotices.clear();
+  }
+
+  /**
+   * Emit the refusal notices whose episode state this leader has now persisted, and drop them. A
+   * notice is dropped with its episode: the stash is keyed by device and `since`, so an episode that
+   * closed (or reopened on the same device) never inherits an earlier one's notice.
+   */
+  private flushRefusalNotices(): void {
+    if (this.pendingRefusalNotices.size === 0) return;
+    const openSince = new Map<string, string>();
+    for (const ep of this.deps.ledger.snapshot().episodes) {
+      openSince.set(deviceKey(ep.workerId, ep.deviceIndex), ep.since);
+    }
+    for (const pending of this.pendingRefusalNotices.values()) {
+      if (openSince.get(pending.device) === pending.since) this.notify(pending.notice);
+    }
+    this.pendingRefusalNotices.clear();
+  }
 
   private notify(params: NotificationParams): void {
     const { notifications } = this.deps;

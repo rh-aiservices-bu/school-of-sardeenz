@@ -51,6 +51,11 @@ const tick = (secs: number): void => {
 };
 const dk = (w: string, i: number): string => `${w}:${i}`;
 
+/** A deterministic refusal from `moveInitiation.start` (the shape `move-initiation.ts` throws). */
+const EXISTING_REFUSAL = new ControlPlaneError(409, 'INVALID_STATE', 'busy', {
+  reason: 'move-in-progress',
+});
+
 function fakeRedis() {
   const store = new Map<string, string>();
   const get = vi.fn((k: string) => Promise.resolve(store.get(k) ?? null));
@@ -640,7 +645,7 @@ describe('step 5 automatic', () => {
     expect(s.start).toHaveBeenCalledTimes(3);
   });
 
-  it('one refusal notifies once per refusal run and publishes no new reason', async () => {
+  it('one refusal notifies once per episode and publishes no new reason', async () => {
     const s = setup();
     s.truth.push(ep('w1', 0));
     s.decisions.set('w1:0', move('a', 'w1', 0));
@@ -1473,5 +1478,269 @@ describe('round-1 review fixes (#421)', () => {
       expect(s.start).toHaveBeenCalledTimes(1);
       expect((await s.recs())[0]?.status).toBe(S.APPLYING);
     });
+  });
+});
+
+describe('acceptance round 3 (#429)', () => {
+  const dismissedRecord = (id: string, createdAt: string): RebalanceRecommendation => ({
+    id,
+    status: S.DISMISSED,
+    createdAt,
+    updatedAt: createdAt,
+    mode: RebalanceRecommendationMode.advisory,
+    trigger: {
+      signal: RebalanceSignal.device_memory,
+      workerId: 'w1',
+      deviceIndex: 0,
+      usedBytes: 9,
+      totalBytes: 10,
+      thresholdPercent: 80,
+      releaseTargetPercent: 70,
+    },
+    modelName: 'a',
+    sourceInstanceId: 'a-i',
+    footprintBytes: 5,
+    sufficient: true,
+    target: { workerId: 'w9', deviceIndices: [0] },
+  });
+
+  it('a refusal after a successful start in the same episode warns once and restarts the delay at 30 s', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    s.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+
+    const t0 = clock.getTime();
+    await s.rebalancer.evaluate(automatic); // attempt 1: refused -> one notice, retry due at +30 s
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+    expect((await s.rebalancer.readShared()).episodes[0]).toMatchObject({
+      refusalBackoff: { attempts: 1, retryAfter: new Date(t0 + 30_000).toISOString() },
+      refusalNotified: true,
+    });
+
+    tick(30);
+    await s.rebalancer.evaluate(automatic); // attempt 2: starts, which clears the delay only
+    expect(s.start).toHaveBeenCalledTimes(2);
+    const started = (await s.rebalancer.readShared()).episodes[0];
+    expect(started?.refusalBackoff).toBeUndefined();
+    expect(started?.refusalNotified).toBe(true);
+    expect((await s.recs())[0]?.status).toBe(S.APPLYING);
+
+    // The started move fails while the source keeps serving: the same episode is refused again.
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.finishMove('a', false);
+    tick(30);
+    await s.rebalancer.evaluate(automatic);
+    expect(s.start).toHaveBeenCalledTimes(3);
+    // The retry delay restarts from the base, and the episode's one notice is not repeated.
+    expect(s.logger.info).toHaveBeenCalledTimes(2);
+    expect(s.logger.info.mock.calls[1]?.[0]).toMatchObject({ attempts: 1, retryAfterMs: 30_000 });
+    expect((await s.rebalancer.readShared()).episodes[0]).toMatchObject({
+      refusalBackoff: { attempts: 1, retryAfter: new Date(clock.getTime() + 30_000).toISOString() },
+      refusalNotified: true,
+    });
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+  });
+
+  it("a pre-#429 ledger's dismissal is in force on the first tick after the upgrade", async () => {
+    const s = setup();
+    const at = new Date(clock.getTime() - 400_000).toISOString();
+    const dismissed = dismissedRecord('00000000-0000-4000-8000-0000000000aa', at);
+    // The previous version wrote the record status, not the episode marker (the field did not exist).
+    s.store.set(
+      KEY,
+      JSON.stringify({ v: 1, rev: 1, episodes: [ep('w1', 0, 500)], recommendations: [dismissed] }),
+    );
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory);
+    const state = await s.rebalancer.readShared();
+    expect(state.recommendations).toHaveLength(1); // nothing proposed on top of the dismissal
+    expect(state.recommendations[0]?.status).toBe(S.DISMISSED);
+    expect(state.episodes).toHaveLength(1);
+    expect(state.episodes[0]?.dismissedRecordId).toBe(dismissed.id);
+    expect(toPressuredDevice(state.episodes[0], state.recommendations)).toMatchObject({
+      remedy: 'dismissed',
+      recommendationId: dismissed.id,
+    });
+    // Deriving the marker never rewrites the record or needs a write of its own.
+    expect(s.evalFn).not.toHaveBeenCalled();
+  });
+
+  it('a retained dismissal from an earlier episode derives nothing, so a fresh episode proposes', async () => {
+    const s = setup();
+    const stale = dismissedRecord(
+      '00000000-0000-4000-8000-0000000000bb',
+      new Date(clock.getTime() - 400_000).toISOString(),
+    );
+    // The open episode began after that dismissal was made; the row is a retained terminal record.
+    s.store.set(
+      KEY,
+      JSON.stringify({ v: 1, rev: 1, episodes: [ep('w1', 0, 300)], recommendations: [stale] }),
+    );
+    s.truth.push(ep('w1', 0, 300));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory);
+    const state = await s.rebalancer.readShared();
+    expect(state.episodes[0]?.dismissedRecordId).toBeUndefined();
+    expect(state.recommendations.some((r) => r.status === S.PROPOSED)).toBe(true);
+  });
+
+  it('a refusal whose write did not persist is announced by the next persisted tick, exactly once', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+
+    await s.rebalancer.evaluate(automatic); // the backoff stays in this process's dirty draft
+    expect(s.start).toHaveBeenCalledTimes(1);
+    expect(s.logger.info).toHaveBeenCalledTimes(1);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    tick(30);
+    await s.rebalancer.evaluate(automatic); // the write lands now: the notice is honest, once
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+    // It is the first attempt's notice (30 s), not a fresh one for the second refusal (60 s).
+    expect(JSON.stringify(s.createNotification.mock.calls[0]?.[0])).toContain('after 30 s');
+    expect(s.logger.info).toHaveBeenCalledTimes(2);
+    expect(s.logger.info.mock.calls[1]?.[0]).toMatchObject({ attempts: 2, retryAfterMs: 60_000 });
+  });
+
+  it('a stashed refusal notice is never replayed by a promoted leader', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    // The new leader never observed that attempt: the stashed notice dies with the old epoch.
+    s.rebalancer.resetForLeadershipChange();
+    s.truth.length = 0;
+    tick(30);
+    await s.rebalancer.evaluate(automatic);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+  });
+
+  it('a route mutation that persists the dirty episode emits the stashed notice in the same call', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // a standing PROPOSED record on the device
+    const id = (await s.recs())[0].id;
+
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // 5b refused; the write fails, so the notice is stashed
+    expect(s.start).toHaveBeenCalledTimes(1);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    // The dismissal route's write is the first that reaches Redis: it shares `refusalNotified`, so
+    // it must emit the notice in the same call rather than leave it to a later tick.
+    await s.rebalancer.dismissRecommendation(id);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+    const state = await s.rebalancer.readShared();
+    expect(state.episodes[0]).toMatchObject({ refusalNotified: true, dismissedRecordId: id });
+    expect(state.recommendations.find((r) => r.id === id)?.status).toBe(S.DISMISSED);
+
+    // Nothing is left to replay, by this leader or a promoted one.
+    s.rebalancer.resetForLeadershipChange();
+    tick(30);
+    await s.rebalancer.evaluate(automatic);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+  });
+
+  it('a notice is not carried into a reopened episode on the same device', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // refused; the write fails -> stashed for this episode
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    s.truth.length = 0;
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    tick(30);
+    await s.rebalancer.evaluate(automatic); // the episode closes, still unshared
+
+    // A fresh episode on the same device with a different `since` reaches no start, and the tick
+    // persists: the stale notice belongs to the closed episode and must not surface now.
+    s.decisions.set('w1:0', noTarget('w1', 0));
+    const fresh = ep('w1', 0, 60);
+    s.truth.push(fresh);
+    tick(30);
+    await s.rebalancer.evaluate(automatic);
+    const state = await s.rebalancer.readShared();
+    expect(state.episodes[0]?.since).toBe(fresh.since);
+    expect(s.evalFn).toHaveBeenCalledTimes(3); // the reopen tick's write landed
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+  });
+
+  it('a discarded mutation (CAS conflict) drops a stashed refusal notice with the draft', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // the write failed: the notice is stashed
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    s.evalFn.mockResolvedValueOnce(0); // another writer bumped rev: the draft is discarded
+    await expect(s.rebalancer.evaluate(automatic)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+
+    tick(30);
+    await s.rebalancer.evaluate(automatic); // a fresh first refusal, on shared state
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+  });
+});
+
+describe('acceptance round 5 (#429)', () => {
+  async function staged(): Promise<ReturnType<typeof setup> & { id: string }> {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // a standing PROPOSED record and its episode, persisted
+    const id = (await s.recs())[0].id;
+    s.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // 5b refused; the write fails, so the notice is stashed
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    return { ...s, id };
+  }
+
+  it('a dismissal whose CAS fails drops the stashed notice with the discarded draft', async () => {
+    const s = await staged();
+    s.evalFn.mockResolvedValueOnce(0); // another writer bumped rev: the draft is discarded
+    await expect(s.rebalancer.dismissRecommendation(s.id)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+
+    // The stash described `refusalNotified`/`refusalBackoff` on a copy that no longer exists: the
+    // next write that persists emits no notice, because the shared episode never got the flag.
+    await s.rebalancer.dismissRecommendation(s.id);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    const state = await s.rebalancer.readShared();
+    expect(state.recommendations.find((r) => r.id === s.id)?.status).toBe(S.DISMISSED);
+    expect(state.episodes[0]?.refusalNotified).toBeUndefined();
+  });
+
+  it('an apply whose CAS fails drops the stashed notice with the discarded draft', async () => {
+    const s = await staged();
+    s.evalFn.mockResolvedValueOnce(0); // CAS conflict after `start()` resolved
+    await expect(s.rebalancer.applyRecommendation(s.id, 'alice', 'req-1')).rejects.toMatchObject({
+      statusCode: 500,
+      code: 'INTERNAL_ERROR',
+    });
+
+    await s.rebalancer.applyRecommendation(s.id, 'alice', 'req-2'); // the next write that persists
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    const state = await s.rebalancer.readShared();
+    expect(state.recommendations.find((r) => r.id === s.id)?.status).toBe(S.APPLYING);
+    expect(state.episodes[0]?.refusalNotified).toBeUndefined();
   });
 });

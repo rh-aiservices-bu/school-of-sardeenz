@@ -931,8 +931,9 @@ The mode cannot be read, so the balancer is **frozen**: it proposes, starts and 
 keeps its episodes, proposals, dismissals and debounce counts; moves already running still settle.
 `GET` and `PUT` on the rebalancing routes answer `503 DATABASE_ERROR` and the mode gauge reads `off`.
 The store's own failure is logged once at onset (`Settings store unreachable`) and once at recovery
-(`Settings store reachable again`), while each affected tick still logs exactly one
-`Reconciliation step failed` (`step: refreshRebalanceMode`) and increments
+(`Settings store reachable again`) per read path — the API and the tick are tracked separately, so an
+outage touched through both reports one pair for each, by design — while each affected tick still logs
+exactly one `Reconciliation step failed` (`step: refreshRebalanceMode`) and increments
 `SardeenzControlPlaneReconciliationErrors`. When Postgres is back the next tick resumes with the
 stored mode. Side effects of the freeze: both the breaker gauge and the pressured-devices gauge keep
 their last evaluated value, a breaker whose state changes during the freeze is not announced while
@@ -949,7 +950,9 @@ freeze also resets both gauges to `0`, and the first non-frozen tick re-evaluate
   growing delay — 30 s doubling to a 15 min cap, so at most 8 attempts in the first hour at the
   shipped 30 s tick. Each attempt logs one `system:rebalancer` audit line with the refusal and one
   `Automatic move refused; backing off` line carrying `attempts` and `retryAfterMs`, and the
-  administrator gets one `Automatic move refused` warning per refusal run, not per attempt.
+  administrator gets one `Automatic move refused` warning per episode, not per attempt: a successful
+  start restarts the retry delay but does not re-arm the notice, and a notice waits for the backoff
+  it describes to reach the shared ledger.
 - In `advisory`, when the best decision for a device changes between ticks (the emptiest target
   changes, or a candidate becomes busy or enters a cooldown), the standing proposal expires and a new
   one is proposed, each with its own notification.

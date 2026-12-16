@@ -12,6 +12,7 @@ import {
   currentRecordFor,
   deriveBreaker,
   deriveCooldowns,
+  deriveDismissalMarkers,
   listView,
   parseLedger,
   RebalancingLedger,
@@ -181,7 +182,8 @@ describe('mutate', () => {
   it('no change -> no eval (zero writes)', async () => {
     const { ledger, evalFn } = build();
     const r = await ledger.mutate(() => 7, NOW);
-    expect(r).toEqual({ result: 7, changed: false });
+    // Nothing to write: the state it describes is already shared.
+    expect(r).toEqual({ result: 7, changed: false, persisted: true });
     expect(evalFn).not.toHaveBeenCalled();
   });
 
@@ -200,19 +202,23 @@ describe('mutate', () => {
     const { ledger } = build();
     const retryAfter = new Date(NOW.getTime() + 30_000).toISOString();
     await ledger.mutate((d) => {
-      d.episodes.push(episode({ refusalBackoff: { attempts: 1, retryAfter } }));
+      d.episodes.push(
+        episode({ refusalBackoff: { attempts: 1, retryAfter }, refusalNotified: true }),
+      );
       d.episodes.push(episode({ deviceIndex: 1, dismissedRecordId: 'r-1' }));
     }, NOW);
     ledger.invalidate(); // the next mutation loads the stored value back
     const { result } = await ledger.mutate((d) => structuredClone(d.episodes), NOW);
     expect(result).toMatchObject([
-      { refusalBackoff: { attempts: 1, retryAfter } },
+      { refusalBackoff: { attempts: 1, retryAfter }, refusalNotified: true },
       { deviceIndex: 1, dismissedRecordId: 'r-1' },
     ]);
     const shared = await ledger.readShared();
     expect(shared.episodes).toMatchObject(result ?? []);
     expect(shared.episodes[0]?.refusalBackoff).toEqual({ attempts: 1, retryAfter });
+    expect(shared.episodes[0]?.refusalNotified).toBe(true);
     expect(shared.episodes[1]?.dismissedRecordId).toBe('r-1');
+    expect(shared.episodes[1]).not.toHaveProperty('refusalNotified');
   });
 
   it('a throwing callback discards the draft and rethrows', async () => {
@@ -259,12 +265,19 @@ describe('mutate', () => {
   it('a Redis error on write keeps the local copy, marks dirty, and the next mutate re-persists', async () => {
     const { ledger, state, store, evalFn, logger } = build();
     state.failSet = true;
-    await ledger.mutate((d) => d.episodes.push(episode()), NOW);
+    // The only path that reports `persisted: false`: the state is not shared yet.
+    await expect(ledger.mutate((d) => d.episodes.push(episode()), NOW)).resolves.toMatchObject({
+      changed: true,
+      persisted: false,
+    });
     expect(logger.warn).toHaveBeenCalled();
     expect(ledger.snapshot().episodes).toHaveLength(1);
     expect(store.has(KEY)).toBe(false);
     state.failSet = false;
-    await ledger.mutate(() => undefined, NOW); // no change, but dirty
+    await expect(ledger.mutate(() => undefined, NOW)).resolves.toMatchObject({
+      changed: false,
+      persisted: true,
+    }); // no change, but dirty
     expect(evalFn).toHaveBeenCalledTimes(2);
     expect((JSON.parse(store.get(KEY) as string) as { episodes: unknown[] }).episodes).toHaveLength(
       1,
@@ -530,19 +543,25 @@ describe('listView / toPressuredDevice / parse', () => {
     expect(currentRecordFor(ep, [dismissed])).toBeUndefined();
   });
 
-  it('parseLedger keeps refusalBackoff and dismissedRecordId', () => {
+  it('parseLedger keeps refusalBackoff, refusalNotified and dismissedRecordId', () => {
     const retryAfter = new Date(NOW.getTime() + 30_000).toISOString();
     const { state } = parseLedger(
       JSON.stringify({
         rev: 2,
         episodes: [
-          { ...episode(), refusalBackoff: { attempts: 2, retryAfter }, dismissedRecordId: 'r-1' },
+          {
+            ...episode(),
+            refusalBackoff: { attempts: 2, retryAfter },
+            refusalNotified: true,
+            dismissedRecordId: 'r-1',
+          },
         ],
         recommendations: [],
       }),
     );
     expect(state.episodes[0]).toMatchObject({
       refusalBackoff: { attempts: 2, retryAfter },
+      refusalNotified: true,
       dismissedRecordId: 'r-1',
     });
   });
@@ -554,11 +573,14 @@ describe('listView / toPressuredDevice / parse', () => {
       { ...episode({ deviceIndex: 1 }), refusalBackoff: { attempts: '2', retryAfter } },
       { ...episode({ deviceIndex: 2 }), refusalBackoff: { attempts: 1, retryAfter: 'nope' } },
       { ...episode({ deviceIndex: 3 }), dismissedRecordId: 42 },
+      { ...episode({ deviceIndex: 4 }), refusalNotified: 'yes' },
+      { ...episode({ deviceIndex: 5 }), refusalNotified: 1 },
     ];
     const { state } = parseLedger(JSON.stringify({ rev: 1, episodes: rows, recommendations: [] }));
-    expect(state.episodes).toHaveLength(4);
+    expect(state.episodes).toHaveLength(6);
     for (const e of state.episodes) {
       expect(e.refusalBackoff).toBeUndefined();
+      expect(e.refusalNotified).toBeUndefined();
       expect(e.dismissedRecordId).toBeUndefined();
     }
   });
@@ -571,5 +593,77 @@ describe('listView / toPressuredDevice / parse', () => {
       JSON.stringify({ rev: 2, episodes: [bare], recommendations: [] }),
     );
     expect(state.episodes[0]).toMatchObject({ remedy: 'pending', noTargetNotified: false });
+  });
+});
+
+describe('upgraded ledger (#429 round 3)', () => {
+  it('derives the marker from a dismissal made during the open episode and leaves a stale one alone', () => {
+    // A value written before the episode marker existed: both records are `DISMISSED`, neither
+    // episode carries a marker.
+    const during = rec({ status: S.DISMISSED, createdAt: ago(400), updatedAt: ago(400) });
+    const earlier = rec({
+      status: S.DISMISSED,
+      createdAt: ago(1000),
+      updatedAt: ago(1000),
+      trigger: {
+        signal: RebalanceSignal.device_memory,
+        workerId: 'w1',
+        deviceIndex: 1,
+        usedBytes: 9,
+        totalBytes: 10,
+        thresholdPercent: 80,
+        releaseTargetPercent: 70,
+      },
+    });
+    const { state } = parseLedger(
+      JSON.stringify({
+        v: 1,
+        rev: 1,
+        episodes: [episode({ deviceIndex: 0 }), episode({ deviceIndex: 1 })],
+        recommendations: [during, earlier],
+      }),
+    );
+    // The dismissal made during the episode suppresses it again...
+    expect(state.episodes[0]?.dismissedRecordId).toBe(during.id);
+    // ...and GET serves it exactly as a marker written by this code would.
+    expect(toPressuredDevice(state.episodes[0], state.recommendations)).toMatchObject({
+      remedy: 'dismissed',
+      recommendationId: during.id,
+    });
+    // A retained dismissal from an earlier episode is not the current one: the device may propose.
+    expect(state.episodes[1]?.dismissedRecordId).toBeUndefined();
+    expect(toPressuredDevice(state.episodes[1], state.recommendations).remedy).toBe('pending');
+  });
+
+  it('breaks a `createdAt` tie deterministically, newest first, whatever the array order', () => {
+    const at = ago(400);
+    // `rec` bumps `id` monotonically, so `second` is newer on both ties.
+    const first = rec({ status: S.DISMISSED, createdAt: at, updatedAt: ago(300) });
+    const second = rec({ status: S.DISMISSED, createdAt: at, updatedAt: ago(200) });
+    for (const records of [
+      [first, second],
+      [second, first],
+    ]) {
+      expect(deriveDismissalMarkers([episode()], records)[0]?.dismissedRecordId).toBe(second.id);
+    }
+    const tieA = rec({ status: S.DISMISSED, createdAt: at, updatedAt: at });
+    const tieB = rec({ status: S.DISMISSED, createdAt: at, updatedAt: at });
+    expect(deriveDismissalMarkers([episode()], [tieB, tieA])[0]?.dismissedRecordId).toBe(tieB.id);
+  });
+
+  it('is idempotent and never rewrites a marked episode', () => {
+    const r = rec({ status: S.DISMISSED, createdAt: ago(400), updatedAt: ago(400) });
+    const marked = episode({ dismissedRecordId: 'written-by-this-code' });
+    const unmarked = episode();
+    const out = deriveDismissalMarkers([marked, unmarked], [r]);
+    expect(out[0]).toBe(marked);
+    expect(out[0]?.dismissedRecordId).toBe('written-by-this-code');
+    expect(out[1]?.dismissedRecordId).toBe(r.id);
+    expect(deriveDismissalMarkers(out, [r]).map((e) => e.dismissedRecordId)).toEqual(
+      out.map((e) => e.dismissedRecordId),
+    );
+    // Pure: neither argument was mutated.
+    expect(unmarked.dismissedRecordId).toBeUndefined();
+    expect(r.status).toBe(S.DISMISSED);
   });
 });

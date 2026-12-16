@@ -2424,8 +2424,11 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
 - **The rebalancer stops repeating itself, and a dismissal stays a dismissal (#429).** A refused
   automatic start now backs off per episode instead of retrying every tick — 30 s doubling to a
   15 min cap, so at most 8 attempts and 8 `system:rebalancer` audit lines in the first hour against
-  120 before — and the administrator gets one `Automatic move refused` warning per refusal run
-  instead of none; the backoff rides the shared episode, so a promoted leader does not reset it.
+  120 before — and the administrator gets one `Automatic move refused` warning per episode instead
+  of none (a successful start restarts the retry delay, not the notice, and the notice waits for the
+  backoff to reach the shared ledger); the backoff rides the shared episode, so a promoted leader
+  does not reset it, and a ledger written before the episode marker existed keeps an existing
+  dismissal in force on upgrade instead of proposing again.
   Step 5 no longer reuses a step-4 decision: a `no-target` computed under an exclusion the same tick
   lifted is not reused, so there is no false "no model could be relocated" warning, no false
   `no_target` count, and no burnt once-per-episode notice, at the cost of one `policy.decide` per
@@ -2435,7 +2438,8 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   state before the freeze, and both the breaker and pressured-devices gauges hold their last
   evaluated value across it (a leadership change during the freeze resets both until the first
   non-frozen tick). A settings outage logs `Settings store unreachable` once at onset and
-  `Settings store reachable again` once at recovery instead of two lines per tick.
+  `Settings store reachable again` once at recovery per read path (the API and the tick are tracked
+  separately, by design) instead of two lines per tick.
   `DISMISSED` is terminal: the record keeps its status, is counted once as `dismissed` and never as
   `expired`, and the suppression it stands for is an internal marker on the shared episode, so it
   ends exactly when that episode closes (and `off` ends it by closing the episodes).

@@ -48,6 +48,12 @@ export interface LedgerEpisode extends PressureEpisode {
   noTargetNotified: boolean;
   /** Refused automatic starts for this episode; absent until the first refusal. Never served by GET. */
   refusalBackoff?: { attempts: number; retryAfter: string };
+  /**
+   * The once-per-episode refusal warning went out. Not cleared by a successful start (which only
+   * restarts the retry delay), so a later refusal in the same episode stays silent. Never served by
+   * GET.
+   */
+  refusalNotified?: boolean;
   /** The dismissed record suppressing this episode; cleared with the episode. Never served by GET. */
   dismissedRecordId?: string;
 }
@@ -99,6 +105,15 @@ export function isTerminal(r: RebalanceRecommendation): boolean {
 function ms(iso: string): number {
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : 0;
+}
+
+/** Newest-first order for dismissal records: `createdAt`, then `updatedAt`, then `id`. */
+function byNewestDismissal(a: RebalanceRecommendation, b: RebalanceRecommendation): number {
+  return (
+    ms(a.createdAt) - ms(b.createdAt) ||
+    ms(a.updatedAt) - ms(b.updatedAt) ||
+    a.id.localeCompare(b.id)
+  );
 }
 
 /** The newest `n` records of `records` by `updatedAt` (ties keep array order). */
@@ -308,6 +323,7 @@ function asEpisode(value: unknown): LedgerEpisode | undefined {
     remedy,
     noTargetNotified,
     refusalBackoff,
+    refusalNotified,
     dismissedRecordId,
   } = value;
   if (typeof workerId !== 'string' || !isIndex(deviceIndex) || !SIGNALS.has(signal))
@@ -335,8 +351,38 @@ function asEpisode(value: unknown): LedgerEpisode | undefined {
     remedy: remedy === 'no-target' ? 'no-target' : 'pending',
     noTargetNotified: noTargetNotified === true,
     ...(backoff ? { refusalBackoff: backoff } : {}),
+    ...(refusalNotified === true ? { refusalNotified: true } : {}),
     ...(typeof dismissedRecordId === 'string' ? { dismissedRecordId } : {}),
   };
+}
+
+/**
+ * Upgrade path (2026-12-16, #429): a ledger written before the episode marker existed holds a
+ * `DISMISSED` record and an open episode with no marker, so load-time derivation keeps that
+ * dismissal in force without touching the record. A proposal only exists during its own episode, so
+ * the dismissal that belongs to the open episode is the newest `DISMISSED` record on the same device
+ * whose `createdAt` is at or after the episode's `since` ("newest" = greatest `createdAt`, then
+ * `updatedAt`, then `id`, so equal timestamps never depend on array order); a retained dismissal
+ * from an earlier episode (`createdAt` before `since`) derives nothing and the fresh episode may
+ * still propose. Pure and idempotent: an episode that already carries a marker is returned
+ * unchanged, and the next mutation writes the derived marker back.
+ */
+export function deriveDismissalMarkers(
+  episodes: readonly LedgerEpisode[],
+  records: readonly RebalanceRecommendation[],
+): LedgerEpisode[] {
+  const newestDismissal = new Map<string, RebalanceRecommendation>();
+  for (const r of records) {
+    if (r.status !== DISMISSED) continue;
+    const k = recordDeviceKey(r);
+    const current = newestDismissal.get(k);
+    if (!current || byNewestDismissal(r, current) > 0) newestDismissal.set(k, r);
+  }
+  return episodes.map((ep) => {
+    if (ep.dismissedRecordId) return ep;
+    const r = newestDismissal.get(deviceKey(ep.workerId, ep.deviceIndex));
+    return r && ms(r.createdAt) >= ms(ep.since) ? { ...ep, dismissedRecordId: r.id } : ep;
+  });
 }
 
 function asRecommendation(value: unknown): RebalanceRecommendation | undefined {
@@ -383,7 +429,11 @@ export function parseLedger(raw: string): { rev: number; state: RebalancingLedge
         .map(asRecommendation)
         .filter((r): r is RebalanceRecommendation => r !== undefined)
     : [];
-  return { rev, state: { episodes, recommendations } };
+  // A value written before the episode marker existed keeps its dismissal in force.
+  return {
+    rev,
+    state: { episodes: deriveDismissalMarkers(episodes, recommendations), recommendations },
+  };
 }
 
 function errorMessage(error: unknown): string {
@@ -447,11 +497,16 @@ export class RebalancingLedger {
    * Run `fn` over a draft of the ledger under the leader lock and persist it when it changed.
    * Leader-only: a follower (or a leader demoted mid-flight) gets NOT_LEADER and nothing is
    * written. A throwing `fn` discards the draft.
+   *
+   * `persisted` is false only when a write was due and Redis rejected it: the draft stays
+   * authoritative in this process and the next mutation re-persists it. A mutation that needed no
+   * write reports `true` (the state it describes is already shared), so a caller can announce a
+   * shared-state change exactly when the value that carries it reached Redis.
    */
   mutate<T>(
     fn: (draft: RebalancingLedgerState) => T | Promise<T>,
     now: Date,
-  ): Promise<{ result: T; changed: boolean }> {
+  ): Promise<{ result: T; changed: boolean; persisted: boolean }> {
     const run = this.lock.then(() => this.runMutation(fn, now));
     this.lock = run.catch(() => {});
     return run;
@@ -469,7 +524,7 @@ export class RebalancingLedger {
   private async runMutation<T>(
     fn: (draft: RebalancingLedgerState) => T | Promise<T>,
     now: Date,
-  ): Promise<{ result: T; changed: boolean }> {
+  ): Promise<{ result: T; changed: boolean; persisted: boolean }> {
     if (!this.isLeader()) throw ControlPlaneError.notLeader();
     if (!this.loaded) await this.load();
 
@@ -506,7 +561,7 @@ export class RebalancingLedger {
           { err: errorMessage(error) },
           'Failed to write the shared rebalancing ledger; will retry on the next change or tick',
         );
-        return { result, changed };
+        return { result, changed, persisted: false };
       }
       if (reply === 1) {
         this.local = draft;
@@ -521,6 +576,6 @@ export class RebalancingLedger {
         throw ControlPlaneError.rebalancingLedgerConflict();
       }
     }
-    return { result, changed };
+    return { result, changed, persisted: true };
   }
 }

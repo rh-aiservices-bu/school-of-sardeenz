@@ -459,6 +459,13 @@ describe.skipIf(!AVAILABLE)('Rebalancing failover gate (#424: two replica graphs
       // dismissal marker survived the promotion with it.
       expect(held.pressuredDevices[0]?.since).toBe(since);
       expect(tgt.startRequests).toHaveLength(0);
+      // No internal episode field reaches a client while the episode is live either: the served
+      // device is an explicit projection, never a spread of the stored episode.
+      const heldPayload = JSON.stringify(held);
+      expect(heldPayload).not.toContain('dismissedRecordId');
+      expect(heldPayload).not.toContain('refusalBackoff');
+      expect(heldPayload).not.toContain('refusalNotified');
+      expect(heldPayload).not.toContain('noTargetNotified');
 
       // The episode closes (50% is below the 70% release target): closing it ends the suppression,
       // but the record keeps its terminal status and is never counted as expired.
@@ -473,6 +480,7 @@ describe.skipIf(!AVAILABLE)('Rebalancing failover gate (#424: two replica graphs
       const payload = JSON.stringify(closed);
       expect(payload).not.toContain('dismissedRecordId');
       expect(payload).not.toContain('refusalBackoff');
+      expect(payload).not.toContain('refusalNotified');
       expect(payload).not.toContain('noTargetNotified');
       expect(Object.keys(closed.recommendations.find((r) => r.id === id) ?? {}).sort()).toEqual([
         'createdAt',

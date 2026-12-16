@@ -19,7 +19,9 @@ response — a move tier now sits ahead of it. Builds on the measured-only doctr
 Amended (2026-12-16, [#429](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/429) / M32):
 decision 6 gains the refused-start backoff and its once-per-episode notice; decision 7's dismissal
 lifetime is rewritten (`DISMISSED` is terminal, suppression ends with the episode, and `off` no
-longer "expires" a dismissal) and its frozen clause gains the deferred breaker edge.
+longer "expires" a dismissal), its frozen clause gains the deferred breaker edge, and a stored ledger
+that predates the suppression marker has that marker derived on load, so an upgrade does not lift a
+live dismissal.
 
 ## Context
 
@@ -128,7 +130,8 @@ place to add further operator-selectable policies.
    shipped tick (30 s) and doubles to a 15 min cap, so the refusals of a persistent determinism cost
    at most 8 attempts in the first hour and 100 in the first day. The backoff lives on the shared
    episode, so a promoted leader does not reset it, and the administrator is notified once per
-   refusal run, never once per attempt. A refusal is never a stop. A move that starts and fails is
+   episode, never once per attempt: a successful start restarts the delay but does not re-arm the
+   notice. A refusal is never a stop. A move that starts and fails is
    cleaned up by the existing transaction with the source still serving;
    the model/target-device pair enters a cooldown, and a run of consecutive failures of
    balancer-initiated moves (administrator-applied moves do not count) opens a breaker that
@@ -168,8 +171,10 @@ place to add further operator-selectable policies.
    state (a process frozen from boot, or a replica promoted during the freeze) announces nothing.
    Both the breaker gauge and the pressured-devices gauge hold their last evaluated value across a
    frozen tick, except that a leadership change during the freeze resets both to `0` until the first
-   non-frozen tick re-evaluates them. Only an explicitly stored `off` expires open proposals; a
-   dismissal is never expired.
+   non-frozen tick re-evaluates them. An explicitly stored `off` is the only mode change that
+   expires open proposals — it also closes every episode in one write — while an ordinary tick still
+   expires a proposal whose episode closes or whose decision no longer holds; a dismissal is never
+   expired.
 
 8. **Each model carries an `allowAutoMove` flag, default true, independent of `pinned`.** A model
    with the flag off is never a candidate. It is part of the model configuration (deploy, update,
