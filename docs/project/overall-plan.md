@@ -419,7 +419,9 @@ Availability & Operability) via #360 and M24 (Encrypted Internal Hops & Weights 
 (Automatic GPU Rebalancing) via #431 → `e112ca1`, M30 (Base-image pin and CVE re-triage sweep)
 via #455 → `9c1c4a4`, M31 (Control-plane correctness and test hygiene) via #459 → `2d0108e`, and M35
 (Base-image security refresh) via #463 → `012b085` (the base-refresh follow-up M30 surfaced is #454;
-the milestone is published, promoted to `latest` and runtime-smoked). The list of themes and what each
+the milestone is published, promoted to `latest` and runtime-smoked). Outside a milestone, #465 — the
+parked-stream wake callback and the Playground's session retention — merged via #466 → `7cc015a` with
+[ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md). The list of themes and what each
 delivered is maintained in [`status.md`](status.md).
 
 ---

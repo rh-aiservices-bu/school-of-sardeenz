@@ -1,7 +1,14 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-16 (**M35 — Base-image security refresh** merged to `dev` as `012b085` via
+Last update: 2026-12-16 (**#465 — Wake on a parked stream and Playground retention** merged to `dev`
+as `7cc015a` via
+[PR #466](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/466) with
+[ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md) — see the #465 section below: a
+`"stream": true` chat completion sent to a sleeping model is answered at once with
+`200 text/event-stream` and reports its wake as SSE comments instead of parking silently for up to
+120 s and then answering `503`, and the Playground keeps its pane and conversation across a model's
+transient states. Before that, **M35 — Base-image security refresh** merged to `dev` as `012b085` via
 [PR #463](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/463), published, promoted to
 `latest` and runtime-smoked — see the M35 section below: both Debian service images apply
 `bookworm-security` at build time in their `runtime` stage (`apt-get update --error-on=any`, a blanket
@@ -114,8 +121,10 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M35       | Base-image security refresh (merged to `dev` as `012b085`, PR #463; published, `latest` promoted, signatures verified) — both Debian service images apply `bookworm-security` at build time in their `runtime` stage (`apt-get update --error-on=any`, blanket `upgrade` with the dpkg conffile options, cache/list purge), the publish workflows pass `no-cache-filters: runtime` for the two legs so the refresh re-runs on every publish, ADR-048 amends ADR-030's provenance claim, and the packaging guard asserts the idiom: 51 fixable findings per image → **0 Debian** (one new npm advisory tracked in #462), #351 closed on `libpam 1.5.2-6+deb12u3` |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
-([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
-measured-only VRAM telemetry doctrine (#163/#164, ts-nvml).
+([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154), the
+measured-only VRAM telemetry doctrine (#163/#164, ts-nvml), and the parked-stream wake callback with
+the Playground's session retention (#465 via [PR #466](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/466)
+→ `7cc015a`, [ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md)).
 
 Milestone PR drafts: [`milestone-M3-pr-draft.md`](milestone-M3-pr-draft.md) through
 [`milestone-M9-pr-draft.md`](milestone-M9-pr-draft.md).
@@ -649,6 +658,66 @@ trust store) rather than failing closed — was fixed by
 `redisTlsOptions` copies plus the PostgreSQL `sslrootcert` half), and the BFF's Prometheus knob of the
 same class by `#396`. Still open: the `request-ids.md` hop-table nit and Fastify's `FSTDEP024`.
 
+## #465 — Wake on a parked stream and Playground retention (merged as `7cc015a`, PR #466)
+
+Two defects reported from a live cluster, planned as one ad-hoc issue (no milestone) and run through
+one Full pipeline with the boundary and security add-ons. Branched off `dev@4aee92b`; eight commits —
+`fb19c5f` (Part A, dashboard), `b91f9ac` (Part B, proxy), `9b60dbf` (review round 1), `5f58777`
+(review round 2), `3864a36` (verification) and `184f7d8`/`b01f475`/`36bc3e8` (three acceptance
+rounds) — squash-merged as `7cc015a` via
+[PR #466](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/466).
+
+- **Part A — the Playground deleted its own chat pane.** `deployableModels` offers only
+  `ACTIVE|SLEEPING` models, and the workspace reconciler treated every model outside that list as
+  gone and deleted its session, so the first 10-second poll during a wake (`SLEEPING → STARTING →
+ACTIVE`) dropped the pane and aborted the in-flight request. The fix separates _chattable_ from
+  _retainable_: `deployableModels`/`isChattableState` keep their meaning (sidebar membership and
+  send-gating), and `syncSessions` now takes the raw model list and closes a session only when the
+  model is truly absent. Transient and terminal non-chattable states keep the pane with the model's
+  state shown, the composer is disabled, and the conversation survives a reload mid-wake.
+- **Part B — a parked stream said nothing until it was over.** The proxy parked the request before
+  any response existed, so a streaming client waited in silence and then got a `503`. A
+  `"stream": true` request that meets a sleeping or starting model now commits
+  `200 text/event-stream` immediately and reports the wake as SSE comments —
+  `: sardeenz:waking <model>`, then `: sardeenz:keepalive` every
+  `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5 s; `0` restores the silent park) — and then
+  carries the runner's tokens through to `data: [DONE]`. Comments are invisible to a standard SSE
+  client, so nothing enters completion content or the stored Playground history; the Playground shows
+  "waking the model…" under the reply bubble until the first token.
+- **What moved, and why it had to.** Once the `200` is committed no second status code exists, so
+  every later outcome is a stream event: `: sardeenz:error model_unavailable|parking_timeout|
+upstream_error|internal_error` for a failure at or before the proxy accepts the runner's response.
+  After acceptance the body is passed through untouched, so a failure or EOF from then on truncates
+  the stream with no comment — [ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md)
+  states that boundary and the dashboard reader implements it (a close without `data: [DONE]` is a
+  failed turn, not a truncated answer). The parking permit, the routing lease and the buffered-body
+  budget moved inside the response body: the budget is released at the forward transition rather than
+  at handler return, and the permit still spans the stream, so M21's drain rule (#330) holds.
+  Non-streaming requests keep today's silent park and `503` exactly, and an ordinary (non-parked)
+  request still forwards the caller's `Accept-Encoding`.
+- **The wire is guarded, not trusted.** The callback forward asks the runner for
+  `Accept-Encoding: identity` — the caller's `gzip, deflate` (browsers and `undici` default) would
+  get a compressed body that cannot be spliced into a plaintext SSE stream, and the reply would be
+  discarded after a successful wake — a response is accepted only when every `Content-Encoding` field
+  and token is identity and the media type is exactly `text/event-stream`, and the model name in the
+  comment is whitelist-filtered (`[A-Za-z0-9._:/-]`, anything else `?`) so it cannot inject an SSE
+  frame. New counter `sardeenz_proxy_parked_callback_total{result}`; the knob is mirrored into the
+  Kustomize base and the Helm chart's `proxy.env` (chart `0.1.1`).
+- **Evidence.** Eleven integration cases in
+  `proxy/tests/integration/test_parked_stream_callback.rs` — callback disabled, non-streaming path,
+  keepalive cadence, herd sharing, drain during the stream, terminal error codes, compressed and
+  non-SSE replies — plus the unit cases in `proxy/src/parking/callback.rs`, each named for the
+  mutation it kills. `make lint typecheck test` (vitest 3 250 passed, Rust 380 passed),
+  `cargo test --all-targets`, `clippy -D warnings`, `make verify-helm-chart` and `git diff --check`
+  are green, and all seven of PR #466's executing CI checks passed (its triage job skips when the
+  change is already covered). The review round caught the chart's missing env
+  entry — the exact `kustomize`/`helm` parity failure `make verify-helm-chart` enforces — and the
+  acceptance seat returned **NOT ACCEPTED three times** before accepting, each round on a real gap: a
+  callback that could splice compressed runner bytes into the SSE stream with a buffered-body budget
+  charged for the whole response, then a repeated `Content-Encoding` field the first-value check
+  missed plus an overstated terminal-comment promise in ADR-049, and finally the `Accept-Encoding`
+  negotiation that would have discarded a good plaintext reply.
+
 ## M35 — Base-image security refresh (merged as `012b085`, PR #463)
 
 One Full + security work item ([#454](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/454))
@@ -1107,6 +1176,16 @@ previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpa
 
 ## Open follow-ups
 
+From #465 (merged as `7cc015a`, PR #466):
+
+- **The cluster proof is owner-run.** Everything above is proven locally against the stub runner: a
+  real vLLM answering the callback forward's `Accept-Encoding: identity` with a plaintext SSE stream,
+  an ingress `curl -N` showing `: sardeenz:waking …` before the first token, and a browser Playground
+  session that survives a wake and a reload mid-wake. The deployed proxy also needs a republished
+  image and an overlay re-pin (#247).
+- **A carried review low** — the dashboard reader's unterminated-stream return does not cancel its
+  fetch reader; it matches that file's existing early-return convention, so it was left as is.
+
 From M35 (merged as `012b085`, PR #463; published, promoted to `latest` and runtime-smoked):
 
 - **#461** — the packaging guard deliberately does not read the publish workflows, so a dropped
@@ -1316,6 +1395,27 @@ From M17 (reviewer-recorded, non-blocking):
   timer left armed, and a throwing `kill` rejects after clearing them.
 
 ## Notable changes
+
+#465 — Wake on a parked stream and Playground retention (2026-12-16, merged as `7cc015a`):
+
+- **A streaming request to a sleeping model answers immediately and says it is waking it.** Instead
+  of a silent wait and a `503`, a `"stream": true` chat completion opens with
+  `200 text/event-stream`, carries `: sardeenz:waking <model>` and a keepalive every
+  `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5 s, `0` disables), and then streams the answer.
+  A standard SSE client ignores the comments, so nothing lands in the completion; the Playground
+  renders them as "waking the model…". Failures after the commit arrive as
+  `: sardeenz:error <code>`, and a client must treat a close without `data: [DONE]` as a failed turn
+  — the dashboard reader now does. Non-streaming requests and unconfigured proxies behave exactly as
+  before.
+- **The Playground keeps the conversation across a wake.** A model in `STARTING`, `PENDING`,
+  `DRAINING`, `STOPPING`, `STOPPED` or `ERROR` no longer closes the chat pane or drops its history;
+  the pane stays, shows the model's state, and refuses to send until the model can chat again. Which
+  models the sidebar offers, and which the composer will send to, is still decided by the model list
+  alone.
+- **[ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md) refines ADR-037**: a parked
+  streaming request commits its response immediately, so the proxy's terminal states become stream
+  events for that request, and the identity-encoding request on the callback forward is what keeps a
+  saved reply from being discarded after a successful wake.
 
 M35 — Base-image security refresh (2026-12-16, merged as `012b085`):
 
