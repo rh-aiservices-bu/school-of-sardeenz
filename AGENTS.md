@@ -121,13 +121,13 @@ pin moved to Node 22.24.0 on a package-identical base, so it closed zero finding
 rebalancer relieves measured memory pressure on a shared GPU by moving one model with the existing move
 transaction — a runtime mode `off`/`advisory`/`automatic` (default `off`), never a stop or eviction
 ([operator guide](docs/usage/operations.md#automatic-rebalancing)); verified in CI and on stub workers
-by #424, GPU cluster gate owner-run, pending. **M31 "Control-plane correctness and test hygiene"** is
-implemented on `milestone/m31-cp-correctness` and awaits its PR: the migration runner applies a file
-whose version is missing below the highest recorded one (#428), parser-rejected request bodies answer
-their own 4xx status in the project envelope (#426), and the 10 001-entry weights-extract test
-declares a 30-second timeout (#427). Next: **M35** (#454: apply Debian security updates in the
-platform images), then M32 → M33 → M34 in that order (M32 and M33 both edit `reconciliation.ts` and
-must not run concurrently); the three image issues stay open as re-entry triggers (#351's `libpam`
+by #424, GPU cluster gate owner-run, pending. **M31 "Control-plane correctness and test hygiene"**
+merged to `dev` as `2d0108e` (PR #459): the migration runner applies a file whose version is missing
+below the highest recorded one (#428), parser-rejected request bodies answer their own 4xx status in
+the project envelope (#426), and the 10 001-entry weights-extract test declares a 30-second timeout
+(#427). Next: **M35** (#454: apply Debian security updates in the platform images), then M32 → M33 →
+M34 in that order (M32 and M33 both edit `reconciliation.ts` and must not run concurrently); the
+three image issues stay open as re-entry triggers (#351's `libpam`
 criterion, #352's distroless base, #356's accepted-risk row), plus the vLLM/MLServer SIF republishes
 and the cluster-gated proofs recorded in [`docs/project/status.md`](docs/project/status.md).
 Details and history: [`docs/project/status.md`](docs/project/status.md); full plan:

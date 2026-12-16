@@ -1,8 +1,9 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-15 (**M31 — Control-plane correctness and test hygiene** is implemented on
-`milestone/m31-cp-correctness` off `dev@48ab1bb` and awaits its PR — see the M31 section below:
+Last update: 2026-12-16 (**M31 — Control-plane correctness and test hygiene** merged to `dev` as
+`2d0108e` via [PR #459](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/459) — see the M31
+section below:
 the migration runner applies a file whose version is missing below the highest recorded one, warns
 on the gap fill and refuses a _pending_ duplicate version at startup (#428); a request body the
 content-type parser rejects answers its own 4xx status in the project envelope instead of `500
@@ -101,7 +102,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M28       | Backlog (merged to `dev` as `033a85a` via PR #407) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315's SCC tightening validated on OKD and merged (#412)                                                                                                                                                                                                                                                                                                                     |
 | M29       | Automatic GPU Rebalancing (implemented on `milestone-M29`; ADR-045 accepted) — runtime rebalancing mode off/advisory/automatic (#417), per-model `allowAutoMove` (#418), measured-only memory source (#419), pressure detector and pressure-relief policy (#420), rebalancer with ledger, apply/dismiss, cooldowns and breaker (#421), Rebalancing page (#422), manifests, two alerts and docs (#423), verification in CI and on stub workers (#424; GPU cluster gate owner-run, pending)                                                                                                                                                     |
 | M30       | Base-image pin and CVE re-triage sweep (merged to `dev` as `9c1c4a4`, PR #455) — the shared `node:22-slim` pin moves to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (88 packages, no version moved), so the bump ships a runtime patch and closes **zero** findings while #351 stays open on `libpam`; #352's distroless tag re-probed unmoved (record only); #356's `zlib1g` accepted risk re-triaged from the 2026-12-14 inventory sweep, re-worded and retained, its trigger renamed to vendor/base movement. The 51 fixable findings per service image are #454 (milestone **M35**)                                       |
-| M31       | Control-plane correctness and test hygiene (implemented on `milestone/m31-cp-correctness`) — the migration runner applies a version missing below the highest recorded one, warns on the gap fill, ignores a misnamed `.sql` with a warning and refuses a pending duplicate version at startup (#428); a parser-rejected request body answers its own 4xx status in the project envelope (#426); the 10 001-entry weights-extract test declares a 30-second timeout (#427)                                                                                                                                                                    |
+| M31       | Control-plane correctness and test hygiene (merged as `2d0108e`, PR #459) — the migration runner applies a version missing below the highest recorded one, warns on the gap fill, ignores a misnamed `.sql` with a warning and refuses a pending duplicate version at startup (#428); a parser-rejected request body answers its own 4xx status in the project envelope (#426); the 10 001-entry weights-extract test declares a 30-second timeout (#427)                                                                                                                                                                                     |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -638,12 +639,13 @@ trust store) rather than failing closed — was fixed by
 `redisTlsOptions` copies plus the PostgreSQL `sslrootcert` half), and the BFF's Prometheus knob of the
 same class by `#396`. Still open: the `request-ids.md` hop-table nit and Fastify's `FSTDEP024`.
 
-## M31 — Control-plane correctness and test hygiene (implemented on `milestone/m31-cp-correctness`)
+## M31 — Control-plane correctness and test hygiene (merged as `2d0108e`, PR #459)
 
 Three isolated defects found during M29's review and verification, planned as a single milestone
-because two of them fire inside each other's gates. Branch off `dev@48ab1bb`; commits `87f436a`
-(#427), `0799db5` (#428), `9b80280` (gate hygiene), `191999a` (#426) and `da08c4f` (contract and
-test-comment precision), awaiting its PR.
+because two of them fire inside each other's gates. Branched off `dev@48ab1bb`; commits `87f436a`
+(#427), `0799db5` (#428), `9b80280` (gate hygiene), `191999a` (#426), `da08c4f` (contract and
+test-comment precision) and `53c3f6a` (drift fixes), squash-merged as `2d0108e` via
+[PR #459](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/459).
 
 - **#427 — the weights-extract bound test declares its own timeout.** The 10 001-entry case that
   proves the extractor's 10 000-entry bound takes a few seconds on a loaded machine and used to hit
@@ -1023,13 +1025,18 @@ previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpa
 
 ## Open follow-ups
 
-From M31 (implemented on `milestone/m31-cp-correctness`):
+From M31 (merged as `2d0108e`, PR #459):
 
 - **The carried review low above** — the second gap case's warning-format assertion; a one-line test
   addition, deliberately not folded into the milestone.
 - **Two-replica boot race and gap-warning pod-log visibility** — owner-run on the first deployment
   that has two replicas starting against a database with a hole; the behaviour is unit- and
   process-proven here (see the limitations above).
+- **#457** — the proxy-facing `proxy-control-plane.yaml` does not document the parser-4xx envelope
+  #426 introduced on `POST /api/v1/wake`; found by the milestone's drift check, needs a boundary pass
+  (the proxy's Rust types and retry mapping).
+- **#458** — pre-existing status drift: merged M29/M28 sections still read as branch-only, and the
+  milestone table promises open-milestone rows that M32–M35 lack.
 
 From M30 (merged in `9c1c4a4`, published and scanned):
 
@@ -1218,8 +1225,7 @@ From M17 (reviewer-recorded, non-blocking):
 
 ## Notable changes
 
-M31 — Control-plane correctness and test hygiene (2026-12-15, implemented on
-`milestone/m31-cp-correctness`):
+M31 — Control-plane correctness and test hygiene (2026-12-15, merged as `2d0108e`):
 
 - **A client mistake no longer answers `500`.** An empty or malformed JSON body, a
   `__proto__`/`constructor`-poisoned body, a `Content-Length` mismatch and a media type no parser
