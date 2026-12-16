@@ -129,15 +129,8 @@ describe('workspaceState', () => {
     });
 
     it('keeps a session whose model is ERROR or STOPPED', () => {
-      for (const lifecycleState of [
-        ModelLifecycleState.ERROR,
-        ModelLifecycleState.STOPPED,
-      ]) {
-        const result = syncSessions(
-          new Map([[s1.id, s1]]),
-          [model('alpha', lifecycleState)],
-          null,
-        );
+      for (const lifecycleState of [ModelLifecycleState.ERROR, ModelLifecycleState.STOPPED]) {
+        const result = syncSessions(new Map([[s1.id, s1]]), [model('alpha', lifecycleState)], null);
         expect([...result.sessions.keys()]).toEqual(['s1']);
         expect(result.sessions.get('s1')!.model.state).toBe(lifecycleState);
       }
