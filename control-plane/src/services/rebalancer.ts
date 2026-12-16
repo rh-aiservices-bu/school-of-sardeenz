@@ -486,15 +486,21 @@ export class Rebalancer implements RebalancerTickStep {
           const details = err instanceof ControlPlaneError ? err.details : undefined;
           const code = err instanceof ControlPlaneError ? err.code : 'INTERNAL_ERROR';
           const reason = (details as { reason?: unknown } | undefined)?.reason;
-          const attempts = (ep.refusalBackoff?.attempts ?? 0) + 1;
+          // The backoff as it stood before this attempt: only an entry describing exactly it
+          // belongs to this leader's own continuing run (see the refresh test below).
+          const previous = ep.refusalBackoff;
+          const attempts = (previous?.attempts ?? 0) + 1;
           const delayMs = refusalDelayMs(attempts);
           const retryAfter = new Date(now.getTime() + delayMs).toISOString();
           ep.refusalBackoff = { attempts, retryAfter };
-          // One notice per episode: the first refusal stages it and sets the flag; a refusal that
-          // continues an unannounced run refreshes that one entry's facts instead. A run whose
-          // notice was already announced (or made moot) raises nothing. Staged apart from `effects`
-          // because the notice describes shared episode state, not a local event.
+          // One notice per episode, by whoever announced it: a first refusal stages the notice and
+          // sets the flag; a refusal that continues this leader's own unannounced run refreshes that
+          // entry's facts (only while the entry still describes the backoff this attempt replaced).
+          // A stale entry from another epoch or replica is left untouched, so it can neither be
+          // refreshed into a match nor announce anything. Staged apart from `effects` because the
+          // notice describes shared episode state, not a local event.
           const device = deviceKey(ep.workerId, ep.deviceIndex);
+          const pending = this.pendingRefusalNotices.get(refusalNoticeKey(device, ep.since));
           const entry: StashEntry = {
             device,
             since: ep.since,
@@ -510,8 +516,13 @@ export class Rebalancer implements RebalancerTickStep {
           if (!ep.refusalNotified) {
             ep.refusalNotified = true;
             staged.push(entry);
-          } else if (this.pendingRefusalNotices.has(refusalNoticeKey(device, ep.since))) {
-            staged.push(entry); // the unannounced run continues: keep its one entry current
+          } else if (
+            pending &&
+            previous &&
+            pending.attempts === previous.attempts &&
+            pending.retryAfter === previous.retryAfter
+          ) {
+            staged.push(entry); // this leader's own run continues: keep its one entry current
           }
           this.deps.logger.info(
             {

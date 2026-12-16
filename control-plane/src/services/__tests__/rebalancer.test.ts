@@ -2023,3 +2023,42 @@ describe('acceptance round 10 (#429)', () => {
     expect(a.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
   });
 });
+
+describe('acceptance round 11 (#429)', () => {
+  it('a re-promoted leader cannot refresh a stale notice into a second warning', async () => {
+    const a = setup();
+    a.truth.push(ep('w1', 0));
+    a.decisions.set('w1:0', move('a', 'w1', 0));
+    await a.rebalancer.evaluate(advisory); // the episode and its PROPOSED record are shared
+
+    a.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    a.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await a.rebalancer.evaluate(automatic); // A refused; the write fails, so A's stash holds it
+    expect(a.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    a.rebalancer.resetForLeadershipChange();
+
+    tick(10);
+    const b = setup({
+      deps: { ledger: new RebalancingLedger(a.redis, 'p', () => true, CONFIG, a.logger) },
+    });
+    b.truth.push(ep('w1', 0));
+    b.decisions.set('w1:0', move('a', 'w1', 0));
+    b.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    await b.rebalancer.evaluate(automatic); // B announces the episode's one refusal
+    expect(b.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+
+    // A is re-promoted and refuses again while B's spent quota is shared and A's stale entry lives.
+    a.rebalancer.resetForLeadershipChange();
+    tick(30); // B's backoff is due
+    a.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    await a.rebalancer.evaluate(automatic);
+    expect(a.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    const state = await a.rebalancer.readShared();
+    expect(state.episodes[0]?.refusalNotified).toBe(true); // B's quota stays spent
+    expect(state.episodes[0]?.refusalBackoff).toMatchObject({ attempts: 2 }); // A's attempt, shared
+    const stash = (a.rebalancer as unknown as { pendingRefusalNotices: Map<string, unknown> })
+      .pendingRefusalNotices;
+    expect(stash.size).toBe(0); // pruned, never refreshed into a match
+  });
+});
