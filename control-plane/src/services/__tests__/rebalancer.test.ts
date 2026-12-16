@@ -2062,3 +2062,75 @@ describe('acceptance round 11 (#429)', () => {
     expect(stash.size).toBe(0); // pruned, never refreshed into a match
   });
 });
+
+describe('acceptance round 11b (#429)', () => {
+  /** Replace the shared value's episode with one carrying `attempts` and the given `retryAfter`. */
+  function seedSharedRefusal(
+    s: { store: Map<string, string> },
+    attempts: number,
+    retryAfter: string,
+  ): void {
+    const doc = JSON.parse(s.store.get(KEY) as string) as {
+      episodes: Array<Record<string, unknown>>;
+      recommendations: unknown[];
+    };
+    doc.episodes = doc.episodes.map((e) => ({
+      ...e,
+      refusalNotified: true,
+      refusalBackoff: { attempts, retryAfter },
+    }));
+    s.store.set(KEY, JSON.stringify(doc));
+  }
+
+  it('the notice match compares `attempts`, not only `retryAfter`', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // the episode and its PROPOSED record are shared
+
+    s.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // A refused; the write fails, so A's stash holds attempt 1
+    const stagedRetryAfter = new Date(clock.getTime() + 30_000).toISOString();
+
+    // Another replica's refusal carries the same instant but a different attempt count.
+    seedSharedRefusal(s, 2, stagedRetryAfter);
+    s.rebalancer.resetForLeadershipChange();
+    await s.rebalancer.evaluate(automatic); // nothing is due; the tick still persists and flushes
+
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    const state = await s.rebalancer.readShared();
+    expect(state.episodes[0]?.refusalBackoff).toEqual({
+      attempts: 2,
+      retryAfter: stagedRetryAfter,
+    });
+    const stash = (s.rebalancer as unknown as { pendingRefusalNotices: Map<string, unknown> })
+      .pendingRefusalNotices;
+    expect(stash.size).toBe(0);
+  });
+
+  it('the notice refresh compares `attempts`, not only `retryAfter`', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory);
+
+    s.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // A's stash holds attempt 1
+    const stagedRetryAfter = new Date(clock.getTime() + 30_000).toISOString();
+
+    seedSharedRefusal(s, 2, stagedRetryAfter); // same instant, different attempt count
+    s.rebalancer.resetForLeadershipChange();
+    tick(30); // the seeded backoff is due
+    s.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    await s.rebalancer.evaluate(automatic); // attempt 3, refused: the stale entry must not refresh
+
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    const state = await s.rebalancer.readShared();
+    expect(state.episodes[0]?.refusalBackoff).toMatchObject({ attempts: 3 });
+    const stash = (s.rebalancer as unknown as { pendingRefusalNotices: Map<string, unknown> })
+      .pendingRefusalNotices;
+    expect(stash.size).toBe(0);
+  });
+});
