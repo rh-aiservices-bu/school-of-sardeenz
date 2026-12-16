@@ -133,18 +133,19 @@ pool, so a retry could reuse the dead leader's socket, and neither retried at al
   schedule's own fifth attempt at 37 s still ends inside the window, which is the second gap #447
   closed. The numbers per client:
 
-  | Client                                | Attempt starts    | Final attempt                                                    | Bound on the total wait                                                                                                                                                                                                                                                                            |
-  | ------------------------------------- | ----------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | BFF, `not-leader` on apply/dismiss    | 0, 2, 7, 17, 37 s | one clamped attempt in the remainder (44 s, 5 s, at the default) | leader budget, 50 s by default (never exceeded)                                                                                                                                                                                                                                                    |
-  | BFF, a call that did not opt in       | 0, 2, 7, 17 s     | none                                                             | `upstreamTimeoutMs` of admission (20 s by default); the last admitted attempt may still run to its ≤5 s ceiling, so a call can end up to ~25 s after it started                                                                                                                                    |
-  | BFF, opted-in call, transport/502/504 | 0, 2, 7, 17 s     | none                                                             | admission still stops at `upstreamTimeoutMs`, but the attempt's ceiling is measured against the leader budget, so the call can end well past it — at 42 s when only the last scheduled attempt hangs, at 49.05 s when refusals run to the last one (both tested), and never past the leader budget |
-  | Proxy wake trigger                    | 0, 2, 7, 17, 37 s | none (its budget already exceeds the window)                     | parking budget, 120 s by default                                                                                                                                                                                                                                                                   |
+  | Client                             | What the loop does                                                                                                                                                                                                                | Bound on the total wait                                                   |
+  | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+  | BFF, `not-leader` on apply/dismiss | scheduled attempts at 0, 2, 7, 17 and 37 s, then one fallback attempt inside the remainder                                                                                                                                        | leader budget, 50 s by default                                            |
+  | BFF, anything else                 | scheduled attempts admitted under `upstreamTimeoutMs`, with no fallback for that failure; on an opted-in call a preceding `not-leader` sequence may already have advanced the call, and an admitted attempt keeps its own ceiling | `upstreamTimeoutMs` of admission plus the last admitted attempt's ceiling |
+  | Proxy wake trigger                 | scheduled attempts at 0, 2, 7, 17 and 37 s, no fallback (its budget already exceeds the window)                                                                                                                                   | parking budget, 120 s by default                                          |
 
-  The two leader-gated rebalancing mutations compose their route disconnect signal with the same
-  leader budget, so the route's own 20 s signal no longer cuts their wait short; a refusal the
-  loop receives — the residual one included — is relayed unchanged, while the client's
-  per-attempt timeout can still end the call with `504 UPSTREAM_TIMEOUT` (tested at 42 s and
-  49.05 s). The proxy is unchanged and needs no split: its loop is clamped by the parking budget
+  Only a refusal that **ends** the call — the residual `NOT_LEADER` — is relayed to the browser. A
+  run that ends on the client's own per-attempt timer returns `504 UPSTREAM_TIMEOUT` instead
+  (tested at 42 s, and at 49.05 s when refusals ran to the last scheduled send). The two
+  leader-gated rebalancing mutations compose their route disconnect signal with the same leader
+  budget, so the route's own 20 s signal no longer cuts their wait short.
+
+  The proxy is unchanged and needs no split: its loop is clamped by the parking budget
   (`SARDEENZ_PARKING_TIMEOUT_SECS`, default 120 s), which already covers the 40 s leaderless
   window and the 62 s all-timeouts worst case (5 × 5 s plus 37 s of delays). Inference to ACTIVE
   models is unaffected because it does not go through the control plane.
