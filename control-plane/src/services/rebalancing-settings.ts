@@ -58,7 +58,8 @@ export class RebalancingSettingsService implements RebalancingModeSource {
   /**
    * Tick read path. A store failure logs and throws the 503 `DATABASE_ERROR`: the reconciliation
    * tick treats that as "frozen" (O27) - no new proposals or automatic starts, but a Postgres blip
-   * must not expire dismissals or drop episodes the way an explicit stored `off` does.
+   * must not close episodes or expire proposals the way an explicit stored `off` does, and a
+   * dismissal is never expired.
    */
   async getEffectiveMode(): Promise<RebalancingMode> {
     try {

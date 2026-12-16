@@ -1586,25 +1586,31 @@ describe('acceptance round 3 (#429)', () => {
     expect(state.recommendations.some((r) => r.status === S.PROPOSED)).toBe(true);
   });
 
-  it('a refusal whose write did not persist is announced by the next persisted tick, exactly once', async () => {
+  it('a continuing refusal run keeps its pending notice current and emits it once, with the shared facts', async () => {
     const s = setup();
     s.truth.push(ep('w1', 0));
     s.decisions.set('w1:0', move('a', 'w1', 0));
     s.start.mockRejectedValue(EXISTING_REFUSAL);
     s.evalFn.mockRejectedValueOnce(new Error('set down'));
 
-    await s.rebalancer.evaluate(automatic); // the backoff stays in this process's dirty draft
+    await s.rebalancer.evaluate(automatic); // attempt 1: the write fails, so the notice is held
     expect(s.start).toHaveBeenCalledTimes(1);
     expect(s.logger.info).toHaveBeenCalledTimes(1);
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
 
     tick(30);
-    await s.rebalancer.evaluate(automatic); // the write lands now: the notice is honest, once
+    await s.rebalancer.evaluate(automatic); // attempt 2 is refused and this write lands
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
-    // It is the first attempt's notice (30 s), not a fresh one for the second refusal (60 s).
-    expect(JSON.stringify(s.createNotification.mock.calls[0]?.[0])).toContain('after 30 s');
+    // The notice describes the refusal whose backoff reached the ledger: attempt 2, 60 s.
+    const notice = s.createNotification.mock.calls.find(
+      (c) => (c[0] as { title: string }).title === 'Automatic move refused',
+    );
+    expect(JSON.stringify(notice?.[0])).toContain('after 60 s');
     expect(s.logger.info).toHaveBeenCalledTimes(2);
     expect(s.logger.info.mock.calls[1]?.[0]).toMatchObject({ attempts: 2, retryAfterMs: 60_000 });
+    expect((await s.rebalancer.readShared()).episodes[0]?.refusalBackoff).toMatchObject({
+      attempts: 2,
+    });
   });
 
   it('a stashed refusal notice is never replayed by a promoted leader', async () => {
@@ -1641,6 +1647,10 @@ describe('acceptance round 3 (#429)', () => {
     // it must emit the notice in the same call rather than leave it to a later tick.
     await s.rebalancer.dismissRecommendation(id);
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+    const notice = s.createNotification.mock.calls.find(
+      (c) => (c[0] as { title: string }).title === 'Automatic move refused',
+    );
+    expect(JSON.stringify(notice?.[0])).toContain('after 30 s');
     const state = await s.rebalancer.readShared();
     expect(state.episodes[0]).toMatchObject({ refusalNotified: true, dismissedRecordId: id });
     expect(state.recommendations.find((r) => r.id === id)?.status).toBe(S.DISMISSED);
@@ -1742,5 +1752,73 @@ describe('acceptance round 5 (#429)', () => {
     const state = await s.rebalancer.readShared();
     expect(state.recommendations.find((r) => r.id === s.id)?.status).toBe(S.APPLYING);
     expect(state.episodes[0]?.refusalNotified).toBeUndefined();
+  });
+});
+
+describe('acceptance round 6 (#429)', () => {
+  it('a start after an unannounced refusal supersedes it and refunds the notice quota', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    s.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // attempt 1 refused; the write fails, so it is held
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    tick(30);
+    await s.rebalancer.evaluate(automatic); // the start succeeds and this write lands
+    expect(s.start).toHaveBeenCalledTimes(2);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    expect(s.titles()).toContain('Automatic move started: a → w9');
+    const episode = (await s.rebalancer.readShared()).episodes[0];
+    expect(episode?.refusalBackoff).toBeUndefined(); // the held notice describes no shared backoff
+    expect(episode?.refusalNotified).toBeUndefined(); // refunded in the same draft
+
+    // The started move fails while the pressure holds: the later refusal may warn after all.
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.finishMove('a', false);
+    tick(30);
+    await s.rebalancer.evaluate(automatic);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+  });
+
+  it('an unannounced refusal is moot once its episode closes', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic); // refused; the write fails, so the notice is held
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    s.truth.length = 0;
+    tick(30);
+    await s.rebalancer.evaluate(automatic); // the episode closes and this write lands
+    expect(s.evalFn).toHaveBeenCalledTimes(2);
+    expect((await s.rebalancer.readShared()).episodes).toEqual([]);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+  });
+
+  it('a refusal whose write loses leadership leaves nothing that a later epoch can replay', async () => {
+    let leader = true;
+    const s = setup({ leader: () => leader });
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // the episode and its PROPOSED record are shared
+
+    s.start.mockImplementationOnce(() => {
+      leader = false; // the write's live leader check fails after the refusal was observed
+      return Promise.reject(EXISTING_REFUSAL);
+    });
+    await expect(s.rebalancer.evaluate(automatic)).rejects.toMatchObject({ code: 'NOT_LEADER' });
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    // A later epoch persists a mutation of its own: the orphaned notice must not surface.
+    leader = true;
+    s.moveOps.push({ modelName: 'unrelated', replacementInstanceId: 'repl-zzz' });
+    tick(30);
+    await s.rebalancer.evaluate(automatic);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    expect((await s.rebalancer.readShared()).episodes[0]?.refusalBackoff).toBeUndefined();
   });
 });
