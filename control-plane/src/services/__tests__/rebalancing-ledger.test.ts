@@ -9,6 +9,7 @@ import {
 import type { Redis } from '../../clients/redis.js';
 import {
   applyRetention,
+  currentRecordFor,
   deriveBreaker,
   deriveCooldowns,
   listView,
@@ -195,6 +196,25 @@ describe('mutate', () => {
     expect(JSON.parse(store.get(KEY) as string)).toMatchObject({ rev: 2 });
   });
 
+  it('the internal episode fields survive invalidate() and reach the shared value unchanged', async () => {
+    const { ledger } = build();
+    const retryAfter = new Date(NOW.getTime() + 30_000).toISOString();
+    await ledger.mutate((d) => {
+      d.episodes.push(episode({ refusalBackoff: { attempts: 1, retryAfter } }));
+      d.episodes.push(episode({ deviceIndex: 1, dismissedRecordId: 'r-1' }));
+    }, NOW);
+    ledger.invalidate(); // the next mutation loads the stored value back
+    const { result } = await ledger.mutate((d) => structuredClone(d.episodes), NOW);
+    expect(result).toMatchObject([
+      { refusalBackoff: { attempts: 1, retryAfter } },
+      { deviceIndex: 1, dismissedRecordId: 'r-1' },
+    ]);
+    const shared = await ledger.readShared();
+    expect(shared.episodes).toMatchObject(result ?? []);
+    expect(shared.episodes[0]?.refusalBackoff).toEqual({ attempts: 1, retryAfter });
+    expect(shared.episodes[1]?.dismissedRecordId).toBe('r-1');
+  });
+
   it('a throwing callback discards the draft and rethrows', async () => {
     const { ledger, evalFn } = build();
     await expect(
@@ -348,17 +368,23 @@ describe('retention', () => {
     expect(churn.filter((r) => ids.has(r.id))).toHaveLength(50);
   });
 
-  it('keeps a DISMISSED record whose device still has an open episode, however much terminal churn', () => {
+  it('keeps the record an open episode marks, and only that, however much terminal churn', () => {
     const dismissed = rec({ status: S.DISMISSED, createdAt: ago(900000), updatedAt: ago(900000) });
     const churn = Array.from({ length: 60 }, (_, i) =>
       rec({ status: S.EXPIRED, createdAt: ago(1000 + i), updatedAt: ago(1000 + i) }),
     );
-    const open = { episodes: [episode()], recommendations: [dismissed, ...churn] };
+    const marked = episode({ dismissedRecordId: dismissed.id });
+    const open = { episodes: [marked], recommendations: [dismissed, ...churn] };
     applyRetention(open, NOW, CONFIG);
     expect(open.recommendations.some((r) => r.id === dismissed.id)).toBe(true);
+    // The marker went with its episode: the row is an ordinary terminal row again.
     const closed = { episodes: [], recommendations: [dismissed, ...churn] };
     applyRetention(closed, NOW, CONFIG);
     expect(closed.recommendations.some((r) => r.id === dismissed.id)).toBe(false);
+    // An unmarked dismissal on the same open device is not pinned either.
+    const unmarked = { episodes: [episode()], recommendations: [dismissed, ...churn] };
+    applyRetention(unmarked, NOW, CONFIG);
+    expect(unmarked.recommendations.some((r) => r.id === dismissed.id)).toBe(false);
   });
 
   it('is not applied when the callback changed nothing', async () => {
@@ -454,7 +480,7 @@ describe('listView / toPressuredDevice / parse', () => {
     expect(v[0]).toBe(live);
   });
 
-  it('toPressuredDevice: remedy from APPLYING/PROPOSED/DISMISSED, else stored; no internal fields', () => {
+  it('toPressuredDevice reads the dismissal marker, not the record status; no internal fields', () => {
     const ep = episode({ remedy: 'no-target', noTargetNotified: true });
     const none = toPressuredDevice(ep, []);
     expect(none.remedy).toBe('no-target');
@@ -464,21 +490,77 @@ describe('listView / toPressuredDevice / parse', () => {
     const dismissed = rec({ status: S.DISMISSED });
     const proposed = rec({ status: S.PROPOSED });
     const applying = rec({ status: S.APPLYING });
-    expect(toPressuredDevice(ep, [dismissed])).toMatchObject({
+    // A DISMISSED record alone no longer means "dismissed": the episode marker does.
+    expect(toPressuredDevice({ ...ep, remedy: 'pending' }, [dismissed]).remedy).toBe('pending');
+
+    const marked = episode({ remedy: 'pending', dismissedRecordId: dismissed.id });
+    expect(toPressuredDevice(marked, [dismissed])).toMatchObject({
       remedy: 'dismissed',
       recommendationId: dismissed.id,
     });
-    expect(toPressuredDevice(ep, [dismissed, proposed])).toMatchObject({
+    // Marker present, marked record evicted: still dismissed, but no id to name.
+    const orphan = toPressuredDevice(marked, []);
+    expect(orphan.remedy).toBe('dismissed');
+    expect(orphan).not.toHaveProperty('recommendationId');
+    expect(orphan).not.toHaveProperty('dismissedRecordId');
+    expect(orphan).not.toHaveProperty('refusalBackoff');
+    expect(orphan).not.toHaveProperty('noTargetNotified');
+
+    // A live record still wins over the marker.
+    expect(toPressuredDevice(marked, [dismissed, proposed])).toMatchObject({
       remedy: 'recommended',
       recommendationId: proposed.id,
     });
-    expect(toPressuredDevice(ep, [dismissed, proposed, applying])).toMatchObject({
+    expect(toPressuredDevice(marked, [dismissed, proposed, applying])).toMatchObject({
       remedy: 'moving',
       recommendationId: applying.id,
     });
     // A record on another device is not this episode's.
     const other = rec({ trigger: { ...proposed.trigger, deviceIndex: 3 } });
     expect(toPressuredDevice(ep, [other]).remedy).toBe('no-target');
+  });
+
+  it('currentRecordFor ignores DISMISSED and prefers APPLYING', () => {
+    const ep = episode();
+    const dismissed = rec({ status: S.DISMISSED });
+    const proposed = rec({ status: S.PROPOSED });
+    const applying = rec({ status: S.APPLYING });
+    expect(currentRecordFor(ep, [proposed, dismissed])?.id).toBe(proposed.id);
+    expect(currentRecordFor(ep, [proposed, applying])?.id).toBe(applying.id);
+    expect(currentRecordFor(ep, [dismissed])).toBeUndefined();
+  });
+
+  it('parseLedger keeps refusalBackoff and dismissedRecordId', () => {
+    const retryAfter = new Date(NOW.getTime() + 30_000).toISOString();
+    const { state } = parseLedger(
+      JSON.stringify({
+        rev: 2,
+        episodes: [
+          { ...episode(), refusalBackoff: { attempts: 2, retryAfter }, dismissedRecordId: 'r-1' },
+        ],
+        recommendations: [],
+      }),
+    );
+    expect(state.episodes[0]).toMatchObject({
+      refusalBackoff: { attempts: 2, retryAfter },
+      dismissedRecordId: 'r-1',
+    });
+  });
+
+  it('malformed internal values drop the field, not the episode', () => {
+    const retryAfter = new Date(NOW.getTime() + 30_000).toISOString();
+    const rows = [
+      { ...episode({ deviceIndex: 0 }), refusalBackoff: { attempts: 0, retryAfter } },
+      { ...episode({ deviceIndex: 1 }), refusalBackoff: { attempts: '2', retryAfter } },
+      { ...episode({ deviceIndex: 2 }), refusalBackoff: { attempts: 1, retryAfter: 'nope' } },
+      { ...episode({ deviceIndex: 3 }), dismissedRecordId: 42 },
+    ];
+    const { state } = parseLedger(JSON.stringify({ rev: 1, episodes: rows, recommendations: [] }));
+    expect(state.episodes).toHaveLength(4);
+    for (const e of state.episodes) {
+      expect(e.refusalBackoff).toBeUndefined();
+      expect(e.dismissedRecordId).toBeUndefined();
+    }
   });
 
   it('parseLedger defaults the internal episode fields', () => {

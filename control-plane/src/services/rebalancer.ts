@@ -28,9 +28,7 @@ import {
   deviceKey,
   PressureDetector,
   PressureReliefPolicy,
-  type NoTarget,
   type PolicySnapshot,
-  type RebalanceDecision,
   type RebalancePolicy,
   type RebalancePolicyConfig,
 } from './rebalance-policy.js';
@@ -115,6 +113,13 @@ const Reason = RebalanceStateChangedReason;
 /** Finish verdicts cached from finished moves (leader-local, FIFO). */
 const MAX_CACHED_FINISHES = 64;
 
+/** Refused automatic start: 30 s doubling, capped at 15 min (one shipped tick is 30 s). */
+const REFUSAL_BACKOFF_BASE_MS = 30_000;
+const REFUSAL_BACKOFF_MAX_MS = 900_000;
+function refusalDelayMs(attempts: number): number {
+  return Math.min(REFUSAL_BACKOFF_BASE_MS * 2 ** (attempts - 1), REFUSAL_BACKOFF_MAX_MS);
+}
+
 function sameTarget(
   a: RebalanceRecommendation['target'],
   b: RebalanceRecommendation['target'],
@@ -173,6 +178,14 @@ export class Rebalancer implements RebalancerTickStep {
       const oldest = this.finishes.keys().next().value as string;
       this.finishes.delete(oldest);
     }
+  }
+
+  /** False while the episode's last refusal says the next attempt is not due yet. */
+  private mayAttempt(ep: LedgerEpisode, now: Date): boolean {
+    const backoff = ep.refusalBackoff;
+    // `asEpisode` drops a stored value whose `retryAfter` does not parse, so a value that entered
+    // through the loader cannot be `NaN` here.
+    return !backoff || Date.parse(backoff.retryAfter) <= now.getTime();
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -287,10 +300,11 @@ export class Rebalancer implements RebalancerTickStep {
       // episode or detector changes, no proposals, no starts.
       if (mode === REBALANCE_MODE_FROZEN) return;
 
-      // Step 1 - off: expire proposals, drop episodes, forget debounce.
+      // Step 1 - off: expire proposals, drop episodes, forget debounce. Dropping the episodes is what
+      // ends every dismissal's suppression; a `DISMISSED` record itself stays terminal.
       if (mode === RebalancingMode.off) {
         for (const r of draft.recommendations) {
-          if (r.status === PROPOSED || r.status === DISMISSED) expire(r);
+          if (r.status === PROPOSED) expire(r);
         }
         const first = draft.episodes[0];
         if (first) {
@@ -325,6 +339,8 @@ export class Rebalancer implements RebalancerTickStep {
           ...ep,
           remedy: prev?.remedy ?? 'pending',
           noTargetNotified: prev?.noTargetNotified ?? false,
+          ...(prev?.refusalBackoff ? { refusalBackoff: prev.refusalBackoff } : {}),
+          ...(prev?.dismissedRecordId ? { dismissedRecordId: prev.dismissedRecordId } : {}),
         };
       });
       for (const ep of result.opened) {
@@ -349,10 +365,7 @@ export class Rebalancer implements RebalancerTickStep {
       }
       const openKeys = new Set(draft.episodes.map((e) => deviceKey(e.workerId, e.deviceIndex)));
       for (const r of draft.recommendations) {
-        if (
-          (r.status === PROPOSED || r.status === DISMISSED) &&
-          !openKeys.has(recordDeviceKey(r))
-        ) {
+        if (r.status === PROPOSED && !openKeys.has(recordDeviceKey(r))) {
           expire(r);
         }
       }
@@ -393,14 +406,12 @@ export class Rebalancer implements RebalancerTickStep {
         draft.episodes.find((e) => deviceKey(e.workerId, e.deviceIndex) === k);
 
       // Step 4 - re-validate standing proposals against a fresh decision.
-      const decisions = new Map<string, RebalanceDecision | NoTarget>();
       for (const r of draft.recommendations) {
         if (r.status !== PROPOSED) continue;
         const k = recordDeviceKey(r);
         const ep = episodeFor(k);
         if (!ep) continue;
         const d = this.policy.decide(ep, snapshotFor(k));
-        decisions.set(k, d);
         if (
           d.kind !== 'move' ||
           d.modelName !== r.modelName ||
@@ -421,6 +432,7 @@ export class Rebalancer implements RebalancerTickStep {
         moveOps.length === 0;
 
       const tryStart = async (
+        ep: LedgerEpisode,
         rec: RebalanceRecommendation,
       ): Promise<{ replacementInstanceId: string } | undefined> => {
         try {
@@ -434,14 +446,35 @@ export class Rebalancer implements RebalancerTickStep {
           });
         } catch (err) {
           const details = err instanceof ControlPlaneError ? err.details : undefined;
+          const code = err instanceof ControlPlaneError ? err.code : 'INTERNAL_ERROR';
+          const reason = (details as { reason?: unknown } | undefined)?.reason;
+          const attempts = (ep.refusalBackoff?.attempts ?? 0) + 1;
+          const delayMs = refusalDelayMs(attempts);
+          ep.refusalBackoff = {
+            attempts,
+            retryAfter: new Date(now.getTime() + delayMs).toISOString(),
+          };
+          // One notice per refusal run, not per attempt: the field was absent before this attempt.
+          if (attempts === 1) {
+            effects.push(() =>
+              this.notify({
+                title: 'Automatic move refused',
+                description: `Move ${rec.modelName} → ${rec.target.workerId} GPU ${rec.target.deviceIndices.join(', ')} was refused (${code}: ${String(reason)}); the next attempt is due after ${Math.round(delayMs / 1000)} s`,
+                variant: 'warning',
+                source: { type: 'model', name: rec.modelName },
+              }),
+            );
+          }
           this.deps.logger.info(
             {
               modelName: rec.modelName,
               recommendationId: rec.id,
-              code: err instanceof ControlPlaneError ? err.code : 'INTERNAL_ERROR',
-              reason: (details as { reason?: unknown } | undefined)?.reason,
+              code,
+              reason,
+              attempts,
+              retryAfterMs: delayMs,
             },
-            'Automatic move refused; retrying next tick',
+            'Automatic move refused; backing off',
           );
           return undefined;
         }
@@ -467,10 +500,13 @@ export class Rebalancer implements RebalancerTickStep {
         const k = deviceKey(ep.workerId, ep.deviceIndex);
         const existing = currentRecordFor(ep, draft.recommendations);
         if (existing) {
-          if (existing.status === PROPOSED && mayStart()) {
+          if (existing.status === PROPOSED && mayStart() && this.mayAttempt(ep, now)) {
             // 5b: a standing proposal becomes an automatic move (advisory -> automatic switch).
-            const started = await tryStart(existing);
+            // A backed-off episode falls through to the `continue`: its record already exists, so
+            // there is no proposal left to create.
+            const started = await tryStart(ep, existing);
             if (started) {
+              delete ep.refusalBackoff;
               existing.status = APPLYING;
               existing.updatedAt = nowIso;
               existing.initiatedBy = REBALANCER_ACTOR;
@@ -482,14 +518,13 @@ export class Rebalancer implements RebalancerTickStep {
           continue;
         }
 
-        // Reuse the step-4 decision only while its model is still eligible: a record created or
-        // kept this tick on another device may have excluded it since (cross-episode exclusion).
+        if (ep.dismissedRecordId) continue; // the episode's dismissal is still in force
+
+        // A step-4 decision is never reused: the exclusion set it saw may have changed since (a
+        // record on another device expired earlier in this same tick), so the decision is computed
+        // on this snapshot.
         const snapshot = snapshotFor(k);
-        const cached = decisions.get(k);
-        const d =
-          cached && !(cached.kind === 'move' && snapshot.excludedModels.has(cached.modelName))
-            ? cached
-            : this.policy.decide(ep, snapshot);
+        const d = this.policy.decide(ep, snapshot);
         if (d.kind === 'no-target') {
           ep.remedy = 'no-target';
           if (!ep.noTargetNotified) {
@@ -531,8 +566,13 @@ export class Rebalancer implements RebalancerTickStep {
           target: d.target,
         };
         if (mayStart()) {
-          const started = await tryStart(rec);
-          if (!started) continue; // refused: nothing recorded, retried next tick
+          // A backed-off episode attempts nothing and records nothing: a refusal must not gain a
+          // second lifecycle (a PROPOSED row created only to be auto-started later), and the
+          // operator already has the once-per-episode notice.
+          if (!this.mayAttempt(ep, now)) continue;
+          const started = await tryStart(ep, rec);
+          if (!started) continue; // refused: nothing recorded; the backoff gates the next attempt
+          delete ep.refusalBackoff;
           rec.status = APPLYING;
           rec.initiatedBy = REBALANCER_ACTOR;
           rec.replacementInstanceId = started.replacementInstanceId;
@@ -564,38 +604,45 @@ export class Rebalancer implements RebalancerTickStep {
     for (const run of effects) run();
     for (const [reason, { data, message }] of reasons) this.publish(reason, data, message, nowIso);
 
-    const snap = this.deps.ledger.snapshot();
-    const breaker = deriveBreaker(snap.recommendations, now, config);
-    if (
-      this.breakerOpen !== undefined &&
-      breaker.open !== this.breakerOpen &&
-      mode !== RebalancingMode.off
-    ) {
-      if (breaker.open) {
-        this.notify({
-          title: 'Automatic rebalancing paused',
-          description: `${breaker.consecutiveFailures} consecutive automatic moves failed; paused until ${breaker.openUntil}`,
-          variant: 'danger',
-          source: { type: 'system' },
-        });
-      } else {
-        this.notify({
-          title: 'Automatic rebalancing resumed',
-          description: 'The failure window has passed',
-          variant: 'info',
-          source: { type: 'system' },
-        });
+    // Frozen (O27): nothing can start, so the breaker's transition is neither announced nor
+    // published — and the edge is not consumed: the first non-frozen tick announces the live state,
+    // but only against an evaluated one (a leadership change leaves `breakerOpen` undefined, which
+    // announces nothing). Both gauges keep their last evaluated value across a frozen tick; a
+    // leadership change zeroes them until the next non-frozen tick.
+    if (mode !== REBALANCE_MODE_FROZEN) {
+      const snap = this.deps.ledger.snapshot();
+      const breaker = deriveBreaker(snap.recommendations, now, config);
+      if (
+        this.breakerOpen !== undefined &&
+        breaker.open !== this.breakerOpen &&
+        mode !== RebalancingMode.off
+      ) {
+        if (breaker.open) {
+          this.notify({
+            title: 'Automatic rebalancing paused',
+            description: `${breaker.consecutiveFailures} consecutive automatic moves failed; paused until ${breaker.openUntil}`,
+            variant: 'danger',
+            source: { type: 'system' },
+          });
+        } else {
+          this.notify({
+            title: 'Automatic rebalancing resumed',
+            description: 'The failure window has passed',
+            variant: 'info',
+            source: { type: 'system' },
+          });
+        }
+        this.publish(
+          Reason.breaker_changed,
+          {},
+          breaker.open ? 'Rebalancing: breaker opened' : 'Rebalancing: breaker closed',
+          nowIso,
+        );
       }
-      this.publish(
-        Reason.breaker_changed,
-        {},
-        breaker.open ? 'Rebalancing: breaker opened' : 'Rebalancing: breaker closed',
-        nowIso,
-      );
+      this.breakerOpen = breaker.open;
+      rebalanceBreakerOpen.set(breaker.open ? 1 : 0);
+      rebalancePressuredDevices.set(mode === RebalancingMode.off ? 0 : snap.episodes.length);
     }
-    this.breakerOpen = breaker.open;
-    rebalanceBreakerOpen.set(breaker.open ? 1 : 0);
-    rebalancePressuredDevices.set(mode === RebalancingMode.off ? 0 : snap.episodes.length);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -673,7 +720,10 @@ export class Rebalancer implements RebalancerTickStep {
     return result;
   }
 
-  /** PROPOSED -> DISMISSED. Suppresses new proposals for the device until its episode closes. */
+  /**
+   * PROPOSED -> DISMISSED. The record stays terminal; suppression rides a marker on the device's
+   * open episode, so it ends exactly when that episode closes.
+   */
   async dismissRecommendation(id: string): Promise<RebalanceRecommendation> {
     const now = this.now();
     const { result } = await this.deps.ledger.mutate((draft) => {
@@ -682,6 +732,11 @@ export class Rebalancer implements RebalancerTickStep {
       if (r.status !== PROPOSED) throw ControlPlaneError.recommendationNotProposed(id, r.status);
       r.status = DISMISSED;
       r.updatedAt = now.toISOString();
+      const ep = draft.episodes.find(
+        (e) => deviceKey(e.workerId, e.deviceIndex) === recordDeviceKey(r),
+      );
+      // No episode: nothing to suppress, and the record is still dismissed.
+      if (ep) ep.dismissedRecordId = r.id;
       return structuredClone(r);
     }, now);
     recordRebalanceOutcome(result.trigger.signal, 'dismissed');

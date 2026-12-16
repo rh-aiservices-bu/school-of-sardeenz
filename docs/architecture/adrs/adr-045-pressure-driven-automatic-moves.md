@@ -16,6 +16,11 @@ pool-pressure stop stays exactly as decided there, but it is no longer the syste
 response — a move tier now sits ahead of it. Builds on the measured-only doctrine (#163) and on
 [ADR-027](adr-027-shim-memory-device-scope.md) (which per-instance figures may be summed).
 
+Amended (2026-12-16, [#429](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/429) / M32):
+decision 6 gains the refused-start backoff and its once-per-episode notice; decision 7's dismissal
+lifetime is rewritten (`DISMISSED` is terminal, suppression ends with the episode, and `off` no
+longer "expires" a dismissal) and its frozen clause gains the deferred breaker edge.
+
 ## Context
 
 An operator can already move one ACTIVE instance to an explicit worker and device set: a durable,
@@ -118,8 +123,13 @@ place to add further operator-selectable policies.
 
 6. **A move that cannot happen never becomes a stop.** If the selected candidate has no target the
    next candidate is tried; when none can be placed the episode is recorded as having no remedy and
-   the administrator is notified once per episode (notification, cluster event, metric). A move
-   that starts and fails is cleaned up by the existing transaction with the source still serving;
+   the administrator is notified once per episode (notification, cluster event, metric). A refused
+   automatic start backs off per episode rather than retrying every tick: the delay starts at one
+   shipped tick (30 s) and doubles to a 15 min cap, so the refusals of a persistent determinism cost
+   at most 8 attempts in the first hour and 100 in the first day. The backoff lives on the shared
+   episode, so a promoted leader does not reset it, and the administrator is notified once per
+   refusal run, never once per attempt. A refusal is never a stop. A move that starts and fails is
+   cleaned up by the existing transaction with the source still serving;
    the model/target-device pair enters a cooldown, and a run of consecutive failures of
    balancer-initiated moves (administrator-applied moves do not count) opens a breaker that
    pauses automatic execution for a window and notifies. This feature never stops, sleeps or evicts
@@ -139,16 +149,27 @@ place to add further operator-selectable policies.
    In `advisory` the balancer records a recommendation and stops; an administrator applies it
    (the ordinary move path, which re-validates everything) or dismisses it, and a dismissal
    suppresses new proposals for that device until its episode closes (an escalation from the pool
-   signal to device memory keeps the episode, and so the dismissal). In `automatic` the same
-   record is created and executed immediately, and becomes the history of what was moved and why.
+   signal to device memory keeps the episode, and so the dismissal). The suppression is an internal
+   marker on the open episode (never a record property, never served by `GET`); the record itself
+   stays `DISMISSED` and is never rewritten to `EXPIRED`, so it is counted once as `dismissed`. In
+   `automatic` the same record is created and executed immediately, and becomes the history of what
+   was moved and why.
    Recommendation records live in a shared, leader-written store that every replica serves.
-   Switching to `off` expires open proposals and dismissals and closes the episodes in one write;
-   nothing is written while the mode stays `off`. While the settings store cannot be read, the mode
+   Switching to `off` expires open **proposals** and closes every episode in one write; closing the
+   episodes ends every dismissal's suppression and the dismissed records keep their status; nothing
+   is written while the mode stays `off`. While the settings store cannot be read, the mode
    API answers `503` and the balancer is frozen: it proposes, starts and expires nothing, keeps its
    episodes, dismissals and debounce state, and only settles moves already running. This freeze
    (rather than treating an unreadable store as `off`) was ratified by the project lead
    2026-12-11 (O27): wiping current data (open recommendations, dismissals, episodes) would have
-   worse effects than the outage itself. Only an explicitly stored `off` expires records.
+   worse effects than the outage itself. While frozen the breaker's transition is neither announced
+   nor published: the edge is deferred, not consumed, and is announced on the first non-frozen tick
+   whose live state differs from the last evaluated one — a leader that never evaluated the previous
+   state (a process frozen from boot, or a replica promoted during the freeze) announces nothing.
+   Both the breaker gauge and the pressured-devices gauge hold their last evaluated value across a
+   frozen tick, except that a leadership change during the freeze resets both to `0` until the first
+   non-frozen tick re-evaluates them. Only an explicitly stored `off` expires open proposals; a
+   dismissal is never expired.
 
 8. **Each model carries an `allowAutoMove` flag, default true, independent of `pinned`.** A model
    with the flag off is never a candidate. It is part of the model configuration (deploy, update,

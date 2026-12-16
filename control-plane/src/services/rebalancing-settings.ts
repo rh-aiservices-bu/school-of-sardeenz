@@ -34,6 +34,11 @@ function errMessage(err: unknown): string {
 export class RebalancingSettingsService implements RebalancingModeSource {
   /** `updatedAt` ISO of the bad row last warned about, per read path (warn once per bad row). */
   private readonly warnedInvalidRow = new Map<ReadPath, string>();
+  /**
+   * Per read path: an outage is logged and not yet seen to end. The tick and the API paths fail
+   * separately, so each owns its own onset/recovery line instead of `2 × ticks` per outage.
+   */
+  private readonly loggedOutage = new Set<ReadPath>();
 
   constructor(
     private readonly store: SettingsStore,
@@ -46,7 +51,7 @@ export class RebalancingSettingsService implements RebalancingModeSource {
     try {
       return await this.resolve('api');
     } catch (err) {
-      throw this.storeFailure(err);
+      throw this.storeFailure(err, 'api');
     }
   }
 
@@ -59,7 +64,7 @@ export class RebalancingSettingsService implements RebalancingModeSource {
     try {
       return (await this.resolve('tick')).mode;
     } catch (err) {
-      throw this.storeFailure(err);
+      throw this.storeFailure(err, 'tick');
     }
   }
 
@@ -71,20 +76,27 @@ export class RebalancingSettingsService implements RebalancingModeSource {
       const record = await this.store.set(REBALANCING_MODE_KEY, { mode }, actor);
       return this.storedSettings(mode, record);
     } catch (err) {
-      throw this.storeFailure(err);
+      throw this.storeFailure(err, 'api');
     }
   }
 
-  private storeFailure(err: unknown): ControlPlaneError {
-    this.logger.error(
-      { key: REBALANCING_MODE_KEY, err: errMessage(err) },
-      'Settings store unreachable',
-    );
+  /** Logged once per outage per read path: this line is the only one carrying the raw driver text. */
+  private storeFailure(err: unknown, path: ReadPath): ControlPlaneError {
+    if (!this.loggedOutage.has(path)) {
+      this.loggedOutage.add(path);
+      this.logger.error(
+        { key: REBALANCING_MODE_KEY, err: errMessage(err) },
+        'Settings store unreachable',
+      );
+    }
     return ControlPlaneError.settingsStoreUnavailable();
   }
 
   private async resolve(path: ReadPath): Promise<RebalancingSettings> {
     const record = await this.store.get(REBALANCING_MODE_KEY);
+    if (this.loggedOutage.delete(path)) {
+      this.logger.warn({ key: REBALANCING_MODE_KEY, path }, 'Settings store reachable again');
+    }
     if (!record) {
       this.warnedInvalidRow.delete(path);
       return this.defaultSettings();

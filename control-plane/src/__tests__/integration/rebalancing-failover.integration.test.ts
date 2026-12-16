@@ -421,7 +421,7 @@ describe.skipIf(!AVAILABLE)('Rebalancing failover gate (#424: two replica graphs
   );
 
   it(
-    'dismissal survives a leader change: the new leader does not re-propose until the episode closes',
+    'dismissal survives a leader change and outlives its episode: still DISMISSED, never EXPIRED',
     { timeout: 20_000 },
     async () => {
       const { a, b } = await buildStacks();
@@ -431,6 +431,12 @@ describe.skipIf(!AVAILABLE)('Rebalancing failover gate (#424: two replica graphs
       expect(byStatus(proposed, 'PROPOSED')).toHaveLength(1);
       const id = proposed.recommendations[0].id;
       const since = proposed.pressuredDevices[0].since;
+      const expiredMetrics = (): Promise<number> =>
+        counterTotal('sardeenz_control_plane_rebalance_recommendations_total', {
+          signal: 'device-memory',
+          outcome: 'expired',
+        });
+      const expiredBefore = await expiredMetrics();
 
       const dismissed = await a.app.inject({
         method: 'POST',
@@ -449,16 +455,38 @@ describe.skipIf(!AVAILABLE)('Rebalancing failover gate (#424: two replica graphs
       expect(held.recommendations).toHaveLength(1);
       expect(held.recommendations[0]).toMatchObject({ id, status: 'DISMISSED' });
       expect(held.pressuredDevices[0]?.remedy).toBe('dismissed');
-      // The episode was seeded from the ledger: it kept its original `since` (decision 6).
+      // The episode was seeded from the ledger: it kept its original `since` (decision 6), and the
+      // dismissal marker survived the promotion with it.
       expect(held.pressuredDevices[0]?.since).toBe(since);
       expect(tgt.startRequests).toHaveLength(0);
 
-      // The episode closes (50% is below the 70% release target): the record expires.
+      // The episode closes (50% is below the 70% release target): closing it ends the suppression,
+      // but the record keeps its terminal status and is never counted as expired.
       await setReports({ srcUsed: 8 * GB });
       await b.tick();
       const closed = await status(b.app);
       expect(closed.pressuredDevices).toEqual([]);
-      expect(closed.recommendations.find((r) => r.id === id)?.status).toBe('EXPIRED');
+      expect(closed.recommendations.find((r) => r.id === id)?.status).toBe('DISMISSED');
+      expect(await expiredMetrics()).toBe(expiredBefore);
+
+      // No internal episode field reaches a client, and the dismissed record carries no new key.
+      const payload = JSON.stringify(closed);
+      expect(payload).not.toContain('dismissedRecordId');
+      expect(payload).not.toContain('refusalBackoff');
+      expect(payload).not.toContain('noTargetNotified');
+      expect(Object.keys(closed.recommendations.find((r) => r.id === id) ?? {}).sort()).toEqual([
+        'createdAt',
+        'footprintBytes',
+        'id',
+        'mode',
+        'modelName',
+        'sourceInstanceId',
+        'status',
+        'sufficient',
+        'target',
+        'trigger',
+        'updatedAt',
+      ]);
 
       // A fresh episode is proposed anew, by the live leader.
       await setReports({ srcUsed: 14 * GB });
@@ -467,6 +495,46 @@ describe.skipIf(!AVAILABLE)('Rebalancing failover gate (#424: two replica graphs
       const fresh = byStatus(again, 'PROPOSED');
       expect(fresh).toHaveLength(1);
       expect(fresh[0].id).not.toBe(id);
+    },
+  );
+
+  it(
+    'off after a dismissal keeps it terminal and lifts its suppression: back to advisory proposes again',
+    { timeout: 20_000 },
+    async () => {
+      const { a } = await buildStacks();
+      await putMode(a.app, RebalancingMode.advisory);
+      await a.tick();
+      const id = byStatus(await status(a.app), 'PROPOSED')[0].id;
+      const expiredBefore = await counterTotal(
+        'sardeenz_control_plane_rebalance_recommendations_total',
+        { signal: 'device-memory', outcome: 'expired' },
+      );
+      await a.app.inject({
+        method: 'POST',
+        url: `/api/v1/rebalancing/recommendations/${id}/dismiss`,
+      });
+
+      await putMode(a.app, RebalancingMode.off);
+      await a.tick();
+      const off = await status(a.app);
+      expect(off.pressuredDevices).toEqual([]);
+      expect(off.recommendations.find((r) => r.id === id)?.status).toBe('DISMISSED');
+      expect(
+        await counterTotal('sardeenz_control_plane_rebalance_recommendations_total', {
+          signal: 'device-memory',
+          outcome: 'expired',
+        }),
+      ).toBe(expiredBefore);
+
+      // The episodes (and their markers) are gone: a new episode may propose again.
+      await putMode(a.app, RebalancingMode.advisory);
+      await setReports({ srcUsed: 14 * GB });
+      await a.tick();
+      const fresh = byStatus(await status(a.app), 'PROPOSED');
+      expect(fresh).toHaveLength(1);
+      expect(fresh[0].id).not.toBe(id);
+      expect(tgt.startRequests).toHaveLength(0);
     },
   );
 

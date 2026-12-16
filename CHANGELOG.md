@@ -2409,6 +2409,27 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   answer now says so — "(starting…)", "(stopping…)", "(stopped — no response possible)",
   "(error — see the model's page)" — and disables Send while staying stoppable; the sidebar still
   offers only `ACTIVE`/`SLEEPING` models, and a pane still closes when its model is deleted.
+- **The rebalancer stops repeating itself, and a dismissal stays a dismissal (#429).** A refused
+  automatic start now backs off per episode instead of retrying every tick — 30 s doubling to a
+  15 min cap, so at most 8 attempts and 8 `system:rebalancer` audit lines in the first hour against
+  120 before — and the administrator gets one `Automatic move refused` warning per refusal run
+  instead of none; the backoff rides the shared episode, so a promoted leader does not reset it.
+  Step 5 no longer reuses a step-4 decision: a `no-target` computed under an exclusion the same tick
+  lifted is not reused, so there is no false "no model could be relocated" warning, no false
+  `no_target` count, and no burnt once-per-episode notice, at the cost of one `policy.decide` per
+  open episode per tick (two when step 4 expired that episode's proposal). A frozen tick (settings
+  store unreachable) no longer announces or publishes a breaker transition and no longer consumes
+  it: the edge is announced on the first non-frozen tick by a leader that evaluated the previous
+  state before the freeze, and both the breaker and pressured-devices gauges hold their last
+  evaluated value across it (a leadership change during the freeze resets both until the first
+  non-frozen tick). A settings outage logs `Settings store unreachable` once at onset and
+  `Settings store reachable again` once at recovery instead of two lines per tick.
+  `DISMISSED` is terminal: the record keeps its status, is counted once as `dismissed` and never as
+  `expired`, and the suppression it stands for is an internal marker on the shared episode, so it
+  ends exactly when that episode closes (and `off` ends it by closing the episodes).
+  [ADR-045](docs/architecture/adrs/adr-045-pressure-driven-automatic-moves.md) is amended in place:
+  decision 6 gains the refusal backoff and its notice, decision 7's dismissal lifetime is rewritten
+  and its frozen clause gains the deferred breaker edge.
 
 ## [0.2.1] - 2026-10-29
 

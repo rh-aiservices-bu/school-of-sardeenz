@@ -22,7 +22,11 @@ import type {
   RebalanceDecision,
   RebalancePolicy,
 } from '../rebalance-policy.js';
-import { RebalancingLedger, type RebalanceRecommendation } from '../rebalancing-ledger.js';
+import {
+  RebalancingLedger,
+  toPressuredDevice,
+  type RebalanceRecommendation,
+} from '../rebalancing-ledger.js';
 import { Rebalancer, type RebalancerConfig, type RebalancerDeps } from '../rebalancer.js';
 
 const CONFIG = {
@@ -257,21 +261,25 @@ describe('mode off', () => {
     expect(s.store.has(KEY)).toBe(false);
   });
 
-  it('transition expires PROPOSED and DISMISSED, drops episodes, resets detector: exactly one write, then none', async () => {
+  it('off expires open proposals and leaves a dismissal terminal: one write, then none', async () => {
     const s = setup();
     s.truth.push(ep('w1', 0), ep('w1', 1));
     s.decisions.set('w1:0', move('a', 'w1', 0));
     s.decisions.set('w1:1', move('b', 'w1', 1));
     await s.rebalancer.evaluate(advisory);
-    const [first] = await s.recs();
-    await s.rebalancer.dismissRecommendation((await s.recs()).find((r) => r.modelName === 'b')!.id);
-    expect(first).toBeDefined();
+    const dismissed = await s.rebalancer.dismissRecommendation(
+      (await s.recs()).find((r) => r.modelName === 'b')!.id,
+    );
+    const expiredBefore = await counter('device-memory', 'expired');
     s.evalFn.mockClear();
     await s.rebalancer.evaluate(off);
     expect(s.evalFn).toHaveBeenCalledTimes(1);
     const state = await s.rebalancer.readShared();
     expect(state.episodes).toEqual([]);
-    expect(state.recommendations.every((r) => r.status === S.EXPIRED)).toBe(true);
+    expect(state.recommendations.find((r) => r.modelName === 'a')?.status).toBe(S.EXPIRED);
+    expect(state.recommendations.find((r) => r.id === dismissed.id)?.status).toBe(S.DISMISSED);
+    // Only the proposal was expired: a dismissed row is never counted as `expired`.
+    expect(await counter('device-memory', 'expired')).toBe(expiredBefore + 1);
     await s.rebalancer.evaluate(off);
     expect(s.evalFn).toHaveBeenCalledTimes(1);
     expect(await gauge('sardeenz_control_plane_rebalance_pressured_devices')).toBe(0);
@@ -396,24 +404,31 @@ describe('step 2 settle', () => {
 });
 
 describe('step 3 detect', () => {
-  it('closing an episode expires its PROPOSED and DISMISSED records', async () => {
+  it('an episode close expires its PROPOSED record and leaves the dismissal terminal', async () => {
     const s = setup();
     s.truth.push(ep('w1', 0), ep('w1', 1));
     s.decisions.set('w1:0', move('a', 'w1', 0));
     s.decisions.set('w1:1', move('b', 'w1', 1));
     await s.rebalancer.evaluate(advisory);
-    await s.rebalancer.dismissRecommendation((await s.recs()).find((r) => r.modelName === 'b')!.id);
+    const dismissed = await s.rebalancer.dismissRecommendation(
+      (await s.recs()).find((r) => r.modelName === 'b')!.id,
+    );
+    const expiredBefore = await counter('device-memory', 'expired');
+    const dismissedBefore = await counter('device-memory', 'dismissed');
     s.truth.length = 0;
     s.publish.mockClear();
     tick(30);
     await s.rebalancer.evaluate(advisory);
     const state = await s.rebalancer.readShared();
-    expect(state.recommendations.every((r) => r.status === S.EXPIRED)).toBe(true);
     expect(state.episodes).toEqual([]);
+    expect(state.recommendations.find((r) => r.modelName === 'a')?.status).toBe(S.EXPIRED);
+    expect(state.recommendations.find((r) => r.id === dismissed.id)?.status).toBe(S.DISMISSED);
+    expect(await counter('device-memory', 'expired')).toBe(expiredBefore + 1);
+    expect(await counter('device-memory', 'dismissed')).toBe(dismissedBefore);
     expect(s.events('episode-closed')).toHaveLength(1);
   });
 
-  it('passes the ledger episodes oldest-first; a promoted leader seeds the detector and keeps DISMISSED suppression', async () => {
+  it('passes the ledger episodes oldest-first; a promoted leader seeds the detector and keeps the dismissal marker', async () => {
     const f = setup();
     f.truth.push(ep('w1', 0, 100), ep('w1', 1, 900));
     f.decisions.set('w1:0', move('a', 'w1', 0));
@@ -434,7 +449,15 @@ describe('step 3 detect', () => {
     await g.rebalancer.evaluate(advisory);
     const input = g.detEvaluate.mock.calls[0][0].openEpisodes;
     expect(input.map((e) => e.deviceIndex)).toEqual([1, 0]); // oldest first
-    const recs = await g.recs();
+    const state = await g.rebalancer.readShared();
+    const marked = state.episodes.find((e) => e.deviceIndex === 0);
+    expect(marked?.dismissedRecordId).toBe(dismissedId);
+    expect(toPressuredDevice(marked!, state.recommendations)).toMatchObject({
+      deviceIndex: 0,
+      remedy: 'dismissed',
+      recommendationId: dismissedId,
+    });
+    const recs = state.recommendations;
     expect(recs.filter((r) => r.status === S.PROPOSED)).toHaveLength(1);
     expect(recs.find((r) => r.id === dismissedId)?.status).toBe(S.DISMISSED);
     expect(recs).toHaveLength(2);
@@ -572,20 +595,110 @@ describe('step 5 automatic', () => {
     expect(s.titles()).not.toContain('Rebalancing recommendation');
   });
 
-  it('a start refusal leaves no record, no breaker effect, and is retried next tick', async () => {
+  it('a refused start backs off: no attempt inside the window, doubling delay, one line per attempt', async () => {
     const s = setup();
     s.truth.push(ep('w1', 0));
     s.decisions.set('w1:0', move('a', 'w1', 0));
-    s.start.mockRejectedValueOnce(
+    const refusal = new ControlPlaneError(409, 'INVALID_STATE', 'busy', {
+      reason: 'move-in-progress',
+    });
+    s.start.mockRejectedValue(refusal);
+
+    const t0 = clock.getTime();
+    await s.rebalancer.evaluate(automatic); // attempt 1 at t0
+    expect(await s.recs()).toEqual([]);
+    expect(s.start).toHaveBeenCalledTimes(1);
+    expect(s.logger.info).toHaveBeenCalledTimes(1);
+    expect(s.logger.info.mock.calls[0]?.[0]).toMatchObject({ attempts: 1, retryAfterMs: 30_000 });
+    expect(s.logger.info.mock.calls[0]?.[1]).toBe('Automatic move refused; backing off');
+    expect((await s.rebalancer.readShared()).episodes[0]?.refusalBackoff).toEqual({
+      attempts: 1,
+      retryAfter: new Date(t0 + 30_000).toISOString(),
+    });
+
+    tick(29); // inside the window: neither attempt nor record
+    await s.rebalancer.evaluate(automatic);
+    expect(s.start).toHaveBeenCalledTimes(1);
+    expect(s.logger.info).toHaveBeenCalledTimes(1);
+    expect(await s.recs()).toEqual([]);
+
+    tick(1); // t0 + 30: attempt 2, refused -> attempts 2, retry at +60 s
+    await s.rebalancer.evaluate(automatic);
+    expect(s.start).toHaveBeenCalledTimes(2);
+    expect(s.logger.info).toHaveBeenCalledTimes(2);
+    expect(s.logger.info.mock.calls[1]?.[0]).toMatchObject({ attempts: 2, retryAfterMs: 60_000 });
+    expect((await s.rebalancer.readShared()).episodes[0]?.refusalBackoff).toEqual({
+      attempts: 2,
+      retryAfter: new Date(t0 + 90_000).toISOString(),
+    });
+
+    tick(59);
+    await s.rebalancer.evaluate(automatic);
+    expect(s.start).toHaveBeenCalledTimes(2);
+    tick(1);
+    await s.rebalancer.evaluate(automatic);
+    expect(s.start).toHaveBeenCalledTimes(3);
+  });
+
+  it('one refusal notifies once per refusal run and publishes no new reason', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    s.start.mockRejectedValue(
       new ControlPlaneError(409, 'INVALID_STATE', 'busy', { reason: 'move-in-progress' }),
     );
-    await s.rebalancer.evaluate(automatic);
-    expect(await s.recs()).toEqual([]);
-    expect(s.logger.info).toHaveBeenCalled();
-    tick(30);
-    await s.rebalancer.evaluate(automatic);
-    expect((await s.recs())[0]?.status).toBe(S.APPLYING);
+    for (let i = 0; i < 3; i += 1) {
+      await s.rebalancer.evaluate(automatic);
+      tick(30);
+    }
+    // Three ticks, two attempts: the backoff swallowed the third, and still one notice.
     expect(s.start).toHaveBeenCalledTimes(2);
+    expect(s.logger.info).toHaveBeenCalledTimes(2);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+    const refusalNotice = s.createNotification.mock.calls[0]?.[0];
+    expect(refusalNotice).toMatchObject({
+      variant: 'warning',
+      source: { type: 'model', name: 'a' },
+    });
+    expect(JSON.stringify(refusalNotice)).toContain(
+      'was refused (INVALID_STATE: move-in-progress)',
+    );
+    // The refusal is a notification only: no REBALANCE_STATE_CHANGED reason is invented for it,
+    // and the tick publishes nothing else either.
+    expect(s.events('breaker-changed')).toHaveLength(0);
+    expect(s.events('episode-opened')).toHaveLength(1);
+    expect(s.publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('the refusal backoff survives a leadership change: the new leader neither attempts nor re-notifies', async () => {
+    const f = setup();
+    f.truth.push(ep('w1', 0));
+    f.decisions.set('w1:0', move('a', 'w1', 0));
+    f.start.mockRejectedValue(
+      new ControlPlaneError(409, 'INVALID_STATE', 'busy', { reason: 'move-in-progress' }),
+    );
+    await f.rebalancer.evaluate(automatic); // attempt 1, refusal, retry due in 30 s
+    expect(f.start).toHaveBeenCalledTimes(1);
+
+    // New leader process over the same store, promoted 10 s into the window.
+    tick(10);
+    const g = setup({
+      deps: { ledger: new RebalancingLedger(f.redis, 'p', () => true, CONFIG, f.logger) },
+    });
+    g.truth.push(ep('w1', 0));
+    g.decisions.set('w1:0', move('a', 'w1', 0));
+    g.rebalancer.resetForLeadershipChange();
+    await g.rebalancer.evaluate(automatic);
+    expect(g.start).not.toHaveBeenCalled();
+    expect(g.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    expect((await g.rebalancer.readShared()).episodes[0]?.refusalBackoff).toMatchObject({
+      attempts: 1,
+    });
+
+    tick(20); // the window has passed: the new leader gets its attempt
+    await g.rebalancer.evaluate(automatic);
+    expect(g.start).toHaveBeenCalledTimes(1);
+    expect((await g.rebalancer.readShared()).episodes[0]?.refusalBackoff).toBeUndefined();
   });
 
   it('one at a time: two pressured devices, one start; the second episode is PROPOSED', async () => {
@@ -751,6 +864,60 @@ describe('breaker', () => {
     expect(s.events('breaker-changed')).toHaveLength(0);
     expect(await gauge('sardeenz_control_plane_rebalance_breaker_open')).toBe(1);
   });
+
+  it('a frozen tick neither announces nor consumes a breaker edge', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // baseline: breaker closed
+    await failedSystem(s, 2, 10); // two failures: the third arrives from the running move
+    tick(1);
+    await s.rebalancer.evaluate(automatic); // starts the move for `a`
+    s.finishMove('a', false);
+    s.createNotification.mockClear();
+    s.publish.mockClear();
+    const pressuredBefore = await gauge('sardeenz_control_plane_rebalance_pressured_devices');
+
+    tick(30);
+    await s.rebalancer.evaluate('frozen'); // settles APPLYING -> FAILED: the run reaches 3
+    expect(s.titles()).not.toContain('Automatic rebalancing paused');
+    expect(s.events('breaker-changed')).toHaveLength(0);
+    expect(await gauge('sardeenz_control_plane_rebalance_breaker_open')).toBe(0);
+    expect(await gauge('sardeenz_control_plane_rebalance_pressured_devices')).toBe(pressuredBefore);
+
+    // The edge was deferred, not consumed: the first non-frozen tick announces it once.
+    tick(30);
+    await s.rebalancer.evaluate(automatic);
+    expect(s.titles().filter((t) => t === 'Automatic rebalancing paused')).toHaveLength(1);
+    expect(s.events('breaker-changed')).toHaveLength(1);
+    expect(await gauge('sardeenz_control_plane_rebalance_breaker_open')).toBe(1);
+  });
+
+  it('a breaker that closes during a freeze is announced once at unfreeze, not during it', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // baseline: closed
+    await failedSystem(s, 3, 10);
+    tick(1);
+    await s.rebalancer.evaluate(automatic); // opens: one "paused", gauge 1
+    expect(s.titles().filter((t) => t === 'Automatic rebalancing paused')).toHaveLength(1);
+    expect(await gauge('sardeenz_control_plane_rebalance_breaker_open')).toBe(1);
+
+    tick(1900); // the window elapses while frozen
+    s.createNotification.mockClear();
+    s.publish.mockClear();
+    await s.rebalancer.evaluate('frozen');
+    expect(s.titles()).not.toContain('Automatic rebalancing resumed');
+    expect(s.events('breaker-changed')).toHaveLength(0);
+    expect(await gauge('sardeenz_control_plane_rebalance_breaker_open')).toBe(1);
+
+    tick(30);
+    await s.rebalancer.evaluate(advisory);
+    expect(s.titles().filter((t) => t === 'Automatic rebalancing resumed')).toHaveLength(1);
+    expect(s.events('breaker-changed')).toHaveLength(1);
+    expect(await gauge('sardeenz_control_plane_rebalance_breaker_open')).toBe(0);
+  });
 });
 
 describe('cooldowns and exclusions', () => {
@@ -811,12 +978,13 @@ describe('cooldowns and exclusions', () => {
 });
 
 describe('dismiss / apply', () => {
-  it('dismiss suppresses proposals until the episode closes; a new episode proposes again', async () => {
+  it('dismiss suppresses while the episode is open, and the record stays DISMISSED after it closes', async () => {
     const s = setup();
     s.truth.push(ep('w1', 0));
     s.decisions.set('w1:0', move('a', 'w1', 0));
     await s.rebalancer.evaluate(advisory);
     const before = await counter('device-memory', 'dismissed');
+    const expiredBefore = await counter('device-memory', 'expired');
     const dismissed = await s.rebalancer.dismissRecommendation((await s.recs())[0].id);
     expect(dismissed.status).toBe(S.DISMISSED);
     expect(await counter('device-memory', 'dismissed')).toBe(before + 1);
@@ -825,14 +993,23 @@ describe('dismiss / apply', () => {
       await s.rebalancer.evaluate(advisory);
     }
     expect(await s.recs()).toHaveLength(1);
+    // The episode closes: the dismissal stays terminal, and its suppression ended with the episode.
     s.truth.length = 0;
     tick(30);
     await s.rebalancer.evaluate(advisory);
-    expect((await s.recs())[0]?.status).toBe(S.EXPIRED);
+    const closed = await s.rebalancer.readShared();
+    expect(closed.episodes).toEqual([]);
+    expect(closed.recommendations.find((r) => r.id === dismissed.id)?.status).toBe(S.DISMISSED);
+    expect(await counter('device-memory', 'expired')).toBe(expiredBefore);
+    // A fresh episode on the same device is not suppressed and proposes again.
     s.truth.push(ep('w1', 0, 1));
     tick(30);
     await s.rebalancer.evaluate(advisory);
-    expect((await s.recs()).filter((r) => r.status === S.PROPOSED)).toHaveLength(1);
+    const state = await s.rebalancer.readShared();
+    const fresh = state.recommendations.filter((r) => r.status === S.PROPOSED);
+    expect(fresh).toHaveLength(1);
+    expect(fresh[0]?.id).not.toBe(dismissed.id);
+    expect(state.episodes[0]?.dismissedRecordId).toBeUndefined();
   });
 
   it('apply: start without actor, requestId passed, APPLYING with initiatedBy = actor; event published', async () => {
@@ -1130,6 +1307,70 @@ describe('round-1 review fixes (#421)', () => {
       const live = (await s.recs()).filter((r) => r.status === S.PROPOSED);
       expect(live.map((r) => r.modelName)).toEqual(['c']);
     });
+
+    it('a no-target decided under an exclusion the same tick lifted is not reused, and burns no notice', async () => {
+      const s = setup();
+      // w1:1 is older, so its record is created first and step 4 next tick reaches w1:0 first.
+      s.truth.push(ep('w1', 1, 900), ep('w1', 0, 600));
+      s.decisions.set('w1:1', move('b', 'w1', 1));
+      s.decisions.set('w1:0', move('a', 'w1', 0));
+      const noTargetBefore = await counter('device-memory', 'no_target');
+      await s.rebalancer.evaluate(advisory);
+      expect((await s.recs()).map((r) => r.modelName).sort()).toEqual(['a', 'b']);
+
+      // w1:1 now wants c; w1:0 would want b, which w1:1's live proposal excludes for this tick only.
+      s.decisions.set('w1:1', move('c', 'w1', 1));
+      s.decide.mockImplementation((e: PressureEpisode, snap: PolicySnapshot) => {
+        const k = dk(e.workerId, e.deviceIndex);
+        if (k === 'w1:0') {
+          return snap.excludedModels.has('b') ? noTarget('w1', 0) : move('b', 'w1', 0);
+        }
+        return s.decisions.get(k) ?? noTarget(e.workerId, e.deviceIndex);
+      });
+      tick(30);
+      await s.rebalancer.evaluate(advisory);
+      // The exclusion was lifted by step 4's own expiry: no false warning, no false metric, and a
+      // real proposal for the model that was only *temporarily* excluded.
+      expect(s.titles().filter((t) => /no model could be relocated/.test(t))).toHaveLength(0);
+      expect(await counter('device-memory', 'no_target')).toBe(noTargetBefore);
+      const live = (await s.recs()).filter((r) => r.status === S.PROPOSED);
+      expect(live.map((r) => `${r.trigger.deviceIndex}:${r.modelName}`).sort()).toEqual([
+        '0:b',
+        '1:c',
+      ]);
+
+      // The next tick's no-target is genuine: it raises the episode's one notice and one metric.
+      s.decide.mockImplementation((e: PressureEpisode) =>
+        dk(e.workerId, e.deviceIndex) === 'w1:0'
+          ? noTarget('w1', 0)
+          : (s.decisions.get(dk(e.workerId, e.deviceIndex)) ?? noTarget(e.workerId, e.deviceIndex)),
+      );
+      tick(30);
+      await s.rebalancer.evaluate(advisory);
+      expect(s.titles().filter((t) => /no model could be relocated/.test(t))).toHaveLength(1);
+      expect(await counter('device-memory', 'no_target')).toBe(noTargetBefore + 1);
+    });
+
+    it('decide runs once per open episode per tick, plus once more for a proposal it expired', async () => {
+      const s = setup();
+      s.truth.push(ep('w1', 0, 900), ep('w2', 0, 600));
+      s.decisions.set('w1:0', move('a', 'w1', 0));
+      s.decisions.set('w2:0', move('b', 'w2', 0));
+      await s.rebalancer.evaluate(advisory); // two proposals
+      expect(s.decide).toHaveBeenCalledTimes(2);
+
+      tick(30);
+      s.decide.mockClear();
+      await s.rebalancer.evaluate(advisory); // step 4 re-validates both, step 5 sees live records
+      expect(s.decide).toHaveBeenCalledTimes(2);
+
+      // w1:0's decision changes: step 4 expires it (1) and step 5 decides again (2); w2:0 is kept.
+      s.decisions.set('w1:0', move('a', 'w1', 0, { workerId: 'w8', deviceIndices: [1] }));
+      tick(30);
+      s.decide.mockClear();
+      await s.rebalancer.evaluate(advisory);
+      expect(s.decide).toHaveBeenCalledTimes(3);
+    });
   });
 
   describe('frozen mode (settings store unreadable, O27)', () => {
@@ -1180,13 +1421,39 @@ describe('round-1 review fixes (#421)', () => {
       expect(s.start).not.toHaveBeenCalled();
     });
 
-    it('an explicitly stored off still expires everything (decision 5)', async () => {
+    it('two frozen ticks write nothing and leave the dismissal marker intact', async () => {
       const s = await withDismissedAndEpisode();
+      const before = JSON.stringify(await s.rebalancer.readShared());
+      s.evalFn.mockClear();
+      tick(30);
+      await s.rebalancer.evaluate('frozen');
+      tick(30);
+      await s.rebalancer.evaluate('frozen');
+      expect(JSON.stringify(await s.rebalancer.readShared())).toBe(before);
+      expect(s.evalFn).not.toHaveBeenCalled();
+      const state = await s.rebalancer.readShared();
+      expect(state.episodes.find((e) => e.deviceIndex === 1)?.dismissedRecordId).toBeDefined();
+      const dismissedId = state.episodes.find((e) => e.deviceIndex === 1)?.dismissedRecordId;
+
+      // The first non-frozen tick still proposes nothing for the dismissed device.
+      tick(30);
+      await s.rebalancer.evaluate(advisory);
+      const after = await s.rebalancer.readShared();
+      expect(after.recommendations.find((r) => r.id === dismissedId)?.status).toBe(S.DISMISSED);
+      expect(after.recommendations.filter((r) => r.status === S.PROPOSED)).toHaveLength(1);
+    });
+
+    it('an explicitly stored off still expires open proposals and keeps the dismissal terminal', async () => {
+      const s = await withDismissedAndEpisode();
+      const dismissedId = (await s.recs()).find((r) => r.modelName === 'b')!.id;
+      const expiredBefore = await counter('device-memory', 'expired');
       tick(30);
       await s.rebalancer.evaluate(off);
       const state = await s.rebalancer.readShared();
       expect(state.episodes).toEqual([]);
-      expect(state.recommendations.every((r) => r.status === S.EXPIRED)).toBe(true);
+      expect(state.recommendations.find((r) => r.modelName === 'a')?.status).toBe(S.EXPIRED);
+      expect(state.recommendations.find((r) => r.id === dismissedId)?.status).toBe(S.DISMISSED);
+      expect(await counter('device-memory', 'expired')).toBe(expiredBefore + 1);
     });
   });
 

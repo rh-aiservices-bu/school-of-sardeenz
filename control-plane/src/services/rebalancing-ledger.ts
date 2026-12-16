@@ -41,11 +41,15 @@ export interface RebalancingLedgerLogger {
   error(obj: Record<string, unknown>, msg: string): void;
 }
 
-/** A stored open episode: the detector's PressureEpisode plus two internal fields. */
+/** A stored open episode: the detector's PressureEpisode plus four internal fields. */
 export interface LedgerEpisode extends PressureEpisode {
   remedy: 'pending' | 'no-target';
   /** The once-per-episode no-target warning went out. Never served by GET. */
   noTargetNotified: boolean;
+  /** Refused automatic starts for this episode; absent until the first refusal. Never served by GET. */
+  refusalBackoff?: { attempts: number; retryAfter: string };
+  /** The dismissed record suppressing this episode; cleared with the episode. Never served by GET. */
+  dismissedRecordId?: string;
 }
 export interface RebalancingLedgerState {
   episodes: LedgerEpisode[];
@@ -173,8 +177,8 @@ export function deriveCooldowns(
 /**
  * Retention (D): keeps every non-terminal record, the 50 newest terminal ones, every APPLIED/FAILED
  * record younger than the longest cooldown/window (so EXPIRED churn can never push out cooldown or
- * breaker evidence), the `breakerThreshold` newest system-initiated APPLIED/FAILED records, and any
- * DISMISSED record whose device still has an open episode.
+ * breaker evidence), the `breakerThreshold` newest system-initiated APPLIED/FAILED records, and the
+ * record an open episode's dismissal marker names.
  * Leaves the list newest-created first.
  */
 export function applyRetention(
@@ -198,12 +202,12 @@ export function applyRetention(
   }
   const system = outcomes.filter((r) => r.initiatedBy === REBALANCER_ACTOR);
   for (const r of newestByUpdatedAt(system, config.rebalanceBreakerThreshold)) keep.add(r);
-  // A DISMISSED record on a device with an open episode is live suppression state: churn of newer
+  // The record an open episode's dismissal marker names is live suppression state: churn of newer
   // terminal records must never let the proposal come back.
-  const openKeys = new Set(state.episodes.map((e) => deviceKey(e.workerId, e.deviceIndex)));
-  for (const r of terminal) {
-    if (r.status === DISMISSED && openKeys.has(recordDeviceKey(r))) keep.add(r);
-  }
+  const marked = new Set(
+    state.episodes.map((e) => e.dismissedRecordId).filter((id): id is string => !!id),
+  );
+  for (const r of terminal) if (marked.has(r.id)) keep.add(r);
   state.recommendations = state.recommendations
     .filter((r) => !isTerminal(r) || keep.has(r))
     .map((r, i) => ({ r, i }))
@@ -223,38 +227,48 @@ export function listView(records: readonly RebalanceRecommendation[]): Rebalance
     .map((x) => x.r);
 }
 
-/** The episode's current record: APPLYING over PROPOSED over DISMISSED. */
+/**
+ * The episode's live record: APPLYING over PROPOSED. `DISMISSED` is terminal and is not a live
+ * record; a dismissal suppresses through the episode's `dismissedRecordId` instead.
+ */
 export function currentRecordFor(
   ep: PressureEpisode,
   records: readonly RebalanceRecommendation[],
 ): RebalanceRecommendation | undefined {
   const key = deviceKey(ep.workerId, ep.deviceIndex);
-  // DISMISSED is a terminal status for the list view but still suppresses its device's proposals.
   const onDevice = records.filter(
-    (r) =>
-      (r.status === APPLYING || r.status === PROPOSED || r.status === DISMISSED) &&
-      recordDeviceKey(r) === key,
+    (r) => (r.status === APPLYING || r.status === PROPOSED) && recordDeviceKey(r) === key,
   );
-  return (
-    onDevice.find((r) => r.status === APPLYING) ??
-    onDevice.find((r) => r.status === PROPOSED) ??
-    onDevice.find((r) => r.status === DISMISSED)
-  );
+  return onDevice.find((r) => r.status === APPLYING) ?? onDevice.find((r) => r.status === PROPOSED);
 }
 
-/** Contract PressuredDevice: remedy comes from the device's live record first, else the stored value. */
+/**
+ * Contract PressuredDevice: remedy comes from the device's live record first, then from the
+ * episode's dismissal marker, else the stored value. The object is built explicitly, so no internal
+ * episode field can reach a client.
+ */
 export function toPressuredDevice(
   ep: LedgerEpisode,
   records: readonly RebalanceRecommendation[],
 ): PressuredDevice {
   const rec = currentRecordFor(ep, records);
   let remedy: PressuredDeviceRemedy;
-  if (rec?.status === APPLYING) remedy = PressuredDeviceRemedy.moving;
-  else if (rec?.status === PROPOSED) remedy = PressuredDeviceRemedy.recommended;
-  else if (rec?.status === DISMISSED) remedy = PressuredDeviceRemedy.dismissed;
-  else
+  let recommendationId: string | undefined;
+  if (rec?.status === APPLYING) {
+    remedy = PressuredDeviceRemedy.moving;
+    recommendationId = rec.id;
+  } else if (rec?.status === PROPOSED) {
+    remedy = PressuredDeviceRemedy.recommended;
+    recommendationId = rec.id;
+  } else if (ep.dismissedRecordId) {
+    remedy = PressuredDeviceRemedy.dismissed;
+    // Retention keeps the marked record while the episode is open (applyRetention); the guard keeps
+    // GET honest if that ever changes.
+    if (records.some((r) => r.id === ep.dismissedRecordId)) recommendationId = ep.dismissedRecordId;
+  } else {
     remedy =
       ep.remedy === 'no-target' ? PressuredDeviceRemedy.no_target : PressuredDeviceRemedy.pending;
+  }
   return {
     workerId: ep.workerId,
     deviceIndex: ep.deviceIndex,
@@ -263,7 +277,7 @@ export function toPressuredDevice(
     totalBytes: ep.totalBytes,
     since: ep.since,
     remedy,
-    ...(rec ? { recommendationId: rec.id } : {}),
+    ...(recommendationId ? { recommendationId } : {}),
   };
 }
 
@@ -284,12 +298,33 @@ const MODES: ReadonlySet<unknown> = new Set(Object.values(RebalanceRecommendatio
 
 function asEpisode(value: unknown): LedgerEpisode | undefined {
   if (!isObj(value)) return undefined;
-  const { workerId, deviceIndex, signal, usedBytes, totalBytes, since, remedy, noTargetNotified } =
-    value;
+  const {
+    workerId,
+    deviceIndex,
+    signal,
+    usedBytes,
+    totalBytes,
+    since,
+    remedy,
+    noTargetNotified,
+    refusalBackoff,
+    dismissedRecordId,
+  } = value;
   if (typeof workerId !== 'string' || !isIndex(deviceIndex) || !SIGNALS.has(signal))
     return undefined;
   if (!isFiniteNum(usedBytes) || !isFiniteNum(totalBytes)) return undefined;
   if (typeof since !== 'string' || Number.isNaN(Date.parse(since))) return undefined;
+  // A malformed internal value drops the field, never the episode: the row carries pressure state.
+  const attempts = isObj(refusalBackoff) ? refusalBackoff['attempts'] : undefined;
+  const retryAfter = isObj(refusalBackoff) ? refusalBackoff['retryAfter'] : undefined;
+  const backoff =
+    isFiniteNum(attempts) &&
+    Number.isInteger(attempts) &&
+    attempts >= 1 &&
+    typeof retryAfter === 'string' &&
+    !Number.isNaN(Date.parse(retryAfter))
+      ? { attempts, retryAfter }
+      : undefined;
   return {
     workerId,
     deviceIndex,
@@ -299,6 +334,8 @@ function asEpisode(value: unknown): LedgerEpisode | undefined {
     since,
     remedy: remedy === 'no-target' ? 'no-target' : 'pending',
     noTargetNotified: noTargetNotified === true,
+    ...(backoff ? { refusalBackoff: backoff } : {}),
+    ...(typeof dismissedRecordId === 'string' ? { dismissedRecordId } : {}),
   };
 }
 

@@ -252,7 +252,7 @@ describe.skipIf(!AVAILABLE)(
       expect(tgt.startRequests).toHaveLength(1);
     });
 
-    it('advisory: dismiss suppresses new proposals until the episode closes', async () => {
+    it('advisory: dismiss suppresses new proposals until the episode closes, and stays terminal', async () => {
       await rebalancer.evaluate(RebalancingMode.advisory);
       const proposed = (await status(app)).recommendations[0];
       const res = await app.inject({
@@ -268,17 +268,27 @@ describe.skipIf(!AVAILABLE)(
       expect(body.recommendations[0]?.status).toBe('DISMISSED');
       expect(body.pressuredDevices[0]?.remedy).toBe('dismissed');
 
-      await setMemory(8 * GB); // 50%: released
+      await setMemory(8 * GB); // 50%: released, so the episode closes and the suppression ends
       await rebalancer.evaluate(RebalancingMode.advisory);
       body = await status(app);
       expect(body.pressuredDevices).toHaveLength(0);
-      expect(body.recommendations[0]?.status).toBe('EXPIRED');
+      // A dismissal is terminal: the episode closing neither rewrites it to EXPIRED nor counts it
+      // as an expiry.
+      expect(body.recommendations.find((r) => r.id === proposed.id)?.status).toBe('DISMISSED');
+      expect(body.recommendations.filter((r) => (r.status as string) === 'EXPIRED')).toHaveLength(
+        0,
+      );
 
-      await setMemory(14 * GB);
+      await setMemory(14 * GB); // a new episode: the old dismissal no longer suppresses it
       await rebalancer.evaluate(RebalancingMode.advisory);
       body = await status(app);
-      expect(body.recommendations.filter((r) => (r.status as string) === 'PROPOSED')).toHaveLength(
-        1,
+      expect(body.recommendations).toHaveLength(2);
+      expect(body.recommendations.find((r) => r.id === proposed.id)?.status).toBe('DISMISSED');
+      const fresh = body.recommendations.filter((r) => (r.status as string) === 'PROPOSED');
+      expect(fresh).toHaveLength(1);
+      expect(fresh[0]?.id).not.toBe(proposed.id);
+      expect(body.recommendations.filter((r) => (r.status as string) === 'EXPIRED')).toHaveLength(
+        0,
       );
     });
 

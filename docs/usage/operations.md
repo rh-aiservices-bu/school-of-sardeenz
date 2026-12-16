@@ -743,11 +743,11 @@ Only a device that is all of the following is evaluated:
 
 ### Modes
 
-| Mode            | What happens                                                                                                                                                                                                                       |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `off` (default) | Nothing is tracked, recommended or moved. Switching to `off` expires open proposals and dismissals and closes every episode in one write; nothing is written while it stays `off`.                                                 |
-| `advisory`      | Each episode gets one recommendation (`PROPOSED`). An administrator applies it — the ordinary move path, which re-validates everything — or dismisses it, which suppresses new proposals for that device until its episode closes. |
-| `automatic`     | The same recommendation is created and started at once and settles `APPLIED` or `FAILED`. A proposal left standing from advisory mode is started on the next tick.                                                                 |
+| Mode            | What happens                                                                                                                                                                                                                                            |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `off` (default) | Nothing is tracked, recommended or moved. Switching to `off` expires open proposals and closes every episode in one write; a dismissal keeps its `DISMISSED` status and its suppression ends with the episode; nothing is written while it stays `off`. |
+| `advisory`      | Each episode gets one recommendation (`PROPOSED`). An administrator applies it — the ordinary move path, which re-validates everything — or dismisses it, which suppresses new proposals for that device until its episode closes.                      |
+| `automatic`     | The same recommendation is created and started at once and settles `APPLIED` or `FAILED`. A proposal left standing from advisory mode is started on the next tick.                                                                                      |
 
 The mode is a runtime setting stored in Postgres and read by every replica on every tick.
 `SARDEENZ_REBALANCE_DEFAULT_MODE` (shipped `off`) applies only while no mode has been stored. Start in
@@ -842,9 +842,13 @@ weights claim.
   `system:rebalancer`; moves an administrator applied do not count) open it: no automatic move starts
   until `SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS` after the last failure. Proposals are still recorded
   and can be applied by hand. Opening and closing raise a notification ("Automatic rebalancing
-  paused" / "resumed"; not sent in mode `off`, nor on the first tick after a leader change), a `REBALANCE_STATE_CHANGED` event (`reason: breaker-changed`) and set
-  `sardeenz_control_plane_rebalance_breaker_open`; `SardeenzControlPlaneRebalanceBreakerOpen` alerts
-  on it in `automatic` mode. Read the `failureReason` of the `FAILED` records before the window ends.
+  paused" / "resumed"; not sent in mode `off`, nor on the first tick after a leader change, nor by a
+  frozen tick — § [When Postgres is unreachable](#when-postgres-is-unreachable): the first non-frozen
+  tick announces a transition the leader had evaluated before the freeze and that still holds, and a
+  leader that never evaluated the previous state announces nothing), a `REBALANCE_STATE_CHANGED`
+  event (`reason: breaker-changed`) and set `sardeenz_control_plane_rebalance_breaker_open`;
+  `SardeenzControlPlaneRebalanceBreakerOpen` alerts on it in `automatic` mode. Read the
+  `failureReason` of the `FAILED` records before the window ends.
 
 Cooldowns and the breaker are derived from the stored records, so a newly elected leader computes the
 same ones.
@@ -925,26 +929,35 @@ requires the model to be fully stopped; leaving the field out keeps the stored v
 
 The mode cannot be read, so the balancer is **frozen**: it proposes, starts and expires nothing, and
 keeps its episodes, proposals, dismissals and debounce counts; moves already running still settle.
-`GET` and `PUT` on the rebalancing routes answer `503 DATABASE_ERROR`, the mode gauge reads `off`,
-and every tick counts an error for the step `refreshRebalanceMode`
-(`SardeenzControlPlaneReconciliationErrors`). When Postgres is back the next tick resumes with the
-stored mode. Side effects of the freeze: the pressured-devices gauge keeps its last value, a breaker
-window that elapses during the outage is still announced as "resumed", a device that was one tick
-short of the debounce can open its episode on its first pressured tick afterwards, and an
-administrator can still apply a standing proposal (the move path re-validates it).
+`GET` and `PUT` on the rebalancing routes answer `503 DATABASE_ERROR` and the mode gauge reads `off`.
+The store's own failure is logged once at onset (`Settings store unreachable`) and once at recovery
+(`Settings store reachable again`), while each affected tick still logs exactly one
+`Reconciliation step failed` (`step: refreshRebalanceMode`) and increments
+`SardeenzControlPlaneReconciliationErrors`. When Postgres is back the next tick resumes with the
+stored mode. Side effects of the freeze: both the breaker gauge and the pressured-devices gauge keep
+their last evaluated value, a breaker whose state changes during the freeze is not announced while
+frozen, a device that was one tick short of the debounce can open its episode on its first pressured
+tick afterwards, and an administrator can still apply a standing proposal (the move path re-validates
+it). A transition is announced on the first non-frozen tick only if the leader had evaluated the
+previous state before the freeze and the transition still holds; a leader that never evaluated it —
+frozen from boot, or promoted during the freeze — announces nothing. A leadership change during the
+freeze also resets both gauges to `0`, and the first non-frozen tick re-evaluates them.
 
 ### Known behaviours
 
-- A refused automatic start (for example the target no longer fits) is retried every tick: each
-  attempt logs one `system:rebalancer` audit line with the refusal and an
-  `Automatic move refused; retrying next tick` line, until the decision changes.
+- A refused automatic start (for example the target no longer fits) is retried after an exponentially
+  growing delay — 30 s doubling to a 15 min cap, so at most 8 attempts in the first hour at the
+  shipped 30 s tick. Each attempt logs one `system:rebalancer` audit line with the refusal and one
+  `Automatic move refused; backing off` line carrying `attempts` and `retryAfterMs`, and the
+  administrator gets one `Automatic move refused` warning per refusal run, not per attempt.
 - In `advisory`, when the best decision for a device changes between ticks (the emptiest target
   changes, or a candidate becomes busy or enters a cooldown), the standing proposal expires and a new
   one is proposed, each with its own notification.
 - In `automatic` while starts are paused (breaker open, or another move running), a new record raises
   the "Rebalancing recommendation" notification and later "Automatic move started".
-- A dismissed record turns `EXPIRED` when its episode closes or the mode goes `off`: the history then
-  shows it as expired, and both `dismissed` and `expired` were counted for it.
+- A dismissed record stays `DISMISSED` when its episode closes or the mode goes `off`: it is counted
+  once as `dismissed` and never as `expired`, and its suppression ends exactly when the episode
+  closes, so a fresh episode on the same device can propose again.
 - For up to one tick after switching to `off`, a standing proposal can still be applied.
 
 ### Known limits

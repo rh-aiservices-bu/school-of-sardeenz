@@ -191,3 +191,37 @@ describe('RebalancingSettingsService.setMode', () => {
     });
   });
 });
+
+describe('RebalancingSettingsService outage log (#429)', () => {
+  it('logs one error line per outage per read path and one recovery each', async () => {
+    const { store, get } = makeStore(null);
+    get.mockRejectedValue(new Error('connection refused'));
+    const logger = makeLogger();
+    const service = new RebalancingSettingsService(store, RebalancingMode.advisory, logger);
+
+    for (let i = 0; i < 3; i += 1) {
+      await expect(service.getEffectiveMode()).rejects.toMatchObject({ statusCode: 503 });
+    }
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    // The API path owns its own line: the 503s it answers are not the tick's ticks.
+    for (let i = 0; i < 3; i += 1) {
+      await expect(service.getSettings()).rejects.toMatchObject({ statusCode: 503 });
+    }
+    expect(logger.error).toHaveBeenCalledTimes(2);
+
+    get.mockResolvedValue(record({ mode: 'off' }));
+    expect(await service.getEffectiveMode()).toBe('off');
+    expect((await service.getSettings()).mode).toBe('off');
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+    expect(logger.warn.mock.calls.map((c) => c[1])).toEqual([
+      'Settings store reachable again',
+      'Settings store reachable again',
+    ]);
+    expect(logger.warn.mock.calls.map((c) => c[0]['path']).sort()).toEqual(['api', 'tick']);
+
+    // A second outage is a new edge and logs again.
+    get.mockRejectedValue(new Error('down again'));
+    await expect(service.getEffectiveMode()).rejects.toMatchObject({ statusCode: 503 });
+    expect(logger.error).toHaveBeenCalledTimes(3);
+  });
+});
