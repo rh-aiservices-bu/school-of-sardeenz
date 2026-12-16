@@ -36,22 +36,21 @@ export interface TextResponse {
  *
  * The schedule alone cannot cover the window it exists for: its last attempt lands at 37 s, while
  * a hard kill leaves the pair leaderless for up to 40 s (30 s lease + one 10 s renew tick), and a
- * slow earlier attempt pushes the last scheduled attempt so late that no final attempt with a full
- * ceiling fits after it. So on a leader-gated call a `not-leader`
- * refusal is retried until the leader budget is nearly spent: every scheduled delay that still
- * fits is used, and then one final attempt is issued as late as the budget allows **while keeping
- * a full per-attempt ceiling** — a floor-ceiling attempt would be cut short by this client's own
- * timer instead of letting an elected leader answer. Concretely, it starts
- * `CONTROL_PLANE_RETRY_PER_ATTEMPT_MS` plus `RETRY_BUDGET_MARGIN_MS` before the deadline: 44 s at
- * the 50 s default, past the 40 s leaderless bound, with its 5 s ceiling intact, so a leader
- * elected at 44.5 s is still hit and can answer. That final attempt is the last one — a second
- * refusal is the residual `NOT_LEADER` the browser sees — and the total wait on those two calls is
- * bounded by the leader budget (49 s at the default).
+ * slow refusal pushes the last scheduled attempt past that window only by accident. So on a
+ * leader-gated call a `not-leader` refusal is retried until the leader budget is nearly spent:
+ * every scheduled delay that still fits is used, and then **one clamped final attempt** is issued
+ * whenever at least `MIN_ATTEMPT_MS` plus the margin remains — as late as the remainder funds and
+ * no later, so a leader elected at any point before the budget ends is reachable. Its ceiling is
+ * whatever `perAttemptTimeoutMs` allows from the remainder: the full 5 s when the schedule ended
+ * at 37 s (the attempt starts at 44 s at the 50 s default), a clamped ~4.75 s when a slow fifth
+ * attempt refused at 44.25 s and the attempt must go out at once. That final attempt is the last
+ * one — a second refusal is the residual `NOT_LEADER` the browser sees — and the total wait on
+ * those two calls never exceeds the leader budget (50 s by default), because both the delay and
+ * the ceiling are computed from what remains.
  *
- * The costs of that split are deliberate, not accidents. Each attempt's ceiling is the smaller of
- * 5 s and the remaining budget, less the 1 s safety margin and floored at 50 ms; the final attempt
- * is only admitted when a full ceiling plus the margin still fits, so it never runs on that floor.
- * A hung upstream that hangs from the first attempt surfaces `504 UPSTREAM_TIMEOUT` at ≤22 s
+ * The costs of that split are deliberate, not accidents. Each attempt's ceiling is
+ * `max(50 ms, min(CONTROL_PLANE_RETRY_PER_ATTEMPT_MS, remaining − RETRY_BUDGET_MARGIN_MS))`. A hung
+ * upstream that hangs from the first attempt surfaces `504 UPSTREAM_TIMEOUT` at ≤22 s
  * instead of ≤19 s. The retry class is unchanged: only `not-leader` may spend the leader budget,
  * while a transport failure, `502` or `504` on the same opted-in call still exhausts at
  * `upstreamTimeoutMs`. Six attempts instead of four also lower "every attempt landed on the
@@ -387,21 +386,22 @@ export class ControlPlaneClient {
       }
       // The schedule is spent, or its next delay no longer fits. For a leader-gated `not-leader`
       // refusal that is not yet the end: the schedule's last attempt lands at 37 s, inside the
-      // 40 s a hard kill can leave the pair leaderless, so one final attempt is issued as late as
-      // the budget allows **while keeping a full per-attempt ceiling** — an attempt left with a
-      // floor ceiling would be cut short by this client's own timer, so it could never receive a
-      // leader's answer. The attempt is then the last one (`finalAttemptUsed`); at the defaults it
-      // starts at 44 s with its full 5 s.
+      // 40 s a hard kill can leave the pair leaderless, and a slow refusal can push it past that
+      // point entirely. One final attempt is therefore issued inside whatever budget remains —
+      // down to the 50 ms floor plus the margin — as late as the remainder funds
+      // (`remaining − ceiling − margin`, never negative) and never later, so the call cannot
+      // exceed the leader budget. `perAttemptTimeoutMs` then clamps its ceiling to that
+      // remainder: 5 s when the schedule ended at 37 s, ~4.75 s for a refusal at 44.25 s. The
+      // attempt is the last one (`finalAttemptUsed`).
       const remaining = retryDeadline - Date.now();
-      const finalCeiling = this.retryPerAttemptMs;
       if (
         !finalAttemptUsed &&
         leaderGated &&
         outcome.retry.class === 'not-leader' &&
-        remaining >= finalCeiling + RETRY_BUDGET_MARGIN_MS
+        remaining >= MIN_ATTEMPT_MS + RETRY_BUDGET_MARGIN_MS
       ) {
         finalAttemptUsed = true;
-        await delayMs(remaining - finalCeiling - RETRY_BUDGET_MARGIN_MS);
+        await delayMs(Math.max(0, remaining - this.retryPerAttemptMs - RETRY_BUDGET_MARGIN_MS));
         continue;
       }
       return this.exhaust(outcome.retry);

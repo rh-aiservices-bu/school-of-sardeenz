@@ -244,10 +244,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS`, default 50 000 ms; still `max`-clamped against
   `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS`) on apply and dismiss only, so the five scheduled attempts at
   0/2/7/17/37 s survive a hard kill's ≤40 s leaderless window instead of stopping at 17 s; when the
-  schedule would end before the window does, a `not-leader` refusal gets one final attempt as late
-  as the budget allows while keeping its full 5 s ceiling (44 s at the default), so the total wait is
-  bounded by the leader budget (49 s at the default) and each attempt's ceiling is the smaller of
-  5 s and the remaining budget less a 1 s safety margin, floored at 50 ms. The
+  schedule would end before the window does, a `not-leader` refusal gets one clamped final attempt
+  inside whatever budget remains (44 s with a full 5 s when the schedule ends at 37 s, ~4.75 s for a
+  refusal at 44.25 s), so the total wait never exceeds the leader budget (50 s by default) and each
+  attempt's ceiling is `max(50 ms, min(5 s, remaining − 1 s))`. The
   row stays pending for the whole window, and the residual alert offers **Retry**, which re-issues
   the same mutation — a lost race degrades to the existing `409 recommendation-not-proposed`
   warning. Every other route and every other retry class keeps the 20 s upstream budget; the

@@ -34,15 +34,15 @@ export interface Config {
   readonly upstreamTimeoutMs: number;
   /** Leader-refusal retry budget for the leader-gated rebalancing mutations (ms; #447, ADR-037). On
    *  those two calls a `not-leader` refusal is retried until this budget is nearly spent — the shared
-   *  schedule's attempts at 0/2/7/17/37 s and then a final attempt at ≈budget − 6 s (44 s at the
-   *  default) that keeps its full 5 s ceiling — so the total wait is bounded by this value (49 s at
-   *  the default); every other call and every other retry class keeps `upstreamTimeoutMs`, and each
-   *  attempt's ceiling is the smaller of 5 s and the remaining budget less a 1 s safety margin,
-   *  floored at 50 ms. Recommended value: at least the control plane's leaderless upper bound (30 s
-   *  lease + one 10 s renew tick) plus one 5 s attempt, with enough slack that the final attempt
-   *  starts after the bound; the ingress read timeout in front of the BFF must exceed it. Nothing
-   *  enforces either bound — any positive integer loads; the one enforced rule is the effective
-   *  value's `max(upstreamTimeoutMs, this)`. */
+   *  schedule's attempts at 0/2/7/17/37 s, then one final attempt inside whatever remains (down to
+   *  the 50 ms floor plus the margin), as late as the remainder funds, with its ceiling clamped to
+   *  that remainder — so the total wait is bounded by this value and never exceeds it (50 s at the
+   *  default); every other call and every other retry class keeps `upstreamTimeoutMs`. Each attempt's
+   *  ceiling is `max(50 ms, min(5 s, remaining − 1 s))`. Recommended value: at least the control
+   *  plane's leaderless upper bound (30 s lease + one 10 s renew tick) plus one 5 s attempt, so a
+   *  comfortable final attempt starts after the bound; the ingress read timeout in front of the BFF
+   *  must exceed it. Nothing enforces either bound — any positive integer loads; the one enforced
+   *  rule is the effective value's `max(upstreamTimeoutMs, this)`. */
   readonly leaderRetryBudgetMs: number;
   readonly authMode: AuthMode;
   readonly adminUsername: string;
