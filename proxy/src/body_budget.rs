@@ -17,14 +17,17 @@
 //! forwarding limiter, so no circular wait is possible between them.
 //!
 //! **Accounting lifetime.** Bytes stay counted from the first data frame until
-//! the in-memory buffer is dropped — through parking and through forwarding —
-//! released by [`BudgetGuard`]'s `Drop`. That covers every exit path,
-//! cancellation included, and bounds inference-path buffered memory at exactly
-//! the configured value. A parked body therefore counts against both
-//! `SARDEENZ_PARKING_MAX_BYTES` and this budget; that is documented in
-//! `deployment/proxy/README.md` and is not a deadlock (parking waits only on
-//! the model wake, bounded by `SARDEENZ_PARKING_TIMEOUT_SECS`, while read
-//! admission never blocks).
+//! the in-memory copy is no longer buffered — through parking and, for a
+//! parked-stream callback, until the runner's response arrives. An ordinary
+//! inference request drops the budget credit at handler return; a parked-stream
+//! callback releases it at the forward transition, so the admission budget is
+//! not held for a streaming response that has already consumed its buffered
+//! bytes. Every exit path and cancellation still counts, bounding inference-path
+//! buffered memory at exactly the configured value. A parked body therefore
+//! counts against both `SARDEENZ_PARKING_MAX_BYTES` and this budget; that is
+//! documented in `deployment/proxy/README.md` and is not a deadlock (parking
+//! waits only on the model wake, bounded by `SARDEENZ_PARKING_TIMEOUT_SECS`,
+//! while read admission never blocks).
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};

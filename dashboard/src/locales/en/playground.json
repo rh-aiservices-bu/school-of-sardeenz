@@ -54,6 +54,7 @@
   },
   "chat": {
     "streaming": "Streaming",
+    "waking": "waking the model…",
     "clear": "Clear",
     "welcomeTitle": "Chat with {{modelName}}",
     "welcomeDescription": "Click Send to test inference.",
@@ -62,6 +63,10 @@
     "you": "You",
     "noResponse": "No response",
     "sleepingHint": "(sleeping)",
+    "startingHint": "(starting…)",
+    "stoppingHint": "(stopping…)",
+    "stoppedHint": "(stopped — no response possible)",
+    "errorHint": "(error — see the model's page)",
     "runnerHint": "({{runner}})",
     "errorTitle": "Error",
     "errorWithStatus": "Error {{status}}",

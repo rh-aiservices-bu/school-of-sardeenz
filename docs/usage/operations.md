@@ -576,12 +576,13 @@ When a request targets a sleeping model the proxy parks it and triggers a wake. 
 and its limits are knobs in
 [`proxy/src/config.rs`](../../proxy/src/config.rs):
 
-| Variable                         | Default      | Bounds                                |
-| -------------------------------- | ------------ | ------------------------------------- |
-| `SARDEENZ_PARKING_TIMEOUT_SECS`  | `120`        | How long one request waits            |
-| `SARDEENZ_PARKING_MAX_PER_MODEL` | `1000`       | Parked requests per model             |
-| `SARDEENZ_PARKING_MAX_GLOBAL`    | `10000`      | Parked requests per proxy             |
-| `SARDEENZ_PARKING_MAX_BYTES`     | `1073741824` | Parked request bodies, summed (1 GiB) |
+| Variable                                 | Default      | Bounds                                            |
+| ---------------------------------------- | ------------ | ------------------------------------------------- |
+| `SARDEENZ_PARKING_TIMEOUT_SECS`          | `120`        | How long one request waits                        |
+| `SARDEENZ_PARKING_MAX_PER_MODEL`         | `1000`       | Parked requests per model                         |
+| `SARDEENZ_PARKING_MAX_GLOBAL`            | `10000`      | Parked requests per proxy                         |
+| `SARDEENZ_PARKING_MAX_BYTES`             | `1073741824` | Parked request bodies, summed (1 GiB)             |
+| `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` | `5`          | Keepalive cadence for a parked stream; 0 disables |
 
 The byte row counts only the bodies of requests currently **parked**. It is not
 `SARDEENZ_PROXY_MAX_BUFFERED_BYTES` (256 MiB, further down), which counts every in-flight body,
@@ -595,7 +596,28 @@ proxy also counts every admission rejection on
 `sardeenz_proxy_request_rejections_total{reason}`: `reason` is one of those five values plus
 `body_budget` (`SARDEENZ_PROXY_MAX_BUFFERED_BYTES`), a fixed set — never a model or endpoint name.
 Every rejection is still counted as `status="503"` on `sardeenz_proxy_requests_total`; alert on the
-`reason` series.
+`reason` series — with the parked-stream exception stated below.
+
+A **streaming** request (`"stream": true`) no longer gets that `503` for a wake it has to wait for.
+It gets `200 text/event-stream` immediately, then `: sardeenz:waking <model>`, then
+`: sardeenz:keepalive` every `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5; `0` disables the
+callback and restores the silent park and the `503`). A failure **at or before the point the proxy
+accepts the runner's response** — a wake that cannot be triggered, the parking deadline, an up-front
+refusal such as a dead endpoint set, or an answer that is not a 2xx `text/event-stream` with an
+identity `Content-Encoding` — ends the stream with `: sardeenz:error <code>` and a close. On this
+forward the proxy asks for an identity representation (`Accept-Encoding: identity` instead of the
+caller's value), so a runner or gateway that negotiates between plain and compressed SSE answers
+what the committed stream can carry; one that compresses anyway is refused the same way. Once that
+response is accepted its body is passed through unchanged, so a failure or an EOF truncates the
+stream **without** a comment — even when it arrives before any `data:` frame — and a close that does
+not end with `data: [DONE]` must be treated as a failed turn ([ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md)). So for these requests
+`sardeenz_proxy_requests_total{status="200"}` no longer implies a completed completion — the outcome
+is `sardeenz_proxy_parked_callback_total{result}` — and
+`sardeenz_proxy_request_duration_seconds` has no sample for them. Unlike an admission `503`, a
+stream that ends with `: sardeenz:error upstream_error`, `internal_error` or `model_not_found` is
+**not** counted on `sardeenz_proxy_request_rejections_total`: those codes are failures, not
+admission rejections, and never carried a `reason` series, so an alert on `reason` alone does not
+see them — cover them from `sardeenz_proxy_parked_callback_total{result}`.
 
 Where to look:
 
@@ -604,6 +626,8 @@ Where to look:
 - `sardeenz_proxy_wake_triggers_total` — wakes sent to the control plane.
 - `sardeenz_proxy_wake_herd_fastfail_total{model}` — piggybacked requests failed fast because the
   shared wake trigger failed.
+- `sardeenz_proxy_parked_callback_total{result}` — parked streams by outcome (`woke`, or the
+  terminal error).
 - The rejection's own message names the exact limit, and it is in the response body, not in the
   logs: the `503`'s `error.message` reads
   `parking limit reached for model: parking byte budget exceeded` or

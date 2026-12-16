@@ -29,12 +29,14 @@ export function InferenceWorkspace() {
   const workspace = useInferenceWorkspace();
   const { syncSessions, findSessionByModelId, setActiveSession, addSession } = workspace;
 
+  // Sidebar: models a chat may be started with (ACTIVE or SLEEPING only).
   const models = useMemo(() => deployableModels(allModels ?? []), [allModels]);
 
-  // Reconcile open sessions with what is chattable (also restores from sessionStorage on load).
+  // Sessions: reconciled against EVERY known model, so a wake (SLEEPING → STARTING → ACTIVE)
+  // keeps its pane. Passing the filtered list here is the bug this fixes (#465).
   useEffect(() => {
-    if (allModels) syncSessions(models);
-  }, [allModels, models, syncSessions]);
+    if (allModels) syncSessions(allModels);
+  }, [allModels, syncSessions]);
 
   const handleModelSelect = useCallback(
     (model: ModelInfo) => {

@@ -4,7 +4,7 @@ import type {
   ChatCompletionResponse,
   ChatUsage,
 } from '../pages/Playground/types';
-import { parseSseBuffer, extractDelta } from '../utils/parseSse';
+import { parseSseBuffer, extractDelta, type SseStatus } from '../utils/parseSse';
 
 type ModelInfo = ControlPlaneComponents['schemas']['ModelInfo'];
 type ModelDetail = ControlPlaneComponents['schemas']['ModelDetail'];
@@ -200,6 +200,8 @@ export interface ChatStreamCallbacks {
   /** `usage` is present only when the engine emitted a usage frame before `[DONE]`. */
   onDone: (fullText: string, usage?: ChatUsage) => void;
   onError: (err: ApiError | Error) => void;
+  /** A parked-stream control comment (ADR-049). `error` also reaches `onError`. */
+  onStatus?: (status: SseStatus) => void;
 }
 
 // A `fetch` abort surfaces as a `DOMException` named 'AbortError', NOT an `Error` instance — so
@@ -223,7 +225,7 @@ export async function streamChatCompletion(
   callbacks: ChatStreamCallbacks,
   signal: AbortSignal,
 ): Promise<void> {
-  const { onChunk, onDone, onError } = callbacks;
+  const { onChunk, onDone, onError, onStatus } = callbacks;
 
   let res: Response;
   try {
@@ -277,6 +279,37 @@ export async function streamChatCompletion(
   let usage: ChatUsage | undefined;
   let buffer = '';
 
+  // Handles one raw SSE line; `true` means the stream is settled (the caller returns).
+  const handleLine = (line: string): boolean => {
+    const delta = extractDelta(line);
+    if (delta.status) {
+      if (delta.status.kind === 'error') {
+        // The proxy committed 200 and then failed the wake in-band; there will be no
+        // `[DONE]`, so waiting for one would surface an empty successful reply (ADR-049).
+        onError(
+          new ApiError(
+            503,
+            `model wake failed: ${delta.status.code ?? 'unknown'}`,
+            delta.status.code,
+          ),
+        );
+        return true;
+      }
+      onStatus?.(delta.status);
+      return false;
+    }
+    if (delta.done) {
+      onDone(fullText.join(''), usage);
+      return true;
+    }
+    if (delta.usage) usage = delta.usage;
+    if (delta.content) {
+      fullText.push(delta.content);
+      onChunk(delta.content);
+    }
+    return false;
+  };
+
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -287,19 +320,20 @@ export async function streamChatCompletion(
       buffer = rest;
 
       for (const line of events) {
-        const delta = extractDelta(line);
-        if (delta.done) {
-          onDone(fullText.join(''), usage);
-          return;
-        }
-        if (delta.usage) usage = delta.usage;
-        if (delta.content) {
-          fullText.push(delta.content);
-          onChunk(delta.content);
-        }
+        if (handleLine(line)) return;
       }
     }
-    onDone(fullText.join(''), usage);
+    // Flush the decoder and process the stream's final partial line before deciding the stream
+    // was truncated: a runner that ends with `data: [DONE]` and no trailing newline strands that
+    // frame in `buffer`, and that is a clean completion, not an unterminated stream.
+    buffer += decoder.decode();
+    if (buffer !== '' && handleLine(buffer)) return;
+    // No `data: [DONE]`: a parked stream that fails before the proxy accepts the runner's
+    // response ends with a `: sardeenz:error <code>` comment, and one that truncates after that
+    // response was accepted ends without one (ADR-049); either way an unterminated stream died
+    // mid-turn. Report a failed turn — a truncated reply must never render as a finished one.
+    if (signal.aborted) return;
+    onError(new ApiError(502, 'stream ended without data: [DONE]'));
   } catch (err) {
     if (isAbortError(err)) return;
     onError(err instanceof Error ? err : new Error(String(err)));

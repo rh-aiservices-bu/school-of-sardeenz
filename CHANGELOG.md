@@ -8,6 +8,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **A parked streaming request now says it is waking the model (#465, ADR-049).** A chat completion
+  sent with `"stream": true` to a sleeping or starting model is answered immediately with
+  `200 text/event-stream` instead of waiting silently and failing with a `503`: the stream opens
+  with `: sardeenz:waking <model>`, repeats `: sardeenz:keepalive` every
+  `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5 s, `0` turns the callback off and restores the
+  old silent park), and then either carries the runner's tokens through to `data: [DONE]` or — when the failure
+  happens at or before the proxy accepts the runner's response — closes with `: sardeenz:error <code>`
+  (`model_unavailable`, `parking_timeout`, `upstream_error`, …); a compressed runner body or a
+  non-`text/event-stream` answer that would have to be decoded is refused the same way, and not only
+  the first `Content-Encoding` field is checked — though the forward first asks the runner for an
+  identity encoding (`Accept-Encoding: identity` instead of the caller's, which browsers and
+  `undici` set to `gzip, deflate` by default), so a runner that negotiates answers plain SSE
+  instead of being refused. An ordinary request still forwards the caller's `Accept-Encoding`
+  unchanged. Once that response is accepted its body is passed
+  through as-is, so a failure or EOF — even before any `data:` frame — truncates the stream without a
+  comment, and a client must treat a close without `data: [DONE]` as a failed turn, which the reader does. The committed stream holds only
+  the buffered-body budget until the request is handed off (an ordinary request dropped it at handler
+  return; the callback releases it at the forward transition), not for the response's lifetime. Every
+  outcome after the commit is a stream event, never a second status code. Comments are
+  invisible to a standard SSE client, so nothing lands in completion content. Non-streaming
+  requests keep today's `503` exactly. New counter `sardeenz_proxy_parked_callback_total{result}`
+  counts parked streams by outcome, and the Playground shows "waking the model…" under the reply
+  bubble until the first token. The dashboard's reader now treats a stream that closes without
+  `data: [DONE]` as a failed turn instead of a finished reply, so a proxy or network failure
+  mid-stream can no longer render as a truncated answer. Where to look: [Operator runbook](docs/usage/operations.md#proxy-saturation-and-parking-rejections).
 - **Runner output after startup: in the worker pod log and as a live view in the dashboard
   (#437).** The worker now mirrors every runner's stdout/stderr, startup and runtime, to its own
   stdout as `[runner <runnerId> <modelName> <stdout|stderr>] <line>`, so engine errors, tracebacks
@@ -2362,6 +2387,16 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   instructions after it, with the earlier stages cached — instead of being served from the layer
   cache. ADR-048 also amends ADR-030 beyond its text: decision 1 pinned the `FROM` digests and was
   silent on build inputs, and the Non-goals line left base-refresh automation to Dependabot.
+
+### Fixed
+
+- **The Playground keeps a chat pane open while its model wakes (#465).** Open sessions are now
+  reconciled against every model the control plane reports instead of only the chattable ones, so
+  a wake (which passes through `STARTING`) no longer closes the pane and cancels the reply mid
+  flight, and a reload during a wake restores the pane. A pane whose model is present but cannot
+  answer now says so — "(starting…)", "(stopping…)", "(stopped — no response possible)",
+  "(error — see the model's page)" — and disables Send while staying stoppable; the sidebar still
+  offers only `ACTIVE`/`SLEEPING` models, and a pane still closes when its model is deleted.
 
 ## [0.2.1] - 2026-10-29
 

@@ -52,10 +52,27 @@ describe('extractDelta', () => {
     expect(extractDelta('data: [DONE]')).toEqual({ done: true });
   });
 
+  it('maps the three sardeenz comments to statuses', () => {
+    expect(extractDelta(': sardeenz:waking llama-3')).toEqual({
+      done: false,
+      status: { kind: 'waking', model: 'llama-3' },
+    });
+    expect(extractDelta(': sardeenz:keepalive')).toEqual({
+      done: false,
+      status: { kind: 'keepalive' },
+    });
+    expect(extractDelta(': sardeenz:error parking_timeout')).toEqual({
+      done: false,
+      status: { kind: 'error', code: 'parking_timeout' },
+    });
+    expect(extractDelta(': sardeenz:waking')).toEqual({ done: false, status: { kind: 'waking' } });
+  });
+
   it('ignores blank and colon-comment lines', () => {
     expect(extractDelta('')).toEqual({ done: false });
     expect(extractDelta('   ')).toEqual({ done: false });
     expect(extractDelta(': ping')).toEqual({ done: false });
+    expect(extractDelta(': sardeenz:other x')).toEqual({ done: false });
   });
 
   it('ignores a malformed JSON frame without throwing', () => {

@@ -233,18 +233,23 @@ export interface SyncResult {
 }
 
 /**
- * Reconciles open sessions with the models currently chattable:
- * - drops sessions whose model is gone
- * - refreshes `session.model` when the model's state or presentation changed
+ * Reconciles open sessions with **every model the control plane knows**, in any lifecycle state:
+ * - a session closes only when its model is **absent** from the list (not when the model leaves
+ *   ACTIVE/SLEEPING — a wake passes through STARTING and must not close the pane, #465)
+ * - refreshes `session.model` when the model's state or presentation changed, so the pane header
+ *   follows `SLEEPING → STARTING → ACTIVE` without a remount
  * - when there are no sessions, restores the ones persisted in sessionStorage
+ *
+ * Whether a model is *chattable* is the sidebar's question (`isChattableState`), not this
+ * function's: retention is decided by existence here and nowhere else.
  */
 export function syncSessions(
   prev: Map<string, WorkspaceSession>,
-  deployableModels: ModelInfo[],
+  models: ModelInfo[],
   persisted: PersistedSessionData | null,
   makeId: () => string = newSessionId,
 ): SyncResult {
-  const modelById = new Map(deployableModels.map((m) => [m.modelName, m]));
+  const modelById = new Map(models.map((m) => [m.modelName, m]));
   const updated = new Map(prev);
   let changed = false;
 

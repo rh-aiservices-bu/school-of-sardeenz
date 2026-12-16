@@ -9,6 +9,7 @@ import {
   gpuKeyForDevices,
   groupKeys,
   groupModels,
+  isChattableState,
   MULTI_GPU_KEY,
   UNKNOWN_GPU_KEY,
   UNKNOWN_WORKER_KEY,
@@ -48,6 +49,17 @@ describe('sidebarGroups', () => {
       model('d', {}, ModelLifecycleState.STOPPED),
     ];
     expect(deployableModels(models).map((m) => m.modelName)).toEqual(['a', 'b']);
+  });
+
+  it('isChattableState is true only for ACTIVE and SLEEPING', () => {
+    expect(isChattableState(ModelLifecycleState.ACTIVE)).toBe(true);
+    expect(isChattableState(ModelLifecycleState.SLEEPING)).toBe(true);
+    expect(isChattableState(ModelLifecycleState.PENDING)).toBe(false);
+    expect(isChattableState(ModelLifecycleState.STARTING)).toBe(false);
+    expect(isChattableState(ModelLifecycleState.DRAINING)).toBe(false);
+    expect(isChattableState(ModelLifecycleState.STOPPING)).toBe(false);
+    expect(isChattableState(ModelLifecycleState.STOPPED)).toBe(false);
+    expect(isChattableState(ModelLifecycleState.ERROR)).toBe(false);
   });
 
   it('filterModels matches configuration name and display name, case-insensitively', () => {
