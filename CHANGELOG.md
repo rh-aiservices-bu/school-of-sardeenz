@@ -2363,6 +2363,16 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   cache. ADR-048 also amends ADR-030 beyond its text: decision 1 pinned the `FROM` digests and was
   silent on build inputs, and the Non-goals line left base-refresh automation to Dependabot.
 
+### Fixed
+
+- **The Playground keeps a chat pane open while its model wakes (#465).** Open sessions are now
+  reconciled against every model the control plane reports instead of only the chattable ones, so
+  a wake (which passes through `STARTING`) no longer closes the pane and cancels the reply mid
+  flight, and a reload during a wake restores the pane. A pane whose model is present but cannot
+  answer now says so — "(starting…)", "(stopping…)", "(stopped — no response possible)",
+  "(error — see the model's page)" — and disables Send while staying stoppable; the sidebar still
+  offers only `ACTIVE`/`SLEEPING` models, and a pane still closes when its model is deleted.
+
 ## [0.2.1] - 2026-10-29
 
 Records what had accumulated in `[Unreleased]` when the application version was bumped to 0.2.1

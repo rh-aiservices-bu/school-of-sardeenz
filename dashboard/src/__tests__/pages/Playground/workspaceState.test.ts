@@ -10,6 +10,7 @@ import {
   sortSessions,
   syncSessions,
 } from '../../../pages/Playground/workspaceState';
+import { deployableModels } from '../../../pages/Playground/sidebarGroups';
 import type { WorkspaceSession } from '../../../pages/Playground/workspace-types';
 
 const model = (modelName: string, state = ModelLifecycleState.ACTIVE): ModelInfo => ({
@@ -104,11 +105,61 @@ describe('workspaceState', () => {
   });
 
   describe('syncSessions', () => {
-    it('drops sessions whose model is no longer chattable', () => {
+    it('keeps the pane across a wake without making a starting model chattable', () => {
+      // (a) the sidebar filter is untouched by this fix
+      expect(deployableModels([model('alpha', ModelLifecycleState.STARTING)])).toEqual([]);
+      expect(deployableModels([model('alpha')])).toHaveLength(1); // ACTIVE still passes
+
+      // (b) the session survives every transient state of one wake
+      const first = session('s1', 'alpha', '2026-01-01T00:00:01.000Z');
+      let activeSessions: Map<string, WorkspaceSession> = new Map([[first.id, first]]);
+      for (const transient of [
+        ModelLifecycleState.SLEEPING,
+        ModelLifecycleState.STARTING,
+        ModelLifecycleState.ACTIVE,
+      ]) {
+        const result = syncSessions(activeSessions, [model('alpha', transient)], null);
+        activeSessions = result.sessions;
+        expect([...activeSessions.keys()]).toEqual(['s1']);
+      }
+      expect(activeSessions.get('s1')!.model.state).toBe(ModelLifecycleState.ACTIVE);
+
+      // (c) absence from the raw list still closes it
+      expect([...syncSessions(activeSessions, [], null).sessions.keys()]).toEqual([]);
+    });
+
+    it('keeps a session whose model is ERROR or STOPPED', () => {
+      for (const lifecycleState of [
+        ModelLifecycleState.ERROR,
+        ModelLifecycleState.STOPPED,
+      ]) {
+        const result = syncSessions(
+          new Map([[s1.id, s1]]),
+          [model('alpha', lifecycleState)],
+          null,
+        );
+        expect([...result.sessions.keys()]).toEqual(['s1']);
+        expect(result.sessions.get('s1')!.model.state).toBe(lifecycleState);
+      }
+    });
+
+    it('drops a session whose model is absent', () => {
       const result = syncSessions(sessions, [model('alpha'), model('gamma')], null);
       expect(result.changed).toBe(true);
       expect(Array.from(result.sessions.keys())).toEqual(['s3', 's1']);
       expect(result.restoredActiveSessionId).toBeUndefined();
+    });
+
+    it('restores a persisted session whose model is STARTING', () => {
+      const result = syncSessions(
+        new Map(),
+        [model('alpha', ModelLifecycleState.STARTING)],
+        { openModelIds: ['alpha'], activeModelId: 'alpha' },
+        () => 'only',
+      );
+      expect(result.changed).toBe(true);
+      expect(Array.from(result.sessions.values()).map((s) => s.modelId)).toEqual(['alpha']);
+      expect(result.restoredActiveSessionId).toBe('only');
     });
 
     it('refreshes the model snapshot when its state changes', () => {
