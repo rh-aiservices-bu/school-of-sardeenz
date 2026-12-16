@@ -116,11 +116,13 @@ Four facts shape this decision:
   on the code-scanning board.
 - **Negative/costs:** the publisher now depends on Sigstore public-good availability (a documented
   outage fallback is an _additional_ keypair signature later — additive, nothing re-signed);
-  verification is online-only; a fixed CRITICAL in a freshly published base blocks the publish until
-  the base digest is bumped (intended); HIGH findings can sit undismissed unless triaged; a
-  worker-only merge fails until a **signed** `worker-base:latest` exists (a pre-#266 tag must be
-  republished once); each manual publish leaves a `<tag>-staging` tag in the registry (kept for
-  inspection after a failure).
+  verification is online-only; a fixable CRITICAL the configured archives do not carry (or one apt
+  holds back) still blocks the publish (intended) — the `runtime` stage applies an archive fix
+  before the scan (ADR-048), while a base-digest bump remains the remedy for what only a new base
+  can carry, such as the base image's own definition; HIGH findings can sit undismissed unless
+  triaged; a worker-only merge fails until a **signed** `worker-base:latest` exists (a pre-#266 tag
+  must be republished once); each manual publish leaves a `<tag>-staging` tag in the registry (kept
+  for inspection after a failure).
 
 ## Non-goals
 

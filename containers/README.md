@@ -50,8 +50,10 @@ Two layers, two rules — do not mix them:
   `:latest` on purpose (#247).
 
 A moved tag is not by itself a base change that helps. `node:22-slim` tracks bookworm **main**, so a
-security-only version in `bookworm-security` reaches the image only when a point release promotes it
-into main — a rebuild can be package-identical. Before pinning a new digest, read the candidate
+security-only version in `bookworm-security` reaches the **base** only when a point release promotes
+it into main — a base rebuild can be package-identical. It still leaves the **image** without
+waiting for that point release, because the `runtime` stage applies `bookworm-security` at build
+time (below). Before pinning a new digest, read the candidate
 base's **package versions**: resolve the index to its `linux/amd64` child and read
 `var/lib/dpkg/status` from the last layer that carries it (distroless has one file per package under
 `/var/lib/dpkg/status.d/`), and compare index digests to index digests, never an index to a child

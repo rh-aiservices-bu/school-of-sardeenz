@@ -4,11 +4,11 @@
 
 Accepted. Implements [#454](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/454).
 Amends [ADR-030](adr-030-platform-image-signing-and-scanning.md): decision 1's provenance sentence,
-the "frozen per digest" consequence and the Non-goals line. Decisions 2–9 — the scan set, the
-fixable-CRITICAL gate, `.trivyignore.yaml`, the keyless signature, the trust anchor, the scope,
-promotion by digest, the air-gap rule and the worker-base pairing — are unchanged: scanning, signing
-and pinning are untouched, and the only CI change is a layer-cache filter on the two publish
-workflows (decision 1). #449 takes a later free ADR number.
+the "frozen per digest" consequence, the base-bump remedy in the costs list and the Non-goals line.
+Decisions 2–9 — the scan set, the fixable-CRITICAL gate, `.trivyignore.yaml`, the keyless signature,
+the trust anchor, the scope, promotion by digest, the air-gap rule and the worker-base pairing — are
+unchanged: scanning, signing and pinning are untouched, and the only CI change is a layer-cache
+filter on the two publish workflows (decision 1). #449 takes a later free ADR number.
 
 ## Context
 
@@ -115,16 +115,16 @@ as a residual row under decision 3.
   both) without a base migration; security fixes arrive with the next publish **because** the
   `runtime` stage is forced past the layer cache (decision 1) while the other stages stay cached,
   instead of waiting for a Debian point release; `#351`'s `libpam` criterion (`1.5.2-6+deb12u3`) is
-  met by the mechanism instead of a digest bump; and the published digest plus its inventory name
-  the set that shipped.
+  expected to be met by the mechanism, with no digest bump, once the published control-plane image's
+  inventory reports it; and the published digest plus its inventory name the set that shipped.
 - **Negative/costs:** the same commit can build a different package set later, so a reproduced build
   is not necessarily identical (decision 2); every publish needs builder-side egress to
   `deb.debian.org` and `security.debian.org`; every publish re-runs the whole `runtime` stage — the
   apt transaction and the instructions after it, tens of seconds per image — while the stages
-  before `runtime` stay cached; a fixable CRITICAL published in the security archive before a build
-  fails that publish (intended — ADR-030 decision 2); and the guard proves the instruction, never
-  the image, and does not read the workflows' cache filter — the publish run's inventory is that
-  check.
+  before `runtime` stay cached; a fixable CRITICAL whose fix the configured archives do not carry,
+  or one `apt-get upgrade` holds back, fails that publish (intended — ADR-030 decision 2) and lands
+  as a residual row under decision 3; and the guard proves the instruction, never the image, and
+  does not read the workflows' cache filter — the publish run's inventory is that check.
 
 ## Alternatives considered and rejected
 

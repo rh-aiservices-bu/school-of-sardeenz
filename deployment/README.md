@@ -361,7 +361,11 @@ gh workflow run publish-platform-images.yml --ref dev -f tag=<sha>
 release tag such as `0.2.0`). `-f tag=<sha>` publishes **only** that sha tag: it does not move
 `latest`, which matters for the worker-base prerequisite under "Prerequisites and failure modes".
 Re-running replaces the tag; the digest may change when the rebuilt manifest differs (digests are
-content-addressed), which is why a settled release pins the digest. Each run pushes to
+content-addressed). Since ADR-048 a re-publish of the same ref can also yield a new digest: the
+service images re-apply `bookworm-security` in their `runtime` stage at build time
+([ADR-048](../docs/architecture/adrs/adr-048-build-time-security-updates.md)), so the content is the
+ref plus whatever the archive then carried. Pin and record the digest for a settled release — never
+assume a ref→digest mapping is stable. Each run pushes to
 `<tag>-staging` first and promotes the requested tag by digest only after the Trivy gate and the
 cosign signature, so a failed run leaves the tag untouched and the staging tag behind for
 inspection. With `imagePullPolicy: Always`, the next rollout picks up whatever the tag now points at
