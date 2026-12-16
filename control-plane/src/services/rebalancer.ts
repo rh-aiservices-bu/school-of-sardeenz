@@ -554,12 +554,8 @@ export class Rebalancer implements RebalancerTickStep {
             // there is no proposal left to create.
             const started = await tryStart(ep, existing);
             if (started) {
+              this.refundSupersededNotice(ep, k);
               delete ep.refusalBackoff;
-              // The start supersedes an unannounced refusal: drop its pending notice and refund its
-              // one-per-episode quota in this same draft.
-              if (this.pendingRefusalNotices.delete(refusalNoticeKey(k, ep.since))) {
-                ep.refusalNotified = false;
-              }
               existing.status = APPLYING;
               existing.updatedAt = nowIso;
               existing.initiatedBy = REBALANCER_ACTOR;
@@ -625,11 +621,8 @@ export class Rebalancer implements RebalancerTickStep {
           if (!this.mayAttempt(ep, now)) continue;
           const started = await tryStart(ep, rec);
           if (!started) continue; // refused: nothing recorded; the backoff gates the next attempt
+          this.refundSupersededNotice(ep, k); // see 5b: the start supersedes the episode's backoff
           delete ep.refusalBackoff;
-          // The start supersedes an unannounced refusal (see 5b): drop it and refund its quota.
-          if (this.pendingRefusalNotices.delete(refusalNoticeKey(k, ep.since))) {
-            ep.refusalNotified = false;
-          }
           rec.status = APPLYING;
           rec.initiatedBy = REBALANCER_ACTOR;
           rec.replacementInstanceId = started.replacementInstanceId;
@@ -856,6 +849,28 @@ export class Rebalancer implements RebalancerTickStep {
     // Emission is one shot, and only for a refusal the shared ledger now holds.
     for (const pending of matching.values()) this.notify(pending.notice);
     this.pendingRefusalNotices.clear();
+  }
+
+  /**
+   * A successful start supersedes the episode's backoff: drop the pending notice for the episode, and
+   * refund the episode's one notice only when that entry describes exactly the backoff being cleared
+   * (the emitter's match). A stale entry from another epoch or replica — a different `attempts` or
+   * `retryAfter` — is dropped without refunding a quota another leader already spent, and it can
+   * never announce a backoff the shared ledger does not carry.
+   */
+  private refundSupersededNotice(ep: LedgerEpisode, device: string): void {
+    const key = refusalNoticeKey(device, ep.since);
+    const pending = this.pendingRefusalNotices.get(key);
+    this.pendingRefusalNotices.delete(key);
+    const superseded = ep.refusalBackoff;
+    if (
+      pending &&
+      superseded &&
+      pending.attempts === superseded.attempts &&
+      pending.retryAfter === superseded.retryAfter
+    ) {
+      ep.refusalNotified = false;
+    }
   }
 
   /**

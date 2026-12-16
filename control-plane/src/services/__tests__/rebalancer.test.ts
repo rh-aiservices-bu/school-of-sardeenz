@@ -1973,3 +1973,53 @@ describe('acceptance round 9 (#429)', () => {
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
   });
 });
+
+describe('acceptance round 10 (#429)', () => {
+  it('a stale notice from an earlier epoch neither refunds a spent quota nor warns again (A to B to A)', async () => {
+    const a = setup();
+    a.truth.push(ep('w1', 0));
+    a.decisions.set('w1:0', move('a', 'w1', 0));
+    await a.rebalancer.evaluate(advisory); // the episode and its PROPOSED record are shared
+
+    a.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    a.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await a.rebalancer.evaluate(automatic); // A refused; the write fails, so A's stash holds it
+    expect(a.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    a.rebalancer.resetForLeadershipChange(); // A loses leadership; its stash survives (round 9)
+
+    // B continues the same episode and announces its own refusal, on its own retry clock.
+    tick(10);
+    const b = setup({
+      deps: { ledger: new RebalancingLedger(a.redis, 'p', () => true, CONFIG, a.logger) },
+    });
+    b.truth.push(ep('w1', 0));
+    b.decisions.set('w1:0', move('a', 'w1', 0));
+    b.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    await b.rebalancer.evaluate(automatic);
+    expect(b.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+    const afterB = await b.rebalancer.readShared();
+    expect(afterB.episodes[0]).toMatchObject({ refusalNotified: true });
+    expect(afterB.episodes[0]?.refusalBackoff?.retryAfter).toBe(
+      new Date(clock.getTime() + 30_000).toISOString(),
+    );
+
+    // A is re-promoted. Its stale entry names a different `retryAfter`, so the start it now runs
+    // must not refund the quota B already spent.
+    a.rebalancer.resetForLeadershipChange();
+    tick(30); // B's backoff is due
+    await a.rebalancer.evaluate(automatic);
+    expect(a.start).toHaveBeenCalledTimes(2); // A's refused attempt, then this successful start
+    expect(a.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    const afterA = await a.rebalancer.readShared();
+    expect(afterA.episodes[0]?.refusalNotified).toBe(true); // B's quota stays spent
+    expect(afterA.episodes[0]?.refusalBackoff).toBeUndefined();
+    expect(afterA.recommendations.find((r) => r.modelName === 'a')?.status).toBe(S.APPLYING);
+
+    // A later refusal in the same episode stays silent: the notice was already announced by B.
+    a.start.mockRejectedValue(EXISTING_REFUSAL);
+    a.finishMove('a', false);
+    tick(30);
+    await a.rebalancer.evaluate(automatic);
+    expect(a.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+  });
+});
