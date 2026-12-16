@@ -71,25 +71,33 @@ pool, so a retry could reuse the dead leader's socket, and neither retried at al
    the class-appropriate budget.
 
    The schedule alone cannot cover the window it exists for, so the leader-gated `NOT_LEADER`
-   class is not bounded by it: its fifth attempt lands at 37 s, inside the 40 s a hard kill can
-   leave the pair leaderless, and a slow refusal can push that attempt past the window entirely.
-   When a leader-gated call's schedule is spent — or its next delay no longer fits — and the
-   failure was a `NOT_LEADER` refusal, the loop therefore issues **one clamped final attempt**
-   whenever at least the 50 ms floor plus the margin remains, sleeping
-   `max(0, remaining − 5 s − margin)`: as late as the remainder funds and never later, so a leader
-   elected at any point before the budget ends is reachable. Its ceiling is whatever the formula
-   above allows from the remainder — a full 5 s when the schedule ended at 37 s (the attempt starts
-   at 44 s at the 50 s default, so a leader elected at 44.5 s answers), a clamped ~4.75 s when a
-   slow fifth attempt refused at 44.25 s and the attempt must go out at once. A flag makes that
-   attempt the last one; a second refusal is the residual `NOT_LEADER`, and this call's total wait
-   **never exceeds the leader budget** (50 s by default), because the delay and the ceiling are both
-   computed from the remainder. Every other class and every non-opted-in call still exhausts on
-   `upstreamTimeoutMs`, and a spent budget still returns the last error or upstream answer rather
-   than failing slowly. The ingress read timeout in front of the BFF must exceed the leader budget,
-   or the browser receives a gateway error instead of the residual alert. The proxy needs no such
-   final attempt: its parking budget already exceeds the leaderless window (decision 5), so its
-   loop's 37 s fifth attempt is not its last word by budget, only by schedule — the numbers are in
-   the consequence below.
+   class is not bounded by it: its fifth attempt lands at 37 s, inside the 40 s a hard kill
+   can leave the pair leaderless, and a slow refusal can push that attempt past the window
+   entirely. When a leader-gated call's schedule is spent — or its next delay no longer fits
+   — and the failure was a `NOT_LEADER` refusal, the loop therefore issues **one clamped
+   final attempt** whenever at least the 50 ms floor plus the margin remains, sleeping
+   `max(0, remaining − 5 s − margin)`: as late as the remainder funds and never later. Its
+   ceiling is whatever the formula above allows from the remainder — a full 5 s when the
+   schedule ended at 37 s (the attempt starts at 44 s at the 50 s default, so a leader
+   elected at 44.5 s answers), a clamped ~4.75 s when a slow fifth attempt refused at 44.25 s
+   and the attempt must go out at once, and as little as the 50 ms floor when the remainder
+   is nearly gone.
+
+   What that does and does not promise: a leader-gated `NOT_LEADER` refusal is retried until
+   the budget is spent, so the call keeps trying past the 40 s leaderless bound for as long
+   as its budget lasts. It cannot promise that every election inside the budget is answered —
+   a 44 s final attempt can itself be refused before a 44.5 s election, and a very late final
+   attempt can be left too little ceiling to receive one. The budget is the knob for more
+   headroom (`SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS`). A flag makes that attempt the last one;
+   a second refusal is the residual `NOT_LEADER`, and this call's total wait cannot exceed
+   the leader budget (50 s by default), because the delay and the ceiling are both computed
+   from the remainder. Every other class and every non-opted-in call still exhausts on
+   `upstreamTimeoutMs`, and a spent budget still returns the last error or upstream answer
+   rather than failing slowly. The ingress read timeout in front of the BFF must exceed the
+   leader budget, or the browser receives a gateway error instead of the residual alert. The
+   proxy needs no such final attempt: its parking budget already exceeds the leaderless
+   window (decision 5), so its 37 s fifth attempt is not its last word by budget, only by
+   schedule — the numbers are in the consequence below.
 
 5. **The proxy keeps the parked herd in flight across attempts.** The retry loop lives inside
    `WakeTriggerClient::trigger_wake`, between the `pending_wakes` insert and the success/failure
@@ -117,11 +125,11 @@ pool, so a retry could reuse the dead leader's socket, and neither retried at al
   schedule's own fifth attempt at 37 s still ends inside the window, which is the second gap #447
   closed. The numbers per client:
 
-  | Client                             | Attempt starts    | Final attempt                                                    | Bound on the total wait                             |
-  | ---------------------------------- | ----------------- | ---------------------------------------------------------------- | --------------------------------------------------- |
-  | BFF, `not-leader` on apply/dismiss | 0, 2, 7, 17, 37 s | one clamped attempt in the remainder (44 s, 5 s, at the default) | leader budget, 50 s by default (never exceeded)     |
-  | BFF, any other call or class       | 0, 2, 7, 17 s     | none                                                             | `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS`, 20 s by default |
-  | Proxy wake trigger                 | 0, 2, 7, 17, 37 s | none (its budget already exceeds the window)                     | parking budget, 120 s by default                    |
+  | Client                             | Attempt starts    | Final attempt                                                    | Bound on the total wait                                                                              |
+  | ---------------------------------- | ----------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+  | BFF, `not-leader` on apply/dismiss | 0, 2, 7, 17, 37 s | one clamped attempt in the remainder (44 s, 5 s, at the default) | leader budget, 50 s by default (never exceeded)                                                      |
+  | BFF, any other call or class       | 0, 2, 7, 17 s     | none                                                             | 20 s of admission (`upstreamTimeoutMs`); an admitted attempt may run to its 5 s ceiling (≤22 s seen) |
+  | Proxy wake trigger                 | 0, 2, 7, 17, 37 s | none (its budget already exceeds the window)                     | parking budget, 120 s by default                                                                     |
 
   The two leader-gated rebalancing mutations compose their route disconnect signal with the same
   leader budget, so the residual answer — not a BFF timeout — is what reaches the browser. The

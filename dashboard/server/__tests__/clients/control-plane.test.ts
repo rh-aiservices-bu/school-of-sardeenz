@@ -847,9 +847,10 @@ describe('ControlPlaneClient', () => {
         await vi.advanceTimersByTimeAsync(60_000);
         const error = await pending;
 
-        // The 20 s delay is admitted at exactly its margin, so the fifth attempt starts at 49 s and
-        // has only the 50 ms floor left: the second refusal cannot arrive, and the call ends in a
-        // 504 at 49.05 s — inside the budget, which is the whole bound.
+        // A bound pin, not a coverage proof: the 20 s delay is admitted at exactly its margin, so the
+        // fifth attempt starts at 49 s with only the 50 ms floor left. A healthy leader cannot answer
+        // inside that, so the call ends in a 504 at 49.05 s — the point is that the loop stops at its
+        // budget, not that this shape recovers anything.
         expect(starts).toEqual([0, 5_000, 13_000, 26_000, 49_000]);
         expect(error).toMatchObject({ statusCode: 504, code: 'UPSTREAM_TIMEOUT' });
         expect(failedAt).toBe(49_050);

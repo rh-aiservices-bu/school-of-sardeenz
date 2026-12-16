@@ -38,11 +38,13 @@ export interface Config {
    *  the 50 ms floor plus the margin), as late as the remainder funds, with its ceiling clamped to
    *  that remainder — so the total wait is bounded by this value and never exceeds it (50 s at the
    *  default); every other call and every other retry class keeps `upstreamTimeoutMs`. Each attempt's
-   *  ceiling is `max(50 ms, min(5 s, remaining − 1 s))`. Recommended value: at least the control
-   *  plane's leaderless upper bound (30 s lease + one 10 s renew tick) plus one 5 s attempt, so a
-   *  comfortable final attempt starts after the bound; the ingress read timeout in front of the BFF
-   *  must exceed it. Nothing enforces either bound — any positive integer loads; the one enforced
-   *  rule is the effective value's `max(upstreamTimeoutMs, this)`. */
+   *  ceiling is `max(50 ms, min(5 s, remaining − 1 s))`. Recommended value: 50 000 — the 40 s
+   *  leaderless upper bound (30 s lease + one 10 s renew tick) plus one 5 s attempt, with enough
+   *  slack that the final attempt starts after the bound and keeps a usable ceiling. A 45 000
+   *  budget would start that attempt at 39 s, before the bound, and a very late one can be left
+   *  only the 50 ms floor. The ingress read timeout in front of the BFF must exceed the budget.
+   *  Nothing enforces either bound — any positive integer loads; the one enforced rule is the
+   *  effective value's `max(upstreamTimeoutMs, this)`. */
   readonly leaderRetryBudgetMs: number;
   readonly authMode: AuthMode;
   readonly adminUsername: string;

@@ -40,13 +40,16 @@ export interface TextResponse {
  * leader-gated call a `not-leader` refusal is retried until the leader budget is nearly spent:
  * every scheduled delay that still fits is used, and then **one clamped final attempt** is issued
  * whenever at least `MIN_ATTEMPT_MS` plus the margin remains — as late as the remainder funds and
- * no later, so a leader elected at any point before the budget ends is reachable. Its ceiling is
- * whatever `perAttemptTimeoutMs` allows from the remainder: the full 5 s when the schedule ended
- * at 37 s (the attempt starts at 44 s at the 50 s default), a clamped ~4.75 s when a slow fifth
- * attempt refused at 44.25 s and the attempt must go out at once. That final attempt is the last
- * one — a second refusal is the residual `NOT_LEADER` the browser sees — and the total wait on
- * those two calls never exceeds the leader budget (50 s by default), because both the delay and
- * the ceiling are computed from what remains.
+ * no later. Its ceiling is whatever `perAttemptTimeoutMs` allows from the remainder: the full 5 s
+ * when the schedule ended at 37 s (the attempt starts at 44 s at the 50 s default), a clamped
+ * ~4.75 s when a slow fifth attempt refused at 44.25 s and the attempt must go out at once, down to
+ * the 50 ms floor when the remainder is nearly gone. So the loop keeps trying past the 40 s
+ * leaderless bound for as long as the budget lasts, but it cannot promise that every election
+ * inside the budget is answered: a 44 s final attempt can itself be refused before a 44.5 s
+ * election, and a very late one can be left too little ceiling to receive an answer. That final
+ * attempt is the last one — a second refusal is the residual `NOT_LEADER` the browser sees — and
+ * the total wait on those two calls cannot exceed the leader budget (50 s by default), because both
+ * the delay and the ceiling are computed from what remains.
  *
  * The costs of that split are deliberate, not accidents. Each attempt's ceiling is
  * `max(50 ms, min(CONTROL_PLANE_RETRY_PER_ATTEMPT_MS, remaining − RETRY_BUDGET_MARGIN_MS))`. A hung
