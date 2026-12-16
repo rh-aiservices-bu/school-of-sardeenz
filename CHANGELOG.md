@@ -2351,12 +2351,13 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   inventories are expected to read 0 fixable rows. The base digest is unchanged; the upgrade passes
   `--force-confdef --force-confold` with an inline `DEBIAN_FRONTEND=noninteractive`
   because the move set carries conffiles and debconf postinsts, chains with `&&` only, and purges the
-  apt cache and lists. Never `dist-upgrade`.
+  apt cache and lists. `apt-get update --error-on=any` keeps the refresh fail-closed: a partial index
+  fetch would otherwise only warn and the upgrade would run on stale lists. Never `dist-upgrade`.
   [ADR-048](docs/architecture/adrs/adr-048-build-time-security-updates.md) amends ADR-030's
   provenance statement: the digest pins the base, the published digest records the package set that
   shipped. `tests/container-images/verify-runtime-packaging.mjs` asserts the refresh idiom — inline
   frontend, both dpkg options, upgrade before any install, before the effective `USER` — with two
-  positive and seven negative fixtures. Both publish workflows pass `no-cache-filters: runtime` for
+  positive and eight negative fixtures. Both publish workflows pass `no-cache-filters: runtime` for
   the two service roles, so every publish re-runs the `runtime` stage — the apt transaction and the
   instructions after it, with the earlier stages cached — instead of being served from the layer
   cache. ADR-048 also amends ADR-030 beyond its text: decision 1 pinned the `FROM` digests and was

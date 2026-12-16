@@ -45,11 +45,15 @@ as a residual row under decision 3.
    service images run, as root and before the effective `USER`:
 
    ```dockerfile
-   RUN apt-get update && \
+   RUN apt-get update --error-on=any && \
        DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
            -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold && \
        apt-get clean && rm -rf /var/lib/apt/lists/*
    ```
+
+   `--error-on=any` is what makes the refresh fail-closed: a plain `apt-get update` only warns
+   when an individual index fails to fetch and still exits 0, so the upgrade would run on stale
+   lists and ship the old package set. The base's `apt` (2.6.2) supports the flag.
 
    The control-plane image keeps its `ca-certificates`/`wget`/apptainer installs **after** the
    upgrade and inside the same instruction, so the layer never installs a package it is about to
@@ -94,7 +98,7 @@ as a residual row under decision 3.
    stays `vulnerabilities: []`.
 4. **A static guard keeps the layer from disappearing.**
    `tests/container-images/verify-runtime-packaging.mjs` asserts, for both service Dockerfiles, that
-   the `runtime` stage carries exactly one `RUN` with `apt-get update` and
+   the `runtime` stage carries exactly one `RUN` with `apt-get update --error-on=any` and
    `apt-get upgrade -y --no-install-recommends`, with `DEBIAN_FRONTEND=noninteractive` inline, both
    dpkg options, the upgrade before any install, `&&`-chaining only (no `||`, no `;`), the
    cache/list purge after the upgrade, and the whole instruction before the effective `USER`. Its

@@ -71,7 +71,7 @@ ARG APPTAINER_DEB_SHA256=2723b2928cfc30edf687723c49556ec4e013f0bf7cdb43a5a76bca7
 # debian.sources already lists. Applied first, so the installs below never re-version a package this
 # layer just moved. DEBIAN_FRONTEND is inline: an ENV would persist into the service image. Never
 # dist-upgrade; --no-install-recommends shapes new dependencies, not the move set.
-RUN apt-get update && \
+RUN apt-get update --error-on=any && \
     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
         -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold && \
     apt-get install -y --no-install-recommends ca-certificates wget && \

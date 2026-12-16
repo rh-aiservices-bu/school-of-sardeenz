@@ -60,18 +60,20 @@ change, so nothing closed.
 
 **The `runtime` stage applies the security archive at build time**
 ([ADR-048](../docs/architecture/adrs/adr-048-build-time-security-updates.md)). Both service images
-run `apt-get update && apt-get upgrade` against the `bookworm-security` suite the base already
-configures, as root and before their `USER`, so a fixable finding in that suite leaves the image
-without waiting for a point release to promote it into main. Both publish workflows pass
-`no-cache-filters: runtime` for these two roles, so every publish rebuilds that stage past the
-GitHub Actions layer cache and re-runs the transaction — the other stages stay cached, and a cached
-`runtime` layer would otherwise ship the old package set build after build. The base digest still
-pins what the base contributed; the **published digest** — signed and scanned — records the package
-set that actually shipped. Consequence to plan for: every publish needs builder-side egress to
-`deb.debian.org`/`security.debian.org`, the same commit can build a different package set later, and
-provenance is proved by the image's inventory artifact, not by the tag or the base digest.
-`tests/container-images/verify-runtime-packaging.mjs` fails a service Dockerfile whose `runtime`
-stage lost the refresh; it cannot prove the image contents — the Trivy scan does.
+run `apt-get update --error-on=any && apt-get upgrade` against the `bookworm-security` suite the
+base already configures, as root and before their `USER`, so a fixable finding in that suite
+leaves the image without waiting for a point release to promote it into main; the flag fails the
+layer when any configured index cannot be fetched, instead of warning and upgrading on stale
+lists. Both publish workflows pass `no-cache-filters: runtime` for these two roles, so every
+publish rebuilds that stage past the GitHub Actions layer cache and re-runs the transaction — the
+other stages stay cached, and a cached `runtime` layer would otherwise ship the old package set
+build after build. The base digest still pins what the base contributed; the **published digest** —
+signed and scanned — records the package set that actually shipped. Consequence to plan for: every
+publish needs builder-side egress to `deb.debian.org`/`security.debian.org`, the same commit can
+build a different package set later, and provenance is proved by the image's inventory artifact,
+not by the tag or the base digest. `tests/container-images/verify-runtime-packaging.mjs` fails a
+service Dockerfile whose `runtime` stage lost the refresh; it cannot prove the image contents —
+the Trivy scan does.
 
 Freshness is Dependabot's job: the existing `docker` entries cover every pinned directory
 ([`.github/dependabot.yml`](../.github/dependabot.yml); the fetcher recognises `Containerfile` too).

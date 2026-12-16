@@ -446,6 +446,11 @@ function assertRuntimeAppliesSecurityUpdates(containerfile, label) {
     updateIndex < upgradeIndex,
     `${label} security refresh must run apt-get update before the upgrade (ADR-048)`,
   );
+  const update = segments[updateIndex];
+  assert(
+    /(^|\s)--error-on=any(\s|$)/.test(update),
+    `${label} security refresh must run apt-get update with --error-on=any: an index that fails to fetch only warns, so the upgrade would run on stale lists and ship the old package set`,
+  );
   const installIndex = segments.findIndex((segment) => /apt-get\s+install\b/.test(segment));
   assert(
     installIndex === -1 || upgradeIndex < installIndex,
@@ -473,7 +478,7 @@ function assertRuntimeAppliesSecurityUpdates(containerfile, label) {
 
 // Positive and negative controls, so the check cannot rot into a no-op.
 const securityRefreshInstruction = [
-  'RUN apt-get update && \\',
+  'RUN apt-get update --error-on=any && \\',
   '    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \\',
   '        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold && \\',
   '    apt-get clean && rm -rf /var/lib/apt/lists/*',
@@ -494,7 +499,7 @@ const securityRefreshFixture = [
 ].join('\n');
 
 const securityRefreshWithInstallInstruction = [
-  'RUN apt-get update && \\',
+  'RUN apt-get update --error-on=any && \\',
   '    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \\',
   '        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold && \\',
   '    apt-get install -y --no-install-recommends ca-certificates wget && \\',
@@ -511,7 +516,7 @@ const securityRefreshWithInstallFixture = securityRefreshFixture.replace(
 );
 
 const securityRefreshInstallBeforeUpgradeInstruction = [
-  'RUN apt-get update && \\',
+  'RUN apt-get update --error-on=any && \\',
   '    apt-get install -y --no-install-recommends ca-certificates && \\',
   '    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \\',
   '        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold && \\',
@@ -576,6 +581,14 @@ expectPackagingRejected(
     securityRefreshInstallBeforeUpgradeInstruction,
   ),
   'must upgrade before it installs',
+  assertRuntimeAppliesSecurityUpdates,
+);
+expectPackagingRejected(
+  securityRefreshFixture.replace(
+    securityRefreshInstruction,
+    securityRefreshInstruction.replace('apt-get update --error-on=any', 'apt-get update'),
+  ),
+  'must run apt-get update with --error-on=any',
   assertRuntimeAppliesSecurityUpdates,
 );
 
