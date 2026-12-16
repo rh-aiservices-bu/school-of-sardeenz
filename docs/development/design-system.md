@@ -183,6 +183,17 @@ only its arrow is `--sdz-accent` (the default PF brand colour fails AA on the da
 - Selected segmented control: `--sdz-accent-soft` fill, `--sdz-accent` icon, no heavy outline.
 - Inputs: raised background, `--sdz-border-default`, 8 px radius.
 
+### Progress bars
+
+PatternFly paints the track from `--pf-v6-c-progress__bar--BackgroundColor` and the fill from
+`--pf-v6-c-progress__indicator--BackgroundColor`; `theme.css` sets them on `.pf-v6-c-progress` to
+`--sdz-bar-free` and `--sdz-accent`, so the track stays neutral and the fill follows `value`. PF's
+status variants (`.pf-m-success`/`warning`/`danger`) set the indicator property at a higher
+specificity and keep their own colours. The declarations must stay on the component element: a
+`:root` (or `:root.pf-v6-theme-dark`) declaration of a `--pf-v6-c-progress__*` property is only
+inherited into it and loses to PF's own rule, and a direct `background-color` on
+`.pf-v6-c-progress__bar` repaints the whole track — the bug #444 fixed.
+
 ### Charts
 
 - VRAM donut: `url(#sdz-vram-gradient)` for the used arc, `--sdz-donut-track` for free. The

@@ -891,6 +891,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Dashboard progress bars draw a neutral track with a fill proportional to `value` (#444).**
+  The theme painted PatternFly's progress **track** — `.pf-v6-c-progress__bar`, the full-width
+  element — with the accent colour, while the fill (`.pf-v6-c-progress__indicator`) is painted in
+  the same accent, so every bar in the dashboard read as complete at 0 %: a runner import at 33 %
+  was indistinguishable from a finished one, and the worker GPU memory card looked 100 % used. The
+  track is now `--sdz-bar-free` and the fill `--sdz-accent`, set through PatternFly's own
+  `--pf-v6-c-progress__bar--BackgroundColor` / `--pf-v6-c-progress__indicator--BackgroundColor`
+  properties on `.pf-v6-c-progress` (a `:root` declaration would only be inherited and would lose
+  to PF's own rule on that element). One rule fixes all six bars — runner import, model upload,
+  model start, weights placement, pressured devices, GPU memory — in both themes, with no call-site
+  change.
+
 - **kvcached: every runner owns its pool, and the GPU card shows physical KV memory (ADR-047).**
   Sardeenz pinned one kvcached segment name per GPU so that co-located runners "shared a pool".
   kvcached's segment is one engine instance's control block, so two runners on one name overwrote

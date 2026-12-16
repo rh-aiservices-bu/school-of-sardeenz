@@ -352,11 +352,17 @@ a:hover > .pf-v6-c-card {
 }
 
 /* --------------------------------------------------------------------------
- * Selection controls
+ * Progress bars
  * ----------------------------------------------------------------------- */
 
-.pf-v6-c-progress__bar {
-  background-color: var(--sdz-accent);
+/* PatternFly paints the track from --pf-v6-c-progress__bar--BackgroundColor and the fill from
+ * --pf-v6-c-progress__indicator--BackgroundColor, both declared by PF on .pf-v6-c-progress itself
+ * (progress.css). They must be re-declared on that element: a :root declaration would only be
+ * inherited and would lose to PF's own rule. Status variants set the indicator property at a higher
+ * specificity (.pf-v6-c-progress.pf-m-success, etc.) and must keep winning. */
+.pf-v6-c-progress {
+  --pf-v6-c-progress__bar--BackgroundColor: var(--sdz-bar-free);
+  --pf-v6-c-progress__indicator--BackgroundColor: var(--sdz-accent);
 }
 
 /* --------------------------------------------------------------------------

@@ -151,7 +151,12 @@ export interface MockCatalogItem {
     sifName: string;
     protocol: 'openai' | 'oip';
   };
-  status: { id: string; state: 'NOT_IMPORTED' | 'IMPORTING' | 'IMPORTED' | 'FAILED' };
+  status: {
+    id: string;
+    state: 'NOT_IMPORTED' | 'IMPORTING' | 'IMPORTED' | 'FAILED';
+    /** Import progress while IMPORTING (CatalogItemStatus.percentComplete, control-plane.yaml). */
+    percentComplete?: number;
+  };
   updateAvailable: boolean;
   updateReason?: 'digest-changed' | 'shim-source-advanced' | 'unprovenanced';
   catalogShimSource?: string;
