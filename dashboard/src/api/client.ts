@@ -328,9 +328,10 @@ export async function streamChatCompletion(
     // frame in `buffer`, and that is a clean completion, not an unterminated stream.
     buffer += decoder.decode();
     if (buffer !== '' && handleLine(buffer)) return;
-    // No `data: [DONE]`: the proxy ends every failed parked stream with a `: sardeenz:error`
-    // comment (ADR-049), so an unterminated stream died mid-turn. Report a failed turn — a
-    // truncated reply must never render as a finished one.
+    // No `data: [DONE]`: a pre-runner-frame failure of a parked stream ends with a
+    // `: sardeenz:error <code>` comment, and one that truncates after the runner's first frame ends
+    // without one (ADR-049); either way an unterminated stream died mid-turn. Report a failed
+    // turn — a truncated reply must never render as a finished one.
     if (signal.aborted) return;
     onError(new ApiError(502, 'stream ended without data: [DONE]'));
   } catch (err) {

@@ -13,9 +13,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `200 text/event-stream` instead of waiting silently and failing with a `503`: the stream opens
   with `: sardeenz:waking <model>`, repeats `: sardeenz:keepalive` every
   `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5 s, `0` turns the callback off and restores the
-  old silent park), and then either carries the runner's tokens through to `data: [DONE]` or closes
-  with `: sardeenz:error <code>` (`model_unavailable`, `parking_timeout`, `upstream_error`, …) —
-  every outcome after the commit is a stream event, never a second status code. Comments are
+  old silent park), and then either carries the runner's tokens through to `data: [DONE]` or — when the failure
+  happens before the runner's first frame — closes with `: sardeenz:error <code>` (`model_unavailable`,
+  `parking_timeout`, `upstream_error`, …); a compressed runner body or a non-`text/event-stream`
+  answer that would have to be decoded is refused the same way, and a failure or EOF once the runner's
+  own frames have started truncates the stream without a comment — so a client must treat a close
+  without `data: [DONE]` as a failed turn, which the reader does. The committed stream holds only
+  the buffered-body budget until the request is handed off (an ordinary request dropped it at handler
+  return; the callback releases it at the forward transition), not for the response's lifetime. Every
+  outcome after the commit is a stream event, never a second status code. Comments are
   invisible to a standard SSE client, so nothing lands in completion content. Non-streaming
   requests keep today's `503` exactly. New counter `sardeenz_proxy_parked_callback_total{result}`
   counts parked streams by outcome, and the Playground shows "waking the model…" under the reply

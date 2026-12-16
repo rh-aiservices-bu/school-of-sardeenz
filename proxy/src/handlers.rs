@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::body_budget::BudgetGuard;
 use crate::error::ProxyError;
 use crate::generated::proxy_control_plane::{ModelState, Protocol, RoutingEntry, RunnerEndpoint};
-use crate::parking::CallbackBody;
+use crate::parking::{CallbackBody, CallbackGuards};
 use crate::routing::resolver::Resolution;
 use crate::routing::RoutingLease;
 use crate::state::AppState;
@@ -75,9 +75,11 @@ impl Drop for ActiveConnectionGuard {
 }
 
 /// The two RAII guards an inference request holds for its lifetime: the active-connection gauge
-/// and the buffered-body budget (#300). Today they die with the handler future; a callback
-/// response (ADR-049) moves them into its body, because its handler returns at commit while the
-/// park and the forwarded stream live on.
+/// and the buffered-body budget (#300). Today they die with the handler future — or, for a
+/// parked-stream callback, its `CallbackGuards` split survives inside the committed response
+/// body (ADR-049): `buffered_body` is released when the request body has been handed off to the
+/// runner, while the connection gauge stays for the connection's life, so the admission budget
+/// is not held for a streaming response that has already consumed its buffered bytes.
 struct RequestGuards {
     _active: ActiveConnectionGuard,
     _budget: BudgetGuard,
@@ -556,7 +558,9 @@ async fn forward_after_park(
 ///
 /// `200`, `content-type: text/event-stream`, `cache-control: no-cache`, `x-accel-buffering: no`,
 /// body = `CallbackBody` owning (a) the park future, (b) the whole forwarding step, (c) the
-/// request's RAII guards. `x-request-id` is added by `correlation_layer`, which runs outermost.
+/// request's RAII guards split as `CallbackGuards` (the buffered-body credit is released when
+/// the runner response arrives; the connection gauge stays for the connection's life).
+/// `x-request-id` is added by `correlation_layer`, which runs outermost.
 fn callback_outcome(
     state: AppState,
     request: InferenceRequest,
@@ -588,6 +592,7 @@ fn callback_outcome(
             .map(|outcome| outcome.response)
     });
 
+    let guards = CallbackGuards::new(guards._active, guards._budget);
     let mut response =
         Response::new(Body::new(CallbackBody::new(comment_model, interval, park, forward, guards)));
     *response.status_mut() = StatusCode::OK;

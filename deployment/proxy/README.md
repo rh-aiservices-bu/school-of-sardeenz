@@ -57,10 +57,11 @@ accepting while live connections finish, bounded by an in-process deadline:
 period is a literal and can.
 
 Because the deadline is parking timeout plus a margin, a request parked on a wake always resolves
-first: it is either served or — for a **streaming** request — resolves as an
-`: sardeenz:error <code>` comment on the already-committed `200 text/event-stream`, because every
-outcome after that commit is a stream event ([ADR-049](../../docs/architecture/adrs/adr-049-parked-stream-callback.md)).
-Such a stream is therefore cut by the deadline only like any other long stream;
+first: it is either served or — for a **streaming** request whose failure happens before the runner's
+first frame — resolves as an `: sardeenz:error <code>` comment on the already-committed
+`200 text/event-stream` ([ADR-049](../../docs/architecture/adrs/adr-049-parked-stream-callback.md));
+once the runner's own frames have started, a failure or EOF truncates without a comment. Such a
+stream is therefore cut by the deadline only like any other long stream;
 `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default `5`, `0` disables the callback) sets its keepalive
 cadence. A non-streaming parked request returns its ordinary parking `503`. Requests still streaming
 when the deadline expires are **cut** — the process exits, the client sees a connection reset (not a
@@ -108,8 +109,12 @@ counter first and surface the `503` instead — so keep the budget well above th
 (the shipped 256 MiB against 32 MiB does) and lower `SARDEENZ_PROXY_MAX_BODY_BYTES` together with
 the budget, never on its own.
 
-Bytes stay counted from the first data frame until the in-memory copy is dropped — **through
-parking and through forwarding** — and are released on completion or on cancellation. A parked body
+Bytes stay counted from the first data frame until the in-memory copy is handed off or dropped —
+through parking and, for a parked-stream callback, until the runner's response arrives (the request
+bytes have left this process for the runner) — and are released when no longer buffered, on
+completion or on cancellation. An ordinary inference request drops the budget credit at handler
+return; a parked-stream callback releases it at the forward transition, so the admission budget is
+not held for a streaming response that has already consumed its buffered bytes. A parked body
 therefore counts against **both** this budget and `SARDEENZ_PARKING_MAX_BYTES`: the two budgets are
 additive, not alternatives. That is not a deadlock — a parked request waits only for the model wake,
 bounded by `SARDEENZ_PARKING_TIMEOUT_SECS` (120 s by default), while read admission never blocks —

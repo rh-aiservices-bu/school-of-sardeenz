@@ -601,9 +601,11 @@ Every rejection is still counted as `status="503"` on `sardeenz_proxy_requests_t
 A **streaming** request (`"stream": true`) no longer gets that `503` for a wake it has to wait for.
 It gets `200 text/event-stream` immediately, then `: sardeenz:waking <model>`, then
 `: sardeenz:keepalive` every `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5; `0` disables the
-callback and restores the silent park and the `503`), and finally either the runner's tokens through
-to `data: [DONE]` or `: sardeenz:error <code>` and a close
-([ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md)). So for these requests
+callback and restores the silent park and the `503`). A failure **before** the runner's first frame
+— a wake that cannot be triggered, the parking deadline, an up-front refusal such as a dead endpoint
+set — ends the stream with `: sardeenz:error <code>` and a close; once the runner's own frames have
+started, a failure or an EOF truncates the stream **without** a comment, so treat a close that does
+not end with `data: [DONE]` as a failed turn ([ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md)). So for these requests
 `sardeenz_proxy_requests_total{status="200"}` no longer implies a completed completion — the outcome
 is `sardeenz_proxy_parked_callback_total{result}` — and
 `sardeenz_proxy_request_duration_seconds` has no sample for them. Unlike an admission `503`, a

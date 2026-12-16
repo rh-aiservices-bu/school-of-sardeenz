@@ -36,23 +36,36 @@ same episode.
    Everything else — every non-streaming request, on both surfaces — keeps today's contract
    untouched: it parks silently and answers its ordinary `503` before any byte.
 2. **Comments, never synthetic chunks.** The frames are `: sardeenz:waking <model>`, then
-   `: sardeenz:keepalive` on the configured cadence, and finally `: sardeenz:error <code>` on a
-   failure. The model field is whitelist-sanitised (`[A-Za-z0-9._:/-]`, everything else `?`,
-   ADR-033) because the frame terminator is `\n` and the name is external input to a wire format.
+   `: sardeenz:keepalive` on the configured cadence, and finally — while the runner's first
+   frame has not yet been spliced — `: sardeenz:error <code>` on a failure. The model field
+   _in the comment copy_ is whitelist-sanitised (`[A-Za-z0-9._:/-]`, everything else `?`,
+   ADR-033) because the frame terminator is `\n` and the name is external input to a wire
+   format; the metric label (`sardeenz_proxy_parked_callback_total{result}` and
+   `sardeenz_proxy_requests_total{model}`) and the structured logs use the resolved model name
+   unchanged (`handlers.rs:579-580,605`).
 3. **The cadence is one knob.** `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS`, default `5`; `0` disables
    the callback entirely and restores the silent-park/`503` contract. There is no separate
    `_ENABLED` boolean: the interval is the on/off switch.
-4. **Everything after the commit is a stream event.** Every terminal state is
-   `: sardeenz:error <code>` + close — never a second status code, never a spliced JSON body, never
+4. **Everything after the commit is a stream event, and the proxy comments only until the runner's
+   first frame.** A failure _before_ that frame — the wake trigger failing, the parking
+   deadline, an up-front refusal such as a dead endpoint set — is
+   `: sardeenz:error <code>` + close: never a second status code, never a spliced JSON body, never
    `data: [DONE]`. That includes failures that would have been admission `503`s, because the status
    is already on the wire. A pre-commit capacity peek was rejected as an option: it duplicates the
-   cap's source of truth and races it.
+   cap's source of truth and races it. Once the runner's own bytes have begun, there is no frame
+   the proxy can add without fabricating content: an upstream body error or an EOF truncates the
+   stream as it stands, with no comment, and a client must treat a close that does not end with
+   `data: [DONE]` as a failed turn (the dashboard's reader does).
 5. **Non-streaming parks keep the `503` contract unchanged**, byte for byte: the same `error.type`
    values (`parking_timeout`, `model_unavailable`, …) and the same envelope.
-6. **The proxy assumes a runner honouring `stream: true` answers `text/event-stream`**, and answers
-   `: sardeenz:error upstream_error` when it does not. Consequence for the OIP surface, stated
-   plainly: a V2 runner ignores `stream` and answers JSON, so a V2 client that sets it gets an
-   `upstream_error` comment; `stream` is not part of the V2 contract and must not be set.
+6. **The proxy assumes a runner honouring `stream: true` answers `text/event-stream` with an
+   identity `Content-Encoding`**, and answers `: sardeenz:error upstream_error` when it does
+   not (a body the proxy would have to decode cannot be spliced into the already-committed
+   identity-encoded SSE response — the committed headers carry no `Content-Encoding` to tell a
+   client otherwise, so a compressed runner body is refused and its bytes are discarded).
+   Consequence for the OIP surface, stated plainly: a V2 runner ignores `stream` and answers
+   JSON, so a V2 client that sets it gets an `upstream_error` comment; `stream` is not part of
+   the V2 contract and must not be set.
 
 ## Consequences
 
@@ -63,12 +76,17 @@ same episode.
   distribution does not absorb a ~0 s commit.
 - **The response body owns the park, the forwarding step and the handler's RAII guards.** Client
   disconnect therefore still cancels the wake wait exactly as before (`ParkingSlotGuard::drop`,
-  #94), and `sardeenz_proxy_active_connections` / `sardeenz_proxy_buffered_body_bytes` still count
-  the parked request.
+  #94). `sardeenz_proxy_active_connections` counts the connection for its life. The buffered-body
+  budget (`sardeenz_proxy_buffered_body_bytes`) is released when the request body has been handed
+  to the runner — an ordinary inference handler drops it at completion, a parked callback stream
+  releases it when the runner's response arrives — so the admission budget is not held for the
+  response's lifetime.
 - **SSE-aware intermediaries now see traffic every 5 s.** A gateway that buffers SSE remains a
   deployment concern — documented, not solved here.
-- **Clients that ignore comments lose nothing**, but must treat a stream that closes without
-  `[DONE]` as an error. The dashboard's reader does exactly that.
+- **Clients that ignore comments lose nothing.** A failure **before** the runner's first frame
+  is a `: sardeenz:error <code>` comment + close; **after** it, a failure or EOF truncates the
+  stream without a comment, so a client must treat a close without `data: [DONE]` as a failed
+  turn. The dashboard's reader does exactly that.
 - **A future "waking" progress channel could replace this**, at the cost of a second source of truth
   for the same state; the comments exist because they reuse the one response the proxy already
   writes.

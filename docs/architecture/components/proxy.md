@@ -283,17 +283,20 @@ A request takes the callback path only when all three hold: its buffered body ca
 `x-accel-buffering: no` — and the parked wait moves into the response body
 ([ADR-049](../adrs/adr-049-parked-stream-callback.md)):
 
-| Bytes                           | When                                                                                              |
-| ------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `: sardeenz:waking <model>\n\n` | First frame, before the park future is polled at all                                              |
-| `: sardeenz:keepalive\n\n`      | Every `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` while parked; never after the runner's first frame |
-| `: sardeenz:error <code>\n\n`   | Terminal, then the body ends — `parking_timeout`, `model_unavailable`, `upstream_error`, …        |
+| Bytes                           | When                                                                                                         |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `: sardeenz:waking <model>\n\n` | First frame, before the park future is polled at all                                                         |
+| `: sardeenz:keepalive\n\n`      | Every `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` while parked; never after the runner's first frame            |
+| `: sardeenz:error <code>\n\n`   | Terminal, before the runner's first frame only — `parking_timeout`, `model_unavailable`, `upstream_error`, … |
 
-Everything after the commit is a stream event: a failure that would have been an admission `503`
-becomes the terminal comment, a non-success or non-`text/event-stream` runner response becomes
-`: sardeenz:error upstream_error` (its body is discarded), and `data: [DONE]` is absent on the error
-path. A V2 (OIP) runner ignores `stream` and answers JSON, so a V2 client that sets `stream` gets
-that `upstream_error` comment — `stream` is not part of the V2 contract. Dropping the response body
+Everything after the commit is a stream event. A failure that would have been an admission `503`
+becomes the terminal comment, a non-success, non-`text/event-stream` or non-identity-encoded runner
+response becomes `: sardeenz:error upstream_error` (its body is discarded), and `data: [DONE]` is
+absent on the error path; once the runner's first frame has been spliced, an upstream body error or
+EOF truncates the stream **without** a comment, and a client must treat a close without
+`data: [DONE]` as a failed turn ([ADR-049](../adrs/adr-049-parked-stream-callback.md)). A V2 (OIP)
+runner ignores `stream` and answers JSON, so a V2 client that sets `stream` gets that
+`upstream_error` comment — `stream` is not part of the V2 contract. Dropping the response body
 cancels the parked wait and clears the herd entry exactly as a cancelled handler future did (#94).
 
 ## Routing Map
