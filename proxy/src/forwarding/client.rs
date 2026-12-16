@@ -4,6 +4,36 @@ use bytes::Bytes;
 
 use crate::generated::proxy_control_plane::RunnerEndpoint;
 
+const ACCEPT_ENCODING_HEADER: &str = "accept-encoding";
+
+/// How the forwarded request asks the runner to encode the response body.
+///
+/// An ordinary inference request forwards the caller's own `Accept-Encoding`, because the caller
+/// negotiated that representation and the response is passed back untouched. The parked-stream
+/// callback cannot (ADR-049 decision 6): it has already committed an identity-encoded
+/// `text/event-stream`, so a negotiated compressed body would be refused as `upstream_error` after
+/// a successful wake. It asks for `identity` instead — and a runner that compresses anyway is still
+/// refused (`parking::callback::is_identity_encoding`), so this is negotiation, not trust.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcceptEncoding {
+    /// Forward the caller's header exactly as received; absent stays absent.
+    Caller,
+    /// Send exactly `identity`, dropping whatever the caller advertised.
+    Identity,
+}
+
+/// One request to hand a runner. Bundled so the argument list stays readable and under the
+/// argument-count lint, as `InferenceRequest` does on the handler side.
+pub struct ForwardRequest<'a> {
+    pub endpoint: &'a RunnerEndpoint,
+    pub path: &'a str,
+    pub method: Method,
+    pub headers: &'a HeaderMap,
+    pub body: Bytes,
+    pub request_id: &'a str,
+    pub accept_encoding: AcceptEncoding,
+}
+
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
     "content-length",
@@ -47,16 +77,14 @@ impl ForwardingClient {
     /// Accepts pre-buffered body bytes to avoid redundant re-buffering. `request_id` is the
     /// proxy's correlation id for this request (#342): the inbound `x-request-id` is dropped from
     /// the copied headers and replaced with it, so the runner sees exactly one value — the one the
-    /// client will see echoed back.
+    /// client will see echoed back. `accept_encoding` decides whether the runner sees the caller's
+    /// `Accept-Encoding` or an explicit `identity` (see [`AcceptEncoding`]).
     pub async fn forward(
         &self,
-        endpoint: &RunnerEndpoint,
-        path: &str,
-        method: Method,
-        headers: &HeaderMap,
-        body: Bytes,
-        request_id: &str,
+        request: ForwardRequest<'_>,
     ) -> Result<Response<Body>, anyhow::Error> {
+        let ForwardRequest { endpoint, path, method, headers, body, request_id, accept_encoding } =
+            request;
         let url = format!("http://{}:{}{}", endpoint.host, endpoint.port, path);
 
         let mut req_builder = self.client.request(method, &url).timeout(self.timeout).body(body);
@@ -73,7 +101,17 @@ impl ForwardingClient {
             if HOP_BY_HOP_HEADERS.iter().any(|h| key.as_str().eq_ignore_ascii_case(h)) {
                 continue;
             }
+            if accept_encoding == AcceptEncoding::Identity
+                && key.as_str().eq_ignore_ascii_case(ACCEPT_ENCODING_HEADER)
+            {
+                // Set once, below, for the same reason as `host` and the request id: a second
+                // `.header()` call would append a value, not replace it.
+                continue;
+            }
             req_builder = req_builder.header(key, value);
+        }
+        if accept_encoding == AcceptEncoding::Identity {
+            req_builder = req_builder.header(ACCEPT_ENCODING_HEADER, "identity");
         }
         req_builder = req_builder.header(crate::request_id::REQUEST_ID_HEADER, request_id);
 

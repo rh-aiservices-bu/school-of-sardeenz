@@ -292,10 +292,14 @@ A request takes the callback path only when all three hold: its buffered body ca
 Everything after the commit is a stream event. A failure that would have been an admission `503`
 becomes the terminal comment, a non-success, non-`text/event-stream` or non-identity-encoded runner
 response becomes `: sardeenz:error upstream_error` (its body is discarded), and `data: [DONE]` is
-absent on the error path. Once the response is accepted (2xx, `text/event-stream`, identity
-`Content-Encoding`) its body is passed through unchanged, so an upstream body error or EOF truncates
-the stream **without** a comment — including on the first body read, before any `data:` frame — and
-a client must treat a close without `data: [DONE]` as a failed turn
+absent on the error path. The forward on this path also asks for that representation: it sends
+`Accept-Encoding: identity` rather than the caller's value (an ordinary request still forwards the
+caller's header unchanged), so a runner that negotiates between plain and compressed SSE answers
+the plain form. A runner that compresses anyway is still refused the same way. Once the response is
+accepted (2xx, `text/event-stream`, identity `Content-Encoding`) its body is passed through
+unchanged, so an upstream body error or EOF truncates the stream **without** a comment — including
+on the first body read, before any `data:` frame — and a client must treat a close without
+`data: [DONE]` as a failed turn
 ([ADR-049](../adrs/adr-049-parked-stream-callback.md)). A V2 (OIP)
 runner ignores `stream` and answers JSON, so a V2 client that sets `stream` gets that
 `upstream_error` comment — `stream` is not part of the V2 contract. Dropping the response body

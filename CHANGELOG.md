@@ -17,7 +17,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   happens at or before the proxy accepts the runner's response — closes with `: sardeenz:error <code>`
   (`model_unavailable`, `parking_timeout`, `upstream_error`, …); a compressed runner body or a
   non-`text/event-stream` answer that would have to be decoded is refused the same way, and not only
-  the first `Content-Encoding` field is checked. Once that response is accepted its body is passed
+  the first `Content-Encoding` field is checked — though the forward first asks the runner for an
+  identity encoding (`Accept-Encoding: identity` instead of the caller's, which browsers and
+  `undici` set to `gzip, deflate` by default), so a runner that negotiates answers plain SSE
+  instead of being refused. An ordinary request still forwards the caller's `Accept-Encoding`
+  unchanged. Once that response is accepted its body is passed
   through as-is, so a failure or EOF — even before any `data:` frame — truncates the stream without a
   comment, and a client must treat a close without `data: [DONE]` as a failed turn, which the reader does. The committed stream holds only
   the buffered-body budget until the request is handed off (an ordinary request dropped it at handler

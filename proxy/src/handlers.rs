@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use crate::body_budget::BudgetGuard;
 use crate::error::ProxyError;
+use crate::forwarding::{AcceptEncoding, ForwardRequest};
 use crate::generated::proxy_control_plane::{ModelState, Protocol, RoutingEntry, RunnerEndpoint};
 use crate::parking::{CallbackBody, CallbackGuards};
 use crate::routing::resolver::Resolution;
@@ -427,16 +428,19 @@ async fn run_inference(
 
     // Captured after parking resolves so the recorded duration excludes any
     // time spent waiting for a sleeping/starting model to wake.
-    forward_after_park(state, request, std::time::Instant::now()).await
+    forward_after_park(state, request, std::time::Instant::now(), AcceptEncoding::Caller).await
 }
 
 /// Everything after the park resolves: forwarding permit, routing lease, drain/protocol/state
 /// rechecks, endpoint pick, forward, breaker accounting, and the lease pinned into the body.
 /// Unchanged behaviour; it is a function so a callback response can own it as its second stage.
+/// `accept_encoding` is the only per-caller difference: an ordinary request forwards the caller's
+/// own `Accept-Encoding`, the parked-stream callback asks for `identity` (ADR-049 decision 6).
 async fn forward_after_park(
     state: AppState,
     request: InferenceRequest,
     forward_start: std::time::Instant,
+    accept_encoding: AcceptEncoding,
 ) -> Result<InferenceOutcome, ProxyError> {
     let InferenceRequest { model_name, parts, body_bytes, protocol, request_id } = request;
     // Reserve a forwarding permit AFTER parking resolves (so a parked request
@@ -518,11 +522,16 @@ async fn forward_after_park(
     // receiving traffic (even 5xx) is still actively in use for LRU purposes.
     state.inference_tracker.record(&model_name).await;
 
-    match state
-        .forwarding_client
-        .forward(&endpoint, path, parts.method, &parts.headers, body_bytes, &request_id)
-        .await
-    {
+    let forward_request = ForwardRequest {
+        endpoint: &endpoint,
+        path,
+        method: parts.method,
+        headers: &parts.headers,
+        body: body_bytes,
+        request_id: &request_id,
+        accept_encoding,
+    };
+    match state.forwarding_client.forward(forward_request).await {
         Ok(response) => {
             if response.status().is_server_error() {
                 state.circuit_breaker.record_failure(&ep_key);
@@ -587,7 +596,10 @@ fn callback_outcome(
     // The post-park step, built here so `InferenceOutcome`'s metric labels stay private to this
     // module: the body only ever sees the `Response`.
     let forward: BoxFuture<'static, Result<Response, ProxyError>> = Box::pin(async move {
-        forward_after_park(state, request, std::time::Instant::now())
+        // `Identity`, not the caller's header: this response committed an identity-encoded
+        // `text/event-stream`, so a negotiated compressed body would be refused as
+        // `upstream_error` after a successful wake (ADR-049 decision 6).
+        forward_after_park(state, request, std::time::Instant::now(), AcceptEncoding::Identity)
             .await
             .map(|outcome| outcome.response)
     });
@@ -692,14 +704,15 @@ async fn handle_oip_ready_inner(
 
     let response = state
         .forwarding_client
-        .forward(
-            &endpoint,
+        .forward(ForwardRequest {
+            endpoint: &endpoint,
             path,
-            parts.method,
-            &parts.headers,
-            bytes::Bytes::new(),
-            &request_id,
-        )
+            method: parts.method,
+            headers: &parts.headers,
+            body: bytes::Bytes::new(),
+            request_id: &request_id,
+            accept_encoding: AcceptEncoding::Caller,
+        })
         .await
         .map_err(|e| {
             // A readiness probe must not perturb circuit-breaker state — no

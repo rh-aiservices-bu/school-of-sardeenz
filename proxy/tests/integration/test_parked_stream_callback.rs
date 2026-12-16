@@ -427,3 +427,52 @@ fn parked_stream_keeps_the_connection_and_body_gauges() {
         );
     });
 }
+
+// Case 12: the callback asks the runner for an identity representation instead of advertising the
+// caller's `Accept-Encoding`. Browsers and Node's undici send `gzip, deflate` by default, and a
+// runner (or a gateway in front of it) that honours it answers compressed — bytes the committed
+// identity `text/event-stream` cannot carry, so a perfectly good completion would be discarded as
+// `upstream_error`. Mutation killed: passing `AcceptEncoding::Caller` on this path makes the runner
+// observe `gzip, deflate` and reddens the header assertion (and, with a negotiating runner, the
+// stream would close before any `data:` frame).
+#[tokio::test]
+async fn callback_forward_requests_an_identity_encoding() {
+    let model = MODEL;
+    let cache = RoutingMapCache::new();
+    insert_sleeping_model(&cache, model).await;
+    let runner = MockRunner::spawn(model).await;
+    let cp = MockControlPlaneBuilder::new().on_wake_activate(
+        model,
+        runner.addr,
+        cache.clone(),
+        Duration::from_millis(100),
+    );
+    let (_cp, proxy) = spawn(cp, cache, |_| {}).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/openai/v1/chat/completions", proxy.proxy_url()))
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip, deflate")
+        .json(&chat_body(model, true))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), StatusCode::OK, "a parked stream must commit 200");
+
+    let body = collect_body(resp).await;
+    assert_eq!(
+        runner.last_accept_encoding().as_deref(),
+        Some("identity"),
+        "the callback forward must ask the runner for an identity representation"
+    );
+    assert!(
+        body.starts_with(&format!(": sardeenz:waking {model}\n\n")),
+        "expected the wake comment first, got: {body:?}"
+    );
+    assert!(body.contains("data:"), "the plain runner stream must be spliced: {body:?}");
+    assert!(body.contains("[DONE]"), "the runner's stream must complete: {body:?}");
+    assert!(
+        !body.contains(": sardeenz:error"),
+        "a negotiable encoding must not become an error: {body:?}"
+    );
+}

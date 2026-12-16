@@ -66,6 +66,13 @@ same episode.
    not (a body the proxy would have to decode cannot be spliced into the already-committed
    identity-encoded SSE response — the committed headers carry no `Content-Encoding` to tell a
    client otherwise, so a compressed runner body is refused and its bytes are discarded).
+   **The forward on this path asks for that representation itself**: it sends
+   `Accept-Encoding: identity` instead of the caller's value, so a runner (or a gateway in front
+   of it) that negotiates between plain and compressed SSE answers the plain form rather than
+   forcing the refusal — browsers and Node's `undici` advertise `gzip, deflate` by default, so
+   forwarding the caller's header would have made the refusal the common case. The ordinary
+   (non-callback) path still forwards the caller's `Accept-Encoding` byte for byte. Negotiation
+   is not trust: a runner that compresses anyway is still refused, never spliced.
    Consequence for the OIP surface, stated plainly: a V2 runner ignores `stream` and answers
    JSON, so a V2 client that sets it gets an `upstream_error` comment; `stream` is not part of
    the V2 contract and must not be set.

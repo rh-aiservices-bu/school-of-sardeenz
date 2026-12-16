@@ -604,7 +604,10 @@ It gets `200 text/event-stream` immediately, then `: sardeenz:waking <model>`, t
 callback and restores the silent park and the `503`). A failure **at or before the point the proxy
 accepts the runner's response** — a wake that cannot be triggered, the parking deadline, an up-front
 refusal such as a dead endpoint set, or an answer that is not a 2xx `text/event-stream` with an
-identity `Content-Encoding` — ends the stream with `: sardeenz:error <code>` and a close. Once that
+identity `Content-Encoding` — ends the stream with `: sardeenz:error <code>` and a close. On this
+forward the proxy asks for an identity representation (`Accept-Encoding: identity` instead of the
+caller's value), so a runner or gateway that negotiates between plain and compressed SSE answers
+what the committed stream can carry; one that compresses anyway is refused the same way. Once that
 response is accepted its body is passed through unchanged, so a failure or an EOF truncates the
 stream **without** a comment — even when it arrives before any `data:` frame — and a close that does
 not end with `data: [DONE]` must be treated as a failed turn ([ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md)). So for these requests
