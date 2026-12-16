@@ -60,15 +60,16 @@ pool, so a retry could reuse the dead leader's socket, and neither retried at al
    rebalancing mutations (apply, dismiss), which use `SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS`
    (default 50 000 ms: the 40 s leaderless bound plus one 5 s attempt and slack,
    `max`-clamped against `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS` so a misconfiguration can only
-   lengthen them). The class split matters as much as the route split: on those two routes a
-   `NOT_LEADER` refusal may extend to the leader budget, while a transport failure, 502 or
-   504 still exhausts at `upstreamTimeoutMs`. That single formula covers every attempt: the
-   ceiling is `max(50 ms, min(5 s, remaining − 1 s margin))`, so an attempt admitted late is
-   clamped by what is left rather than granted its full 5 s. The schedule applies to
-   **every** retryable class, `NOT_LEADER` included: a leaderless pair answers `NOT_LEADER`
-   until the survivor acquires the Lease, so a zero-delay retry would spend the whole attempt
-   budget inside the leaderless window. A retry only starts when the next delay still fits
-   the class-appropriate budget.
+   lengthen them). The class split matters as much as the route split: on those two routes only
+   a `NOT_LEADER` refusal may extend to the leader budget — it alone may also take the fallback
+   final attempt described below — while a transport failure, 502 or 504 is never retried past
+   `upstreamTimeoutMs` (an attempt already admitted keeps its ceiling). That single formula
+   covers every attempt: the ceiling is `max(50 ms, min(5 s, remaining − 1 s margin))`, so an
+   attempt admitted late is clamped by what is left rather than granted its full 5 s. The
+   schedule applies to **every** retryable class, `NOT_LEADER` included: a leaderless pair
+   answers `NOT_LEADER` until the survivor acquires the Lease, so a zero-delay retry would
+   spend the whole attempt budget inside the leaderless window. A _scheduled_ retry only starts
+   when the next delay still fits the class-appropriate budget.
 
    The schedule alone cannot cover the window it exists for, so the leader-gated `NOT_LEADER`
    class is not bounded by it: its fifth attempt lands at 37 s, inside the 40 s a hard kill
@@ -97,7 +98,8 @@ pool, so a retry could reuse the dead leader's socket, and neither retried at al
    non-opted-in call still stops at `upstreamTimeoutMs`, and a spent budget returns the last
    error or upstream answer rather than failing slowly; an attempt admitted before that limit
    keeps its own ceiling, which on an opted-in call is measured against the leader budget (the
-   tested fifth-attempt-under-`upstreamTimeoutMs` shape ends with `504 UPSTREAM_TIMEOUT` at 42 s).
+   tested shape — four instant refusals, the fifth send admitted under the leader budget, that
+   send hanging — ends with `504 UPSTREAM_TIMEOUT` at 42 s).
    The ingress read timeout in front of the BFF must exceed the leader budget, or the browser
    receives a gateway error instead of the residual alert.
 

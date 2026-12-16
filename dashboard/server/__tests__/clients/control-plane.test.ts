@@ -656,7 +656,7 @@ describe('ControlPlaneClient', () => {
       }
     });
 
-    it('reaches a leader elected at 44.5 s with the final attempt’s full ceiling', async () => {
+    it('reaches a leader answer 500 ms into the final attempt with its full ceiling', async () => {
       vi.useFakeTimers();
       try {
         const leaderClient = new ControlPlaneClient({

@@ -249,8 +249,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   refusal at 44.25 s), so the total wait never exceeds the leader budget (50 s by default) and each
   attempt's ceiling is `max(50 ms, min(5 s, remaining − 1 s))`. The row stays pending for the whole
   window; a refusal the loop still ends on (the budget spent, or a final attempt cut off by its own
-  ceiling) reaches the operator as the residual alert, which offers **Retry**; Retry re-issues
-  the same mutation, so a lost race degrades to the existing `409 recommendation-not-proposed`
+  ceiling) reaches the operator as an alert — a residual `503 NOT_LEADER` offers **Retry**, which
+  re-issues the same mutation, while a timeout surfaces as the timeout message with no Retry; a
+  lost race degrades to the existing `409 recommendation-not-proposed`
   warning. Every other route and every other retry class keeps the 20 s upstream budget; the
   proxy's wake client is unchanged (its 120 s parking budget already covers the window and needs
   no final attempt).
