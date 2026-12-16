@@ -1,8 +1,14 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-15 (**M30 — Base-image pin and CVE re-triage sweep** is merged to `dev` as
-`9c1c4a4` (PR #455) and its images are published — see the M30 section below. The shared
+Last update: 2026-12-15 (**M31 — Control-plane correctness and test hygiene** is implemented on
+`milestone/m31-cp-correctness` off `dev@48ab1bb` and awaits its PR — see the M31 section below:
+the migration runner applies a file whose version is missing below the highest recorded one, warns
+on the gap fill and refuses a _pending_ duplicate version at startup (#428); a request body the
+content-type parser rejects answers its own 4xx status in the project envelope instead of `500
+INTERNAL_ERROR` (#426); and the 10 001-entry weights-extract test declares a 30-second timeout
+(#427). Before M31, **M30 — Base-image pin and CVE re-triage sweep** merged to `dev` as
+`9c1c4a4` (PR #455) and its images are published. The shared
 `node:22-slim` pin moved to `sha256:bb1bfa8e…` (Node 22.24.0) on a **package-identical** base — 88
 packages, no version moved — so the bump ships a runtime patch and closes **zero** findings; #351
 stays open on the `libpam` criterion. #352's distroless tag has still not moved, so its record-only outcome stands, and #356's `zlib1g` accepted
@@ -19,9 +25,10 @@ Backlog** as `033a85a` via
 [ADR-044](../architecture/adrs/adr-044-owned-error-teardown-scope.md) accepted. M19, M23, M24 and
 M25 are closed and recorded below. The **Helm chart and installer** ship alongside the Kustomize
 bases as the second install path
-([ADR-046](../architecture/adrs/adr-046-helm-chart-alongside-kustomize.md), proposed; PR #434). Next: #454/M35, the M28 cluster-side proofs and the M29 GPU
-cluster gate, and the vLLM/MLServer SIF republishes — see
-[Open follow-ups](#open-follow-ups).)
+([ADR-046](../architecture/adrs/adr-046-helm-chart-alongside-kustomize.md), proposed; PR #434). Next:
+**M35** (#454), then M32 → M33 → M34 in that recorded order — #428's fix now lands before M33's
+migration `012`, as that dependency required — plus the M28 cluster-side proofs, the M29 GPU cluster
+gate and the vLLM/MLServer SIF republishes; see [Open follow-ups](#open-follow-ups).)
 
 ## Phases (complete)
 
@@ -65,35 +72,36 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 
 ## Milestones (merged to `dev`, plus the open ones)
 
-| Milestone | Theme                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| M2        | Reliable Wake-on-Request                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| M3        | Orchestration Correctness                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| M4        | Worker & Runner Lifecycle                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| M5        | Security & Trust Boundaries                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| M6        | Contracts & Docs Accuracy                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| M7        | Multi-Instance & Move Foundations ([ADR-019](../architecture/adrs/adr-019-logical-model-vs-instance-split.md))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| M8        | Dashboard v1 Parity                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| M9        | Engine Expansion — MLServer, `/openai` and `/oip` proxy split ([ADR-021](../architecture/adrs/adr-021-protocol-family-path-prefixes.md))                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| M10       | Control-Plane Orchestration Correctness — delete/stop/instance-op claims, 409 `details.reason`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| M11       | Dashboard Stability & Test Infrastructure — Playwright e2e green and enforced in CI                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| M12       | Runner & Engine Hardening — configurable vLLM bind host, per-runner 4-port blocks, Python suites gated in CI                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| M13       | Feature & Resilience Backlog — move-model action (#146), playground stream cap (#149), dashboard notification/e2e follow-ups (#178/#179), proxy→engine NetworkPolicy rule (#181), CI container-image builds (#187)                                                                                                                                                                                                                                                                                                                                                                                      |
-| M14       | Dependency Security Remediation — Dependabot alert sweep across npm/cargo: fast-jwt (#224), undici (#225), react-router-dom (#226, → v7 in #229), @fastify/static → v10 (#231), rustls/quinn-proto (#259), vitest → 4 (#228/#262), transitive sweep (#261)                                                                                                                                                                                                                                                                                                                                              |
-| M15       | Security Hardening — Cluster & Auth — Dependabot automation (#233), labeled Namespace prereq (#232), Valkey AUTH + default-deny NetworkPolicies (#230), manifest hardening manifest-half (#235), instanceId validation (#236), fail-closed tokens (#234), SSE-only query-token gate (#237), worker entrypoint allowlist (#238)                                                                                                                                                                                                                                                                          |
-| M16       | Orchestration Resilience — Proxy & Control Plane — async wake eviction (#242), piggybacked-parker wake-trigger fast-fail (#245), crashed-worker Redis key flap (#240), phantom device-memory gauges (#254), protocol-family admission (#246), control-plane dead config + proxy hot-path cleanups (#258, two PRs)                                                                                                                                                                                                                                                                                       |
-| M17       | Runner & Shim Correctness — vLLM labeled-metric scrape (#239), launcher health-probe timeout (#243), device-scope memory attribution (#244), executor offload of blocking reads (#253), worker start fixes (#257); per-issue detail in that milestone's CHANGELOG entry and Notable changes below                                                                                                                                                                                                                                                                                                       |
-| M19       | Deployment, Release & Docs Hygiene — Phase 5 co-location (#276 placement, #278 attribution rule, #277 pressure response, #279 phase doc + Gate 9b recipe) merged via #281 and its Gate 9b run recorded; publish/rollout documented, pull policy fixed (#247/#211); image hardening (#266 via #316), ADR-016/SCC wording reconciled (#267 via #318); release 0.2.1 recorded (#249 via #319), 409 reason enum (#248 via #320), token gate (#268 via #273) closed; milestone **closed 2026-12-07** with #315 moved to Backlog (evaluated: cluster-only — `supplementalGroups: MustRunAs` needs a range and injects its minimum as a default gid)                                                                                                                               |
-| M18       | CI & Test Infrastructure (merged via #324 → `27a8742`, after #325 fixed the #322 cutover barrier) — blocking integration job in CI (#251), conformance conflict/ERROR/poller coverage (#252), dashboard unit-test renderability (#176), lint ignores mkdocs `site/` (#314)                                                                                                                                                                                                                                                                                                                              |
-| M20       | Dashboard Performance & Resilience (merged via #326 → `5fc0332`) — SSE re-render scope, route code splitting, one charting stack (#255); BFF timeout/abort propagation + hijacked-stream shutdown + ErrorBoundary route coverage (#256)                                                                                                                                                                                                                                                                                                                                                                 |
-| M21       | Failure-Mode Resilience (merged via #345 → `a5cee3f`) — lint honesty for `logs/` (#306), bounded catalog fetch (#296), no defaulted routing protocol tag (#309), typed wake-claim failures (#303), optional inference API key (#332), mass-divergence instance-row guard (#328), additive-only Redis-schema rule with version-skew tests (#331), `/wake` idempotency (#323), buffered-body budget (#300), two-replica proxy HA with PDB and a derived shutdown deadline (#330), ADR-031 plaintext posture (#333), scripted failure scenarios in both harnesses (#340) — milestone closed 2026-11-28     |
-| M22       | Security Posture & Supply Chain (merged via #344 → `270ade4`; decisions ADR-032…035 via #346 → `bebe3e8`) — OAuth exchange code instead of a URL-fragment JWT (#136), pinned Python test constraints (#182), pickle-weights refusal with `allowUnsafeWeights` (#336, ADR-032), gitleaks PR gate + nightly advisories + CODEOWNERS (#338, ADR-034), digest-pinned prereq images with a Dependabot coverage check (#339); #337 (SECURITY.md + threat model) via #348, then the Trivy triage follow-ups #350/#353 via #355 and ADR-036 (fixable-only code scanning) via #358 — milestone closed 2026-11-28 |
-| M23       | High Availability & Operability (merged via #360 → `2b7ab65`; decisions ADR-038/ADR-039 via #361 → `e849cfd`) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                 |
-| M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373) |
-| M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated |
-| M28       | Backlog (merged to `dev` as `033a85a` via PR #407) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315's SCC tightening validated on OKD and merged (#412) |
+| Milestone | Theme                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| M2        | Reliable Wake-on-Request                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| M3        | Orchestration Correctness                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| M4        | Worker & Runner Lifecycle                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| M5        | Security & Trust Boundaries                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| M6        | Contracts & Docs Accuracy                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| M7        | Multi-Instance & Move Foundations ([ADR-019](../architecture/adrs/adr-019-logical-model-vs-instance-split.md))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| M8        | Dashboard v1 Parity                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| M9        | Engine Expansion — MLServer, `/openai` and `/oip` proxy split ([ADR-021](../architecture/adrs/adr-021-protocol-family-path-prefixes.md))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| M10       | Control-Plane Orchestration Correctness — delete/stop/instance-op claims, 409 `details.reason`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| M11       | Dashboard Stability & Test Infrastructure — Playwright e2e green and enforced in CI                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| M12       | Runner & Engine Hardening — configurable vLLM bind host, per-runner 4-port blocks, Python suites gated in CI                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| M13       | Feature & Resilience Backlog — move-model action (#146), playground stream cap (#149), dashboard notification/e2e follow-ups (#178/#179), proxy→engine NetworkPolicy rule (#181), CI container-image builds (#187)                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| M14       | Dependency Security Remediation — Dependabot alert sweep across npm/cargo: fast-jwt (#224), undici (#225), react-router-dom (#226, → v7 in #229), @fastify/static → v10 (#231), rustls/quinn-proto (#259), vitest → 4 (#228/#262), transitive sweep (#261)                                                                                                                                                                                                                                                                                                                                                                                    |
+| M15       | Security Hardening — Cluster & Auth — Dependabot automation (#233), labeled Namespace prereq (#232), Valkey AUTH + default-deny NetworkPolicies (#230), manifest hardening manifest-half (#235), instanceId validation (#236), fail-closed tokens (#234), SSE-only query-token gate (#237), worker entrypoint allowlist (#238)                                                                                                                                                                                                                                                                                                                |
+| M16       | Orchestration Resilience — Proxy & Control Plane — async wake eviction (#242), piggybacked-parker wake-trigger fast-fail (#245), crashed-worker Redis key flap (#240), phantom device-memory gauges (#254), protocol-family admission (#246), control-plane dead config + proxy hot-path cleanups (#258, two PRs)                                                                                                                                                                                                                                                                                                                             |
+| M17       | Runner & Shim Correctness — vLLM labeled-metric scrape (#239), launcher health-probe timeout (#243), device-scope memory attribution (#244), executor offload of blocking reads (#253), worker start fixes (#257); per-issue detail in that milestone's CHANGELOG entry and Notable changes below                                                                                                                                                                                                                                                                                                                                             |
+| M19       | Deployment, Release & Docs Hygiene — Phase 5 co-location (#276 placement, #278 attribution rule, #277 pressure response, #279 phase doc + Gate 9b recipe) merged via #281 and its Gate 9b run recorded; publish/rollout documented, pull policy fixed (#247/#211); image hardening (#266 via #316), ADR-016/SCC wording reconciled (#267 via #318); release 0.2.1 recorded (#249 via #319), 409 reason enum (#248 via #320), token gate (#268 via #273) closed; milestone **closed 2026-12-07** with #315 moved to Backlog (evaluated: cluster-only — `supplementalGroups: MustRunAs` needs a range and injects its minimum as a default gid) |
+| M18       | CI & Test Infrastructure (merged via #324 → `27a8742`, after #325 fixed the #322 cutover barrier) — blocking integration job in CI (#251), conformance conflict/ERROR/poller coverage (#252), dashboard unit-test renderability (#176), lint ignores mkdocs `site/` (#314)                                                                                                                                                                                                                                                                                                                                                                    |
+| M20       | Dashboard Performance & Resilience (merged via #326 → `5fc0332`) — SSE re-render scope, route code splitting, one charting stack (#255); BFF timeout/abort propagation + hijacked-stream shutdown + ErrorBoundary route coverage (#256)                                                                                                                                                                                                                                                                                                                                                                                                       |
+| M21       | Failure-Mode Resilience (merged via #345 → `a5cee3f`) — lint honesty for `logs/` (#306), bounded catalog fetch (#296), no defaulted routing protocol tag (#309), typed wake-claim failures (#303), optional inference API key (#332), mass-divergence instance-row guard (#328), additive-only Redis-schema rule with version-skew tests (#331), `/wake` idempotency (#323), buffered-body budget (#300), two-replica proxy HA with PDB and a derived shutdown deadline (#330), ADR-031 plaintext posture (#333), scripted failure scenarios in both harnesses (#340) — milestone closed 2026-11-28                                           |
+| M22       | Security Posture & Supply Chain (merged via #344 → `270ade4`; decisions ADR-032…035 via #346 → `bebe3e8`) — OAuth exchange code instead of a URL-fragment JWT (#136), pinned Python test constraints (#182), pickle-weights refusal with `allowUnsafeWeights` (#336, ADR-032), gitleaks PR gate + nightly advisories + CODEOWNERS (#338, ADR-034), digest-pinned prereq images with a Dependabot coverage check (#339); #337 (SECURITY.md + threat model) via #348, then the Trivy triage follow-ups #350/#353 via #355 and ADR-036 (fixable-only code scanning) via #358 — milestone closed 2026-11-28                                       |
+| M23       | High Availability & Operability (merged via #360 → `2b7ab65`; decisions ADR-038/ADR-039 via #361 → `e849cfd`) — control-plane `/metrics` on a dedicated admin listener (#135), Redis-loss recovery with evidence-based prune/reap and `RECOVERY_STALLED` (#241), two Ready replicas with retryable `NOT_LEADER` failover (#329, ADR-037), end-to-end `x-request-id` (#342), the operator runbook `docs/usage/operations.md` (#250), 24 PrometheusRule alerts + the seven metrics they needed + a `promtool` CI gate (#341)                                                                                                                    |
+| M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373)                                        |
+| M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated                                                                                                                                                               |
+| M28       | Backlog (merged to `dev` as `033a85a` via PR #407) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315's SCC tightening validated on OKD and merged (#412)                                                                                                                                                                                                                                                                                                                     |
 | M29       | Automatic GPU Rebalancing (implemented on `milestone-M29`; ADR-045 accepted) — runtime rebalancing mode off/advisory/automatic (#417), per-model `allowAutoMove` (#418), measured-only memory source (#419), pressure detector and pressure-relief policy (#420), rebalancer with ledger, apply/dismiss, cooldowns and breaker (#421), Rebalancing page (#422), manifests, two alerts and docs (#423), verification in CI and on stub workers (#424; GPU cluster gate owner-run, pending)                                                                                                                                                     |
-| M30       | Base-image pin and CVE re-triage sweep (merged to `dev` as `9c1c4a4`, PR #455) — the shared `node:22-slim` pin moves to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (88 packages, no version moved), so the bump ships a runtime patch and closes **zero** findings while #351 stays open on `libpam`; #352's distroless tag re-probed unmoved (record only); #356's `zlib1g` accepted risk re-triaged from the 2026-12-14 inventory sweep, re-worded and retained, its trigger renamed to vendor/base movement. The 51 fixable findings per service image are #454 (milestone **M35**) |
+| M30       | Base-image pin and CVE re-triage sweep (merged to `dev` as `9c1c4a4`, PR #455) — the shared `node:22-slim` pin moves to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (88 packages, no version moved), so the bump ships a runtime patch and closes **zero** findings while #351 stays open on `libpam`; #352's distroless tag re-probed unmoved (record only); #356's `zlib1g` accepted risk re-triaged from the 2026-12-14 inventory sweep, re-worded and retained, its trigger renamed to vendor/base movement. The 51 fixable findings per service image are #454 (milestone **M35**)                                       |
+| M31       | Control-plane correctness and test hygiene (implemented on `milestone/m31-cp-correctness`) — the migration runner applies a version missing below the highest recorded one, warns on the gap fill, ignores a misnamed `.sql` with a warning and refuses a pending duplicate version at startup (#428); a parser-rejected request body answers its own 4xx status in the project envelope (#426); the 10 001-entry weights-extract test declares a 30-second timeout (#427)                                                                                                                                                                    |
 
 Also merged outside a milestone: the configuration-name vs. served-model-name split
 ([ADR-020](../architecture/adrs/adr-020-config-name-vs-served-model-name.md), #154) and the
@@ -323,7 +331,7 @@ blueprint → implement → 2× review → fix round(s) → verify → acceptanc
   no longer deletes rows), and a worker that never returns keeps its rows, fires the
   `RECOVERY_STALLED` cluster event and the `sardeenz_control_plane_recovery_stalled` gauge — no
   automatic retirement, by design (D1); the operator remedy is the ordinary model delete,
-  documented in the runbook. (M28's #403 later added the evidence-gated exception — a *proven*
+  documented in the runbook. (M28's #403 later added the evidence-gated exception — a _proven_
   vanished worker's rows retire automatically; see the M28 section.) Fix round 1 repaired a real
   bug: rows skipped by the adoption budget (50/tick) had their stall counters wiped, suppressing
   the stall gauge.
@@ -374,18 +382,18 @@ scratchpad, not committed).
 
 Next, in execution order (as of 2026-12-07):
 
-| Order | Milestone                    | Issues                                  | Notes                                                                                                                                                                                |
-| ----- | ---------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| —     | M25 merge                    | #384, #385, #386, #387, #388, #389      | **Merged via #391 → `6ce5582`**, all six closed. The PR's CI proved the `promtool` half of #389; its cluster-only proofs (a real late service-CA injection for #384, a real engine crash for #388) stay owner-run — see the M25 section. |
-| —     | M28 merge                    | #403 (+ #315, #351, #352, #356 kept open) | **Merged to `dev` as `033a85a` (PR #407)** (`fd339a3`, `9f13681`, `6db3e24`, `6eefc9e`, `3ea1e84`, `16d486c`, `9ac9b33`, `3d3492c`, `04f80b4`, `73155da`). Its cluster-side proofs (a real leader handoff, live `WORKER_LEFT` delivery) stay owner-run — see the M28 section. |
-| —     | M23 merge                    | #135, #241, #329, #342, #250, #341      | **Merged via #360 → `2b7ab65`**; ADR-038/ADR-039 via #361 (`e849cfd`). The cluster-gated proofs (pod-kill TTR, alert load test, a live stalled-ledger remedy) are still owner-run. |
-| —     | M24 merge                    | #369, #370, #371, #372, #373, #377      | **Merged via #374 (`54ef076`), #375 (`85c9832`), #376 (`2add8f9`), #378 (`1664d26`), #379 (`95b85d5`), #380 (`033726b`)**; ADR-041 amended, ADR-042 added. Every item's cluster-gated proofs are owner-run (see the M24 section). |
-| 1     | M24 follow-ups               | see [Open follow-ups](#open-follow-ups) | Cluster-gated TLS/placement proofs and the recorded #334 TLS-hop narrows (the M25 test residuals and the control-plane late-CA wait are delivered by #384/#385) |
-| 2     | M23 follow-ups               | see [Open follow-ups](#open-follow-ups) | The remaining review-seat residuals: Fastify's `FSTDEP024` startup warning and the request-ids hop-table nit (the shim-500 id and metric-stripper gaps are closed by #388/#389) |
-| —     | Backlog                      | #315 (ex-M19)                           | **Merged as PR #412** — `supplementalGroups: MustRunAs` validated on OKD 2026-12-09: worker and librarian admitted as `serviceaccount` subjects, the namespace's allocated group injected, any other request refused; Apptainer exec/build, `/scratch` and one engine deploy to READY/completion unaffected. Also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof |
-| —     | Backlog                      | #351, #352                              | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-12-07 and 2026-12-08, both digests unchanged, still blocked). **Superseded 2026-12-15:** M30 took the shared `node:22-slim` bump to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (zero findings closed, #351 still open on `libpam`), and #352's distroless tag still had not moved — see [M30](#m30--base-image-pin-and-cve-re-triage-sweep-merged-in-9c1c4a4) |
-| —     | Backlog (CVE re-triage)      | #356                                    | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 and the second row was re-triaged on 2026-12-07 and again on 2026-12-08 (newest full publish, run 47925425288) and kept — evidence in the threat model's re-triage log. Re-triaged a third time on 2026-12-15 (M30, run 49320966323) and retained with corrected wording; the trigger is now vendor/base movement rather than the calendar. Open issues: #351, #352, #356 |
-| —     | Parking Lot                  | —                                       | Emptied 2026-11-30: #10 via #364 (`27f89f8`), #171 via #365 (`3a44e6d`), #186 via #366 (`3e0a6a2`).                                                                                 |
+| Order | Milestone               | Issues                                    | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ----- | ----------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| —     | M25 merge               | #384, #385, #386, #387, #388, #389        | **Merged via #391 → `6ce5582`**, all six closed. The PR's CI proved the `promtool` half of #389; its cluster-only proofs (a real late service-CA injection for #384, a real engine crash for #388) stay owner-run — see the M25 section.                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| —     | M28 merge               | #403 (+ #315, #351, #352, #356 kept open) | **Merged to `dev` as `033a85a` (PR #407)** (`fd339a3`, `9f13681`, `6db3e24`, `6eefc9e`, `3ea1e84`, `16d486c`, `9ac9b33`, `3d3492c`, `04f80b4`, `73155da`). Its cluster-side proofs (a real leader handoff, live `WORKER_LEFT` delivery) stay owner-run — see the M28 section.                                                                                                                                                                                                                                                                                                                                                                                           |
+| —     | M23 merge               | #135, #241, #329, #342, #250, #341        | **Merged via #360 → `2b7ab65`**; ADR-038/ADR-039 via #361 (`e849cfd`). The cluster-gated proofs (pod-kill TTR, alert load test, a live stalled-ledger remedy) are still owner-run.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| —     | M24 merge               | #369, #370, #371, #372, #373, #377        | **Merged via #374 (`54ef076`), #375 (`85c9832`), #376 (`2add8f9`), #378 (`1664d26`), #379 (`95b85d5`), #380 (`033726b`)**; ADR-041 amended, ADR-042 added. Every item's cluster-gated proofs are owner-run (see the M24 section).                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| 1     | M24 follow-ups          | see [Open follow-ups](#open-follow-ups)   | Cluster-gated TLS/placement proofs and the recorded #334 TLS-hop narrows (the M25 test residuals and the control-plane late-CA wait are delivered by #384/#385)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| 2     | M23 follow-ups          | see [Open follow-ups](#open-follow-ups)   | The remaining review-seat residuals: Fastify's `FSTDEP024` startup warning and the request-ids hop-table nit (the shim-500 id and metric-stripper gaps are closed by #388/#389)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| —     | Backlog                 | #315 (ex-M19)                             | **Merged as PR #412** — `supplementalGroups: MustRunAs` validated on OKD 2026-12-09: worker and librarian admitted as `serviceaccount` subjects, the namespace's allocated group injected, any other request refused; Apptainer exec/build, `/scratch` and one engine deploy to READY/completion unaffected. Also the vLLM SIF `rc2` republish, the MLServer `rc5` republish, and the platform-image rollout proof                                                                                                                                                                                                                                                      |
+| —     | Backlog                 | #351, #352                                | #334/#284 were closed on 2026-12-01 (every M24 item landed); #334's three deferred TLS hops stay recorded in ADR-041 §3 and Open follow-ups. #351/#352 are blocked until the `node:22-slim` and distroless tags are rebuilt upstream (re-entry conditions on the issues; re-checked 2026-12-07 and 2026-12-08, both digests unchanged, still blocked). **Superseded 2026-12-15:** M30 took the shared `node:22-slim` bump to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (zero findings closed, #351 still open on `libpam`), and #352's distroless tag still had not moved — see [M30](#m30--base-image-pin-and-cve-re-triage-sweep-merged-in-9c1c4a4) |
+| —     | Backlog (CVE re-triage) | #356                                      | Quarterly revisit of the remaining accepted-risk CRITICAL CVE (`zlib1g` CVE-2023-45853); the `cyrus-sasl-lib` row was retired on 2026-11-30 and the second row was re-triaged on 2026-12-07 and again on 2026-12-08 (newest full publish, run 47925425288) and kept — evidence in the threat model's re-triage log. Re-triaged a third time on 2026-12-15 (M30, run 49320966323) and retained with corrected wording; the trigger is now vendor/base movement rather than the calendar. Open issues: #351, #352, #356                                                                                                                                                   |
+| —     | Parking Lot             | —                                         | Emptied 2026-11-30: #10 via #364 (`27f89f8`), #171 via #365 (`3a44e6d`), #186 via #366 (`3e0a6a2`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 ### Landed on 2026-12-07
 
@@ -479,8 +487,8 @@ Earlier milestones:
   #316, #267 via #318), Phase 5 is merged and verified on-cluster, the platform-image rollout is
   documented (#247) and still needs one on-cluster rollout proof, and the docs/contracts items are
   closed (#249 via #319, #248 via #320, #268 via #273). Closed with #315 moved to Backlog (tighten
-  `supplementalGroups`, cluster-only validation); #287's operational half (vLLM SIF `rc2` republish
-  + re-import) stays tracked outside the milestone.
+  `supplementalGroups`, cluster-only validation); #287's operational half (the vLLM SIF `rc2`
+  republish and re-import) stays tracked outside the milestone.
 - **Gate 9b follow-ups** (#286–#289): the leaked-runner divergence, the duplicate
   `POST /runners`, the stale runner modules, and the worker-catalog deployment gap. All four are
   fixed and merged: #289 (worker catalog default), #286 (teardown boundary + `GET /runners`
@@ -630,6 +638,47 @@ trust store) rather than failing closed — was fixed by
 `redisTlsOptions` copies plus the PostgreSQL `sslrootcert` half), and the BFF's Prometheus knob of the
 same class by `#396`. Still open: the `request-ids.md` hop-table nit and Fastify's `FSTDEP024`.
 
+## M31 — Control-plane correctness and test hygiene (implemented on `milestone/m31-cp-correctness`)
+
+Three isolated defects found during M29's review and verification, planned as a single milestone
+because two of them fire inside each other's gates. Branch off `dev@48ab1bb`; commits `87f436a`
+(#427), `0799db5` (#428), `9b80280` (gate hygiene), `191999a` (#426) and `da08c4f` (contract and
+test-comment precision), awaiting its PR.
+
+- **#427 — the weights-extract bound test declares its own timeout.** The 10 001-entry case that
+  proves the extractor's 10 000-entry bound takes a few seconds on a loaded machine and used to hit
+  Vitest's 5-second default inside a parallel `make test`; it now passes `{ timeout: 30_000 }`.
+  Nothing else changed — the fixture, the production constant and the `/10000-entry limit/`
+  assertion stay.
+- **#428 — a migration version missing below the highest recorded one is applied.** The runner read
+  only `schema_migrations`' maximum, so a database that recorded a later file first (a shared
+  development or test database that ran a feature branch's file) skipped the lower file forever —
+  the M29 `settings` table missing `updated_by`. It now reads every recorded version, applies every
+  file whose version is absent in numeric order under the same advisory lock and per-file
+  transaction, and warns once per gap-filled file with the file name, its version and the highest
+  recorded version. A migration is a `.sql` file named `NNN-slug.sql`: a non-conforming `.sql` file
+  (which `parseInt` used to apply by accident, `012b` as `12`) is ignored with a warning, and two
+  **pending** files of one version stop startup naming both, before either runs. Recorded versions
+  with no file stay ignored, and an already-recorded stray duplicate stays inert. Gap fill re-runs an
+  older file against a newer schema, so migration files must be idempotent — the new authoring rule
+  in [`operations.md`](../usage/operations.md#upgrade-and-migration-order).
+- **#426 — a body the content-type parser rejects answers as a client error.** An empty or malformed
+  JSON body, a `__proto__`/`constructor`-poisoned body, a `Content-Length` mismatch and an
+  unsupported media type fell through the global handler to `500 INTERNAL_ERROR` on every JSON
+  route. One branch now answers the parser's own 4xx status with the parser's fixed message,
+  `code: INVALID_REQUEST` and no `details`, logged at warn under the request id; the parser's 500
+  codes and the transport `413` keep their branches. `ErrorResponse`'s contract description records
+  the whole-4xx rule and the `POST /api/v1/model-imports` over-size exception, and the generated
+  types changed only in that JSDoc.
+
+Verification on the branch (final code head `da08c4f`; the docs sync follows it): typecheck clean, root `vitest run` and the
+control-plane unit suite green, `make test-integration` executed **92/92** against local Postgres +
+Valkey (proved with `verify-integration-report.mjs`, not a self-skipping exit), `make lint` green
+after `eslint.config.js` gained a `**/.venv/` ignore, specs valid and `make codegen` reproducing only
+the description hunk. **Not provable here:** two real replicas racing the advisory lock at boot, and
+an operator reading the gap warning in pod logs — the warning was proven on a real Node process
+against a real Postgres instead.
+
 ## M30 — Base-image pin and CVE re-triage sweep (merged in `9c1c4a4`)
 
 Planned as three image-hygiene probes; the owner re-scoped **#351** from probe to a Full work item
@@ -762,7 +811,7 @@ the final head.
   every pool-gated step skipped its ACTIVE/STARTING instances forever: stop and a non-forced delete
   answered `worker <id> is unknown`, the stale endpoint 502'd and the ledger row never cleared. A
   new leader-only step (after `reconcileMissingRunners`, before ledger recovery) treats a worker
-  absent from **both** the tick's pool and its *completed* `info`-key scan for
+  absent from **both** the tick's pool and its _completed_ `info`-key scan for
   `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive scans (default 3, range 1–60 — about 60–90 s)
   as gone: each selected instance becomes `ERROR` (`Worker <id> is no longer registered`), its
   endpoint and VRAM reservations are released and its Postgres row is deleted. Scope is ACTIVE,
@@ -785,7 +834,7 @@ the final head.
   recorded in its stuck-shapes list and the tick order updated.
 - **#356 — the `zlib1g` row stays.** Re-triaged from the newest full publish (run `47925425288`,
   2026-12-07T21:39Z, `:b78101d`; artifacts live to 2027-01-06 — the issue text's run id is older,
-  and the procedure says *the last* full publish): one `CVE-2023-45853` CRITICAL result per
+  and the procedure says _the last_ full publish): one `CVE-2023-45853` CRITICAL result per
   dashboard/control-plane inventory SARIF on `zlib1g 1:1.2.13.dfsg-1` with no fixed version, and the
   Debian tracker on 2026-12-08 still marks bookworm `status=open`, `nodsa_reason=ignored`, fixed
   only at `1:1.3.dfsg-2` (trixie/sid). The threat model's re-triage log gains the dated row; the
@@ -808,7 +857,7 @@ reaps, a live sibling and its row survive, one `WORKER_LEFT`, no mass-divergence
 `prettier --check` on the changed TS files plus `git diff --check fd339a3..HEAD` clean. Per-round
 reports are in `.omp/reports/` (agent scratchpad, not committed).
 
-**Not provable here (owner-run):** behavior across a *real* leader handoff between two replicas
+**Not provable here (owner-run):** behavior across a _real_ leader handoff between two replicas
 (the window re-arm, forgotten in-flight ownership and at-most-one-announcement-per-replica are
 covered with a mocked leader election), end-to-end `WORKER_LEFT` delivery to a live dashboard, a
 real Redis partial outage at production tick cadence, and the motivating worker-pod `Recreate`
@@ -861,6 +910,21 @@ revision except where #278 changed the follow-through:
   2026-11-17**: pre-existing `models` rows survived the upgrade with `allow_co_location`
   defaulting to false, and the flag round-tripped through stop → config-edit → start cycles.
 
+M31's own boundaries (implemented on the milestone branch):
+
+- **#428's two-replica boot race and pod-log visibility** — the migration harness runs in one
+  process, so the advisory lock's serialisation is asserted through query order, not against two
+  real control-plane replicas; and the operator seeing the gap warning was proven on a real Node
+  process against a real Postgres rather than read from `kubectl logs`. The runner's per-process
+  assumptions are unchanged: one connection and one session advisory lock per startup process.
+- **#428's carried review low** — the multi-gap test case asserts the warning count and the file
+  name but not the second case's format assertion (no `Error`, no newline), so the warning line's
+  shape is pinned in one case rather than both. Non-blocking (one template emits both), left as
+  debt.
+- **#427's teardown remains concurrency-unsafe by nature** — a Vitest timeout cannot cancel in-flight
+  extraction, so the `ENOTEMPTY` teardown noise can only follow a timeout that already fails the
+  test. The 30-second budget buys headroom; it does not fix teardown.
+
 M23's own boundaries (implemented on the milestone branch):
 
 - **Cluster-gated two-pod kill / TTR** — #329's live failover measurement (hard kill of the leader
@@ -877,11 +941,11 @@ M23's own boundaries (implemented on the milestone branch):
 - **No time-based retirement of stalled rows, by design** (D1) — a row whose worker stays
   registered but unreachable is kept until an operator deletes the model; `recovery_stalled` alerts
   and the runbook document the remedy. The one automatic retirement (M28's #403) is evidence-gated,
-  not timed: it needs a worker *proven* absent from the pool and from N completed `info`-key scans,
+  not timed: it needs a worker _proven_ absent from the pool and from N completed `info`-key scans,
   and it cannot see the stalled shape at all (a stalled row has no Redis record). Elapsed time alone
   remains rejected as a trigger: it would destroy the record of live runners after a long partition.
   The exception is deliberate — the registration key is the worker's own liveness statement, so a
-  worker missing from consecutive *completed* scans is treated as gone; a live worker partitioned
+  worker missing from consecutive _completed_ scans is treated as gone; a live worker partitioned
   from Redis for the whole window is indistinguishable from a vanished one to a leader that never
   had it in its pool, and is retired the same way (accepted and documented in `operations.md`).
 - ~~**Shim 500s carry no request id** — both runner shims' unhandled-exception `_error` responses
@@ -959,6 +1023,14 @@ previous revision of this file and in `.omp/plans/m15-notes.md` (agent scratchpa
 
 ## Open follow-ups
 
+From M31 (implemented on `milestone/m31-cp-correctness`):
+
+- **The carried review low above** — the second gap case's warning-format assertion; a one-line test
+  addition, deliberately not folded into the milestone.
+- **Two-replica boot race and gap-warning pod-log visibility** — owner-run on the first deployment
+  that has two replicas starting against a database with a hole; the behaviour is unit- and
+  process-proven here (see the limitations above).
+
 From M30 (merged in `9c1c4a4`, published and scanned):
 
 - **The publish run of the bumped base — done.** Run `49621887359` built, scanned, gated and signed
@@ -977,8 +1049,9 @@ From M29 (implemented on `milestone-M29`):
   the alternative would discard an administrator's dismissal on one Postgres blip. Written into
   ADR-045 Decision 7 and the operations page.
 - **#426** (Fastify `FST_ERR_CTP_*` 4xx mapped to 500) and **#427** (weights-extract test flake)
-  were filed in Backlog; **#429** collects the accepted rebalancer follow-ups: a refused automatic
-  start retried every tick, a cached no-target reused for one tick, breaker announcements and a
+  were filed in Backlog and fixed in M31; **#429** collects the accepted rebalancer follow-ups: a
+  refused automatic start retried every tick, a cached no-target reused for one tick, breaker
+  announcements and a
   stale pressured gauge while frozen, DISMISSED→EXPIRED double counting, debounce counts kept
   through an outage, two error lines per tick during an outage, and a stale comment at
   `config.ts:595` (the `rebalance_mode` help text and the `reconciliation.ts` comment were fixed
@@ -1004,7 +1077,7 @@ limitations above):
   without retry. Both documented; no action taken.
 - **#351 / #352 / #356** — superseded by M30 (2026-12-15): #351's pin moved on a package-identical
   base, #352's tag still has not moved, and #356's row was re-triaged and retained. All three stay
-  open; their current re-entry conditions are under *From the 2026-11-28 image triage* below.
+  open; their current re-entry conditions are under _From the 2026-11-28 image triage_ below.
 
 From M24 (recorded at the item level; none blocks the merge):
 
@@ -1039,8 +1112,8 @@ From M23 (review-seat residuals, none blocking the merge):
 - ~~**Metric-stripper latent gap** — `verify-prometheus-rules.mjs`'s test-source exclusion does not
   cover `cfg(all(test, …))` attributes or bare `#[test]` functions in `proxy/src` (no current
   bypass exists; a round-2 LOW). A line for a future hardening pass.~~ — delivered by M25's #389:
-  the exclusion is token-aware and covers bare `#[test]`, `#[tokio::test]` and `cfg(all/any(…,
-  test, …))`, with `not(test)` and `feature = "test"` left as production.
+  the exclusion is token-aware and covers bare `#[test]`, `#[tokio::test]` and
+  `cfg(all/any(…, test, …))`, with `not(test)` and `feature = "test"` left as production.
 - **`request-ids.md` hop-table nit** — the proxy→runner inference row says "the engine's own
   request log", understating that the shim middleware also logs the id (boundary LOW, left as-is).
 
@@ -1066,7 +1139,7 @@ From the 2026-11-28 image triage (M22 follow-ups; current state as of M30, 2026-
   row was re-triaged on 2026-12-07, 2026-12-08 and again on 2026-12-15 (M30, newest full five-role
   inventory sweep, run `49320966323`, `3da6fb3`) and retained — bookworm **and bookworm-security**
   are still vulnerable, fixed only in trixie/sid, and the security build's `1:1.2.13.dfsg-1+deb12u1`
-  fixes two *different* CVEs on the package. **Trigger, renamed on 2026-12-15:** vendor/base
+  fixes two _different_ CVEs on the package. **Trigger, renamed on 2026-12-15:** vendor/base
   movement (a new or moved base image, a Debian point release, a fixed package in the tracker), with
   the quarterly sweep as a backstop. Evidence in the
   [`threat-model.md`](../architecture/threat-model.md#accepted-risks) re-triage log.
@@ -1145,6 +1218,25 @@ From M17 (reviewer-recorded, non-blocking):
 
 ## Notable changes
 
+M31 — Control-plane correctness and test hygiene (2026-12-15, implemented on
+`milestone/m31-cp-correctness`):
+
+- **A client mistake no longer answers `500`.** An empty or malformed JSON body, a
+  `__proto__`/`constructor`-poisoned body, a `Content-Length` mismatch and a media type no parser
+  accepts now answer their parser's own `400`/`415` with the parser's fixed message,
+  `code: INVALID_REQUEST` and no `details`, logged at warn under the request id, on every JSON
+  route. The transport `413` and the model-import over-size `400 IMPORT_DOCUMENT_INVALID` are
+  unchanged, and `ErrorResponse`'s contract description records the rule
+  ([API reference](../usage/api-reference.md#client-errors-from-the-control-plane)).
+- **A migration missing below the schema's high-water mark is applied at the next control-plane
+  startup**, with a warning naming the file, its version and the highest recorded version. Migration
+  files are named `NNN-slug.sql` (a misnamed `.sql` is ignored with a warning), two pending files of
+  one version stop startup, a recorded stray duplicate stays inert, and every migration must now be
+  idempotent because a gap fill re-runs an older file against a newer schema
+  ([operations](../usage/operations.md#upgrade-and-migration-order)).
+- The 10 001-entry weights-extract case declares a 30-second timeout; no fixture, production
+  constant or assertion changed.
+
 M30 — Base-image pin and CVE re-triage sweep (2026-12-15, merged in `9c1c4a4`):
 
 - The two service images' shared `node:22-slim` base moves to **Node 22.24.0** (`sha256:bb1bfa8e…`,
@@ -1160,7 +1252,7 @@ M30 — Base-image pin and CVE re-triage sweep (2026-12-15, merged in `9c1c4a4`)
   movement** — a new or moved base image, a Debian point release, or a fixed package appearing in
   the tracker — instead of "whenever a base digest moves", and the `zlib1g` `CVE-2023-45853` row's
   wording is corrected: bookworm-security's `1:1.2.13.dfsg-1+deb12u1` is published and still
-  vulnerable to this CVE, and it fixes two *different* CVEs on the same package
+  vulnerable to this CVE, and it fixes two _different_ CVEs on the same package
   ([#356](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/356)).
 - The distroless `static-debian12:nonroot` base was re-probed and has **not** moved; its four DLA
   findings are `UNKNOWN`-severity inventory rows that the report scan never uploads, so #352 remains
@@ -1183,7 +1275,7 @@ M29 — Automatic GPU Rebalancing (2026-12-11, implemented on `milestone-M29`):
 M28 — Backlog (2026-12-08, merged to `dev` as `033a85a` via PR #407):
 
 - A worker that **vanished before discovery** no longer leaves immortal instances: a leader-only
-  step treats absence from both the pool and a *completed* `info`-key scan for
+  step treats absence from both the pool and a _completed_ `info`-key scan for
   `SARDEENZ_WORKER_VANISHED_AFTER_TICKS` consecutive ticks as proof, retires the worker's
   ACTIVE/STARTING instances (plus the ERROR records it owns), releases their endpoints and VRAM
   reservations and deletes their ledger rows ([#403](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/403)).

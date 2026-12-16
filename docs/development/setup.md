@@ -77,7 +77,7 @@ connect to whatever host ports you configured.
 >
 > The weights placement write routes need their own token even under the escape hatch: with
 > `SARDEENZ_WEIGHTS_API_TOKEN` blank the control plane starts but every placement answers `503
-> PLACEMENT_FAILED`, so set a value (e.g. `dev-weights-token`) on the control plane **and** the BFF
+PLACEMENT_FAILED`, so set a value (e.g. `dev-weights-token`) on the control plane **and** the BFF
 > to exercise placement locally. Two knobs bound a job:
 > `SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS` (default 3600) and the optional
 > `SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES` (default: 4x the layer's declared size).
@@ -487,9 +487,11 @@ Dev servers running on the host write their output to the `logs/` directory in t
 
 `logs/` is excluded from ESLint (`.eslintrc`-style global `ignores` in `eslint.config.js` — ESLint 9 does
 not read `.gitignore`, so `eslint .` would otherwise lint throwaway verification scripts parked
-there) and from Prettier (`.prettierignore`). TypeScript and Vitest cannot see it at all: `tsc
---build` is reference-scoped to each project's `include`, and the root `vitest.config.ts` lists only
-workspace projects. Scratch files in `logs/` therefore never affect `make lint`, `make format` or
+there) and from Prettier (`.prettierignore`); the local Python virtualenv (`.venv/`, created with
+`python3 -m venv .venv` and filled by `make test-python-deps`) carries the same `ignores` entry, so
+its vendored JavaScript never reaches `make lint`. TypeScript and Vitest cannot see either directory at all: `tsc --build` is
+reference-scoped to each project's `include`, and the root `vitest.config.ts` lists only workspace
+projects. Scratch files in `logs/` therefore never affect `make lint`, `make format` or
 `make format-check`.
 
 Parallel sessions coordinate through the same directory — CPU lock, shared test database and a

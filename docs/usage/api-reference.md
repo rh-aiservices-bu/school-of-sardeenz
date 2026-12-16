@@ -52,6 +52,20 @@ default `true`): accepted on `POST /api/v1/models`, optional on `PUT /api/v1/mod
 documents (omitted when `true`). `GET /api/v1/cluster/memory` reports `memorySource` per worker
 (`nvml`, `simulated`, or absent for unknown); only `nvml` figures can trigger a move.
 
+## Client errors from the control plane
+
+One error rule is cross-cutting rather than per route (`ErrorResponse` in
+`control-plane.yaml`): a request body rejected by the content-type parser — before any handler runs —
+answers that parser's own 4xx status with `code: INVALID_REQUEST`, the parser's fixed message in
+`error`, and no `details`. `400` covers an empty or malformed JSON body, a
+`__proto__`/`constructor`-poisoned body and a `Content-Length` mismatch; `415` covers a media type no
+parser accepts. A body refused by the transport length limit answers `413` with the platform's own
+`Request body too large`. Nothing from the rejected request is echoed, and these replies carry no
+`details`. The one exception predates the rule: an over-size document submitted to
+`POST /api/v1/model-imports` answers that operation's own `400 IMPORT_DOCUMENT_INVALID` with
+`details.reason: too-large`, not a `413` (see
+[model export and import](model-export-import.md#validation-and-the-400-409-split)).
+
 ## Proxy request limits
 
 The proxy buffers each inference request body before routing it, capped by

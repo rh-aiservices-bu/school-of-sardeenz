@@ -29,6 +29,20 @@ against the same database by design: one waits on the lock, then finds `schema_m
 and applies nothing. Each file runs in its own transaction; a failing file rolls back and the
 process exits instead of serving on a half-migrated schema.
 
+A database that is missing a version **below** its highest recorded one — a shared development or
+test database that ran a feature branch's later file first, for example — has that file applied at
+the next startup, and the control plane logs a warning naming the file, its version and the highest
+recorded version. Because a gap fill re-runs an older file against a newer schema, migration files
+must be idempotent: `IF NOT EXISTS` on every `CREATE`/`ALTER` statement and never a bare `CREATE`,
+`ALTER` or DDL that would fail on the second run.
+
+A migration file starts with its version: leading digits, then a hyphen, then the rest of the name —
+`NNN-slug.sql`, zero-padded to three digits by convention. A `.sql` file whose name does not start
+with digits and a hyphen (for example `012b-foo.sql`) is ignored with a warning naming it; a
+non-`.sql` file in the directory is ignored silently. Two **pending** files that declare the same
+version stop startup with an error naming both files and the version, before either runs; a stray
+second file for an already-recorded version is inert and ignored.
+
 The evidence that a pod started on a current schema. Both replicas run the migration step, so read
 all of them — a label selector with `--prefix`, never `deploy/…`, which resolves to one pod per
 call:

@@ -100,7 +100,9 @@ orchestrator. Per-issue status comments carry the evidence.
   acts on them until they are rolled.
 - **Migrations:** `010-settings.sql` (alters the existing `settings` table) and
   `011-add-allow-auto-move.sql`. The migration runner applies only versions above the highest one
-  already applied (#428), so these must land in order.
+  already applied (#428), so these must land in order. _Updated 2026-12-15: M31's #428 changed the
+  runner to apply every version missing from `schema_migrations`, so these no longer have to land in
+  order — see `docs/usage/operations.md`, "Upgrade and migration order"._
 - **No new network flow, token, Secret or RBAC.** The M15 flow table needs no new row. The dev-only
   `SARDEENZ_REBALANCE_ALLOW_SIMULATED_TELEMETRY` is absent from `deployment/**`.
 
@@ -160,9 +162,9 @@ orchestrator. Per-issue status comments carry the evidence.
 
 ## Deferred / follow-up issues
 
-- #426: malformed JSON bodies answer 500 instead of 400 (project-wide).
-- #427: weights-extract entry-count test flakes under load.
-- #428: the migration runner applies only versions above the high-water mark.
+- #426: malformed JSON bodies answer 500 instead of 400 (project-wide). _Fixed in M31._
+- #427: weights-extract entry-count test flakes under load. _Fixed in M31._
+- #428: the migration runner applies only versions above the high-water mark. _Fixed in M31._
 - #429: rebalancer follow-ups.
   - Refused-start backoff, and the one-tick false no-target warning (N1).
   - Breaker announcements while frozen (N2).

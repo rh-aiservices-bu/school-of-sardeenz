@@ -1568,6 +1568,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Placement admission, eviction, and the documented meaning of available memory (capacity net of
   in-flight holds) are unchanged, and the API contract gains no field.
 
+- **The control-plane unit suite no longer flakes on the 10 001-entry weights-extract case (#427).**
+  That case builds an archive of 10 001 entries to prove the extractor's 10 000-entry bound, which
+  takes a few seconds on a loaded machine and used to hit Vitest's 5-second default during a
+  parallel `make test`; it now declares a 30-second timeout of its own. The test, its fixture, the
+  bound and its message are unchanged.
+
+- **A migration file whose version is missing below the highest recorded one is now applied (#428).**
+  The runner used to apply only versions above `schema_migrations`' maximum, so a database that had
+  recorded a later migration first — a shared development or test database that ran a feature
+  branch's file — skipped the lower file forever and created, in M29, a `settings` table without
+  `updated_by`. It now reads every recorded version, selects every file whose version is absent,
+  sorts numerically and applies each in its own transaction under the same advisory lock, warning
+  once per gap-filled file with the file name, its version and the highest recorded version. A
+  migration is now a `.sql` file whose name starts with its version and a hyphen (`NNN-slug.sql`): a `.sql` file without that prefix
+  (`012b-foo.sql`) was applied by accident under its leading digits (`parseInt('012b')` is `12`) and
+  is now ignored with a warning; a non-`.sql` file is ignored silently, as before. Two _pending_
+  files sharing a version stop startup with both names and the version before either runs, where a
+  pending duplicate used to fail on the `schema_migrations` primary key mid-transaction; a stray
+  second file for an already-recorded version stays inert, and recorded versions with no file stay
+  ignored. A gap fill runs an older file against a
+  newer schema, so migration files must be idempotent (`docs/usage/operations.md`, "Upgrade and
+  migration order").
+
+- **A request body the content-type parser rejects is answered as a client error (#426).** An empty
+  or malformed JSON body, a `__proto__`/`constructor`-poisoned body, a `Content-Length` mismatch and
+  an unsupported media type all fell through the global error handler to `500 INTERNAL_ERROR` with
+  an "Unhandled error" line, on every JSON route — including `POST /api/v1/models`, whose contract
+  already promised a `400`. The handler now answers the parser's own 4xx status in the project
+  envelope: `400`, or `415` for a media type no parser accepts, with the parser's fixed message in
+  `error`, `code: INVALID_REQUEST` and no `details`, logged at `warn` under the request id.
+  `POST /api/v1/model-imports` keeps its own `400 IMPORT_DOCUMENT_INVALID`/`too-large` for an
+  over-size document; the parser's 500s (`FST_ERR_CTP_INVALID_PARSE_TYPE`,
+  `FST_ERR_CTP_INVALID_HANDLER`) still reach the "Unhandled error" branch. `ErrorResponse`'s
+  contract description records the rule and the import exception.
+
 ### Security
 
 - **The worker/librarian SCC no longer permits arbitrary supplemental groups (#315).**

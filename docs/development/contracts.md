@@ -29,7 +29,7 @@ npm run validate -w @sardeenz/contracts
 make codegen
 ```
 
-This runs `openapi-typescript` to regenerate TypeScript type definitions in `packages/types/src/generated/`.
+This runs `openapi-typescript` to regenerate TypeScript type definitions in `packages/types/src/generated/`. A description-only edit counts: descriptions become JSDoc in the generated file, so `make codegen` produces a diff and that diff is committed with the spec change.
 
 ### 4. Fix consumers
 
@@ -47,6 +47,7 @@ The spec change, regenerated types, and consumer fixes should ship in a single c
 - Field names: `camelCase` (`modelId`, `deviceName`)
 - Enum values: `SCREAMING_SNAKE_CASE` (`LOADING`, `READY`)
 - Every endpoint must document at least 200, 400, and 500 responses
+- Cross-cutting error behaviour is documented once, on the shared response schema (`ErrorResponse` in `control-plane.yaml`), never repeated per route — a request body rejected by the content-type parser is described there for the whole 4xx family
 - Every schema field must have a `description`
 
 ## Generated Code

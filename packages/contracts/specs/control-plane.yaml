@@ -5158,7 +5158,18 @@ components:
 
     ErrorResponse:
       type: object
-      description: Error response returned by any endpoint on failure.
+      description: |
+        Error response returned by any endpoint on failure.
+
+        A request body rejected by the content-type parser answers that parser's own 4xx status with
+        `code: INVALID_REQUEST`: `400` for an empty or malformed JSON body, a
+        `__proto__`/`constructor`-poisoned body or a `Content-Length` mismatch, and `415` for an
+        unsupported media type, carrying the parser's fixed message in `error`; a body the parser
+        rejects for exceeding the transport limit answers `413` with the platform's own
+        `Request body too large`. These
+        replies carry no `details`. One exception predates this rule: an over-size document
+        submitted to `POST /api/v1/model-imports` answers that operation's own `400` with
+        `code: IMPORT_DOCUMENT_INVALID` and `details.reason: too-large`, not the transport `413`.
       required:
         - error
       properties:

@@ -90,4 +90,8 @@ npm run test:integration -w @sardeenz/control-plane   # needs Postgres + Redis; 
 
 Dev server: `make dev-cp` (or `npm run dev:logged` → `logs/control-plane.log`). Env comes from
 the repo-root `.env` via `src/load-env.ts`. Migrations: add a new numbered file in `migrations/`,
-never edit an applied one.
+never edit an applied one. Name it `NNN-slug.sql` — leading digits, a hyphen, then the name, zero-padded
+by convention (a `.sql` file whose name does not start with digits and a hyphen is ignored with a
+warning) — never reuse a version — two pending files of one version stop startup — and keep every
+statement idempotent (`IF NOT EXISTS`), because the runner applies a file whose version is missing
+below the highest recorded one against a newer schema.

@@ -168,4 +168,121 @@ describe('control plane error envelopes', () => {
     expect(res.statusCode).toBe(413);
     expect(res.json<{ code: string }>().code).toBe('INVALID_REQUEST');
   });
+
+  it('answers an empty JSON body with 400 INVALID_REQUEST', async () => {
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/rebalancing/mode',
+      headers: { 'content-type': 'application/json' },
+      payload: '',
+    });
+    await app.close();
+
+    // jsonPost() is POST-only, so the route that carries the empty-body case is injected directly.
+    expect(res.statusCode).toBe(400);
+    const body = res.json<{ error: string; code: string }>();
+    expect(body.code).toBe('INVALID_REQUEST');
+    expect(body.code).not.toBe('INTERNAL_ERROR');
+    expect(body.error).toBe("Body cannot be empty when content-type is set to 'application/json'");
+    expect('details' in body).toBe(false);
+  });
+
+  it('answers malformed JSON with 400 INVALID_REQUEST', async () => {
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      headers: { 'content-type': 'application/json' },
+      payload: '{"mode":',
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(400);
+    const body = res.json<{ error: string; code: string }>();
+    expect(body.code).toBe('INVALID_REQUEST');
+    expect(body.code).not.toBe('INTERNAL_ERROR');
+    expect(body.error).toBe("Body is not valid JSON but content-type is set to 'application/json'");
+    expect('details' in body).toBe(false);
+  });
+
+  it('answers a __proto__-poisoned JSON body with 400 INVALID_REQUEST', async () => {
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      headers: { 'content-type': 'application/json' },
+      payload: '{"__proto__": {"polluted": true}, "modelName": "m1"}',
+    });
+    await app.close();
+
+    // secureJsonParse's default protoAction is 'error'; the throw is re-wrapped as
+    // FST_ERR_CTP_INVALID_JSON_BODY, so no special case is needed — only this coverage.
+    expect(res.statusCode).toBe(400);
+    const body = res.json<{ error: string; code: string }>();
+    expect(body.code).toBe('INVALID_REQUEST');
+    expect(body.code).not.toBe('INTERNAL_ERROR');
+    expect(body.error).toBe("Body is not valid JSON but content-type is set to 'application/json'");
+    expect('details' in body).toBe(false);
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+  });
+
+  it('answers a constructor-poisoned JSON body with 400 INVALID_REQUEST', async () => {
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      headers: { 'content-type': 'application/json' },
+      payload: '{"constructor": {"prototype": {"polluted": true}}}',
+    });
+    await app.close();
+
+    // secureJsonParse's default constructorAction is 'error', re-wrapped like the __proto__ case,
+    // so the contract paragraph's constructor clause needs no special case — only this coverage.
+    expect(res.statusCode).toBe(400);
+    const body = res.json<{ error: string; code: string }>();
+    expect(body.code).toBe('INVALID_REQUEST');
+    expect(body.code).not.toBe('INTERNAL_ERROR');
+    expect(body.error).toBe("Body is not valid JSON but content-type is set to 'application/json'");
+    expect('details' in body).toBe(false);
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+  });
+
+  it('answers an unsupported media type with 415 in the project envelope', async () => {
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      headers: { 'content-type': 'application/xml' },
+      payload: '<modelName>m1</modelName>',
+    });
+    await app.close();
+
+    // text/plain is a default parser (it delivers a string to the handler), so the 415 case must use
+    // a media type no parser accepts.
+    expect(res.statusCode).toBe(415);
+    const body = res.json<{ error: string; code: string }>();
+    expect(body.code).toBe('INVALID_REQUEST');
+    expect(body.code).not.toBe('INTERNAL_ERROR');
+    expect(body.error).toBe('Unsupported Media Type');
+    expect('details' in body).toBe(false);
+  });
+
+  it('answers a Content-Length mismatch with 400 INVALID_REQUEST', async () => {
+    const app = await buildApp();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      headers: { 'content-type': 'application/json', 'content-length': '40' },
+      payload: '{"modelName": "m1"}',
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(400);
+    const body = res.json<{ error: string; code: string }>();
+    expect(body.code).toBe('INVALID_REQUEST');
+    expect(body.code).not.toBe('INTERNAL_ERROR');
+    expect(body.error).toBe('Request body size did not match Content-Length');
+    expect('details' in body).toBe(false);
+  });
 });
