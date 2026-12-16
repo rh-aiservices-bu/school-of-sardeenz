@@ -67,6 +67,10 @@ pub fn describe_metrics() {
         "sardeenz_proxy_parking_duration_seconds",
         "Time spent parked before forwarding"
     );
+    describe_counter!(
+        "sardeenz_proxy_parked_callback_total",
+        "Parked streaming requests that committed 200 and their outcome (woke / the terminal error comment), by result"
+    );
     describe_gauge!(
         "sardeenz_proxy_circuit_breaker_state",
         "Circuit breaker state per endpoint (0=closed, 1=open, 2=half-open)"

@@ -213,6 +213,7 @@ function PlaygroundMessageItem({
         timestamp={timestampParts.join(' | ')}
         isLoading={message.isLoading}
       />
+      {!isUser && message.waking && <div className="sz-chat-waking">{t('chat.waking')}</div>}
       {message.error && (
         <Alert
           variant="danger"

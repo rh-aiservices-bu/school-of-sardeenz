@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **A parked streaming request now says it is waking the model (#465, ADR-049).** A chat completion
+  sent with `"stream": true` to a sleeping or starting model is answered immediately with
+  `200 text/event-stream` instead of waiting silently and failing with a `503`: the stream opens
+  with `: sardeenz:waking <model>`, repeats `: sardeenz:keepalive` every
+  `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5 s, `0` turns the callback off and restores the
+  old silent park), and then either carries the runner's tokens through to `data: [DONE]` or closes
+  with `: sardeenz:error <code>` (`model_unavailable`, `parking_timeout`, `upstream_error`, …) —
+  every outcome after the commit is a stream event, never a second status code. Comments are
+  invisible to a standard SSE client, so nothing lands in completion content. Non-streaming
+  requests keep today's `503` exactly. New counter `sardeenz_proxy_parked_callback_total{result}`
+  counts parked streams by outcome, and the Playground shows "waking the model…" under the reply
+  bubble until the first token. Where to look: [Operator runbook](docs/usage/operations.md#proxy-saturation-and-parking-rejections).
 - **Runner output after startup: in the worker pod log and as a live view in the dashboard
   (#437).** The worker now mirrors every runner's stdout/stderr, startup and runtime, to its own
   stdout as `[runner <runnerId> <modelName> <stdout|stderr>] <line>`, so engine errors, tracebacks

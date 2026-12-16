@@ -56,6 +56,8 @@ export interface PlaygroundMessage {
   content: string;
   timestamp: string;
   isLoading?: boolean;
+  /** Waiting on a parked-model wake: the reply bubble says so until the first token (ADR-049). */
+  waking?: boolean;
   metrics?: PlaygroundMessageMetrics;
   error?: PlaygroundMessageError;
 }

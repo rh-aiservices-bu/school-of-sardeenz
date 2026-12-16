@@ -3,13 +3,17 @@ use axum::extract::{Path, State};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use http_body::{Frame, SizeHint};
 use metrics::{counter, gauge, histogram};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
+use crate::body_budget::BudgetGuard;
 use crate::error::ProxyError;
 use crate::generated::proxy_control_plane::{ModelState, Protocol, RoutingEntry, RunnerEndpoint};
+use crate::parking::CallbackBody;
 use crate::routing::resolver::Resolution;
 use crate::routing::RoutingLease;
 use crate::state::AppState;
@@ -70,6 +74,15 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
+/// The two RAII guards an inference request holds for its lifetime: the active-connection gauge
+/// and the buffered-body budget (#300). Today they die with the handler future; a callback
+/// response (ADR-049) moves them into its body, because its handler returns at commit while the
+/// park and the forwarded stream live on.
+struct RequestGuards {
+    _active: ActiveConnectionGuard,
+    _budget: BudgetGuard,
+}
+
 /// Outcome of the forwarding attempt, carrying the labels needed for metrics
 /// even when the upstream call itself failed (late errors still get
 /// model/endpoint labels; only early errors — before an endpoint was
@@ -78,7 +91,9 @@ struct InferenceOutcome {
     response: Response,
     model: Option<String>,
     endpoint: Option<String>,
-    forward_start: std::time::Instant,
+    /// `None` for a callback response: it commits before any endpoint is chosen, so there is no
+    /// request duration to record (the park is already a `parking_duration_seconds` sample).
+    forward_start: Option<std::time::Instant>,
 }
 
 /// Parse a declared Content-Length; absent, non-UTF8 or unparseable → None.
@@ -188,15 +203,12 @@ fn body_read_error(
 /// regardless of success/failure, then produces the HTTP response.
 fn finalize(result: Result<InferenceOutcome, ProxyError>) -> Response {
     let (response, model_label, endpoint_label, elapsed) = match result {
-        Ok(outcome) => {
-            let elapsed = outcome.forward_start.elapsed().as_secs_f64();
-            (
-                outcome.response,
-                outcome.model.unwrap_or_default(),
-                outcome.endpoint.unwrap_or_default(),
-                elapsed,
-            )
-        }
+        Ok(outcome) => (
+            outcome.response,
+            outcome.model.unwrap_or_default(),
+            outcome.endpoint.unwrap_or_default(),
+            outcome.forward_start.map(|start| start.elapsed().as_secs_f64()),
+        ),
         Err(err) => {
             // Read the reason before `into_response()` consumes the error (#341). Only
             // admission rejections carry one; client errors and upstream failures do not.
@@ -204,7 +216,8 @@ fn finalize(result: Result<InferenceOutcome, ProxyError>) -> Response {
                 counter!("sardeenz_proxy_request_rejections_total", "reason" => reason)
                     .increment(1);
             }
-            (err.into_response(), String::new(), String::new(), 0.0)
+            // Unchanged: an admission rejection has always recorded a ~0 s sample.
+            (err.into_response(), String::new(), String::new(), Some(0.0))
         }
     };
 
@@ -216,19 +229,24 @@ fn finalize(result: Result<InferenceOutcome, ProxyError>) -> Response {
         "status" => status
     )
     .increment(1);
-    histogram!("sardeenz_proxy_request_duration_seconds").record(elapsed);
+    // A callback response records no request-duration sample (ADR-049): it is a 200 at commit,
+    // and a ~0 s sample would drag the latency distribution down.
+    if let Some(elapsed) = elapsed {
+        histogram!("sardeenz_proxy_request_duration_seconds").record(elapsed);
+    }
 
     response
 }
 
 pub async fn handle_inference(State(state): State<AppState>, request: Request<Body>) -> Response {
-    let _active_guard = ActiveConnectionGuard::new();
-    finalize(handle_inference_inner(state, request).await)
+    let active_guard = ActiveConnectionGuard::new();
+    finalize(handle_inference_inner(state, request, active_guard).await)
 }
 
 async fn handle_inference_inner(
     state: AppState,
     request: Request<Body>,
+    active_guard: ActiveConnectionGuard,
 ) -> Result<InferenceOutcome, ProxyError> {
     let (parts, body) = request.into_parts();
     let limit = state.config.max_body_bytes;
@@ -247,7 +265,7 @@ async fn handle_inference_inner(
     }
     // The guard is held for the whole handler scope — through parking and
     // forwarding — so the buffered bytes stay counted until the body drops.
-    let (budgeted, _budget_guard) = state.buffered_body_budget.wrap(body);
+    let (budgeted, budget_guard) = state.buffered_body_budget.wrap(body);
     let body_bytes = axum::body::to_bytes(Body::new(budgeted), limit).await.map_err(|e| {
         body_read_error(e, "openai", None, content_length, limit, state.config.max_buffered_bytes)
     })?;
@@ -257,6 +275,8 @@ async fn handle_inference_inner(
 
     let model_name = crate::protocol::extract_model_name(&body_json)
         .ok_or_else(|| ProxyError::BadRequest("missing or invalid 'model' field".to_string()))?;
+    let wants_stream =
+        body_json.get("stream").and_then(serde_json::Value::as_bool).unwrap_or(false);
     drop(body_json);
 
     // Inserted by the correlation layer, which runs outermost on every route (#342).
@@ -265,8 +285,19 @@ async fn handle_inference_inner(
         .get::<crate::request_id::RequestId>()
         .map(|id| id.0.clone())
         .unwrap_or_default();
+    let guards = RequestGuards { _active: active_guard, _budget: budget_guard };
 
-    run_inference(state, model_name, parts, body_bytes, Protocol::Openai, request_id).await
+    run_inference(
+        state,
+        model_name,
+        parts,
+        body_bytes,
+        Protocol::Openai,
+        request_id,
+        wants_stream,
+        guards,
+    )
+    .await
 }
 
 /// V2 (OIP) inference: `POST /oip/v2/models/{model}/infer`. The model name
@@ -276,14 +307,15 @@ pub async fn handle_oip_infer(
     Path(model): Path<String>,
     request: Request<Body>,
 ) -> Response {
-    let _active_guard = ActiveConnectionGuard::new();
-    finalize(handle_oip_infer_inner(state, model, request).await)
+    let active_guard = ActiveConnectionGuard::new();
+    finalize(handle_oip_infer_inner(state, model, request, active_guard).await)
 }
 
 async fn handle_oip_infer_inner(
     state: AppState,
     model: String,
     request: Request<Body>,
+    active_guard: ActiveConnectionGuard,
 ) -> Result<InferenceOutcome, ProxyError> {
     let model_name = crate::protocol::extract_model_name_from_path(&model).ok_or_else(|| {
         ProxyError::BadRequest("missing or invalid model path segment".to_string())
@@ -305,7 +337,7 @@ async fn handle_oip_infer_inner(
         );
         return Err(buffered_body_exceeded());
     }
-    let (budgeted, _budget_guard) = state.buffered_body_budget.wrap(body);
+    let (budgeted, budget_guard) = state.buffered_body_budget.wrap(body);
     let body_bytes = axum::body::to_bytes(Body::new(budgeted), limit).await.map_err(|e| {
         body_read_error(
             e,
@@ -317,13 +349,31 @@ async fn handle_oip_infer_inner(
         )
     })?;
 
+    // The OIP body is not parsed (the model comes from the path). `stream` is the only signal
+    // either surface has, so a malformed body simply means "not streaming".
+    let wants_stream = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+        .ok()
+        .and_then(|json| json.get("stream").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+
     let request_id = parts
         .extensions
         .get::<crate::request_id::RequestId>()
         .map(|id| id.0.clone())
         .unwrap_or_default();
+    let guards = RequestGuards { _active: active_guard, _budget: budget_guard };
 
-    run_inference(state, model_name, parts, body_bytes, Protocol::Oip, request_id).await
+    run_inference(
+        state,
+        model_name,
+        parts,
+        body_bytes,
+        Protocol::Oip,
+        request_id,
+        wants_stream,
+        guards,
+    )
+    .await
 }
 
 /// 503 for a request declined by an admission check. Status and error `type`
@@ -339,8 +389,10 @@ fn not_ready_error(state: &AppState) -> ProxyError {
     }
 }
 
-/// Resolve→park→forward core shared by the openai and oip infer handlers.
+/// Resolve→(callback | park)→forward core shared by the openai and oip infer handlers.
 /// `protocol` is the family of the surface the request arrived on; both admission checks use it.
+/// `wants_stream` is this request's own `"stream": true` (ADR-049).
+#[allow(clippy::too_many_arguments)]
 async fn run_inference(
     state: AppState,
     model_name: String,
@@ -348,6 +400,8 @@ async fn run_inference(
     body_bytes: bytes::Bytes,
     protocol: Protocol,
     request_id: String,
+    wants_stream: bool,
+    guards: RequestGuards,
 ) -> Result<InferenceOutcome, ProxyError> {
     // A disconnected proxy intentionally stops admitting inference. Serving from a stale cache
     // would let a move's cutover barrier miss this process while it continues selecting the old
@@ -358,20 +412,53 @@ async fn run_inference(
 
     let resolution = state.resolver.resolve(&model_name, protocol).await?;
 
-    match &resolution {
-        Resolution::Sleeping(_) => {
-            state.parking.park(&model_name, true, body_bytes.len(), &request_id).await?;
+    // `Some(fire_wake)` when this request must wait for a wake; `None` for an active model.
+    let fire_wake = match &resolution {
+        Resolution::Sleeping(_) => Some(true),
+        Resolution::Starting(_) => Some(false),
+        Resolution::Active(_) => None,
+    };
+
+    if let Some(fire_wake) = fire_wake {
+        // ADR-049: a *streaming* request that has to wait commits `200 text/event-stream` here
+        // and hands the wait to the response body, so the client can tell waking from hung. A
+        // non-streaming request (or `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS=0`) keeps today's
+        // silent park and its ordinary 503.
+        if wants_stream && state.config.parking.callback_interval > Duration::ZERO {
+            return Ok(callback_outcome(
+                state, model_name, parts, body_bytes, protocol, request_id, fire_wake, guards,
+            ));
         }
-        Resolution::Starting(_) => {
-            state.parking.park(&model_name, false, body_bytes.len(), &request_id).await?;
-        }
-        Resolution::Active(_) => {}
+        state.parking.park(&model_name, fire_wake, body_bytes.len(), &request_id).await?;
     }
 
     // Captured after parking resolves so the recorded duration excludes any
     // time spent waiting for a sleeping/starting model to wake.
-    let forward_start = std::time::Instant::now();
+    forward_after_park(
+        state,
+        model_name,
+        parts,
+        body_bytes,
+        protocol,
+        request_id,
+        std::time::Instant::now(),
+    )
+    .await
+}
 
+/// Everything after the park resolves: forwarding permit, routing lease, drain/protocol/state
+/// rechecks, endpoint pick, forward, breaker accounting, and the lease pinned into the body.
+/// Unchanged behaviour; it is a function so a callback response can own it as its second stage.
+#[allow(clippy::too_many_arguments)]
+async fn forward_after_park(
+    state: AppState,
+    model_name: String,
+    parts: axum::http::request::Parts,
+    body_bytes: bytes::Bytes,
+    protocol: Protocol,
+    request_id: String,
+    forward_start: std::time::Instant,
+) -> Result<InferenceOutcome, ProxyError> {
     // Reserve a forwarding permit AFTER parking resolves (so a parked request
     // never holds one while it waits for a sleeping model to wake — see
     // ForwardingLimiter docs) and BEFORE endpoint selection/forwarding. Held
@@ -467,7 +554,7 @@ async fn run_inference(
                 response: hold_routing_lease(response, routing_lease),
                 model: Some(model_name),
                 endpoint: Some(ep_key),
-                forward_start,
+                forward_start: Some(forward_start),
             })
         }
         Err(e) => {
@@ -481,10 +568,76 @@ async fn run_inference(
                     .into_response(),
                 model: Some(model_name),
                 endpoint: Some(ep_key),
-                forward_start,
+                forward_start: Some(forward_start),
             })
         }
     }
+}
+
+/// Builds a committed parked-stream response and the outcome `finalize` records for it (ADR-049):
+///
+/// `200`, `content-type: text/event-stream`, `cache-control: no-cache`, `x-accel-buffering: no`,
+/// body = `CallbackBody` owning (a) the park future, (b) the whole forwarding step, (c) the
+/// request's RAII guards. `x-request-id` is added by `correlation_layer`, which runs outermost.
+#[allow(clippy::too_many_arguments)]
+fn callback_outcome(
+    state: AppState,
+    model_name: String,
+    parts: axum::http::request::Parts,
+    body_bytes: bytes::Bytes,
+    protocol: Protocol,
+    request_id: String,
+    fire_wake: bool,
+    guards: RequestGuards,
+) -> InferenceOutcome {
+    let interval = state.config.parking.callback_interval;
+    let body_len = body_bytes.len();
+
+    // The park future owns clones so it can outlive this handler: the response body owns it now.
+    let parking = state.parking.clone();
+    let park_model = model_name.clone();
+    let park_request_id = request_id.clone();
+    let park: BoxFuture<'static, Result<(), ProxyError>> =
+        Box::pin(
+            async move { parking.park(&park_model, fire_wake, body_len, &park_request_id).await },
+        );
+
+    // Both labels are clones taken while `model_name` still lives here: the forward future below
+    // takes ownership of it.
+    let label_model = model_name.clone(); // the metrics `model` label
+    let comment_model = model_name.clone(); // the wire comment (CallbackBody sanitises it)
+
+    // The post-park step, built here so `InferenceOutcome`'s metric labels stay private to this
+    // module: the body only ever sees the `Response`.
+    let forward: BoxFuture<'static, Result<Response, ProxyError>> = Box::pin(async move {
+        forward_after_park(
+            state,
+            model_name,
+            parts,
+            body_bytes,
+            protocol,
+            request_id,
+            std::time::Instant::now(),
+        )
+        .await
+        .map(|outcome| outcome.response)
+    });
+
+    let mut response =
+        Response::new(Body::new(CallbackBody::new(comment_model, interval, park, forward, guards)));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert("x-accel-buffering", axum::http::HeaderValue::from_static("no"));
+
+    InferenceOutcome { response, model: Some(label_model), endpoint: None, forward_start: None }
 }
 
 pub async fn handle_models(State(state): State<AppState>) -> impl IntoResponse {

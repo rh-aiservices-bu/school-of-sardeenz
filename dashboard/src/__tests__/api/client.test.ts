@@ -232,6 +232,57 @@ describe('api.inference.chat', () => {
     expect(onError).toHaveBeenCalled();
   });
 
+  it('an error comment reports through onError and never calls onDone', async () => {
+    mockFetch.mockResolvedValueOnce(makeStreamResponse([': sardeenz:error parking_timeout\n\n']));
+
+    const onChunk = vi.fn();
+    const onDone = vi.fn();
+    const onError = vi.fn();
+    const onStatus = vi.fn();
+    const controller = new AbortController();
+
+    await api.inference.chat(
+      { model: 'llama-3', messages: [] },
+      { onChunk, onDone, onError, onStatus },
+      controller.signal,
+    );
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    const error = onError.mock.calls[0][0] as { code?: string; status?: number };
+    expect(error.code).toBe('parking_timeout');
+    expect(error.status).toBe(503);
+    expect(onDone).not.toHaveBeenCalled();
+    expect(onStatus).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'error' }));
+  });
+
+  it('a waking comment reaches onStatus and the stream still completes', async () => {
+    mockFetch.mockResolvedValueOnce(
+      makeStreamResponse([
+        ': sardeenz:waking llama-3\n\n',
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'Hi' } }] })}\n\n`,
+        'data: [DONE]\n\n',
+      ]),
+    );
+
+    const onChunk = vi.fn();
+    const onDone = vi.fn();
+    const onError = vi.fn();
+    const onStatus = vi.fn();
+    const controller = new AbortController();
+
+    await api.inference.chat(
+      { model: 'llama-3', messages: [] },
+      { onChunk, onDone, onError, onStatus },
+      controller.signal,
+    );
+
+    expect(onStatus).toHaveBeenCalledTimes(1);
+    expect(onStatus).toHaveBeenCalledWith({ kind: 'waking', model: 'llama-3' });
+    expect(onChunk).toHaveBeenCalledWith('Hi');
+    expect(onDone).toHaveBeenCalledWith('Hi', undefined);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
   it('a non-401 upstream error calls onError WITHOUT dispatching auth:unauthorized', async () => {
     mockFetch.mockResolvedValueOnce({
       ok: false,

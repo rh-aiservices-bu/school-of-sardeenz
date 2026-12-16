@@ -48,3 +48,4 @@
 - [ADR-046](adr-046-helm-chart-alongside-kustomize.md) — A Helm Chart and an Installer Ship Alongside the Kustomize Bases, Which Stay the Source of Truth _(proposed; refines ADR-026)_
 - [ADR-047](adr-047-per-runner-kvcached-pools-physical-device-figures.md) — Every Runner Owns Its kvcached Pool; the Worker Reports the Device's Pools in Physical Memory _(accepted; applies ADR-029 Decision 3's clamp, closes the ADR-045 virtual-total gap)_
 - [ADR-048](adr-048-build-time-security-updates.md) — Platform Images Apply the Distribution's Security Archive at Build Time _(accepted; amends ADR-030)_
+- [ADR-049](adr-049-parked-stream-callback.md) — A Parked Streaming Request Commits 200 and Reports Its Wake as SSE Comments _(refines ADR-037)_

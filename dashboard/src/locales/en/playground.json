@@ -54,6 +54,7 @@
   },
   "chat": {
     "streaming": "Streaming",
+    "waking": "waking the model…",
     "clear": "Clear",
     "welcomeTitle": "Chat with {{modelName}}",
     "welcomeDescription": "Click Send to test inference.",

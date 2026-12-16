@@ -83,6 +83,7 @@ impl RedisTestHarness {
                 max_per_model: 1000,
                 max_global: 10000,
                 max_bytes: 1_073_741_824,
+                callback_interval: Duration::from_secs(5),
             },
             circuit_breaker: CircuitBreakerConfig {
                 failure_threshold: 5,

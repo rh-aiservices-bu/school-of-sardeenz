@@ -57,9 +57,14 @@ accepting while live connections finish, bounded by an in-process deadline:
 period is a literal and can.
 
 Because the deadline is parking timeout plus a margin, a request parked on a wake always resolves
-first: it is either served or returns its ordinary parking `503`. Requests still streaming when the
-deadline expires are **cut** — the process exits, the client sees a connection reset (not a JSON
-error) — and a `WARN` naming the deadline and the parked count is logged first. Long SSE streams
+first: it is either served or — for a **streaming** request — resolves as an
+`: sardeenz:error <code>` comment on the already-committed `200 text/event-stream`, because every
+outcome after that commit is a stream event ([ADR-049](../../docs/architecture/adrs/adr-049-parked-stream-callback.md)).
+Such a stream is therefore cut by the deadline only like any other long stream;
+`SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default `5`, `0` disables the callback) sets its keepalive
+cadence. A non-streaming parked request returns its ordinary parking `503`. Requests still streaming
+when the deadline expires are **cut** — the process exits, the client sees a connection reset (not a
+JSON error) — and a `WARN` naming the deadline and the parked count is logged first. Long SSE streams
 that live past ~165 s therefore need a longer
 `SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS` (and a matching grace period), or they will be cut on every
 rollout and node drain.

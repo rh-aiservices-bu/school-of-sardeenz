@@ -54,6 +54,9 @@ pub struct TestProxyConfig {
     pub parking_max_per_model: usize,
     pub parking_max_global: usize,
     pub parking_max_bytes: usize,
+    /// `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` for the parked-stream callback (ADR-049): the
+    /// keepalive cadence while a streaming request is parked; `0` disables the callback.
+    pub callback_interval: Duration,
     pub cb_failure_threshold: u32,
     pub cb_failure_window: Duration,
     pub cb_recovery_timeout: Duration,
@@ -79,6 +82,7 @@ impl Default for TestProxyConfig {
             parking_max_per_model: 1000,
             parking_max_global: 10000,
             parking_max_bytes: 1_073_741_824,
+            callback_interval: Duration::from_secs(5),
             cb_failure_threshold: 5,
             cb_failure_window: Duration::from_secs(30),
             cb_recovery_timeout: Duration::from_secs(15),
@@ -404,6 +408,7 @@ fn build_config(cfg: &TestProxyConfig) -> Config {
             max_per_model: cfg.parking_max_per_model,
             max_global: cfg.parking_max_global,
             max_bytes: cfg.parking_max_bytes,
+            callback_interval: cfg.callback_interval,
         },
         upstream_timeout,
         circuit_breaker: CircuitBreakerConfig {

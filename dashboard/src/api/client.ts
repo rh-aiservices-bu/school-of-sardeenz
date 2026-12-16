@@ -4,7 +4,7 @@ import type {
   ChatCompletionResponse,
   ChatUsage,
 } from '../pages/Playground/types';
-import { parseSseBuffer, extractDelta } from '../utils/parseSse';
+import { parseSseBuffer, extractDelta, type SseStatus } from '../utils/parseSse';
 
 type ModelInfo = ControlPlaneComponents['schemas']['ModelInfo'];
 type ModelDetail = ControlPlaneComponents['schemas']['ModelDetail'];
@@ -200,6 +200,8 @@ export interface ChatStreamCallbacks {
   /** `usage` is present only when the engine emitted a usage frame before `[DONE]`. */
   onDone: (fullText: string, usage?: ChatUsage) => void;
   onError: (err: ApiError | Error) => void;
+  /** A parked-stream control comment (ADR-049). `error` also reaches `onError`. */
+  onStatus?: (status: SseStatus) => void;
 }
 
 // A `fetch` abort surfaces as a `DOMException` named 'AbortError', NOT an `Error` instance — so
@@ -223,7 +225,7 @@ export async function streamChatCompletion(
   callbacks: ChatStreamCallbacks,
   signal: AbortSignal,
 ): Promise<void> {
-  const { onChunk, onDone, onError } = callbacks;
+  const { onChunk, onDone, onError, onStatus } = callbacks;
 
   let res: Response;
   try {
@@ -288,6 +290,22 @@ export async function streamChatCompletion(
 
       for (const line of events) {
         const delta = extractDelta(line);
+        if (delta.status) {
+          if (delta.status.kind === 'error') {
+            // The proxy committed 200 and then failed the wake in-band; there will be no
+            // `[DONE]`, so waiting for one would surface an empty successful reply (ADR-049).
+            onError(
+              new ApiError(
+                503,
+                `model wake failed: ${delta.status.code ?? 'unknown'}`,
+                delta.status.code,
+              ),
+            );
+            return;
+          }
+          onStatus?.(delta.status);
+          continue;
+        }
         if (delta.done) {
           onDone(fullText.join(''), usage);
           return;

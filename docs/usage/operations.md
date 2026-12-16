@@ -576,12 +576,13 @@ When a request targets a sleeping model the proxy parks it and triggers a wake. 
 and its limits are knobs in
 [`proxy/src/config.rs`](../../proxy/src/config.rs):
 
-| Variable                         | Default      | Bounds                                |
-| -------------------------------- | ------------ | ------------------------------------- |
-| `SARDEENZ_PARKING_TIMEOUT_SECS`  | `120`        | How long one request waits            |
-| `SARDEENZ_PARKING_MAX_PER_MODEL` | `1000`       | Parked requests per model             |
-| `SARDEENZ_PARKING_MAX_GLOBAL`    | `10000`      | Parked requests per proxy             |
-| `SARDEENZ_PARKING_MAX_BYTES`     | `1073741824` | Parked request bodies, summed (1 GiB) |
+| Variable                                 | Default      | Bounds                                            |
+| ---------------------------------------- | ------------ | ------------------------------------------------- |
+| `SARDEENZ_PARKING_TIMEOUT_SECS`          | `120`        | How long one request waits                        |
+| `SARDEENZ_PARKING_MAX_PER_MODEL`         | `1000`       | Parked requests per model                         |
+| `SARDEENZ_PARKING_MAX_GLOBAL`            | `10000`      | Parked requests per proxy                         |
+| `SARDEENZ_PARKING_MAX_BYTES`             | `1073741824` | Parked request bodies, summed (1 GiB)             |
+| `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` | `5`          | Keepalive cadence for a parked stream; 0 disables |
 
 The byte row counts only the bodies of requests currently **parked**. It is not
 `SARDEENZ_PROXY_MAX_BUFFERED_BYTES` (256 MiB, further down), which counts every in-flight body,
@@ -597,6 +598,16 @@ proxy also counts every admission rejection on
 Every rejection is still counted as `status="503"` on `sardeenz_proxy_requests_total`; alert on the
 `reason` series.
 
+A **streaming** request (`"stream": true`) no longer gets that `503` for a wake it has to wait for.
+It gets `200 text/event-stream` immediately, then `: sardeenz:waking <model>`, then
+`: sardeenz:keepalive` every `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5; `0` disables the
+callback and restores the silent park and the `503`), and finally either the runner's tokens through
+to `data: [DONE]` or `: sardeenz:error <code>` and a close
+([ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md)). So for these requests
+`sardeenz_proxy_requests_total{status="200"}` no longer implies a completed completion — the outcome
+is `sardeenz_proxy_parked_callback_total{result}` — and
+`sardeenz_proxy_request_duration_seconds` has no sample for them.
+
 Where to look:
 
 - `sardeenz_proxy_parked_connections{model}` — how much sits in the queue right now.
@@ -604,6 +615,8 @@ Where to look:
 - `sardeenz_proxy_wake_triggers_total` — wakes sent to the control plane.
 - `sardeenz_proxy_wake_herd_fastfail_total{model}` — piggybacked requests failed fast because the
   shared wake trigger failed.
+- `sardeenz_proxy_parked_callback_total{result}` — parked streams by outcome (`woke`, or the
+  terminal error).
 - The rejection's own message names the exact limit, and it is in the response body, not in the
   logs: the `503`'s `error.message` reads
   `parking limit reached for model: parking byte budget exceeded` or

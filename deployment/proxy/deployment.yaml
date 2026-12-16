@@ -77,6 +77,12 @@ spec:
             # opt-out); the gauge always runs.
             - name: SARDEENZ_PROXY_MAX_BUFFERED_BYTES
               value: '268435456'
+            # SSE keepalive cadence while a streaming request is parked (ADR-049). The first
+            # frame is `: sardeenz:waking <model>`; every interval after that is
+            # `: sardeenz:keepalive`. 0 disables the callback and restores the silent-park/503
+            # contract for streaming requests too.
+            - name: SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS
+              value: '5'
             - name: SARDEENZ_API_TOKEN
               valueFrom:
                 secretKeyRef:

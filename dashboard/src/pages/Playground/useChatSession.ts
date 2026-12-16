@@ -9,6 +9,7 @@ import {
   completeTurn,
   failTurn,
   initialChatSessionState,
+  markWaking,
   setStreaming,
   tokensPerSecond,
 } from './chatSessionState';
@@ -122,6 +123,10 @@ export function useChatSession(model: ModelInfo): UseChatSessionResult {
                 rafRef.current = null;
                 flushPending(botId);
               });
+            },
+            onStatus: (status) => {
+              // Keepalives need no rendering; they exist so an intermediary keeps the connection.
+              if (status.kind === 'waking') setState((prev) => markWaking(prev, botId));
             },
             onDone: (fullText, usage) => {
               flushPending(botId);
