@@ -50,14 +50,32 @@ Two layers, two rules — do not mix them:
   `:latest` on purpose (#247).
 
 A moved tag is not by itself a base change that helps. `node:22-slim` tracks bookworm **main**, so a
-security-only version in `bookworm-security` reaches the image only when a point release promotes it
-into main — a rebuild can be package-identical. Before pinning a new digest, read the candidate
+security-only version in `bookworm-security` reaches the **base** only when a point release promotes
+it into main — a base rebuild can be package-identical. It still leaves the **image** without
+waiting for that point release, because the `runtime` stage applies `bookworm-security` at build
+time (below). Before pinning a new digest, read the candidate
 base's **package versions**: resolve the index to its `linux/amd64` child and read
 `var/lib/dpkg/status` from the last layer that carries it (distroless has one file per package under
 `/var/lib/dpkg/status.d/`), and compare index digests to index digests, never an index to a child
 manifest. 2026-12-15: a moved `node:22-slim` tag carried Node 22.24.0 and not one package version
-change, so nothing closed; [#454](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/454)
-owns the security-refresh policy.
+change, so nothing closed.
+
+**The `runtime` stage applies the security archive at build time**
+([ADR-048](../docs/architecture/adrs/adr-048-build-time-security-updates.md)). Both service images
+run `apt-get update --error-on=any && apt-get upgrade` against the `bookworm-security` suite the
+base already configures, as root and before their `USER`, so a fixable finding in that suite
+leaves the image without waiting for a point release to promote it into main; the flag fails the
+layer when any configured index cannot be fetched, instead of warning and upgrading on stale
+lists. Both publish workflows pass `no-cache-filters: runtime` for these two roles, so every
+publish rebuilds that stage past the GitHub Actions layer cache and re-runs the transaction — the
+other stages stay cached, and a cached `runtime` layer would otherwise ship the old package set
+build after build. The base digest still pins what the base contributed; the **published digest** —
+signed and scanned — records the package set that actually shipped. Consequence to plan for: every
+publish needs builder-side egress to `deb.debian.org`/`security.debian.org`, the same commit can
+build a different package set later, and provenance is proved by the image's inventory artifact,
+not by the tag or the base digest. `tests/container-images/verify-runtime-packaging.mjs` fails a
+service Dockerfile whose `runtime` stage lost the refresh; it cannot prove the image contents —
+the Trivy scan does.
 
 Freshness is Dependabot's job: the existing `docker` entries cover every pinned directory
 ([`.github/dependabot.yml`](../.github/dependabot.yml); the fetcher recognises `Containerfile` too).
