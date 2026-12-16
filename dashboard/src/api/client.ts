@@ -279,6 +279,37 @@ export async function streamChatCompletion(
   let usage: ChatUsage | undefined;
   let buffer = '';
 
+  // Handles one raw SSE line; `true` means the stream is settled (the caller returns).
+  const handleLine = (line: string): boolean => {
+    const delta = extractDelta(line);
+    if (delta.status) {
+      if (delta.status.kind === 'error') {
+        // The proxy committed 200 and then failed the wake in-band; there will be no
+        // `[DONE]`, so waiting for one would surface an empty successful reply (ADR-049).
+        onError(
+          new ApiError(
+            503,
+            `model wake failed: ${delta.status.code ?? 'unknown'}`,
+            delta.status.code,
+          ),
+        );
+        return true;
+      }
+      onStatus?.(delta.status);
+      return false;
+    }
+    if (delta.done) {
+      onDone(fullText.join(''), usage);
+      return true;
+    }
+    if (delta.usage) usage = delta.usage;
+    if (delta.content) {
+      fullText.push(delta.content);
+      onChunk(delta.content);
+    }
+    return false;
+  };
+
   try {
     while (true) {
       const { done, value } = await reader.read();
@@ -289,37 +320,17 @@ export async function streamChatCompletion(
       buffer = rest;
 
       for (const line of events) {
-        const delta = extractDelta(line);
-        if (delta.status) {
-          if (delta.status.kind === 'error') {
-            // The proxy committed 200 and then failed the wake in-band; there will be no
-            // `[DONE]`, so waiting for one would surface an empty successful reply (ADR-049).
-            onError(
-              new ApiError(
-                503,
-                `model wake failed: ${delta.status.code ?? 'unknown'}`,
-                delta.status.code,
-              ),
-            );
-            return;
-          }
-          onStatus?.(delta.status);
-          continue;
-        }
-        if (delta.done) {
-          onDone(fullText.join(''), usage);
-          return;
-        }
-        if (delta.usage) usage = delta.usage;
-        if (delta.content) {
-          fullText.push(delta.content);
-          onChunk(delta.content);
-        }
+        if (handleLine(line)) return;
       }
     }
-    // End of body with no `data: [DONE]`: the proxy ends every failed parked stream with a
-    // `: sardeenz:error` comment (ADR-049), so an unterminated stream died mid-turn. Report a
-    // failed turn — a truncated reply must never render as a finished one.
+    // Flush the decoder and process the stream's final partial line before deciding the stream
+    // was truncated: a runner that ends with `data: [DONE]` and no trailing newline strands that
+    // frame in `buffer`, and that is a clean completion, not an unterminated stream.
+    buffer += decoder.decode();
+    if (buffer !== '' && handleLine(buffer)) return;
+    // No `data: [DONE]`: the proxy ends every failed parked stream with a `: sardeenz:error`
+    // comment (ADR-049), so an unterminated stream died mid-turn. Report a failed turn — a
+    // truncated reply must never render as a finished one.
     if (signal.aborted) return;
     onError(new ApiError(502, 'stream ended without data: [DONE]'));
   } catch (err) {
