@@ -27,7 +27,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     repoStatsUrl: 'https://api.github.com/repos/rh-aiservices-bu/school-of-sardeenz',
     maxConcurrentInferenceRequestsPerUser: 4,
     upstreamTimeoutMs: 15_000,
-    leaderRetryBudgetMs: 45_000,
+    leaderRetryBudgetMs: 50_000,
     authMode: 'none',
     adminUsername: 'admin',
     adminPassword: 'admin-secret-should-never-leak',

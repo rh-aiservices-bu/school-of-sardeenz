@@ -38,7 +38,7 @@ const mockConfig: Config = {
   inferenceUrl: 'http://inference.test',
   maxConcurrentInferenceRequestsPerUser: 4,
   upstreamTimeoutMs: 15_000,
-  leaderRetryBudgetMs: 45_000,
+  leaderRetryBudgetMs: 50_000,
   authMode: 'none',
   adminUsername: 'admin',
   adminPassword: '',
@@ -78,10 +78,11 @@ function makeNonJsonResponse(status: number): Response {
  * reachable at the TCP level but wedged. It rejects only when this client's own per-attempt
  * abort fires, which is exactly the failure the retry loop has to classify.
  */
-function hangingFetch(): typeof fetch {
+function hangingFetch(onAttempt?: () => void): typeof fetch {
   // The BFF's tsconfig lib predates ES2024, so `Promise.withResolvers` is unavailable here.
-  return (_url: unknown, init?: RequestInit) =>
-    new Promise<Response>((_resolve, reject) => {
+  return (_url: unknown, init?: RequestInit) => {
+    onAttempt?.();
+    return new Promise<Response>((_resolve, reject) => {
       const signal = init?.signal;
       if (!signal) return; // never answers
       const fail = (): void => {
@@ -94,6 +95,7 @@ function hangingFetch(): typeof fetch {
       }
       signal.addEventListener('abort', fail, { once: true });
     });
+  };
 }
 
 // Helpers to extract typed call args from fetch spy
@@ -475,6 +477,36 @@ describe('ControlPlaneClient', () => {
       });
     }
 
+    /**
+     * An answer that takes real time on the fake clock: `make` is evaluated when the request goes
+     * out and its response arrives `delayMs` later. The abort wiring mirrors `hangingFetch`, so a
+     * per-attempt timeout rejects with the client's own timer error while the answer is in flight —
+     * which is what lets a case prove that an attempt's ceiling was large enough to receive it.
+     */
+    function delayedFetch(
+      delayMs: number,
+      make: () => Response,
+      onAttempt?: () => void,
+    ): (url: unknown, init?: RequestInit) => Promise<Response> {
+      return (_url, init) => {
+        onAttempt?.();
+        const answer = make();
+        return new Promise<Response>((resolve, reject) => {
+          const signal = init?.signal;
+          const timer = setTimeout(() => resolve(answer), delayMs);
+          const fail = (): void => {
+            clearTimeout(timer);
+            reject(signal?.reason instanceof Error ? signal.reason : new Error('aborted'));
+          };
+          if (signal?.aborted) {
+            fail();
+            return;
+          }
+          signal?.addEventListener('abort', fail, { once: true });
+        });
+      };
+    }
+
     it('retries a 503 NOT_LEADER, on a fresh dispatcher', async () => {
       fetchSpy
         .mockResolvedValueOnce(notLeaderResponse())
@@ -549,7 +581,7 @@ describe('ControlPlaneClient', () => {
         const leaderClient = new ControlPlaneClient({
           ...mockConfig,
           upstreamTimeoutMs: 20_000,
-          leaderRetryBudgetMs: 45_000,
+          leaderRetryBudgetMs: 50_000,
         });
         const started = Date.now();
         // The schedule has no attempt at 30 s, so "after 30 s" means the first one past it: the
@@ -591,7 +623,7 @@ describe('ControlPlaneClient', () => {
         const leaderClient = new ControlPlaneClient({
           ...mockConfig,
           upstreamTimeoutMs: 20_000,
-          leaderRetryBudgetMs: 45_000,
+          leaderRetryBudgetMs: 50_000,
         });
         fetchSpy
           .mockResolvedValueOnce(notLeaderResponse())
@@ -612,9 +644,10 @@ describe('ControlPlaneClient', () => {
         await vi.advanceTimersByTimeAsync(45_000);
         const error = await pending;
 
-        // 37 s of delays plus the full 5 s ceiling. A 40 000 ms budget clamps this attempt to 2 s
-        // (39 s) and a 38 000 ms one to the 50 ms floor (37.05 s), so 42 s is what makes the
-        // default's size load-bearing.
+        // 37 s of delays plus the full 5 s ceiling. Any budget of 43 000 ms or more keeps that
+        // ceiling (45 000 and the 50 000 default both do); a 40 000 ms budget clamps this attempt
+        // to 2 s (39 s) and a 38 000 ms one to the 50 ms floor (37.05 s). The assertion pins the
+        // ceiling, not the default's size.
         expect(error).toMatchObject({ statusCode: 504, code: 'UPSTREAM_TIMEOUT' });
         expect(fetchSpy).toHaveBeenCalledTimes(5);
         expect(failedAt).toBe(42_000);
@@ -623,11 +656,238 @@ describe('ControlPlaneClient', () => {
       }
     });
 
-    it('returns the residual NOT_LEADER when the burst outlasts the leader budget', async () => {
+    it('reaches a leader elected at 44.5 s with the final attempt’s full ceiling', async () => {
+      vi.useFakeTimers();
+      try {
+        const leaderClient = new ControlPlaneClient({
+          ...mockConfig,
+          upstreamTimeoutMs: 20_000,
+          leaderRetryBudgetMs: 50_000,
+        });
+        const started = Date.now();
+        const starts: number[] = [];
+        // The pair stays leaderless past the schedule's last slot (37 s) and past the 40 s a hard
+        // kill can leave it; this leader is elected at 44.5 s and needs 500 ms to answer, so the
+        // final attempt must keep a real ceiling — a 50 ms one would be cut here, not answered.
+        fetchSpy.mockImplementation((url: unknown, init?: RequestInit) => {
+          const at = Date.now() - started;
+          starts.push(at);
+          if (at < 44_000) return Promise.resolve(notLeaderResponse());
+          return delayedFetch(500, () => makeFetchResponse(202, { id: RECOMMENDATION_ID }))(
+            url,
+            init,
+          );
+        });
+
+        let settledAt: number | undefined;
+        const pending = leaderClient.applyRecommendation(RECOMMENDATION_ID).then((value) => {
+          settledAt = Date.now() - started;
+          return value;
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const result = await pending;
+
+        // Five scheduled attempts, then exactly one final one: 50 000 − 5 000 − 1 000 ms.
+        expect(result.status).toBe(202);
+        expect(starts).toEqual([0, 2_000, 7_000, 17_000, 37_000, 44_000]);
+        expect(settledAt).toBeGreaterThanOrEqual(44_000);
+        expect(settledAt).toBeLessThanOrEqual(50_000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('returns the residual NOT_LEADER bound by the leader budget, after one final attempt', async () => {
+      vi.useFakeTimers();
+      try {
+        const leaderClient = new ControlPlaneClient({
+          ...mockConfig,
+          upstreamTimeoutMs: 20_000,
+          leaderRetryBudgetMs: 50_000,
+        });
+        const started = Date.now();
+        const starts: number[] = [];
+        fetchSpy.mockImplementation(() => {
+          starts.push(Date.now() - started);
+          return Promise.resolve(notLeaderResponse());
+        });
+
+        let settledAt: number | undefined;
+        const pending = leaderClient.applyRecommendation(RECOMMENDATION_ID).then((value) => {
+          settledAt = Date.now() - started;
+          return value;
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const result = await pending;
+
+        // The refusal stays the upstream envelope, machine-readable for the browser. A loop that
+        // kept retrying adds a seventh attempt; a schedule-only loop stops at the fifth (37 s).
+        expect(result).toMatchObject({ status: 503, data: { code: 'NOT_LEADER' } });
+        expect(starts).toEqual([0, 2_000, 7_000, 17_000, 37_000, 44_000]);
+        expect(settledAt).toBe(44_000);
+        expect(settledAt).toBeLessThanOrEqual(50_000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('still issues an attempt past 40 s when every refusal takes 2 s', async () => {
+      vi.useFakeTimers();
+      try {
+        const leaderClient = new ControlPlaneClient({
+          ...mockConfig,
+          upstreamTimeoutMs: 20_000,
+          leaderRetryBudgetMs: 50_000,
+        });
+        const started = Date.now();
+        const starts: number[] = [];
+        fetchSpy.mockImplementation(
+          delayedFetch(2_000, notLeaderResponse, () => {
+            starts.push(Date.now() - started);
+          }),
+        );
+
+        let settledAt: number | undefined;
+        const pending = leaderClient.applyRecommendation(RECOMMENDATION_ID).then((value) => {
+          settledAt = Date.now() - started;
+          return value;
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const result = await pending;
+
+        // Four 2 s refusals leave 25 s spent, where the 20 s delay still fits a 50 s budget but
+        // not a 45 s one: the fifth attempt goes out at 45 s — past the 40 s hard-kill bound — and
+        // the 3 s left after it cannot fund a final attempt with a full ceiling.
+        expect(starts).toEqual([0, 4_000, 11_000, 23_000, 45_000]);
+        expect(result).toMatchObject({ status: 503, data: { code: 'NOT_LEADER' } });
+        expect(settledAt).toBe(47_000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('times out a hung final attempt inside the leader budget', async () => {
+      vi.useFakeTimers();
+      try {
+        const leaderClient = new ControlPlaneClient({
+          ...mockConfig,
+          upstreamTimeoutMs: 20_000,
+          leaderRetryBudgetMs: 50_000,
+        });
+        const started = Date.now();
+        let finalStart: number | undefined;
+        fetchSpy
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockImplementation(
+            hangingFetch(() => {
+              finalStart = Date.now() - started;
+            }),
+          );
+
+        let failedAt: number | undefined;
+        const pending = leaderClient.applyRecommendation(RECOMMENDATION_ID).then(
+          () => undefined,
+          (error: unknown) => {
+            failedAt = Date.now() - started;
+            return error;
+          },
+        );
+        await vi.advanceTimersByTimeAsync(60_000);
+        const error = await pending;
+
+        // The final attempt starts at 44 s and burns the whole 5 s ceiling, which is the point:
+        // a floor-ceiling attempt would have timed out 50 ms after it went out.
+        expect(error).toMatchObject({ statusCode: 504, code: 'UPSTREAM_TIMEOUT' });
+        expect(fetchSpy).toHaveBeenCalledTimes(6);
+        expect(finalStart).toBe(44_000);
+        expect(failedAt).toBe(49_000);
+        expect((failedAt ?? 0) - (finalStart ?? 0)).toBe(CONTROL_PLANE_RETRY_PER_ATTEMPT_MS);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('gives no final attempt to a gateway failure on the same opted-in call', async () => {
+      vi.useFakeTimers();
+      try {
+        const leaderClient = new ControlPlaneClient({
+          ...mockConfig,
+          upstreamTimeoutMs: 20_000,
+          leaderRetryBudgetMs: 50_000,
+        });
+        fetchSpy
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(makeFetchResponse(502, { error: 'bad gateway' }))
+          .mockResolvedValue(makeFetchResponse(202, { id: RECOMMENDATION_ID }));
+
+        const started = Date.now();
+        let settledAt: number | undefined;
+        const pending = leaderClient.applyRecommendation(RECOMMENDATION_ID).then((value) => {
+          settledAt = Date.now() - started;
+          return value;
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const result = await pending;
+
+        // The fourth attempt is a gateway failure, judged against the 20 s budget: the 20 s delay
+        // does not fit at 17 s and only 3 s of that budget remain, so the stub's 202 is never
+        // consumed. This pins the class-gated *delay admission*; the final branch needs a full
+        // ceiling plus margin left, which is the case below.
+        expect(result).toMatchObject({ status: 502 });
+        expect(fetchSpy).toHaveBeenCalledTimes(4);
+        expect(settledAt).toBe(17_000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('gives no final attempt to a gateway failure while the hard budget still has room', async () => {
       vi.useFakeTimers();
       try {
         const leaderClient = new ControlPlaneClient(
-          { ...mockConfig, upstreamTimeoutMs: 20_000, leaderRetryBudgetMs: 45_000 },
+          { ...mockConfig, upstreamTimeoutMs: 20_000, leaderRetryBudgetMs: 50_000 },
+          { delaysMs: [2000, 5000] },
+        );
+        // Two refusals exhaust this short schedule at 7 s, where the 20 s hard budget still has
+        // 13 s — 7 s more than the 5 s ceiling plus margin a final attempt needs. The third
+        // attempt is a gateway failure, so only its class keeps the loop from taking that room.
+        fetchSpy
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(makeFetchResponse(502, { error: 'bad gateway' }))
+          .mockResolvedValue(makeFetchResponse(202, { id: RECOMMENDATION_ID }));
+
+        const started = Date.now();
+        let settledAt: number | undefined;
+        const pending = leaderClient.applyRecommendation(RECOMMENDATION_ID).then((value) => {
+          settledAt = Date.now() - started;
+          return value;
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const result = await pending;
+
+        // Exactly the three attempts the schedule allows: a class-blind final branch would sleep
+        // 13 000 − 6 000 = 7 000 ms more and consume the 202 at 14 000 ms, still inside 20 000.
+        expect(result).toMatchObject({ status: 502 });
+        expect(fetchSpy).toHaveBeenCalledTimes(3);
+        expect(settledAt).toBe(7_000);
+        expect(settledAt).toBeLessThanOrEqual(20_000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('returns the residual NOT_LEADER when a scheduled delay no longer fits the budget', async () => {
+      vi.useFakeTimers();
+      try {
+        const leaderClient = new ControlPlaneClient(
+          { ...mockConfig, upstreamTimeoutMs: 20_000, leaderRetryBudgetMs: 50_000 },
           { delaysMs: [2000, 5000, 10000, 20000, 30000] },
         );
         fetchSpy.mockImplementation(() => Promise.resolve(notLeaderResponse()));
@@ -641,11 +901,12 @@ describe('ControlPlaneClient', () => {
         await vi.advanceTimersByTimeAsync(60_000);
         const result = await pending;
 
-        // An unbounded leader deadline would take the 30 s delay and issue a sixth attempt at
-        // 67 s; the refusal stays the upstream envelope, machine-readable for the browser.
+        // A 30 s delay does not fit the 13 s left at 37 s, so it is not taken: the final attempt is
+        // issued at 44 s instead and its refusal stays the upstream envelope, machine-readable for
+        // the browser.
         expect(result).toMatchObject({ status: 503, data: { code: 'NOT_LEADER' } });
-        expect(fetchSpy).toHaveBeenCalledTimes(5);
-        expect(settledAt).toBe(37_000);
+        expect(fetchSpy).toHaveBeenCalledTimes(6);
+        expect(settledAt).toBe(44_000);
       } finally {
         vi.useRealTimers();
       }
@@ -655,7 +916,7 @@ describe('ControlPlaneClient', () => {
       vi.useFakeTimers();
       try {
         const leaderClient = new ControlPlaneClient(
-          { ...mockConfig, upstreamTimeoutMs: 20_000, leaderRetryBudgetMs: 45_000 },
+          { ...mockConfig, upstreamTimeoutMs: 20_000, leaderRetryBudgetMs: 50_000 },
           { delaysMs: [2000, 5000, 10000, 5000, 5000] },
         );
         fetchSpy

@@ -78,9 +78,9 @@ test.describe('Rebalancing', () => {
   /**
    * The BFF's retry, not the browser's: a single-shot `NOT_LEADER` refusal from the follower must
    * never reach the operator, and the injected refusal does not mutate the record, so `Applying` is
-   * reachable only through the retried call. This pins the user-visible behaviour only — the 45 s
-   * window itself is a 37 s fake-clock unit case (`server/__tests__/clients/control-plane.test.ts`);
-   * a 42 s Playwright wait would not be a gate.
+   * reachable only through the retried call. This pins the user-visible behaviour only — the 50 s
+   * window itself is a fake-clock unit case (`server/__tests__/clients/control-plane.test.ts`);
+   * a real 44 s Playwright wait would not be a gate.
    */
   test("a follower's refusal then success never reaches the operator", async ({
     page,
@@ -108,18 +108,11 @@ test.describe('Rebalancing', () => {
 
     await expect(page.getByText('Applying', { exact: true })).toBeVisible();
     await expect(page.getByText(/No control-plane leader/)).toHaveCount(0);
-    // One browser request: the retry belongs to the BFF. The count is re-read after a settling
-    // window instead of once, so a late UI-side re-issue fails here instead of escaping a
-    // one-shot assertion taken the instant the row painted `Applying`.
-    await expect
-      .poll(
-        async () => {
-          await page.waitForTimeout(1_000);
-          return applyRequests.length;
-        },
-        { timeout: 3_000, message: 'exactly one browser apply request' },
-      )
-      .toBe(1);
+    // One browser request: the retry belongs to the BFF. The settling window is waited out once and
+    // is longer than the loop's first retry delay (2 s), so a UI-side re-issue anywhere inside the
+    // retried call fails here instead of escaping a poll that matches on its first sample.
+    await page.waitForTimeout(2_500);
+    expect(applyRequests).toHaveLength(1);
   });
 
   test('a 409 on apply is shown inline and the list refetches', async ({

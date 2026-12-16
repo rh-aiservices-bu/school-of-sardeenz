@@ -32,10 +32,17 @@ export interface Config {
    *  awaits before replying. A caller timeout equal to the operation it drives aborts every
    *  slow-but-valid run at the boundary: the control plane finishes, the BFF has already 504'd. */
   readonly upstreamTimeoutMs: number;
-  /** Leader-refusal retry budget for the leader-gated rebalancing mutations (ms; #447, ADR-037).
-   *  Recommended value: at least the control plane's leaderless upper bound (30 s lease + one 10 s
-   *  renew tick) plus one 5 s attempt. Nothing enforces that lower bound — any positive integer
-   *  loads; the one enforced rule is the effective value's `max(upstreamTimeoutMs, this)`. */
+  /** Leader-refusal retry budget for the leader-gated rebalancing mutations (ms; #447, ADR-037). On
+   *  those two calls a `not-leader` refusal is retried until this budget is nearly spent — the shared
+   *  schedule's attempts at 0/2/7/17/37 s and then a final attempt at ≈budget − 6 s (44 s at the
+   *  default) that keeps its full 5 s ceiling — so the total wait is bounded by this value (49 s at
+   *  the default); every other call and every other retry class keeps `upstreamTimeoutMs`, and each
+   *  attempt's ceiling is the smaller of 5 s and the remaining budget less a 1 s safety margin,
+   *  floored at 50 ms. Recommended value: at least the control plane's leaderless upper bound (30 s
+   *  lease + one 10 s renew tick) plus one 5 s attempt, with enough slack that the final attempt
+   *  starts after the bound; the ingress read timeout in front of the BFF must exceed it. Nothing
+   *  enforces either bound — any positive integer loads; the one enforced rule is the effective
+   *  value's `max(upstreamTimeoutMs, this)`. */
   readonly leaderRetryBudgetMs: number;
   readonly authMode: AuthMode;
   readonly adminUsername: string;
@@ -128,7 +135,7 @@ export function loadConfig(): Config {
       4,
     ),
     upstreamTimeoutMs: positiveSafeIntegerEnv('SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS', 20_000),
-    leaderRetryBudgetMs: positiveSafeIntegerEnv('SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS', 45_000),
+    leaderRetryBudgetMs: positiveSafeIntegerEnv('SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS', 50_000),
     authMode,
     adminUsername: optionalEnv('ADMIN_USERNAME', 'admin'),
     adminPassword: optionalEnv('ADMIN_PASSWORD', ''),

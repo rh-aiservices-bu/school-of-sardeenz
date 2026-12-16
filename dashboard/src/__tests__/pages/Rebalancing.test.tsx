@@ -484,7 +484,8 @@ describe('Rebalancing page', () => {
       name: 'Move instance',
     });
 
-    // The 5–42 s retry window belongs to the BFF, so the browser must not arm a timer of its own.
+    // The whole multi-attempt window (≈44 s at the defaults) belongs to the BFF, so the browser
+    // must not arm a timer of its own.
     // Fake timers start before the click (a UI-side timeout would be scheduled there), then the
     // clock jumps past any plausible UI timeout while the mock is still pending: a regression that
     // re-enabled the confirm, or failed the action, on a timer is what this kills.

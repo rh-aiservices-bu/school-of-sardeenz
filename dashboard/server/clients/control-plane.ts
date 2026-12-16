@@ -28,22 +28,36 @@ export interface TextResponse {
  * burn the attempt budget inside a leaderless window.
  *
  * This schedule is written once per language and mirrored in the proxy's wake trigger (ADR-037):
- * five attempts, the first immediate, then these delays (attempts at 0, 2, 7, 17 and 37 s). The
+ * the first attempt is immediate, then these delays (attempts at 0, 2, 7, 17 and 37 s). The
  * **delays** stay a code constant on purpose — no environment variable and no shared module across
  * the two components; the **budget** they are admitted against is a knob:
  * `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS` for every call, and `SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS` for
  * the `not-leader` class on the two leader-gated rebalancing mutations (#447).
  *
- * The costs of that split are deliberate, not accidents: a leader-gated call can wait up to 42 s
- * (37 s of delays plus the last attempt's 5 s ceiling) before a residual `NOT_LEADER` reaches the
- * browser, which is why the failed-action alert offers Retry. A hung upstream on those two routes
- * surfaces `504 UPSTREAM_TIMEOUT` at ≤22 s when it hangs from the first attempt (instead of
- * ≤19 s), and at 42 s when only the fifth attempt hangs after four instant refusals: that attempt
- * is admitted late, gets its full ceiling, and its timeout still exhausts the class-gated budget,
- * so the retry class is unchanged — only the per-attempt ceiling of an attempt admitted late
- * grows. Five attempts instead of four also lower "every attempt landed on the follower" from
- * 1/16 to 1/32 under independent per-connection balancing, which narrows unlucky balancing but
- * cannot remove it. ADR-037 decision 4 carries the per-client numbers.
+ * The schedule alone cannot cover the window it exists for: its last attempt lands at 37 s, while
+ * a hard kill leaves the pair leaderless for up to 40 s (30 s lease + one 10 s renew tick), and a
+ * slow earlier attempt pushes the last scheduled attempt so late that no final attempt with a full
+ * ceiling fits after it. So on a leader-gated call a `not-leader`
+ * refusal is retried until the leader budget is nearly spent: every scheduled delay that still
+ * fits is used, and then one final attempt is issued as late as the budget allows **while keeping
+ * a full per-attempt ceiling** — a floor-ceiling attempt would be cut short by this client's own
+ * timer instead of letting an elected leader answer. Concretely, it starts
+ * `CONTROL_PLANE_RETRY_PER_ATTEMPT_MS` plus `RETRY_BUDGET_MARGIN_MS` before the deadline: 44 s at
+ * the 50 s default, past the 40 s leaderless bound, with its 5 s ceiling intact, so a leader
+ * elected at 44.5 s is still hit and can answer. That final attempt is the last one — a second
+ * refusal is the residual `NOT_LEADER` the browser sees — and the total wait on those two calls is
+ * bounded by the leader budget (49 s at the default).
+ *
+ * The costs of that split are deliberate, not accidents. Each attempt's ceiling is the smaller of
+ * 5 s and the remaining budget, less the 1 s safety margin and floored at 50 ms; the final attempt
+ * is only admitted when a full ceiling plus the margin still fits, so it never runs on that floor.
+ * A hung upstream that hangs from the first attempt surfaces `504 UPSTREAM_TIMEOUT` at ≤22 s
+ * instead of ≤19 s. The retry class is unchanged: only `not-leader` may spend the leader budget,
+ * while a transport failure, `502` or `504` on the same opted-in call still exhausts at
+ * `upstreamTimeoutMs`. Six attempts instead of four also lower "every attempt landed on the
+ * follower" from 1/16 to 1/64 under independent per-connection balancing, which narrows unlucky
+ * balancing but cannot remove it. ADR-037 decision 4 carries the per-client numbers and the
+ * requirement that the ingress read timeout in front of the BFF exceed this budget.
  */
 export const CONTROL_PLANE_RETRY_DELAYS_MS: readonly number[] = [2000, 5000, 10000, 20000];
 
@@ -265,7 +279,7 @@ export class ControlPlaneClient {
    * and every attempt goes out on its own dispatcher so no keep-alive socket to a dead leader can
    * be reused. Every retry is clamped to the caller's `upstreamTimeoutMs` budget except the
    * `not-leader` widening described below (the leader budget on a leader-gated call); a delay that
-   * does not fit stops the loop, which then returns the last upstream answer unchanged (so a
+   * does not fit ends the schedule, which then returns the last upstream answer unchanged (so a
    * residual `NOT_LEADER` still reaches the browser machine-readable) or throws the terminal
    * `504 UPSTREAM_TIMEOUT` / `502 UPSTREAM_ERROR` for a failure that produced no answer.
    *
@@ -274,7 +288,8 @@ export class ControlPlaneClient {
    * attempt counts as a retryable transport failure.
    *
    * A leader-gated call (`leaderGated`) additionally lets a `not-leader` failure spend the leader
-   * budget (#447); a transport failure, a 502/504 and every other class still exhaust at
+   * budget (#447), and once its schedule is spent that class gets one final attempt as late as the
+   * budget allows; a transport failure, a 502/504 and every other class still exhaust at
    * `upstreamTimeoutMs`.
    */
   async request(
@@ -343,9 +358,12 @@ export class ControlPlaneClient {
     const started = Date.now();
     const hardDeadline = started + this.upstreamTimeoutMs;
     const leaderDeadline = started + this.leaderBudgetMs;
-    // The per-attempt ceiling belongs to the call, not to the failure class: an attempt admitted
-    // late on an opted-in call still gets its full 5 s. Only the retry *admission* below is gated.
+    // The per-attempt ceiling belongs to the call, not to the failure class: every attempt is
+    // clamped against this call's deadline. Only the retry *admission* below is class-gated.
     const attemptDeadline = leaderGated ? leaderDeadline : hardDeadline;
+    // One final attempt per call: the schedule's last slot is inside the leaderless window, not
+    // past it, so a `not-leader` refusal needs a later attempt that the schedule cannot provide.
+    let finalAttemptUsed = false;
     for (let attemptNo = 1; ; attemptNo++) {
       if (signal?.aborted) {
         // The caller gave up between attempts: keep today's classification instead of issuing a
@@ -357,17 +375,36 @@ export class ControlPlaneClient {
       const outcome = await attempt(attemptDeadline - Date.now());
       if (outcome.kind === 'response') return outcome.result;
 
-      // The schedule doubles as the attempt counter: one delay per retry, so `len + 1` attempts.
-      const delay = this.retryDelaysMs[attemptNo - 1];
-      if (delay === undefined) return this.exhaust(outcome.retry);
       // Only a `not-leader` refusal claimed nothing, so only it may spend the leader budget;
       // every other class on the same opted-in call is judged against the original budget.
       const retryDeadline =
         leaderGated && outcome.retry.class === 'not-leader' ? leaderDeadline : hardDeadline;
-      if (retryDeadline - Date.now() < delay + RETRY_BUDGET_MARGIN_MS) {
-        return this.exhaust(outcome.retry);
+      // The schedule doubles as the attempt counter: one delay per retry, so `len + 1` attempts.
+      const delay = this.retryDelaysMs[attemptNo - 1];
+      if (delay !== undefined && retryDeadline - Date.now() >= delay + RETRY_BUDGET_MARGIN_MS) {
+        await delayMs(delay);
+        continue;
       }
-      await delayMs(delay);
+      // The schedule is spent, or its next delay no longer fits. For a leader-gated `not-leader`
+      // refusal that is not yet the end: the schedule's last attempt lands at 37 s, inside the
+      // 40 s a hard kill can leave the pair leaderless, so one final attempt is issued as late as
+      // the budget allows **while keeping a full per-attempt ceiling** — an attempt left with a
+      // floor ceiling would be cut short by this client's own timer, so it could never receive a
+      // leader's answer. The attempt is then the last one (`finalAttemptUsed`); at the defaults it
+      // starts at 44 s with its full 5 s.
+      const remaining = retryDeadline - Date.now();
+      const finalCeiling = this.retryPerAttemptMs;
+      if (
+        !finalAttemptUsed &&
+        leaderGated &&
+        outcome.retry.class === 'not-leader' &&
+        remaining >= finalCeiling + RETRY_BUDGET_MARGIN_MS
+      ) {
+        finalAttemptUsed = true;
+        await delayMs(remaining - finalCeiling - RETRY_BUDGET_MARGIN_MS);
+        continue;
+      }
+      return this.exhaust(outcome.retry);
     }
   }
 

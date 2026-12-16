@@ -28,7 +28,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     inferenceUrl: 'http://localhost:8080',
     maxConcurrentInferenceRequestsPerUser: 4,
     upstreamTimeoutMs: 15_000,
-    leaderRetryBudgetMs: 45_000,
+    leaderRetryBudgetMs: 50_000,
     authMode: 'none',
     adminUsername: 'admin',
     adminPassword: '',
@@ -420,8 +420,8 @@ describe('loadConfig auth defaults', () => {
     },
   );
 
-  it('defaults the leader retry budget to 45000', () => {
-    expect(loadConfig().leaderRetryBudgetMs).toBe(45_000);
+  it('defaults the leader retry budget to 50000', () => {
+    expect(loadConfig().leaderRetryBudgetMs).toBe(50_000);
   });
 
   it('reads a valid leader retry budget from the environment', () => {
@@ -501,11 +501,11 @@ describe('loadConfig control-plane TLS', () => {
 
   it('effectiveLeaderRetryBudgetMs clamps to the larger value', () => {
     expect(
-      effectiveLeaderRetryBudgetMs({ upstreamTimeoutMs: 20_000, leaderRetryBudgetMs: 45_000 }),
-    ).toBe(45_000);
+      effectiveLeaderRetryBudgetMs({ upstreamTimeoutMs: 20_000, leaderRetryBudgetMs: 50_000 }),
+    ).toBe(50_000);
     // A misconfiguration can only lengthen these two mutations, never shorten them.
     expect(
-      effectiveLeaderRetryBudgetMs({ upstreamTimeoutMs: 60_000, leaderRetryBudgetMs: 45_000 }),
+      effectiveLeaderRetryBudgetMs({ upstreamTimeoutMs: 60_000, leaderRetryBudgetMs: 50_000 }),
     ).toBe(60_000);
   });
 });
