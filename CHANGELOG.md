@@ -239,17 +239,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **A leader refusal no longer reaches the operator on the two leader-gated rebalancing mutations
-  (#447, ADR-037 amendment).** The BFF gives the `not-leader` retry class its own budget
+- **A transient leader refusal no longer reaches the operator on the two leader-gated rebalancing
+  mutations (#447, ADR-037 amendment).** The BFF gives the `not-leader` retry class its own budget
   (`SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS`, default 50 000 ms; still `max`-clamped against
   `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS`) on apply and dismiss only, so the scheduled attempts at
   0/2/7/17/37 s are admitted instead of stopping at 17 s, and when the schedule is spent or its
   next delay no longer fits, a `not-leader` refusal gets one clamped final attempt
   inside whatever budget remains (44 s with a full 5 s when the schedule ends at 37 s, ~4.75 s for a
   refusal at 44.25 s), so the total wait never exceeds the leader budget (50 s by default) and each
-  attempt's ceiling is `max(50 ms, min(5 s, remaining − 1 s))`. The
-  row stays pending for the whole window, and the residual alert offers **Retry**, which re-issues
-  the same mutation — a lost race degrades to the existing `409 recommendation-not-proposed`
+  attempt's ceiling is `max(50 ms, min(5 s, remaining − 1 s))`. The row stays pending for the whole
+  window; a refusal the loop still ends on (the budget spent, or a final attempt cut off by its own
+  ceiling) reaches the operator as the residual alert, which offers **Retry**; Retry re-issues
+  the same mutation, so a lost race degrades to the existing `409 recommendation-not-proposed`
   warning. Every other route and every other retry class keeps the 20 s upstream budget; the
   proxy's wake client is unchanged (its 120 s parking budget already covers the window and needs
   no final attempt).
