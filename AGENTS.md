@@ -110,13 +110,13 @@ and its image/supply-chain half (#266 via #316, #267 via #318) plus the M19 docs
 via #319, #248 via #320, #268 via #273). M28 "Backlog" is implemented on `milestone/m28-backlog` and
 merged to `dev` as `033a85a` (PR #407): #403 reaps the instances and ledger rows of a worker _proven_ absent from the pool and
 from consecutive completed `info`-key scans (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`; ADR-043/ADR-044),
-while #351 (the Node 22.24.0 base roll shipped in M30; the `libpam` alerts stay upstream-blocked),
-#352 (distroless base blocked upstream) and #356 (accepted-risk CVE re-triage, kept open as the
-revisit trigger) stay open; #315 (cluster-only SCC evaluation) closed via #412. **M30 "Base-image
+while #351 (the Node 22.24.0 base roll shipped in M30) closed in M35 on the published `libpam`
+evidence, and #352 (distroless base blocked upstream) and #356 (accepted-risk CVE re-triage, kept
+open as the revisit trigger) stay open; #315 (cluster-only SCC evaluation) closed via #412. **M30 "Base-image
 pin and CVE re-triage sweep"** is merged to `dev` as `9c1c4a4` (PR #455): the shared `node:22-slim`
 pin moved to Node 22.24.0 on a package-identical base, so it closed zero findings (publish run
-`49621887359` scanned to the same fixable set), and the images' 51 fixable findings each are #454 (milestone
-**M35**). M29 "Automatic GPU Rebalancing" (#415–#424) is merged to `dev` as `e112ca1` (PR #431) with
+`49621887359` scanned to the same fixable set), and the images' 51 fixable findings each were #454
+(milestone **M35**, delivered below). M29 "Automatic GPU Rebalancing" (#415–#424) is merged to `dev` as `e112ca1` (PR #431) with
 [ADR-045](docs/architecture/adrs/adr-045-pressure-driven-automatic-moves.md) accepted: a leader-only
 rebalancer relieves measured memory pressure on a shared GPU by moving one model with the existing move
 transaction — a runtime mode `off`/`advisory`/`automatic` (default `off`), never a stop or eviction
@@ -125,11 +125,18 @@ by #424, GPU cluster gate owner-run, pending. **M31 "Control-plane correctness a
 merged to `dev` as `2d0108e` (PR #459): the migration runner applies a file whose version is missing
 below the highest recorded one (#428), parser-rejected request bodies answer their own 4xx status in
 the project envelope (#426), and the 10 001-entry weights-extract test declares a 30-second timeout
-(#427). Next: **M35** (#454: apply Debian security updates in the platform images), then M32 → M33 →
-M34 in that order (M32 and M33 both edit `reconciliation.ts` and must not run concurrently); the
-three image issues stay open as re-entry triggers (#351's `libpam`
-criterion, #352's distroless base, #356's accepted-risk row), plus the vLLM/MLServer SIF republishes
-and the cluster-gated proofs recorded in [`docs/project/status.md`](docs/project/status.md).
+(#427). **M35 "Base-image security refresh"** merged to `dev` as `012b085` (PR #463) and is
+published, promoted to `latest` and runtime-smoked: both Debian service images apply
+`bookworm-security` at build time in their `runtime` stage (`apt-get update --error-on=any`, a
+blanket `upgrade`, then the purge), the two publish workflows pass `no-cache-filters: runtime` so the
+refresh re-runs on every publish rather than being served from the layer cache, and
+[ADR-048](docs/architecture/adrs/adr-048-build-time-security-updates.md) amends ADR-030's provenance
+claim — the 51 fixable Debian findings per image are zero, and #351 closed on the published
+`libpam 1.5.2-6+deb12u3`. Next: **M32 → M33 → M34** in that order (M32 and M33 both edit
+`reconciliation.ts` and must not run concurrently); #352 (distroless base) and #356 (accepted-risk
+CVE row) stay open as re-entry triggers, joined by #461 (guard the workflows' cache bypass) and #462
+(npm `semver` advisory), plus the vLLM/MLServer SIF republishes and the cluster-gated proofs recorded
+in [`docs/project/status.md`](docs/project/status.md).
 Details and history: [`docs/project/status.md`](docs/project/status.md); full plan:
 [`docs/project/overall-plan.md`](docs/project/overall-plan.md).
 
