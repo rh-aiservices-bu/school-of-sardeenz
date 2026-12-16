@@ -78,10 +78,12 @@ jobs:
             context: .
             file: ./containers/control-plane/Dockerfile
             repository: sardeenz-control-plane
+            noCacheFilters: runtime
           - role: dashboard
             context: .
             file: ./containers/dashboard/Dockerfile
             repository: sardeenz-dashboard
+            noCacheFilters: runtime
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -111,6 +113,10 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           platforms: linux/amd64
           push: true
+          # ADR-048: the `runtime` stage re-runs the Debian security transaction on every publish,
+          # so new archive uploads reach the image instead of being served from the layer cache.
+          # Roles without a matrix value pass an empty list — no flag, unchanged behaviour.
+          no-cache-filters: ${{ matrix.noCacheFilters }}
           cache-from: type=gha,scope=publish-${{ matrix.role }}
           cache-to: type=gha,mode=max,scope=publish-${{ matrix.role }},ignore-error=true
 

@@ -12,6 +12,8 @@ Amended by [ADR-036](adr-036-fixable-only-code-scanning.md): decision 2's code-s
 filtered to findings that have an upstream fix; the unfiltered all-severity scan of the same digest
 is uploaded as a workflow artifact. Decision 2's gate, decisions 3–5 and `.trivyignore.yaml`'s role
 are unchanged.
+Amended by [ADR-048](adr-048-build-time-security-updates.md): the digest pins the base; the image's
+package set is the base plus the configured archives at build time; decisions 2–9 are unchanged.
 
 ## Context
 
@@ -37,7 +39,10 @@ Four facts shape this decision:
    exempt. Freshness is Dependabot's (existing `docker` entries); the manual-bump exceptions with
    no entry by decision are `vllm/0.21.0` (the catalog is retiring it) and `vllm/0.24.0` (the
    runner entries track the catalog's current versions per #233), plus the shared `node:22-slim`
-   digest in two Dockerfiles.
+   digest in two Dockerfiles. The digest pins what the base contributed, not the final package set:
+   the `runtime` stage applies the configured security archive at build time
+   ([ADR-048](adr-048-build-time-security-updates.md)), and the published digest — scanned and
+   signed — is the record of the set that shipped.
 2. **Every platform image is scanned post-push, by digest, with Trivy** (`--platform linux/amd64`
    because the digest is an index). A **CRITICAL** finding with a fix **fails the publish**
    (`severity: CRITICAL`, `ignore-unfixed: true`, `exit-code: 1`). CRITICAL-unfixed and **HIGH** are
@@ -102,7 +107,9 @@ Four facts shape this decision:
 
 ## Consequences
 
-- **Positive:** the seven movable bases are frozen per digest and the gate names them; a compromised
+- **Positive:** the seven movable bases are frozen per digest and the gate names them — the _bases_
+  are frozen; the installed package set is not, because ADR-048 moves the distribution's security
+  updates in at build time and the published digest records the result; a compromised
   or retagged base cannot silently enter a rebuild, and a worker publish refuses a base this
   repository did not sign on `dev`; the deployable tag never points at an image that failed the gate
   or lacks a signature; an operator can prove provenance without a shared secret; findings surface
@@ -119,7 +126,8 @@ Four facts shape this decision:
 
 - SIF signing (apptainer keypair, ADR-017).
 - Cosign verification of a SIF's source image (#138).
-- Base-refresh automation beyond Dependabot.
+- Base-refresh automation beyond Dependabot and the `runtime` stage's build-time security upgrade
+  (ADR-048).
 - SBOM generation/Grype.
 - Signature enforcement at Kubernetes admission (that is the overlay pin + cluster policy,
   #247/#235-slim).

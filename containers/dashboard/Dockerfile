@@ -64,6 +64,13 @@ RUN rm -rf /usr/local/lib/node_modules/npm \
            /usr/local/lib/node_modules/corepack \
            /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
 
+# Debian security updates (ADR-048) — same idiom as the control-plane image. The dashboard image has
+# no other apt layer. Must run as root, before USER.
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
 RUN addgroup --system --gid 1001 sardeenz && \
     adduser --system --uid 1001 --ingroup sardeenz sardeenz
 

@@ -2340,6 +2340,28 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   `--sign`, `--builder-image`, `--namespace` and `--no-follow` cover the rest. Tests in
   `tests/deployment/test-publish-runner-sif.sh` run with a fake `oc` (no cluster, no network).
 
+### Security
+
+- **Both service images apply Debian security updates when they are built (#454).** The
+  `sardeenz-control-plane` and `sardeenz-dashboard` images now run one `apt-get upgrade` in their
+  `runtime` stage, as root and before their `USER`, against the `bookworm-security` suite the pinned
+  `node:22-slim` base already configures — the baseline inventory carried **51 fixable findings per
+  image** (16 HIGH / 25 MEDIUM / 10 LOW) on five package families the archive already fixes, which a
+  base bump cannot deliver (the M30 bump moved no package version), so the next published
+  inventories are expected to read 0 fixable rows. The base digest is unchanged; the upgrade passes
+  `--force-confdef --force-confold` with an inline `DEBIAN_FRONTEND=noninteractive`
+  because the move set carries conffiles and debconf postinsts, chains with `&&` only, and purges the
+  apt cache and lists. Never `dist-upgrade`.
+  [ADR-048](docs/architecture/adrs/adr-048-build-time-security-updates.md) amends ADR-030's
+  provenance statement: the digest pins the base, the published digest records the package set that
+  shipped. `tests/container-images/verify-runtime-packaging.mjs` asserts the refresh idiom — inline
+  frontend, both dpkg options, upgrade before any install, before the effective `USER` — with two
+  positive and seven negative fixtures. Both publish workflows pass `no-cache-filters: runtime` for
+  the two service roles, so every publish re-runs the `runtime` stage — the apt transaction and the
+  instructions after it, with the earlier stages cached — instead of being served from the layer
+  cache. ADR-048 also amends ADR-030 beyond its text: decision 1 pinned the `FROM` digests and was
+  silent on build inputs, and the Non-goals line left base-refresh automation to Dependabot.
+
 ## [0.2.1] - 2026-10-29
 
 Records what had accumulated in `[Unreleased]` when the application version was bumped to 0.2.1
