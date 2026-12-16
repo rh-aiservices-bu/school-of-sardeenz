@@ -6,6 +6,11 @@ Accepted. Implements [#329](https://github.com/rh-aiservices-bu/school-of-sardee
 (M23). Implements the control-plane standby of
 [ADR-007](adr-007-redundancy-and-scaling.md) and narrows how a standby's mutations are routed.
 
+Amended 2026-12-16
+([#447](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/447)) — decision 4 and the
+BFF consequence: the `NOT_LEADER` retry class gets its own budget on the two leader-gated
+rebalancing mutations; the proxy is unchanged.
+
 ## Context
 
 A Kubernetes Lease makes exactly one control-plane replica able to act: reconciliation, deploys,
@@ -50,12 +55,20 @@ pool, so a retry could reuse the dead leader's socket, and neither retried at al
    **fresh connection** (proxy: `pool_max_idle_per_host(0)`; BFF: a new undici `Agent` per
    attempt, closed after the body is read), with a per-attempt timeout of `min(5 s, remaining
 budget)` and the shared schedule `0/2/5/10/20 s` — five attempts, the first immediate —
-   clamped to the budget the caller already had (proxy: the parking timeout; BFF:
-   `upstreamTimeoutMs`). The schedule applies to **every** retryable class, `NOT_LEADER`
-   included: a leaderless pair answers `NOT_LEADER` until the survivor acquires the Lease, so a
-   zero-delay retry would spend the whole attempt budget inside the leaderless window. A retry
-   only starts when the next delay still fits the caller's budget; otherwise the loop stops and
-   returns the last error or upstream answer, so an exhausted budget is a fast fail.
+   clamped to the budget the caller already had — the proxy's parking timeout, and on the BFF
+   `upstreamTimeoutMs` **except** the two leader-gated rebalancing mutations (apply, dismiss),
+   which use `SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS` (default 45 000 ms: the 40 s leaderless bound
+   plus one 5 s attempt, `max`-clamped against `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS` so a
+   misconfiguration can only lengthen them). The class split matters as much as the route split:
+   on those two routes a `NOT_LEADER` refusal may extend to the leader budget, while a transport
+   failure, 502 or 504 still exhausts at `upstreamTimeoutMs`; and the per-attempt ceiling is
+   measured against the deadline the attempt belongs to, so an attempt admitted late on an
+   opted-in call still gets its 5 s. The schedule applies to **every** retryable class,
+   `NOT_LEADER` included: a leaderless pair answers `NOT_LEADER` until the survivor acquires the
+   Lease, so a zero-delay retry would spend the whole attempt budget inside the leaderless
+   window. A retry only starts when the next delay still fits the class-appropriate budget;
+   otherwise the loop stops and returns the last error or upstream answer, so an exhausted budget
+   is a fast fail.
 5. **The proxy keeps the parked herd in flight across attempts.** The retry loop lives inside
    `WakeTriggerClient::trigger_wake`, between the `pending_wakes` insert and the success/failure
    branch, so piggybacked parkers never receive `Failed` from a follower's refusal; the #245
@@ -75,8 +88,16 @@ budget)` and the shared schedule `0/2/5/10/20 s` — five attempts, the first im
   fire one trigger each (`manager.rs` herd suppression), so this is per herd, not per request.
 - A hard kill leaves up to `leaseDurationMs` (30 s) of leaderless window plus up to one renew
   interval (10 s) to acquire the Lease. During it, leader-gated mutations answer 503 and the
-  clients retry (attempts at 0, 2, 7, 17 and 37 s, the last one still in flight past 42 s);
-  inference to ACTIVE models is unaffected because it does not go through the control plane.
+  clients retry — with the numbers each client actually runs. The BFF's `upstreamTimeoutMs`
+  default of 20 s admits attempts at 0, 2, 7 and 17 s only: the fifth needs 38 000 ms of deadline
+  at t = 17 s (43 000 ms for its full 5 s ceiling), which is the gap #447 closed. The two
+  leader-gated rebalancing mutations therefore run 0, 2, 7, 17 and 37 s, stay in flight to 42 s,
+  and their route composes its disconnect signal with the same budget so the residual answer —
+  not a BFF timeout — is what reaches the browser. The proxy is unchanged and needs no split: its
+  loop is clamped by the parking budget (`SARDEENZ_PARKING_TIMEOUT_SECS`, default 120 s), which
+  already covers the 40 s leaderless window, the 42 s in-flight limit and the 62 s all-timeouts
+  worst case (5 × 5 s plus 37 s of delays). Inference to ACTIVE models is unaffected because it
+  does not go through the control plane.
 - A killed pod's address remains in the Endpoints for a moment, which is why transport errors are in
   the retry predicate, not just `NOT_LEADER`.
 - A leaderless pair is Ready and inert — visible as

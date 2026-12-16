@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { Agent } from 'undici';
 
 import type { Config } from '../config.js';
-import { controlPlaneUsesTls } from '../config.js';
+import { controlPlaneUsesTls, effectiveLeaderRetryBudgetMs } from '../config.js';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 import { BffError, rethrowUpstreamAbort } from '../errors.js';
 import { getActor, getActorRoles, getRequestId } from '../request-context.js';
@@ -28,10 +28,22 @@ export interface TextResponse {
  * burn the attempt budget inside a leaderless window.
  *
  * This schedule is written once per language and mirrored in the proxy's wake trigger (ADR-037):
- * five attempts, the first immediate, then these delays (attempts at 0, 2, 7, 17 and 37 s). It is
- * a code constant on purpose — no environment variable, and no shared module across the two
- * components. The caller's budget (`upstreamTimeoutMs`, 20 s by default) clamps it: a delay that
- * does not fit stops the loop.
+ * five attempts, the first immediate, then these delays (attempts at 0, 2, 7, 17 and 37 s). The
+ * **delays** stay a code constant on purpose — no environment variable and no shared module across
+ * the two components; the **budget** they are admitted against is a knob:
+ * `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS` for every call, and `SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS` for
+ * the `not-leader` class on the two leader-gated rebalancing mutations (#447).
+ *
+ * The costs of that split are deliberate, not accidents: a leader-gated call can wait up to 42 s
+ * (37 s of delays plus the last attempt's 5 s ceiling) before a residual `NOT_LEADER` reaches the
+ * browser, which is why the failed-action alert offers Retry. A hung upstream on those two routes
+ * surfaces `504 UPSTREAM_TIMEOUT` at ≤22 s when it hangs from the first attempt (instead of
+ * ≤19 s), and at 42 s when only the fifth attempt hangs after four instant refusals: that attempt
+ * is admitted late, gets its full ceiling, and its timeout still exhausts the class-gated budget,
+ * so the retry class is unchanged — only the per-attempt ceiling of an attempt admitted late
+ * grows. Five attempts instead of four also lower "every attempt landed on the follower" from
+ * 1/16 to 1/32 under independent per-connection balancing, which narrows unlucky balancing but
+ * cannot remove it. ADR-037 decision 4 carries the per-client numbers.
  */
 export const CONTROL_PLANE_RETRY_DELAYS_MS: readonly number[] = [2000, 5000, 10000, 20000];
 
@@ -61,6 +73,13 @@ export interface ControlPlaneRetryPolicy {
   perAttemptMs?: number | undefined;
 }
 
+/** Per-call retry options. Only the two leader-gated rebalancing mutations opt in (ADR-037). */
+export interface ControlPlaneRequestOptions {
+  readonly leaderGated?: boolean;
+}
+
+const LEADER_GATED: ControlPlaneRequestOptions = { leaderGated: true };
+
 /** Abort reason for a timeout this client applied to one attempt (not the caller's budget). */
 class UpstreamAttemptTimeoutError extends Error {
   constructor() {
@@ -75,6 +94,10 @@ function isNotLeaderBody(data: unknown): boolean {
   return 'code' in data && data.code === 'NOT_LEADER';
 }
 
+/** Retry classes the loop distinguishes. Only `not-leader` claimed nothing and may extend past
+ *  `upstreamTimeoutMs`; `transport` and `gateway` stay on the caller's original budget. */
+type RetryClass = 'not-leader' | 'transport' | 'gateway';
+
 /** What one attempt produced: an answer to return, or a retryable failure. */
 type AttemptOutcome<R> = { kind: 'response'; result: R } | { kind: 'retry'; retry: Retryable<R> };
 
@@ -85,11 +108,12 @@ type Decoder<R> = (res: Response) => Promise<{ result: R; notLeader: boolean }>;
  * A retryable failure, and what the caller gets if the budget runs out: either the last upstream
  * answer (handed back unchanged, so a residual `NOT_LEADER` still reaches the browser
  * machine-readable) or, when no answer was ever produced, a terminal `BffError` — the union makes
- * "retry with neither" impossible.
+ * "retry with neither" impossible. `class` decides which deadline the *retry admission* is judged
+ * against on a leader-gated call.
  */
 type Retryable<R> =
-  | { readonly lastResponse: R; readonly error: null }
-  | { readonly lastResponse: null; readonly error: BffError };
+  | { readonly lastResponse: R; readonly error: null; readonly class: RetryClass }
+  | { readonly lastResponse: null; readonly error: BffError; readonly class: RetryClass };
 
 function delayMs(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -121,6 +145,8 @@ export class ControlPlaneClient {
   /** ADR-042: sent only on the weights placement write calls (submit/cancel). */
   private readonly weightsApiToken: string;
   private readonly upstreamTimeoutMs: number;
+  /** Already max'd against `upstreamTimeoutMs` at construction (#447). */
+  private readonly leaderBudgetMs: number;
   private readonly retryDelaysMs: readonly number[];
   private readonly retryPerAttemptMs: number;
   /** undici connect options for the TLS hop; undefined in plaintext mode. */
@@ -134,6 +160,7 @@ export class ControlPlaneClient {
     this.token = config.controlPlaneApiToken;
     this.weightsApiToken = config.weightsApiToken;
     this.upstreamTimeoutMs = config.upstreamTimeoutMs;
+    this.leaderBudgetMs = effectiveLeaderRetryBudgetMs(config);
     this.retryDelaysMs = retry.delaysMs ?? CONTROL_PLANE_RETRY_DELAYS_MS;
     this.retryPerAttemptMs = retry.perAttemptMs ?? CONTROL_PLANE_RETRY_PER_ATTEMPT_MS;
 
@@ -236,7 +263,8 @@ export class ControlPlaneClient {
    * Buffered control-plane call with the leader-aware retry (ADR-037): a `503 NOT_LEADER`, a
    * transport failure, `502` and `504` are all retried after the shared schedule's next delay,
    * and every attempt goes out on its own dispatcher so no keep-alive socket to a dead leader can
-   * be reused. Every retry is clamped to the caller's `upstreamTimeoutMs` budget; a delay that
+   * be reused. Every retry is clamped to the caller's `upstreamTimeoutMs` budget except the
+   * `not-leader` widening described below (the leader budget on a leader-gated call); a delay that
    * does not fit stops the loop, which then returns the last upstream answer unchanged (so a
    * residual `NOT_LEADER` still reaches the browser machine-readable) or throws the terminal
    * `504 UPSTREAM_TIMEOUT` / `502 UPSTREAM_ERROR` for a failure that produced no answer.
@@ -244,6 +272,10 @@ export class ControlPlaneClient {
    * `signal` keeps its meaning: a browser disconnect is rethrown untouched and the caller's own
    * timeout still maps to `504 UPSTREAM_TIMEOUT`; only a timeout this method applied to a single
    * attempt counts as a retryable transport failure.
+   *
+   * A leader-gated call (`leaderGated`) additionally lets a `not-leader` failure spend the leader
+   * budget (#447); a transport failure, a 502/504 and every other class still exhaust at
+   * `upstreamTimeoutMs`.
    */
   async request(
     method: string,
@@ -251,6 +283,7 @@ export class ControlPlaneClient {
     body?: unknown,
     signal?: AbortSignal,
     tokenOverride?: string,
+    options: ControlPlaneRequestOptions = {},
   ): Promise<ProxyResult> {
     return this.runWithRetry(
       (remainingMs) =>
@@ -265,6 +298,7 @@ export class ControlPlaneClient {
         ),
       path,
       signal,
+      options.leaderGated === true,
     );
   }
 
@@ -280,6 +314,7 @@ export class ControlPlaneClient {
     body?: unknown,
     signal?: AbortSignal,
     tokenOverride?: string,
+    options: ControlPlaneRequestOptions = {},
   ): Promise<TextResponse> {
     return this.runWithRetry(
       (remainingMs) =>
@@ -294,6 +329,7 @@ export class ControlPlaneClient {
         ),
       path,
       signal,
+      options.leaderGated === true,
     );
   }
 
@@ -302,8 +338,14 @@ export class ControlPlaneClient {
     attempt: (remainingMs: number) => Promise<AttemptOutcome<R>>,
     path: string,
     signal: AbortSignal | undefined,
+    leaderGated = false,
   ): Promise<R> {
-    const deadline = Date.now() + this.upstreamTimeoutMs;
+    const started = Date.now();
+    const hardDeadline = started + this.upstreamTimeoutMs;
+    const leaderDeadline = started + this.leaderBudgetMs;
+    // The per-attempt ceiling belongs to the call, not to the failure class: an attempt admitted
+    // late on an opted-in call still gets its full 5 s. Only the retry *admission* below is gated.
+    const attemptDeadline = leaderGated ? leaderDeadline : hardDeadline;
     for (let attemptNo = 1; ; attemptNo++) {
       if (signal?.aborted) {
         // The caller gave up between attempts: keep today's classification instead of issuing a
@@ -312,13 +354,17 @@ export class ControlPlaneClient {
         throw BffError.upstreamError('Control plane unreachable', { path });
       }
 
-      const outcome = await attempt(deadline - Date.now());
+      const outcome = await attempt(attemptDeadline - Date.now());
       if (outcome.kind === 'response') return outcome.result;
 
       // The schedule doubles as the attempt counter: one delay per retry, so `len + 1` attempts.
       const delay = this.retryDelaysMs[attemptNo - 1];
       if (delay === undefined) return this.exhaust(outcome.retry);
-      if (deadline - Date.now() < delay + RETRY_BUDGET_MARGIN_MS) {
+      // Only a `not-leader` refusal claimed nothing, so only it may spend the leader budget;
+      // every other class on the same opted-in call is judged against the original budget.
+      const retryDeadline =
+        leaderGated && outcome.retry.class === 'not-leader' ? leaderDeadline : hardDeadline;
+      if (retryDeadline - Date.now() < delay + RETRY_BUDGET_MARGIN_MS) {
         return this.exhaust(outcome.retry);
       }
       await delayMs(delay);
@@ -355,7 +401,7 @@ export class ControlPlaneClient {
         if (cause instanceof UpstreamAttemptTimeoutError) {
           // No answer at all. The pre-#329 outcome for an upstream that never replies is a
           // gateway timeout, so a spent budget must end there, not in a bogus non-JSON error.
-          return this.retryWithoutAnswer(BffError.upstreamTimeout('control-plane'));
+          return this.retryWithoutAnswer(BffError.upstreamTimeout('control-plane'), 'transport');
         }
         rethrowUpstreamAbort(cause, 'control-plane');
         return this.retryWithoutAnswer(
@@ -363,6 +409,7 @@ export class ControlPlaneClient {
             path,
             cause: cause instanceof Error ? cause.message : String(cause),
           }),
+          'transport',
         );
       }
 
@@ -373,13 +420,14 @@ export class ControlPlaneClient {
         // The composed signal covers the body read too: a timeout or client disconnect that
         // lands mid-body must keep its timeout/502-vs-disconnect classification.
         if (cause instanceof UpstreamAttemptTimeoutError) {
-          return this.retryWithoutAnswer(BffError.upstreamTimeout('control-plane'));
+          return this.retryWithoutAnswer(BffError.upstreamTimeout('control-plane'), 'transport');
         }
         rethrowUpstreamAbort(cause, 'control-plane');
         if (res.status === 502 || res.status === 504) {
           // A gateway's HTML error page is the same class of reply: retry it like the status.
           return this.retryWithoutAnswer(
             BffError.upstreamError('Control plane unreachable', { path, status: res.status }),
+            'gateway',
           );
         }
         throw BffError.upstreamError('Control plane returned non-JSON response', {
@@ -390,10 +438,10 @@ export class ControlPlaneClient {
 
       const { result } = decoded;
       if (res.status === 503 && decoded.notLeader) {
-        return { kind: 'retry', retry: { lastResponse: result, error: null } };
+        return { kind: 'retry', retry: { lastResponse: result, error: null, class: 'not-leader' } };
       }
       if (res.status === 502 || res.status === 504) {
-        return { kind: 'retry', retry: { lastResponse: result, error: null } };
+        return { kind: 'retry', retry: { lastResponse: result, error: null, class: 'gateway' } };
       }
       return { kind: 'response', result };
     } finally {
@@ -434,8 +482,8 @@ export class ControlPlaneClient {
   }
 
   /** A retryable failure with no upstream answer: `error` is terminal if the budget runs out. */
-  private retryWithoutAnswer<R>(error: BffError): AttemptOutcome<R> {
-    return { kind: 'retry', retry: { lastResponse: null, error } };
+  private retryWithoutAnswer<R>(error: BffError, retryClass: RetryClass): AttemptOutcome<R> {
+    return { kind: 'retry', retry: { lastResponse: null, error, class: retryClass } };
   }
 
   /** The budget is spent: hand back the last upstream answer, or throw its terminal error. */
@@ -673,7 +721,8 @@ export class ControlPlaneClient {
   /**
    * Leader-gated upstream, bodyless. `request()` retries a 503 NOT_LEADER (ADR-037) and also
    * transport timeouts and 502/504; a retry after a committed first attempt surfaces as a 409
-   * recommendation-not-proposed (same as moveInstance), corrected by the SPA's refetch.
+   * recommendation-not-proposed (same as moveInstance), corrected by the SPA's refetch. Being
+   * leader-gated, a NOT_LEADER refusal may retry up to the leader budget (#447).
    */
   async applyRecommendation(id: string, signal?: AbortSignal): Promise<ProxyResult> {
     return this.request(
@@ -681,15 +730,20 @@ export class ControlPlaneClient {
       `/api/v1/rebalancing/recommendations/${encodeURIComponent(id)}/apply`,
       undefined,
       signal,
+      undefined,
+      LEADER_GATED,
     );
   }
 
+  /** Leader-gated like apply: a `NOT_LEADER` refusal may retry up to the leader budget (#447). */
   async dismissRecommendation(id: string, signal?: AbortSignal): Promise<ProxyResult> {
     return this.request(
       'POST',
       `/api/v1/rebalancing/recommendations/${encodeURIComponent(id)}/dismiss`,
       undefined,
       signal,
+      undefined,
+      LEADER_GATED,
     );
   }
 

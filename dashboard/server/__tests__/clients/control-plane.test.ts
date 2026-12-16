@@ -21,6 +21,8 @@ import type { Config } from '../../config.js';
  */
 const ZERO_DELAYS = [0, 0, 0, 0] as const;
 
+const RECOMMENDATION_ID = '11111111-1111-4111-8111-111111111111';
+
 const mockConfig: Config = {
   listenAddr: '0.0.0.0',
   listenPort: 4000,
@@ -36,6 +38,7 @@ const mockConfig: Config = {
   inferenceUrl: 'http://inference.test',
   maxConcurrentInferenceRequestsPerUser: 4,
   upstreamTimeoutMs: 15_000,
+  leaderRetryBudgetMs: 45_000,
   authMode: 'none',
   adminUsername: 'admin',
   adminPassword: '',
@@ -533,6 +536,188 @@ describe('ControlPlaneClient', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    /**
+     * The shipped defect (#447): four attempts admitted by a 20 s budget stop at 17 s, inside a
+     * hard kill's ≤40 s leaderless window. Both halves of the contrast are asserted — the opted-in
+     * leader-gated call survives the burst, the plain call still stops at 17 s.
+     */
+    it('survives a 30 s refusal burst on a leader-gated call, and still stops at 20 s elsewhere', async () => {
+      vi.useFakeTimers();
+      try {
+        const leaderClient = new ControlPlaneClient({
+          ...mockConfig,
+          upstreamTimeoutMs: 20_000,
+          leaderRetryBudgetMs: 45_000,
+        });
+        const started = Date.now();
+        // The schedule has no attempt at 30 s, so "after 30 s" means the first one past it: the
+        // fifth, at 37 s.
+        fetchSpy.mockImplementation(() =>
+          Promise.resolve(
+            Date.now() - started < 30_000
+              ? notLeaderResponse()
+              : makeFetchResponse(202, { id: RECOMMENDATION_ID }),
+          ),
+        );
+
+        const pending = leaderClient.applyRecommendation(RECOMMENDATION_ID);
+        for (const delay of CONTROL_PLANE_RETRY_DELAYS_MS) {
+          await vi.advanceTimersByTimeAsync(delay);
+        }
+        const result = await pending;
+
+        expect(result.status).toBe(202);
+        expect(fetchSpy).toHaveBeenCalledTimes(5);
+        expect(Date.now() - started).toBe(37_000);
+
+        fetchSpy.mockClear();
+        fetchSpy.mockImplementation(() => Promise.resolve(notLeaderResponse()));
+        const plainPending = leaderClient.listModels();
+        await vi.advanceTimersByTimeAsync(37_000);
+        const plain = await plainPending;
+
+        expect(plain).toMatchObject({ status: 503, data: { code: 'NOT_LEADER' } });
+        expect(fetchSpy).toHaveBeenCalledTimes(4);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('gives a late fifth attempt its full ceiling inside the default leader budget', async () => {
+      vi.useFakeTimers();
+      try {
+        const leaderClient = new ControlPlaneClient({
+          ...mockConfig,
+          upstreamTimeoutMs: 20_000,
+          leaderRetryBudgetMs: 45_000,
+        });
+        fetchSpy
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockImplementation(hangingFetch());
+
+        const started = Date.now();
+        let failedAt: number | undefined;
+        const pending = leaderClient.applyRecommendation(RECOMMENDATION_ID).then(
+          () => undefined,
+          (error: unknown) => {
+            failedAt = Date.now() - started;
+            return error;
+          },
+        );
+        await vi.advanceTimersByTimeAsync(45_000);
+        const error = await pending;
+
+        // 37 s of delays plus the full 5 s ceiling. A 40 000 ms budget clamps this attempt to 2 s
+        // (39 s) and a 38 000 ms one to the 50 ms floor (37.05 s), so 42 s is what makes the
+        // default's size load-bearing.
+        expect(error).toMatchObject({ statusCode: 504, code: 'UPSTREAM_TIMEOUT' });
+        expect(fetchSpy).toHaveBeenCalledTimes(5);
+        expect(failedAt).toBe(42_000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('returns the residual NOT_LEADER when the burst outlasts the leader budget', async () => {
+      vi.useFakeTimers();
+      try {
+        const leaderClient = new ControlPlaneClient(
+          { ...mockConfig, upstreamTimeoutMs: 20_000, leaderRetryBudgetMs: 45_000 },
+          { delaysMs: [2000, 5000, 10000, 20000, 30000] },
+        );
+        fetchSpy.mockImplementation(() => Promise.resolve(notLeaderResponse()));
+
+        const started = Date.now();
+        let settledAt: number | undefined;
+        const pending = leaderClient.applyRecommendation(RECOMMENDATION_ID).then((value) => {
+          settledAt = Date.now() - started;
+          return value;
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const result = await pending;
+
+        // An unbounded leader deadline would take the 30 s delay and issue a sixth attempt at
+        // 67 s; the refusal stays the upstream envelope, machine-readable for the browser.
+        expect(result).toMatchObject({ status: 503, data: { code: 'NOT_LEADER' } });
+        expect(fetchSpy).toHaveBeenCalledTimes(5);
+        expect(settledAt).toBe(37_000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('lets only the not-leader class spend the leader budget', async () => {
+      vi.useFakeTimers();
+      try {
+        const leaderClient = new ControlPlaneClient(
+          { ...mockConfig, upstreamTimeoutMs: 20_000, leaderRetryBudgetMs: 45_000 },
+          { delaysMs: [2000, 5000, 10000, 5000, 5000] },
+        );
+        fetchSpy
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(notLeaderResponse())
+          .mockResolvedValueOnce(makeFetchResponse(502, { error: 'bad gateway' }))
+          .mockResolvedValueOnce(makeFetchResponse(200, { id: RECOMMENDATION_ID }));
+
+        const started = Date.now();
+        let settledAt: number | undefined;
+        const pending = leaderClient.applyRecommendation(RECOMMENDATION_ID).then((value) => {
+          settledAt = Date.now() - started;
+          return value;
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const result = await pending;
+
+        // The fifth attempt is a gateway failure, so its next delay is judged against the 20 s
+        // budget: were the class ignored, 5 s would fit the leader deadline and a sixth attempt
+        // would go out at 27 s.
+        expect(result).toMatchObject({ status: 502 });
+        expect(fetchSpy).toHaveBeenCalledTimes(5);
+        expect(settledAt).toBe(22_000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('surfaces 409 recommendation-not-proposed when a committed attempt is retried', async () => {
+      fetchSpy
+        .mockRejectedValueOnce(new Error('read ECONNRESET'))
+        .mockResolvedValueOnce(
+          makeFetchResponse(409, {
+            error: 'recommendation is not proposed',
+            code: 'INVALID_STATE',
+            details: { reason: 'recommendation-not-proposed' },
+          }),
+        )
+        .mockResolvedValueOnce(makeFetchResponse(200, { id: RECOMMENDATION_ID }));
+
+      const result = await client.applyRecommendation(RECOMMENDATION_ID);
+
+      expect(result).toMatchObject({
+        status: 409,
+        data: { details: { reason: 'recommendation-not-proposed' } },
+      });
+      // A terminal answer is handed back, not retried: the third stub is never consumed.
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not retry a 503 DATABASE_ERROR on a leader-gated route', async () => {
+      fetchSpy.mockResolvedValue(
+        makeFetchResponse(503, { error: 'db down', code: 'DATABASE_ERROR' }),
+      );
+
+      const result = await client.applyRecommendation(RECOMMENDATION_ID);
+
+      // The class is NOT_LEADER, not "any 503": nothing was stored, so the operator must see it.
+      expect(result).toMatchObject({ status: 503, data: { code: 'DATABASE_ERROR' } });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
     });
 
     it('retries a transport failure (connection reset)', async () => {

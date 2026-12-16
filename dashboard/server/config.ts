@@ -32,6 +32,11 @@ export interface Config {
    *  awaits before replying. A caller timeout equal to the operation it drives aborts every
    *  slow-but-valid run at the boundary: the control plane finishes, the BFF has already 504'd. */
   readonly upstreamTimeoutMs: number;
+  /** Leader-refusal retry budget for the leader-gated rebalancing mutations (ms; #447, ADR-037).
+   *  Recommended value: at least the control plane's leaderless upper bound (30 s lease + one 10 s
+   *  renew tick) plus one 5 s attempt. Nothing enforces that lower bound — any positive integer
+   *  loads; the one enforced rule is the effective value's `max(upstreamTimeoutMs, this)`. */
+  readonly leaderRetryBudgetMs: number;
   readonly authMode: AuthMode;
   readonly adminUsername: string;
   readonly adminPassword: string;
@@ -123,6 +128,7 @@ export function loadConfig(): Config {
       4,
     ),
     upstreamTimeoutMs: positiveSafeIntegerEnv('SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS', 20_000),
+    leaderRetryBudgetMs: positiveSafeIntegerEnv('SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS', 45_000),
     authMode,
     adminUsername: optionalEnv('ADMIN_USERNAME', 'admin'),
     adminPassword: optionalEnv('ADMIN_PASSWORD', ''),
@@ -148,6 +154,14 @@ export function loadConfig(): Config {
 /** TLS is chosen by the URL scheme, never by a flag (ADR-041). */
 export function controlPlaneUsesTls(config: Pick<Config, 'controlPlaneUrl'>): boolean {
   return config.controlPlaneUrl.startsWith('https://');
+}
+
+/** The budget a leader-gated call may spend (ADR-037 decision 4, #447). Clamped up so a
+ *  misconfiguration can never make these mutations shorter than `upstreamTimeoutMs`. */
+export function effectiveLeaderRetryBudgetMs(
+  config: Pick<Config, 'upstreamTimeoutMs' | 'leaderRetryBudgetMs'>,
+): number {
+  return Math.max(config.upstreamTimeoutMs, config.leaderRetryBudgetMs);
 }
 
 export interface AuthConfigLogger {

@@ -27,10 +27,12 @@ import { getRecommendationStatusColor } from '../../utils/state-colors';
 import { ApplyRecommendationModal } from './ApplyRecommendationModal';
 
 interface ActionError {
+  id: string; // record id — Retry re-issues the same mutation
   modelName: string;
   kind: 'apply' | 'dismiss';
   message: string;
   variant: 'warning' | 'danger';
+  retryable: boolean; // 503 NOT_LEADER: the refusal claimed nothing
 }
 
 export function RecommendationsTable({
@@ -41,19 +43,43 @@ export function RecommendationsTable({
   isAdmin: boolean;
 }) {
   const { t } = useTranslation('rebalancing');
+  const { t: tCommon } = useTranslation('common');
   const apply = useApplyRecommendation();
   const dismiss = useDismissRecommendation();
   const [applyTargetId, setApplyTargetId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<ActionError | null>(null);
 
-  const showError = (kind: 'apply' | 'dismiss', record: RebalanceRecommendation, err: unknown) => {
+  const showError = (
+    kind: 'apply' | 'dismiss',
+    target: { id: string; modelName: string },
+    err: unknown,
+  ) => {
     const { key, values } = recommendationErrorMessage(err);
     setActionError({
-      modelName: record.modelName,
+      id: target.id,
+      modelName: target.modelName,
       kind,
       message: t(key, values),
       variant: err instanceof ApiError && err.status === 409 ? 'warning' : 'danger',
+      // The same predicate as the client's retry class: a NOT_LEADER refusal claimed nothing, so
+      // re-issuing the mutation is safe.
+      retryable: err instanceof ApiError && err.status === 503 && err.code === 'NOT_LEADER',
     });
+  };
+
+  // Re-issues the mutation; it does not re-open the Apply confirmation. A NOT_LEADER refusal
+  // executed nothing, so the operator's confirmed intent still stands, and a retried apply that
+  // did commit answers 409 recommendation-not-proposed (warning) on the refetch.
+  const retry = () => {
+    const current = actionError;
+    if (!current) return;
+    const target = { id: current.id, modelName: current.modelName };
+    const callbacks = {
+      onSuccess: () => setActionError(null),
+      onError: (e: unknown) => showError(current.kind, target, e),
+    };
+    if (current.kind === 'apply') apply.mutate(current.id, callbacks);
+    else dismiss.mutate(current.id, callbacks);
   };
 
   // Derived from the live records so the dialog closes when the record settled elsewhere.
@@ -62,6 +88,13 @@ export function RecommendationsTable({
     found && found.status === RebalanceRecommendationStatus.PROPOSED ? found : null;
 
   const busy = apply.isPending || dismiss.isPending;
+  // A Retry button on a settled row would be dead: the record must still be proposed.
+  const retryVisible =
+    actionError !== null &&
+    actionError.retryable &&
+    records.some(
+      (r) => r.id === actionError.id && r.status === RebalanceRecommendationStatus.PROPOSED,
+    );
 
   return (
     <>
@@ -84,6 +117,19 @@ export function RecommendationsTable({
             { modelName: actionError.modelName },
           )}
           actionClose={<AlertActionCloseButton onClose={() => setActionError(null)} />}
+          actionLinks={
+            retryVisible ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                isDisabled={busy}
+                isLoading={actionError.kind === 'apply' ? apply.isPending : dismiss.isPending}
+                onClick={retry}
+              >
+                {tCommon('actions.retry')}
+              </Button>
+            ) : undefined
+          }
           style={{ marginBottom: 'var(--pf-t--global--spacer--md)' }}
         >
           {actionError.message}
@@ -187,6 +233,7 @@ export function RecommendationsTable({
                           variant="primary"
                           size="sm"
                           aria-label={t('recommendations.applyAria', { modelName: r.modelName })}
+                          isLoading={apply.isPending && apply.variables === r.id}
                           isDisabled={busy}
                           onClick={() => setApplyTargetId(r.id)}
                         >

@@ -237,6 +237,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the sidecar is absent. Read-only admins see the page and provenance but no control; the BFF keeps
   the write authorization.
 
+### Fixed
+
+- **A leader refusal no longer reaches the operator on the two leader-gated rebalancing mutations
+  (#447, ADR-037 amendment).** The BFF gives the `not-leader` retry class its own budget
+  (`SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS`, default 45 000 ms; still `max`-clamped against
+  `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS`) on apply and dismiss only, so the five attempts at
+  0/2/7/17/37 s survive a hard kill's ≤40 s leaderless window instead of stopping at 17 s. The row
+  stays pending for the whole window, and the residual alert offers **Retry**, which re-issues the
+  same mutation — a lost race degrades to the existing `409 recommendation-not-proposed` warning.
+  Every other route and every other retry class keeps the 20 s upstream budget; the proxy's wake
+  client is unchanged (its 120 s parking budget already covers the window).
+
 ### Changed
 
 - **Documentation site look and home page.** The MkDocs site uses a Sardeenz theme drawn from the

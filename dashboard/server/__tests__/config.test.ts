@@ -1,6 +1,11 @@
 // @vitest-environment node
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { loadConfig, validateAuthConfig, controlPlaneUsesTls } from '../config.js';
+import {
+  effectiveLeaderRetryBudgetMs,
+  loadConfig,
+  validateAuthConfig,
+  controlPlaneUsesTls,
+} from '../config.js';
 import type { Config, AuthConfigLogger } from '../config.js';
 
 /* ------------------------------------------------------------------ */
@@ -23,6 +28,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     inferenceUrl: 'http://localhost:8080',
     maxConcurrentInferenceRequestsPerUser: 4,
     upstreamTimeoutMs: 15_000,
+    leaderRetryBudgetMs: 45_000,
     authMode: 'none',
     adminUsername: 'admin',
     adminPassword: '',
@@ -275,6 +281,7 @@ describe('loadConfig auth defaults', () => {
     'SARDEENZ_INFERENCE_API_KEY',
     'SARDEENZ_BFF_MAX_CONCURRENT_INFERENCE_REQUESTS_PER_USER',
     'SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS',
+    'SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS',
     'SARDEENZ_PROMETHEUS_BEARER_TOKEN_PATH',
     'SARDEENZ_PROMETHEUS_CA_PATH',
     'SARDEENZ_PROMETHEUS_TENANT_NAMESPACE',
@@ -412,6 +419,25 @@ describe('loadConfig auth defaults', () => {
       );
     },
   );
+
+  it('defaults the leader retry budget to 45000', () => {
+    expect(loadConfig().leaderRetryBudgetMs).toBe(45_000);
+  });
+
+  it('reads a valid leader retry budget from the environment', () => {
+    process.env['SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS'] = '60000';
+    expect(loadConfig().leaderRetryBudgetMs).toBe(60_000);
+  });
+
+  it.each(['0', '-1', '1.5', 'not-a-number', '', '9007199254740992'])(
+    'rejects an invalid leader retry budget of %j',
+    (value) => {
+      process.env['SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS'] = value;
+      expect(() => loadConfig()).toThrow(
+        'SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS must be a positive safe integer.',
+      );
+    },
+  );
 });
 
 /* ------------------------------------------------------------------ */
@@ -471,5 +497,15 @@ describe('loadConfig control-plane TLS', () => {
   it('controlPlaneUsesTls is true only for an https:// URL', () => {
     expect(controlPlaneUsesTls({ controlPlaneUrl: 'https://cp.test:3000' })).toBe(true);
     expect(controlPlaneUsesTls({ controlPlaneUrl: 'http://cp.test:3000' })).toBe(false);
+  });
+
+  it('effectiveLeaderRetryBudgetMs clamps to the larger value', () => {
+    expect(
+      effectiveLeaderRetryBudgetMs({ upstreamTimeoutMs: 20_000, leaderRetryBudgetMs: 45_000 }),
+    ).toBe(45_000);
+    // A misconfiguration can only lengthen these two mutations, never shorten them.
+    expect(
+      effectiveLeaderRetryBudgetMs({ upstreamTimeoutMs: 60_000, leaderRetryBudgetMs: 45_000 }),
+    ).toBe(60_000);
   });
 });
