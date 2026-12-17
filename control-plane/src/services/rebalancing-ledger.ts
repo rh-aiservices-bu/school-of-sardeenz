@@ -481,6 +481,11 @@ export class RebalancingLedger {
     return this.loaded;
   }
 
+  /** The current leadership epoch; a staged notice records it so a later epoch cannot adopt it. */
+  get epoch(): number {
+    return this.generation;
+  }
+
   /**
    * End this instance's leadership epoch: bump the generation and drop the local copy (the next
    * mutation reloads). A mutation already in flight refuses to publish once its epoch is gone — it

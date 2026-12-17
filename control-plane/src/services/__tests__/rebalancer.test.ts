@@ -2249,3 +2249,53 @@ describe('acceptance round 13 (#429)', () => {
     expect(s.ledger.isLoaded).toBe(true);
   });
 });
+
+describe('acceptance round 14 (#429)', () => {
+  it('a notice staged by a superseded epoch is never adopted, even when the failed write returns normally', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // the episode and its PROPOSED record are shared
+
+    // The refusal's write hangs; the leader changes; only then does the write fail. The mutation
+    // returns normally (dirty reinstall), but the epoch that staged its notice is gone.
+    let failEval!: () => void;
+    const held = new Promise<void>((_resolve, rejectHeld) => {
+      failEval = () => rejectHeld(new Error('set down'));
+    });
+    s.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    s.evalFn.mockImplementationOnce(async () => {
+      await held;
+      throw new Error('set down');
+    });
+    const refusedTick = s.rebalancer.evaluate(automatic);
+    await new Promise((resolve) => setImmediate(resolve));
+    s.rebalancer.resetForLeadershipChange(); // clears the still-unadopted stash and bumps the epoch
+    failEval();
+    await refusedTick;
+
+    const stash = (s.rebalancer as unknown as { pendingRefusalNotices: Map<string, unknown> })
+      .pendingRefusalNotices;
+    expect(stash.size).toBe(0); // nothing of the dead epoch was adopted
+
+    // Another leader announces the identical backoff (same attempts, same instant). A later persisted
+    // mutation here must stay silent: this instance's epoch has no notice of its own to deliver.
+    const retryAfter = new Date(clock.getTime() + 30_000).toISOString();
+    const doc = JSON.parse(s.store.get(KEY) as string) as {
+      episodes: Array<Record<string, unknown>>;
+      recommendations: unknown[];
+    };
+    doc.episodes = doc.episodes.map((e) => ({
+      ...e,
+      refusalNotified: true,
+      refusalBackoff: { attempts: 1, retryAfter },
+    }));
+    s.store.set(KEY, JSON.stringify(doc));
+    await s.rebalancer.evaluate(automatic);
+
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    const state = await s.rebalancer.readShared();
+    expect(state.episodes[0]?.refusalNotified).toBe(true);
+    expect(state.episodes[0]?.refusalBackoff).toEqual({ attempts: 1, retryAfter });
+  });
+});

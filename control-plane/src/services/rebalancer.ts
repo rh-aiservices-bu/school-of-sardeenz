@@ -112,10 +112,12 @@ export interface RebalancerTickStep {
 type NotificationParams = Parameters<NotificationService['createNotification']>[0];
 type StateData = { recommendationId?: string; workerId?: string; deviceIndex?: number };
 /**
- * One staged refusal notice: the device, the episode it belongs to, and the refusal it describes
- * (`attempts`/`retryAfter` are the episode's backoff fields, so emission can require an exact match).
+ * One staged refusal notice: the leadership epoch whose callback produced it, the device and episode it
+ * belongs to, and the refusal it describes (`attempts`/`retryAfter` are the episode's backoff fields,
+ * so emission can require an exact match).
  */
 type StashEntry = {
+  generation: number;
   device: string;
   since: string;
   attempts: number;
@@ -503,6 +505,7 @@ export class Rebalancer implements RebalancerTickStep {
           const device = deviceKey(ep.workerId, ep.deviceIndex);
           const pending = this.pendingRefusalNotices.get(refusalNoticeKey(device, ep.since));
           const entry: StashEntry = {
+            generation: this.deps.ledger.epoch,
             device,
             since: ep.since,
             attempts,
@@ -843,11 +846,15 @@ export class Rebalancer implements RebalancerTickStep {
   /**
    * Adopt the notices one mutation staged (replacing any earlier entry for the same device and
    * episode) and, when that write persisted, announce the ones the shared episode still carries.
-   * Called only after a mutation returns normally; a throw discards only the staged entries, and
-   * the stash itself is dropped only when the ledger's local copy was discarded (`!isLoaded`).
+   * The stash is per-epoch by construction: an entry is staged under epoch N, adopted only while N is
+   * still the ledger's epoch, and cleared on any leadership change — a superseded epoch's notice is
+   * discarded here, never merged. Called only after a mutation returns normally; a throw discards the
+   * staged entries, and the stash itself is dropped when the ledger's local copy was discarded.
    */
   private commitStaged(staged: readonly StashEntry[], persisted: boolean): void {
+    const epoch = this.deps.ledger.epoch;
     for (const entry of staged) {
+      if (entry.generation !== epoch) continue; // staged by an epoch this instance no longer holds
       this.pendingRefusalNotices.set(refusalNoticeKey(entry.device, entry.since), entry);
     }
     // Prune on every normal return, persisted or not: an entry whose episode no longer carries the
