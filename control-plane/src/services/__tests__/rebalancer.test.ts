@@ -1182,8 +1182,8 @@ describe('round-1 review fixes (#421)', () => {
     return { s, id };
   }
 
-  describe('leadership reset is serialised with in-flight mutations', () => {
-    it('a reset during an apply inside start() causes no CAS failure; the record ends APPLYING', async () => {
+  describe('a leadership change discards an in-flight mutation', () => {
+    it('a reset during an apply inside start() publishes nothing and answers the non-retryable 500', async () => {
       const { s, id } = await proposed();
       const g = gate();
       s.start.mockImplementationOnce(async () => {
@@ -1194,19 +1194,15 @@ describe('round-1 review fixes (#421)', () => {
       await vi.waitFor(() => expect(s.start).toHaveBeenCalledTimes(1));
       s.rebalancer.resetForLeadershipChange(); // promotion tick lands mid-apply
       g.release();
-      await expect(applying).resolves.toMatchObject({
-        status: S.APPLYING,
-        replacementInstanceId: 'repl-x',
-      });
-      expect(s.logger.error).not.toHaveBeenCalled();
-      const stored = JSON.parse(s.store.get(KEY) as string) as {
-        recommendations: Array<{ status: string }>;
-      };
-      expect(stored.recommendations[0]?.status).toBe(S.APPLYING);
-      // The reset still took effect once the mutation settled: the next mutation reloads.
-      await new Promise((r) => setImmediate(r));
+      // The epoch this mutation belongs to is gone: the record it would have published is not
+      // written, and the move it started is reported as unrecorded (do not retry).
+      await expect(applying).rejects.toMatchObject({ statusCode: 500, code: 'INTERNAL_ERROR' });
+      expect(
+        (JSON.parse(s.store.get(KEY) as string) as { recommendations: Array<{ status: string }> })
+          .recommendations[0]?.status,
+      ).toBe(S.PROPOSED);
       expect(s.ledger.isLoaded).toBe(false);
-      expect((await s.recs())[0]?.status).toBe(S.APPLYING);
+      expect((await s.recs())[0]?.status).toBe(S.PROPOSED);
     });
   });
 
@@ -1914,43 +1910,42 @@ describe('acceptance round 8 (#429)', () => {
 });
 
 describe('acceptance round 9 (#429)', () => {
-  it('a dismissal already mid-CAS when the leader changes publishes its notice, not a spent quota', async () => {
+  it('a mutation that spans a leadership change publishes nothing', async () => {
     const s = setup();
     s.truth.push(ep('w1', 0));
     s.decisions.set('w1:0', move('a', 'w1', 0));
     await s.rebalancer.evaluate(advisory); // the episode and its PROPOSED record are shared
     const id = (await s.recs())[0].id;
 
-    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.start.mockRejectedValueOnce(EXISTING_REFUSAL);
     s.evalFn.mockRejectedValueOnce(new Error('set down'));
     await s.rebalancer.evaluate(automatic); // refused; the write fails -> dirty copy + held notice
-    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
 
-    // Hold the dismissal's CAS, promote while it waits, then let the write land.
-    const realEval = s.evalFn.getMockImplementation();
-    if (!realEval) throw new Error('the fake Redis eval has no implementation');
+    // The apply's `start()` is in flight when the leader changes: the callback has not returned, so
+    // the ledger can still refuse to publish it.
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
-    s.evalFn.mockImplementationOnce(
-      async (_s: string, _n: number, k: string, expected: string, value: string) => {
-        await held;
-        return realEval(_s, _n, k, expected, value);
-      },
-    );
-    const dismissal = s.rebalancer.dismissRecommendation(id);
+    s.start.mockImplementationOnce(async () => {
+      await held;
+      return { operationId: 'op-x', sourceInstanceId: 's', replacementInstanceId: 'repl-x' };
+    });
+    const applying = s.rebalancer.applyRecommendation(id, 'alice', 'req-1');
     await new Promise((resolve) => setImmediate(resolve));
     s.rebalancer.resetForLeadershipChange();
     release();
-    await dismissal;
+    // The move had started, so the route answers the non-retryable 500 — and the ledger published
+    // nothing from the superseded epoch.
+    await expect(applying).rejects.toMatchObject({ statusCode: 500 });
 
-    // The notice describes the backoff this write did put in the shared ledger: exactly one.
-    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
     const state = await s.rebalancer.readShared();
-    expect(state.recommendations.find((r) => r.id === id)?.status).toBe(S.DISMISSED);
-    expect(state.episodes[0]?.refusalNotified).toBe(true);
-    expect(state.episodes[0]?.refusalBackoff).toMatchObject({ attempts: 1 });
+    expect(state.recommendations.find((r) => r.id === id)?.status).toBe(S.PROPOSED); // prior values
+    expect(state.episodes[0]?.refusalNotified).toBeUndefined();
+    const stash = (s.rebalancer as unknown as { pendingRefusalNotices: Map<string, unknown> })
+      .pendingRefusalNotices;
+    expect(stash.size).toBe(0);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
   });
 
   it('a leadership change emits nothing when the shared episode has no matching backoff', async () => {
@@ -1965,7 +1960,7 @@ describe('acceptance round 9 (#429)', () => {
     await s.rebalancer.evaluate(automatic); // refused; the write fails, so the notice is held
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
 
-    s.rebalancer.resetForLeadershipChange(); // the stash survives, its claim does not
+    s.rebalancer.resetForLeadershipChange(); // the epoch (and its stash) ends here
     await s.rebalancer.dismissRecommendation(id); // persists; the shared episode carries no backoff
     const state = await s.rebalancer.readShared();
     expect(state.episodes).toHaveLength(1);
@@ -1985,7 +1980,8 @@ describe('acceptance round 10 (#429)', () => {
     a.evalFn.mockRejectedValueOnce(new Error('set down'));
     await a.rebalancer.evaluate(automatic); // A refused; the write fails, so A's stash holds it
     expect(a.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
-    a.rebalancer.resetForLeadershipChange(); // A loses leadership; its stash survives (round 9)
+    a.ledger.invalidate(); // A's local copy is dropped; its stash survives, so the refund match is
+    // exercised directly (a real leadership change also clears the stash, round 12)
 
     // B continues the same episode and announces its own refusal, on its own retry clock.
     tick(10);
@@ -2005,7 +2001,7 @@ describe('acceptance round 10 (#429)', () => {
 
     // A is re-promoted. Its stale entry names a different `retryAfter`, so the start it now runs
     // must not refund the quota B already spent.
-    a.rebalancer.resetForLeadershipChange();
+    a.ledger.invalidate();
     tick(30); // B's backoff is due
     await a.rebalancer.evaluate(automatic);
     expect(a.start).toHaveBeenCalledTimes(2); // A's refused attempt, then this successful start
@@ -2047,8 +2043,8 @@ describe('acceptance round 11 (#429)', () => {
     await b.rebalancer.evaluate(automatic); // B announces the episode's one refusal
     expect(b.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
 
-    // A is re-promoted and refuses again while B's spent quota is shared and A's stale entry lives.
-    a.rebalancer.resetForLeadershipChange();
+    // A reloads and refuses again while B's spent quota is shared and A's stale entry lives.
+    a.ledger.invalidate();
     tick(30); // B's backoff is due
     a.start.mockRejectedValueOnce(EXISTING_REFUSAL);
     await a.rebalancer.evaluate(automatic);
@@ -2095,7 +2091,7 @@ describe('acceptance round 11b (#429)', () => {
 
     // Another replica's refusal carries the same instant but a different attempt count.
     seedSharedRefusal(s, 2, stagedRetryAfter);
-    s.rebalancer.resetForLeadershipChange();
+    s.ledger.invalidate();
     await s.rebalancer.evaluate(automatic); // nothing is due; the tick still persists and flushes
 
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
@@ -2121,7 +2117,7 @@ describe('acceptance round 11b (#429)', () => {
     const stagedRetryAfter = new Date(clock.getTime() + 30_000).toISOString();
 
     seedSharedRefusal(s, 2, stagedRetryAfter); // same instant, different attempt count
-    s.rebalancer.resetForLeadershipChange();
+    s.ledger.invalidate();
     tick(30); // the seeded backoff is due
     s.start.mockRejectedValueOnce(EXISTING_REFUSAL);
     await s.rebalancer.evaluate(automatic); // attempt 3, refused: the stale entry must not refresh
@@ -2132,5 +2128,42 @@ describe('acceptance round 11b (#429)', () => {
     const stash = (s.rebalancer as unknown as { pendingRefusalNotices: Map<string, unknown> })
       .pendingRefusalNotices;
     expect(stash.size).toBe(0);
+  });
+});
+
+describe('acceptance round 12 (#429)', () => {
+  it('two replicas computing the same backoff still yield one notice per episode', async () => {
+    const a = setup();
+    a.truth.push(ep('w1', 0));
+    a.decisions.set('w1:0', move('a', 'w1', 0));
+    await a.rebalancer.evaluate(advisory); // the episode and its PROPOSED record are shared
+
+    a.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    a.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await a.rebalancer.evaluate(automatic); // A refused; the write fails, so A's notice is held
+    a.rebalancer.resetForLeadershipChange(); // A's epoch ends: its stash goes with it
+
+    // B refuses at the same instant, so it computes the identical attempts/retryAfter pair.
+    const b = setup({
+      deps: { ledger: new RebalancingLedger(a.redis, 'p', () => true, CONFIG, a.logger) },
+    });
+    b.truth.push(ep('w1', 0));
+    b.decisions.set('w1:0', move('a', 'w1', 0));
+    b.start.mockRejectedValueOnce(EXISTING_REFUSAL);
+    await b.rebalancer.evaluate(automatic);
+    expect(b.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
+    const afterB = await b.rebalancer.readShared();
+    expect(afterB.episodes[0]).toMatchObject({
+      refusalNotified: true,
+      refusalBackoff: { attempts: 1 },
+    });
+
+    // A is re-promoted: nothing from its earlier epoch may announce that identical backoff again.
+    a.rebalancer.resetForLeadershipChange();
+    await a.rebalancer.evaluate(automatic);
+    expect(a.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+    const afterA = await a.rebalancer.readShared();
+    expect(afterA.episodes[0]?.refusalNotified).toBe(true);
+    expect(afterA.episodes[0]?.refusalBackoff).toEqual(afterB.episodes[0]?.refusalBackoff);
   });
 });

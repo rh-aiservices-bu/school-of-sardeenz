@@ -449,6 +449,11 @@ export class RebalancingLedger {
   /** The committed local copy could not be persisted (Redis error); the next mutation re-persists. */
   private dirty = false;
   private lock: Promise<unknown> = Promise.resolve();
+  /**
+   * Leadership epoch of the loaded copy. `invalidate()` bumps it; a mutation captures it before its
+   * callback and refuses to publish when it changed (see `runMutation`).
+   */
+  private generation = 0;
 
   constructor(
     private readonly redis: Redis,
@@ -471,12 +476,16 @@ export class RebalancingLedger {
   }
 
   /**
-   * Drop the local copy on a leadership change; the next mutation reloads. Serialised through the
-   * ledger lock: a mutation already in flight (e.g. an apply inside `start()`) finishes against the
-   * `rev` it loaded, so the reset can never zero `persistedRev` under it and cause a spurious CAS
-   * failure. Synchronous to call; takes effect once the in-flight mutation has settled.
+   * End this instance's leadership epoch: bump the generation and drop the local copy (the next
+   * mutation reloads). A mutation already in flight refuses to publish once its epoch is gone — it
+   * discards the draft and throws NOT_LEADER — so nothing from a superseded leadership reaches the
+   * shared value. Synchronous to call; the local drop takes effect once the in-flight mutation has
+   * settled.
    */
   invalidate(): void {
+    // The epoch changes now, not when the deferred drop runs: a mutation already inside its callback
+    // must see it before it publishes.
+    this.generation += 1;
     this.lock = this.lock.then(() => this.dropLocal());
   }
 
@@ -531,10 +540,18 @@ export class RebalancingLedger {
       this.dropLocal();
       throw ControlPlaneError.notLeader();
     }
+    const generation = this.generation;
     if (!this.loaded) await this.load();
 
     const draft = structuredClone(this.local);
     const result = await fn(draft);
+    // The epoch this mutation belongs to must still be this instance's: a leadership change while
+    // `fn` ran discards the draft — and the result built from it — instead of publishing anything
+    // from a superseded epoch, whether or not it changed the draft.
+    if (this.generation !== generation) {
+      this.dropLocal();
+      throw ControlPlaneError.notLeader();
+    }
 
     const changed = JSON.stringify(draft) !== JSON.stringify(this.local);
     if (changed) applyRetention(draft, now, this.config);

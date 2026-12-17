@@ -158,7 +158,7 @@ describe('mutate', () => {
     expect(get).toHaveBeenCalledTimes(2);
   });
 
-  it('invalidate() is serialised behind an in-flight mutation (no spurious CAS conflict)', async () => {
+  it('invalidate() mid-mutation discards that mutation instead of publishing a dead epoch', async () => {
     const { ledger, store, evalFn } = build();
     await ledger.mutate((d) => d.episodes.push(episode()), NOW); // rev 1 stored
     let release!: () => void;
@@ -170,13 +170,12 @@ describe('mutate', () => {
       d.episodes.push(episode({ workerId: 'w2' }));
     }, NOW);
     await new Promise((r) => setImmediate(r));
-    ledger.invalidate(); // lands mid-mutation
+    ledger.invalidate(); // the epoch changes while the callback is running
     release();
-    await expect(inFlight).resolves.toMatchObject({ changed: true });
-    expect(evalFn).toHaveBeenCalledTimes(2);
-    expect((JSON.parse(store.get(KEY) as string) as { rev: number }).rev).toBe(2);
-    await new Promise((r) => setImmediate(r));
-    expect(ledger.isLoaded).toBe(false); // the reset took effect after it
+    await expect(inFlight).rejects.toMatchObject({ code: 'NOT_LEADER' });
+    expect(evalFn).toHaveBeenCalledTimes(1); // only the first mutation wrote
+    expect((JSON.parse(store.get(KEY) as string) as { rev: number }).rev).toBe(1);
+    expect(ledger.isLoaded).toBe(false);
   });
 
   it('no change -> no eval (zero writes)', async () => {

@@ -163,10 +163,10 @@ export class Rebalancer implements RebalancerTickStep {
    * Refusal notices whose backoff has not reached the shared ledger yet, keyed by
    * `${device}|${since}`. At most one per episode, always describing that episode's newest
    * unannounced refusal, and emitted only when the shared episode carries exactly that
-   * `refusalBackoff` (`commitStaged`). Survives a leadership change — pruned and emitted against the
-   * shared state it describes, never replayed blindly, so a new leader simply starts with an empty
-   * stash. Cleared whenever a mutation discards this leader's local copy, never for a route's own
-   * 404/409, which leaves the dirty draft (and the flag that spends the quota) publishable.
+   * `refusalBackoff` (`commitStaged`). Cleared on a leadership change — safe because the ledger
+   * refuses to publish a mutation from a superseded epoch — and whenever a mutation discards this
+   * leader's local copy, never for a route's own 404/409, which leaves the dirty draft (and the flag
+   * that spends the quota) publishable.
    */
   private readonly pendingRefusalNotices = new Map<string, StashEntry>();
   /** undefined = not yet derived this leadership epoch. */
@@ -185,10 +185,11 @@ export class Rebalancer implements RebalancerTickStep {
   resetForLeadershipChange(): void {
     this.detector.reset();
     this.deps.ledger.invalidate();
-    // The stash survives: `invalidate()` only queues the local drop behind a running mutation, so a
-    // dismissal mid-CAS can still publish a `refusalNotified` this leader's notice describes. The
-    // emission gate (`matchingNotices`) admits an entry only against a shared episode that carries
-    // exactly its backoff, so nothing can be replayed blindly.
+    // Safe because the two halves ship together: `invalidate()` bumps the ledger's generation, so a
+    // mutation still inside its callback refuses to publish the draft a reset would strip of its
+    // notice. Without the generation check this clear could lose a warning (round 9); without this
+    // clear a stale entry from a previous epoch could announce an identical backoff twice.
+    this.pendingRefusalNotices.clear();
     this.breakerOpen = undefined;
     rebalancePressuredDevices.set(0);
     rebalanceBreakerOpen.set(0);
