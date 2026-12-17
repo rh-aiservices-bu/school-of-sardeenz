@@ -450,10 +450,16 @@ export class RebalancingLedger {
   private dirty = false;
   private lock: Promise<unknown> = Promise.resolve();
   /**
-   * Leadership epoch of the loaded copy. `invalidate()` bumps it; a mutation captures it before its
-   * callback and refuses to publish when it changed (see `runMutation`).
+   * Leadership epoch. `invalidate()` bumps it; a mutation captures it when it starts and refuses to
+   * publish when it changed (see `runMutation`).
    */
   private generation = 0;
+  /**
+   * The generation `local` was loaded or last written under, or -1 when there is no local copy. A
+   * mutation reloads first when it disagrees with `generation`, so a dirty draft reinstalled by a
+   * write that failed after a reset can never seed a later mutation of the new epoch.
+   */
+  private loadedGeneration = -1;
 
   constructor(
     private readonly redis: Redis,
@@ -478,9 +484,9 @@ export class RebalancingLedger {
   /**
    * End this instance's leadership epoch: bump the generation and drop the local copy (the next
    * mutation reloads). A mutation already in flight refuses to publish once its epoch is gone — it
-   * discards the draft and throws NOT_LEADER — so nothing from a superseded leadership reaches the
-   * shared value. Synchronous to call; the local drop takes effect once the in-flight mutation has
-   * settled.
+   * discards the draft and throws NOT_LEADER — and one whose CAS reply arrives after the change is
+   * converted to NOT_LEADER as well (the write itself cannot be retracted). Synchronous to call; the
+   * local drop takes effect once the in-flight mutation has settled.
    */
   invalidate(): void {
     // The epoch changes now, not when the deferred drop runs: a mutation already inside its callback
@@ -495,6 +501,7 @@ export class RebalancingLedger {
     this.dirty = false;
     this.local = EMPTY_STATE();
     this.persistedRev = 0;
+    this.loadedGeneration = -1;
   }
 
   /** A copy of the committed local copy (empty when not loaded). */
@@ -528,6 +535,7 @@ export class RebalancingLedger {
     this.persistedRev = parsed.rev;
     this.loaded = true;
     this.dirty = false;
+    this.loadedGeneration = this.generation;
   }
 
   private async runMutation<T>(
@@ -540,8 +548,11 @@ export class RebalancingLedger {
       this.dropLocal();
       throw ControlPlaneError.notLeader();
     }
+    // The copy a mutation starts from must belong to the current epoch: a dirty draft reinstalled by
+    // a write that failed after a reset (the failed-before-apply arm below) would otherwise seed a
+    // mutation that captured the new generation and publish the old epoch's state.
+    if (!this.loaded || this.loadedGeneration !== this.generation) await this.load();
     const generation = this.generation;
-    if (!this.loaded) await this.load();
 
     const draft = structuredClone(this.local);
     const result = await fn(draft);
@@ -583,16 +594,25 @@ export class RebalancingLedger {
         // and re-persist on the next mutation (weights-placement `persistOrWarn` posture).
         this.local = draft;
         this.dirty = true;
+        this.loadedGeneration = generation;
         this.logger.warn(
           { err: errorMessage(error) },
           'Failed to write the shared rebalancing ledger; will retry on the next change or tick',
         );
         return { result, changed, persisted: false };
       }
+      // A write already issued cannot be retracted, but this instance must stop acting on a
+      // superseded epoch: convert the acknowledged reply to NOT_LEADER, discard the copy, and let the
+      // next read reload the shared value (which may or may not include this write).
+      if (this.generation !== generation) {
+        this.dropLocal();
+        throw ControlPlaneError.notLeader();
+      }
       if (reply === 1) {
         this.local = draft;
         this.persistedRev += 1;
         this.dirty = false;
+        this.loadedGeneration = generation;
       } else {
         this.dropLocal();
         this.logger.error(

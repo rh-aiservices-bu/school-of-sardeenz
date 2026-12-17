@@ -2167,3 +2167,85 @@ describe('acceptance round 12 (#429)', () => {
     expect(afterA.episodes[0]?.refusalBackoff).toEqual(afterB.episodes[0]?.refusalBackoff);
   });
 });
+
+describe('acceptance round 13 (#429)', () => {
+  it("a queued mutation reloads instead of publishing a discarded epoch's dirty state", async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0, 900), ep('w1', 1, 600));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    s.decisions.set('w1:1', move('b', 'w1', 1));
+    await s.rebalancer.evaluate(advisory); // two standing PROPOSED records, shared
+    const recs = await s.recs();
+    const idA = recs.find((r) => r.modelName === 'a')?.id ?? '';
+    const idB = recs.find((r) => r.modelName === 'b')?.id ?? '';
+
+    // An automatic tick refuses both devices and its write fails: the dirty copy holds the refusal
+    // quota and the stashed notices; the shared value is untouched.
+    s.start.mockRejectedValue(EXISTING_REFUSAL);
+    s.evalFn.mockRejectedValueOnce(new Error('set down'));
+    await s.rebalancer.evaluate(automatic);
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+
+    // One dismissal is held inside its CAS; a second queues behind it; then the leader changes and
+    // the held write fails without applying.
+    let reject!: () => void;
+    const held = new Promise<void>((_resolve, rejectHeld) => {
+      reject = () => rejectHeld(new Error('set down'));
+    });
+    s.evalFn.mockImplementationOnce(async () => {
+      await held;
+      throw new Error('set down');
+    });
+    const first = s.rebalancer.dismissRecommendation(idA);
+    await new Promise((resolve) => setImmediate(resolve));
+    const second = s.rebalancer.dismissRecommendation(idB); // queued behind the held write
+    s.rebalancer.resetForLeadershipChange(); // new epoch, while the queue still holds the stale copy
+    reject();
+    await first; // the failed write reinstalls its draft locally, under the dead epoch
+    await second; // must reload instead of publishing that draft
+
+    const state = await s.rebalancer.readShared();
+    expect(state.recommendations.find((r) => r.id === idA)?.status).toBe(S.PROPOSED); // never applied
+    expect(state.recommendations.find((r) => r.id === idB)?.status).toBe(S.DISMISSED);
+    for (const e of state.episodes) {
+      expect(e.refusalNotified).toBeUndefined();
+      expect(e.refusalBackoff).toBeUndefined();
+    }
+    expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
+  });
+
+  it('a CAS reply that arrives after the leader changes is converted to NOT_LEADER', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory); // one standing PROPOSED record, shared
+    const id = (await s.recs())[0]?.id ?? '';
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const realEval = s.evalFn.getMockImplementation();
+    if (!realEval) throw new Error('the fake Redis eval has no implementation');
+    s.evalFn.mockImplementationOnce(
+      async (_s: string, _n: number, k: string, expected: string, value: string) => {
+        await held;
+        return realEval(_s, _n, k, expected, value);
+      },
+    );
+    const dismissal = s.rebalancer.dismissRecommendation(id);
+    await new Promise((resolve) => setImmediate(resolve));
+    s.rebalancer.resetForLeadershipChange();
+    release();
+    // The write may have landed, but this instance stops acting on the dead epoch.
+    await expect(dismissal).rejects.toMatchObject({ code: 'NOT_LEADER' });
+    expect(s.ledger.isLoaded).toBe(false);
+
+    const state = await s.rebalancer.readShared();
+    expect(state.recommendations.find((r) => r.id === id)?.status).toBe(S.DISMISSED);
+    const readsBefore = s.get.mock.calls.length;
+    await s.rebalancer.evaluate(automatic); // the next mutation re-reads the shared value
+    expect(s.get.mock.calls.length).toBe(readsBefore + 1);
+    expect(s.ledger.isLoaded).toBe(true);
+  });
+});
