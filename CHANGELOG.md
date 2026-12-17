@@ -239,6 +239,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The Rebalancing recommendations table stacks a proposed row's actions (#446).** Apply and
+  Dismiss now sit in a column flex — Apply above Dismiss, centered in the cell and separated by a
+  small gap — instead of two inline siblings joined by a space, so a narrow Actions column no longer
+  wraps them onto touching lines that read as one malformed control. Layout only: same buttons, same
+  action cell, and every other status still renders no buttons.
+
 - **A transient leader refusal no longer reaches the operator on the two leader-gated rebalancing
   mutations (#447, ADR-037 amendment).** The BFF gives the `not-leader` retry class its own budget
   (`SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS`, default 50 000 ms; still `max`-clamped against

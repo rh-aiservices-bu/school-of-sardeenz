@@ -7,6 +7,8 @@ import {
   Content,
   EmptyState,
   EmptyStateBody,
+  Flex,
+  FlexItem,
   Label,
   Spinner,
   Title,
@@ -228,31 +230,41 @@ export function RecommendationsTable({
                 {isAdmin && (
                   <Td dataLabel={t('recommendations.columns.actions')} isActionCell>
                     {r.status === RebalanceRecommendationStatus.PROPOSED && (
-                      <>
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          aria-label={t('recommendations.applyAria', { modelName: r.modelName })}
-                          isLoading={apply.isPending && apply.variables === r.id}
-                          isDisabled={busy}
-                          onClick={() => setApplyTargetId(r.id)}
-                        >
-                          {t('recommendations.apply')}
-                        </Button>{' '}
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          aria-label={t('recommendations.dismissAria', { modelName: r.modelName })}
-                          isLoading={dismiss.isPending && dismiss.variables === r.id}
-                          isDisabled={busy}
-                          onClick={() => {
-                            setActionError(null);
-                            dismiss.mutate(r.id, { onError: (e) => showError('dismiss', r, e) });
-                          }}
-                        >
-                          {t('recommendations.dismiss')}
-                        </Button>
-                      </>
+                      <Flex
+                        direction={{ default: 'column' }}
+                        gap={{ default: 'gapSm' }}
+                        alignItems={{ default: 'alignItemsCenter' }}
+                      >
+                        <FlexItem>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            aria-label={t('recommendations.applyAria', { modelName: r.modelName })}
+                            isLoading={apply.isPending && apply.variables === r.id}
+                            isDisabled={busy}
+                            onClick={() => setApplyTargetId(r.id)}
+                          >
+                            {t('recommendations.apply')}
+                          </Button>
+                        </FlexItem>
+                        <FlexItem>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            aria-label={t('recommendations.dismissAria', {
+                              modelName: r.modelName,
+                            })}
+                            isLoading={dismiss.isPending && dismiss.variables === r.id}
+                            isDisabled={busy}
+                            onClick={() => {
+                              setActionError(null);
+                              dismiss.mutate(r.id, { onError: (e) => showError('dismiss', r, e) });
+                            }}
+                          >
+                            {t('recommendations.dismiss')}
+                          </Button>
+                        </FlexItem>
+                      </Flex>
                     )}
                   </Td>
                 )}
