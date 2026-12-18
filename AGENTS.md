@@ -140,8 +140,9 @@ completion sent to a sleeping or starting model is answered at once with `200 te
 `0` disables), then the runner's tokens or a terminal `: sardeenz:error <code>` — while a
 non-streaming request keeps the silent park and `503`, and the Playground keeps its pane and history
 across a model's transient states instead of deleting them on the next list poll. Next:
-**M32 → M33 → M34** in that order (M32 and M33 both edit
-`reconciliation.ts` and must not run concurrently); #352 (distroless base) and #356 (accepted-risk
+**M33 → M34** in that order (M32 and M33 both edit
+`reconciliation.ts` and must not run concurrently; the milestone is merged below); #352 (distroless
+base) and #356 (accepted-risk
 CVE row) stay open as re-entry triggers, joined by #461 (guard the workflows' cache bypass) and #462
 (npm `semver` advisory), plus the vLLM/MLServer SIF republishes and the cluster-gated proofs recorded
 in [`docs/project/status.md`](docs/project/status.md).
