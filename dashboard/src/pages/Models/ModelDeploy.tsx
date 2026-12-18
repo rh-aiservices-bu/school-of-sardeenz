@@ -28,6 +28,12 @@ import {
 } from '@patternfly/react-core';
 import { useDeployModel, useModel, useUpdateModel } from '../../hooks/useModels';
 import { useCatalog } from '../../hooks/useCatalog';
+import { api } from '../../api/client';
+import type { ControlPlaneComponents } from '@sardeenz/types';
+import { formatBytes } from '../../utils/format';
+
+type MemoryProfile = ControlPlaneComponents['schemas']['MemoryProfile'];
+
 import {
   useRunnerTypes,
   useWorkerCapabilities,
@@ -202,6 +208,30 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
   const [logsModalModelName, setLogsModalModelName] = useState<string | null>(null);
   const [logsModalInstanceId, setLogsModalInstanceId] = useState<string | null>(null);
   const [editInitialized, setEditInitialized] = useState(false);
+  const [measuredProfile, setMeasuredProfile] = useState<MemoryProfile | null>(null);
+
+  useEffect(() => {
+    const path = form.modelPath.trim();
+    if (!path || !path.startsWith('/')) {
+      setMeasuredProfile(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await api.memoryProfiles.lookup(path);
+          if (!cancelled) setMeasuredProfile(res.profile);
+        } catch {
+          if (!cancelled) setMeasuredProfile(null);
+        }
+      })();
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [form.modelPath]);
 
   // Runtime modules that are both installed (IMPORTED) and built for the selected runner. The
   // catalog entry's sifName is the runtimeModule value (→ /modules/<sifName>.sif).
@@ -511,6 +541,38 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
                 showError={submitted}
                 fieldId="required-memory"
               />
+              {measuredProfile && (
+                <FormHelperText>
+                  <HelperText>
+                    {(() => {
+                      const bytes = formatBytes(measuredProfile.peakBytes);
+                      const date = new Date(measuredProfile.measuredAt).toLocaleDateString();
+                      const parsed = parseEngineArgs(form.engineArgs);
+                      const formArgs = parsed.ok ? parsed.args : [];
+                      const profileArgs = measuredProfile.engineArgs ?? [];
+                      const argsMatch = formArgs.length === profileArgs.length && formArgs.every((v: string, i: number) => v === profileArgs[i]);
+                      const tpMatch = String(measuredProfile.tensorParallel) === form.tensorParallel;
+                      const deviceMatch = (measuredProfile.deviceType ?? '') === (form.deviceType ?? '');
+                      const mismatched: string[] = [];
+                      if (!argsMatch) mismatched.push(t('deploy.hints.measuredQualifiers.engineArgs'));
+                      if (!tpMatch) mismatched.push(t('deploy.hints.measuredQualifiers.tensorParallel', { value: measuredProfile.tensorParallel }));
+                      if (!deviceMatch) mismatched.push(t('deploy.hints.measuredQualifiers.deviceType', { value: measuredProfile.deviceType }));
+                      const hasMismatch = mismatched.length > 0;
+                      const key = hasMismatch ? 'deploy.hints.measuredMemoryWithQualifiers' : 'deploy.hints.measuredMemory';
+                      const text = t(key, {
+                        bytes,
+                        deviceType: measuredProfile.deviceType,
+                        runnerType: measuredProfile.runnerType,
+                        samples: measuredProfile.samples,
+                        date,
+                        qualifiers: mismatched.join(', '),
+                        count: measuredProfile.samples,
+                      });
+                      return <HelperTextItem variant={hasMismatch ? 'warning' : undefined}>{text}</HelperTextItem>;
+                    })()}
+                  </HelperText>
+                </FormHelperText>
+              )}
             </FormGroup>
 
             <FormGroup label={t('deploy.fields.deviceType')} fieldId="device-type">

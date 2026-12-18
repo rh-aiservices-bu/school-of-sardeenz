@@ -179,6 +179,7 @@ export interface MockSseEvent {
   message?: string;
 }
 
+export type MockMemoryProfile = ControlPlaneComponents['schemas']['MemoryProfile'];
 type MockNotification = ControlPlaneComponents['schemas']['Notification'];
 
 /** One weights placement (#373). */
@@ -215,6 +216,7 @@ interface MockState {
   placements: MockWeightsPlacement[];
   /** Provenance sidecars keyed by root-relative directory path — #373. */
   provenance: Record<string, MockWeightsProvenance>;
+  memoryProfiles: Record<string, MockMemoryProfile>;
   /** Rebalancing status (M29). */
   rebalancing: MockRebalancingStatus;
   /** One-shot failure injected into the next apply/dismiss call. */
@@ -280,6 +282,7 @@ export class MockControlPlane {
         pressuredDevices: [],
         recommendations: [],
       },
+      memoryProfiles: {},
       rebalancingFailNext: null,
       imports: [],
       importRequests: [],
@@ -582,6 +585,13 @@ export class MockControlPlane {
 
     app.get('/api/v1/cluster/memory', async (_req, reply) => {
       return reply.send(this.state.clusterMemory);
+    });
+
+    app.get('/api/v1/memory-profiles', async (request, reply) => {
+      const { weightsPath } = request.query as { weightsPath?: string };
+      if (!weightsPath) return reply.send({ profile: null });
+      const profile = this.state.memoryProfiles[weightsPath] ?? null;
+      return reply.send({ profile });
     });
 
     // Runner catalog (#155) — merged catalog + import state the deploy form reads.
@@ -1100,6 +1110,11 @@ export class MockControlPlane {
   /** Replace the provenance sidecars returned by the control plane (#373), keyed by relativePath. */
   setProvenance(provenance: Record<string, MockWeightsProvenance>): void {
     this.state.provenance = provenance;
+  }
+
+  /** Replace the stored memory profiles returned by the control plane (#449), keyed by normalized weightsPath. */
+  setMemoryProfiles(profiles: Record<string, MockMemoryProfile>): void {
+    this.state.memoryProfiles = profiles;
   }
 
   /** Shallow-merge into the rebalancing status returned by the control plane (M29). */

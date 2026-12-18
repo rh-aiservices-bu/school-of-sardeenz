@@ -146,6 +146,7 @@ function makeRouteDeps(config: Config): RouteDeps {
       applyRecommendation: vi.fn((id: string) => Promise.resolve({ id, status: 'APPLYING' })),
       dismissRecommendation: vi.fn((id: string) => Promise.resolve({ id, status: 'DISMISSED' })),
     },
+    memoryProfiles: {} as unknown as RouteDeps['memoryProfiles'],
   } as unknown as RouteDeps;
 }
 

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -51,14 +51,19 @@ import { StateLabel } from '../../components/StateLabel';
 import { DeployLogsModal } from '../../components/DeployLogsModal';
 import { RuntimeLogsModal } from '../../components/RuntimeLogsModal';
 import { formatBytes, formatRelativeTime, formatDateTime } from '../../utils/format';
+import { api } from '../../api/client';
+import type { ControlPlaneComponents } from '@sardeenz/types';
 import { useAuth } from '../../contexts/AuthContext';
 import { useConfig } from '../../hooks/useConfig';
+
+type MemoryProfile = ControlPlaneComponents['schemas']['MemoryProfile'];
 import { useCatalog } from '../../hooks/useCatalog';
 import { buildChatCurl, buildV2InferCurl, runnerProtocol } from '../../utils/inference';
 import { canDeleteModelDetail, canDeleteInstanceRow } from './deleteGating';
 import { hasLiveRuntimeLogs } from './runtimeLogs';
 
 export function ModelDetail() {
+  const [measuredProfile, setMeasuredProfile] = useState<MemoryProfile | null>(null);
   const { t } = useTranslation('models');
   const { t: tCommon } = useTranslation('common');
   const { modelName } = useParams<{ modelName: string }>();
@@ -79,6 +84,17 @@ export function ModelDetail() {
   const sleepInstance = useSleepInstance();
   const wakeInstance = useWakeInstance();
   const { data: startupLogSessions = [] } = useStartupLogSessions(modelName ?? '');
+
+  useEffect(() => {
+    const path = model?.modelPath;
+    if (!path) return;
+    let cancelled = false;
+    void api.memoryProfiles.lookup(path).then(
+      (res: { profile: ControlPlaneComponents['schemas']['MemoryProfile'] | null }) => { if (!cancelled) setMeasuredProfile(res.profile); },
+      () => { if (!cancelled) setMeasuredProfile(null); },
+    );
+    return () => { cancelled = true; };
+  }, [model?.modelPath]);
 
   const [showSleepModal, setShowSleepModal] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -491,6 +507,15 @@ export function ModelDetail() {
             {formatBytes(model.requiredMemory)}
           </DescriptionListDescription>
         </DescriptionListGroup>
+
+        {measuredProfile && (
+          <DescriptionListGroup>
+            <DescriptionListTerm>{t('detail.fields.measuredMemory')}</DescriptionListTerm>
+            <DescriptionListDescription>
+              {t('detail.fields.measuredMemoryValue', { bytes: formatBytes(measuredProfile.peakBytes), runnerType: measuredProfile.runnerType, deviceType: measuredProfile.deviceType, samples: measuredProfile.samples, date: new Date(measuredProfile.measuredAt).toLocaleDateString() })}
+            </DescriptionListDescription>
+          </DescriptionListGroup>
+        )}
 
         <DescriptionListGroup>
           <DescriptionListTerm>{t('detail.fields.deviceType')}</DescriptionListTerm>

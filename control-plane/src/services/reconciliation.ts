@@ -34,6 +34,8 @@ import type {
 import type { WorkerClient } from '../clients/worker.js';
 import type { MoveOrchestrationService } from './move-orchestration.js';
 import { WorkerHttpError, type RunnerSummary } from '../clients/worker.js';
+import { isMeasured, runnerScopeBytesOnDevice } from './memory-budget.js';
+import { normalizeWeightsPath } from '../utils/normalize-weights-path.js';
 import {
   reconciliationTicksTotal,
   recordRebalanceMode,
@@ -266,6 +268,19 @@ export class ReconciliationService {
     private readonly rebalancingSettings?: RebalancingModeSource,
     // #421 (ADR-045 D5-D7): the leader-only rebalancer step. Optional like the collaborators above.
     private readonly rebalancer?: RebalancerTickStep,
+    // #449: leader-only measured memory profiling by weights location. Optional like collaborators above.
+    private readonly memoryProfileStore?: {
+      upsertSample(input: {
+        weightsPath: string;
+        runnerType: string;
+        engineArgs: string[] | null;
+        tensorParallel: number;
+        deviceType: string;
+        deviceCount: number;
+        observedBytes: number;
+        measuredAt: Date;
+      }): Promise<void>;
+    },
   ) {
     this.clusterEventsChannel = redisKey(keyPrefix, CLUSTER_EVENTS_CHANNEL);
   }
@@ -442,6 +457,8 @@ export class ReconciliationService {
       // follower's next tick sees exactly what this leader serves (and the value the tick's
       // budget snapshot was built from).
       await this.safeStep('publishMemoryHolds', () => this.memoryBudget.publishHolds());
+
+      await this.safeStep('sampleMemoryProfiles', () => this.sampleMemoryProfiles());
 
       // #421 (ADR-045 D6): moves get the first chance — after the holds projection, before the
       // ADR-029 pool-pressure stop. Never stops, sleeps or evicts.
@@ -2360,6 +2377,54 @@ export class ReconciliationService {
         { eventType: event.type, err: err instanceof Error ? err.message : String(err) },
         'Failed to publish cluster event',
       );
+    }
+  }
+
+  /** #449 — leader-only sampling of measured NVML footprints by weights location.
+   * Per ACTIVE instance with measured, fresh, runner-scope attribution: sum
+   * runnerScopeBytesOnDevice across deviceIndices, then upsert into memory_profiles
+   * keyed by normalized weights path. Failures are non-fatal (safeStep swallows them). */
+  private async sampleMemoryProfiles(): Promise<void> {
+    if (!this.memoryProfileStore) return;
+    const instances = await this.lifecycle.getAllInstances();
+    const store = this.memoryProfileStore;
+    for (const inst of instances) {
+      if (inst.state !== ModelLifecycleState.ACTIVE) continue;
+      const deviceIndices = inst.deviceIndices;
+      if (!deviceIndices || deviceIndices.length === 0) continue;
+      const workerId = inst.workerId;
+      if (!workerId) continue;
+      const budget = this.memoryBudget.getWorkerBudget(workerId);
+      if (!budget) continue;
+      if (!isMeasured(budget) || budget.stale) continue;
+      let observedBytes = 0;
+      let found = false;
+      for (const idx of deviceIndices) {
+        const bytes = runnerScopeBytesOnDevice(budget.instanceMeasurements, inst.instanceId, idx);
+        if (bytes !== undefined) {
+          observedBytes += bytes;
+          found = true;
+        }
+      }
+      if (!found || observedBytes === 0) continue;
+      const record = await this.modelRepository?.findByName(inst.modelName);
+      if (!record) continue;
+      const weightsPath = normalizeWeightsPath(record.modelPath);
+      const deviceType = record.deviceType ?? budget.devices.find((d) => deviceIndices.includes(d.deviceIndex))?.deviceType ?? 'unknown';
+      const runnerType = record.runnerType;
+      const engineArgs = record.engineArgs;
+      const tensorParallel = record.tensorParallel ?? 1;
+      const deviceCount = deviceIndices.length;
+      await store.upsertSample({
+        weightsPath,
+        runnerType,
+        engineArgs,
+        tensorParallel,
+        deviceType,
+        deviceCount,
+        observedBytes,
+        measuredAt: new Date(),
+      });
     }
   }
 

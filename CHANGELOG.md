@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Measured memory hint per weights location (#449).** The platform now persists each model's NVML-measured device footprint keyed by normalized weights path (runner-scope attribution only) and surfaces it as a hint under the Required Memory field when deploying or editing a model on known weights, plus on the Model Detail page (declared vs measured). Sampling runs on the leader reconciliation tick after the holds projection; the lookup endpoint is read-only on any replica and the dashboard hint never auto-fills the field.
+
 ### Fixed
 
 - **Models Placement freshness (#448).** `GET /api/v1/cluster/memory` now reads worker memory directly from Redis at request time with correct holds provenance, so the dashboard panel reflects operator actions within ~1 s instead of waiting for the 30 s reconciliation tick. A missing or unparseable report preserves the existing served budget and never clears placement reservations. Throttle MODEL_* invalidations to avoid refetch storms on multi-instance operations.

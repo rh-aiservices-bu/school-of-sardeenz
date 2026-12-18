@@ -96,6 +96,7 @@ function makeRouteDeps(config: Config, leader: LeaderElectionStub = leaderElecti
     weightsBrowser: {},
     createRunnerClient: vi.fn(() => ({})),
     createWorkerClient: vi.fn(() => ({})),
+    memoryProfiles: {} as unknown as RouteDeps['memoryProfiles'],
   } as unknown as RouteDeps;
 }
 

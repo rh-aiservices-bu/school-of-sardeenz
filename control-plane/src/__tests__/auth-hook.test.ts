@@ -91,6 +91,7 @@ function makeRouteDeps(config: Config, weightsPlacement: unknown = {}): RouteDep
     weightsPlacement,
     createRunnerClient: vi.fn(() => ({})),
     createWorkerClient: vi.fn(() => ({})),
+    memoryProfiles: {} as unknown as RouteDeps['memoryProfiles'],
   } as unknown as RouteDeps;
 }
 

@@ -16,6 +16,7 @@ import { registerClusterRoutes } from './routes/cluster.js';
 import { registerInternalRoutes } from './routes/internal.js';
 import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerCatalogRoutes } from './routes/catalog.js';
+import { registerMemoryProfileRoutes } from './routes/memory-profiles.js';
 import { registerWeightsRoutes } from './routes/weights.js';
 import { registerRebalancingRoutes } from './routes/rebalancing.js';
 import { registerAuditHooks } from './utils/audit-log.js';
@@ -130,6 +131,7 @@ export async function buildServer(deps: ServerDeps) {
   registerInternalRoutes(app, deps.routes);
   registerNotificationRoutes(app, deps.routes);
   registerCatalogRoutes(app, deps.routes);
+  registerMemoryProfileRoutes(app, deps.routes);
   registerWeightsRoutes(app, deps.routes);
   registerRebalancingRoutes(app, deps.routes, deps.routes.rebalancingSettings);
 

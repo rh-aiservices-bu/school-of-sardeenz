@@ -39,6 +39,7 @@ import { Rebalancer } from './services/rebalancer.js';
 import { StubImporter, OrasImporter, type SifImporter } from './services/sif-importer.js';
 import { WorkerClient } from './clients/worker.js';
 import type { ControlPlaneComponents } from '@sardeenz/types';
+import { MemoryProfileStore } from './clients/memory-profiles.js';
 import { StartupLogRepository } from './services/startup-log-repository.js';
 import { SettingsRepository } from './services/settings-repository.js';
 import { RebalancingSettingsService } from './services/rebalancing-settings.js';
@@ -61,6 +62,7 @@ async function main(): Promise<void> {
 
   const modelRepository = new ModelRepository(db);
   const instanceRepository = new InstanceRepository(db);
+  const memoryProfiles = new MemoryProfileStore(db);
   const startupLogRepository = new StartupLogRepository(db);
   const notificationLogger = {
     info: (obj: Record<string, unknown>, msg: string) => console.log(msg, obj),
@@ -305,6 +307,7 @@ async function main(): Promise<void> {
       clusterEvents,
       rebalancingSettings,
       rebalancer,
+      memoryProfiles,
     },
   });
 
@@ -379,6 +382,7 @@ async function main(): Promise<void> {
     rebalancingSettings,
     // #421: the leader-only rebalancer step (same instance the routes use).
     rebalancer,
+    memoryProfiles,
   );
 
   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects

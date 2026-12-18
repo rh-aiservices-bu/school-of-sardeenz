@@ -24,6 +24,7 @@ import type { RunnerClient } from '../clients/runner.js';
 import type { WorkerClient } from '../clients/worker.js';
 import type { StartupLogRepository } from '../services/startup-log-repository.js';
 import type { ClusterEventSink } from '../services/cluster-events.js';
+import type { MemoryProfileStore } from '../clients/memory-profiles.js';
 import type { RebalancingSettingsService } from '../services/rebalancing-settings.js';
 import type { Rebalancer } from '../services/rebalancer.js';
 
@@ -60,4 +61,6 @@ export interface RouteDeps {
   rebalancingSettings: RebalancingSettingsService;
   /** #421: rebalancer (shared ledger, apply/dismiss); same instance as the reconciliation tick. */
   rebalancer: Rebalancer;
+  /** #449: measured memory profiles by weights location; same store the tick and the lookup route share. */
+  memoryProfiles: MemoryProfileStore;
 }

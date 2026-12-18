@@ -373,6 +373,13 @@ export const api = {
     getStatus: (signal?: AbortSignal) => request<ClusterStatus>('/cluster/status', { signal }),
     getMemory: (signal?: AbortSignal) => request<ClusterMemory>('/cluster/memory', { signal }),
   },
+  memoryProfiles: {
+    lookup: (weightsPath: string, signal?: AbortSignal) =>
+      request<{ profile: ControlPlaneComponents['schemas']['MemoryProfile'] | null }>(
+        `/memory-profiles?weightsPath=${encodeURIComponent(weightsPath)}`,
+        { signal },
+      ),
+  },
   models: {
     list: (state?: string, signal?: AbortSignal) => {
       const params = state ? `?state=${encodeURIComponent(state)}` : '';
