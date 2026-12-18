@@ -1209,9 +1209,25 @@ export class MemoryBudgetService {
   async getFreshBudgetsForResponse(
     allWorkerIds: ReadonlySet<string>,
   ): Promise<{ budgets: Map<string, WorkerBudget>; summary: ClusterSummary }> {
-    const holdsView: HoldsProjection = this.isLeader()
-      ? this.projectHolds()
-      : (await this.loadReplicatedHolds()).view;
+    // Holds fallback for GET vs tick fail-loud (acceptance gap 4a): a follower's
+    // loadReplicatedHolds() can throw on a corrupt Redis value while a usable
+    // snapshot still exists. Failing the whole GET to 500 would regress a
+    // previously-cacheable read; the tick (refreshAll) still throws and is
+    // retried on its own schedule. So degrade to an empty holds view here with
+    // a warning and continue to serve fresh budgets.
+    let holdsView: HoldsProjection;
+    if (this.isLeader()) {
+      holdsView = this.projectHolds();
+    } else {
+      try {
+        holdsView = (await this.loadReplicatedHolds()).view;
+      } catch (err) {
+        console.warn(
+          `[memory-budget] getFreshBudgetsForResponse: loadReplicatedHolds failed, using empty holds view: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        holdsView = new Map();
+      }
+    }
 
     const workerIds = [...allWorkerIds];
     const rawByWorker = new Map<string, string | null>();

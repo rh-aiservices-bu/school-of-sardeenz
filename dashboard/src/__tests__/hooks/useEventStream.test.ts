@@ -7,6 +7,10 @@
  * React + react-dom version pair that can be tricky in monorepo worktrees).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, act } from '@testing-library/react';
+import { createElement } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useEventStreamConnection } from '../../hooks/useEventStream';
 
 // ---------------------------------------------------------------------------
 // Re-export constants to verify them
@@ -391,5 +395,52 @@ describe('MODEL_* throttle logic (#448)', () => {
     vi.advanceTimersByTime(MODEL_THROTTLE_MS);
     expect(memory.invalidationCount).toBe(2);
     expect(model.invalidationCount).toBe(1);
+  });
+});
+
+// Real-hook validation (#448 acceptance gap): drive useEventStreamConnection through
+// MockEventSource with a mocked QueryClient and assert MODEL_* invalidation keys + throttle.
+
+describe('MODEL_* throttle real hook (#448)', () => {
+  let invalidateSpy: ReturnType<typeof QueryClient['invalidateQueries']>;
+
+  it('invalidates models and cluster on MODEL_STATE_CHANGED, throttles second event, fires pending after window', async () => {
+    vi.useFakeTimers();
+    MockEventSource.instances = [];
+    vi.stubGlobal('EventSource', MockEventSource as unknown as typeof EventSource);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+
+    function HookProbe() {
+      useEventStreamConnection();
+      return null;
+    }
+
+    render(createElement(QueryClientProvider, { client: qc }, createElement(HookProbe)));
+    // allow connect effect to run
+    await act(async () => { await Promise.resolve(); });
+    expect(MockEventSource.instances.length).toBeGreaterThan(0);
+    const es = MockEventSource.instances[0]!;
+
+    // First event — leading edge should invalidate
+    act(() => {
+      es.triggerMessage({ type: 'MODEL_STATE_CHANGED', timestamp: new Date().toISOString(), modelName: 'm1' });
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['models'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['cluster'] });
+    const callsAfterFirst = invalidateSpy.mock.calls.length;
+
+    // Second event immediately within 1s window — should NOT invalidate again yet, pending scheduled
+    act(() => {
+      es.triggerMessage({ type: 'MODEL_STATE_CHANGED', timestamp: new Date().toISOString(), modelName: 'm1' });
+    });
+    expect(invalidateSpy.mock.calls.length).toBe(callsAfterFirst);
+
+    // After throttle window, pending fires
+    act(() => { vi.advanceTimersByTime(MODEL_THROTTLE_MS); });
+    expect(invalidateSpy.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 });

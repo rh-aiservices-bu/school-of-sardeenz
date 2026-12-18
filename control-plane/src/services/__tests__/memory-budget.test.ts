@@ -3071,6 +3071,7 @@ describe('MemoryBudgetService.getFreshBudgetsForResponse (#448)', () => {
     const { redis } = makeMockRedis({ [workerKey(workerId)]: seeded });
     const service = makeService(redis);
     await service.refreshAll();
+    service.reserveCapacity(workerId, 0, 'inst-hold', 1_000_000_000);
     const badRedis = {
       get: vi.fn().mockResolvedValue('not json'),
       pipeline: () => ({
@@ -3085,6 +3086,8 @@ describe('MemoryBudgetService.getFreshBudgetsForResponse (#448)', () => {
     const { budgets } = await service.getFreshBudgetsForResponse(new Set([workerId]));
     expect(budgets.get(workerId)).toBeDefined();
     expect(budgets.get(workerId)!.devices[0].usedBytes).toBe(4_000_000_000);
+    expect(service.getWorkerBudget(workerId)).not.toBeNull();
+    expect(service.getReservationHolders(workerId, 0).size).toBe(1);
   });
 
   it('never assigns this.replicatedHolds on follower path', async () => {
