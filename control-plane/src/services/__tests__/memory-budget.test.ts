@@ -2975,3 +2975,162 @@ describe('isMeasured (#419)', () => {
     expect(isMeasured(budget)).toBe(expected);
   });
 });
+
+describe('MemoryBudgetService.getFreshBudgetsForResponse (#448)', () => {
+  // allow sync test helpers that return promises without await
+
+  const freshWorker = (usedBytes: number, reportedAt?: string, totalBytes = 24_000_000_000) =>
+    workerMemoryReport([{ deviceIndex: 0, deviceType: 'CUDA', memoryUsedBytes: usedBytes, memoryTotalBytes: totalBytes }], reportedAt);
+
+  it('leader path parses against projectHolds view', async () => {
+    const workerId = 'w1';
+    const key = workerKey(workerId);
+    const freshUsed = 9_000_000_000;
+    const projectedHold = 2_000_000_000;
+    const { redis } = makeMockRedis({ [key]: freshWorker(freshUsed) });
+    // stub pipeline to return that key content
+    const service = makeService(redis, () => true);
+    service.reserveCapacity(workerId, 0, 'inst-hold', projectedHold);
+    // budget needed for stale calculation; seed by refreshing once then override store for fresh read
+    const budgets = await service.getFreshBudgetsForResponse(new Set([workerId]));
+    const budget = budgets.budgets.get(workerId);
+    expect(budget).toBeDefined();
+    expect(budget!.devices[0].usedBytes).toBe(freshUsed);
+    // availableBytes includes the hold
+    expect(budget!.devices[0].availableBytes).toBe(24_000_000_000 - freshUsed - projectedHold);
+    expect(budgets.summary.usedBytes).toBe(freshUsed);
+  });
+
+  it('follower path parses against loadReplicatedHolds', async () => {
+    const workerId = 'w1';
+    const freshUsed = 7_000_000_000;
+    const held = 3_000_000_000;
+    const holdsRaw = JSON.stringify({ [workerId]: { '0': held } });
+    const holdsKey = HOLDS_KEY;
+    const get = vi.fn((k: string) => {
+      if (k === holdsKey) return Promise.resolve(holdsRaw);
+      if (k === `${KEY_PREFIX}:workers:${workerId}:memory`) return Promise.resolve(freshWorker(freshUsed));
+      return Promise.resolve(null);
+    });
+    let pending: string[] = [];
+    const pipeline = vi.fn(() => ({
+      get: (k: string) => { pending.push(k); return { exec: undefined } as unknown as never; },
+      exec: async () => {
+        await Promise.resolve();
+        const results = pending.map((k) => [null, k === `${KEY_PREFIX}:workers:${workerId}:memory` ? freshWorker(freshUsed) : null] as [null, string | null]);
+        pending = [];
+        return results;
+      },
+    }));
+    const redis = { get, scan: vi.fn().mockResolvedValue(['0', []]), pipeline, set: vi.fn().mockResolvedValue('OK'), eval: vi.fn().mockResolvedValue(1) } as unknown as Redis;
+    const service = makeService(redis, () => false);
+    const { budgets, summary } = await service.getFreshBudgetsForResponse(new Set([workerId]));
+    expect(budgets.get(workerId)?.devices[0].availableBytes).toBe(24_000_000_000 - freshUsed - held);
+    expect(summary.usedBytes).toBe(freshUsed);
+  });
+
+  it('missing Redis key keeps the served budget and does not delete or clear reservations', async () => {
+    const workerId = 'w1';
+    const key = workerKey(workerId);
+    const seeded = freshWorker(2_000_000_000);
+    const { redis } = makeMockRedis({ [key]: seeded });
+    const service = makeService(redis);
+    await service.refreshAll();
+    service.reserveCapacity(workerId, 0, 'inst-a', 1_000_000_000);
+    const beforeHolders = service.getReservationHolders(workerId, 0);
+    expect(beforeHolders.size).toBe(1);
+    // now switch backing to miss
+    const missingRedis = {
+      get: vi.fn().mockResolvedValue(null),
+      pipeline: () => ({
+        get: vi.fn().mockReturnThis(),
+
+        exec: vi.fn().mockResolvedValue([[null, null]]),
+      }),
+      scan: vi.fn().mockResolvedValue(['0', []]),
+      set: vi.fn().mockResolvedValue('OK'),
+      eval: vi.fn().mockResolvedValue(1),
+    } as unknown as Redis;
+    // reuse same service but swap redis — easier: construct new service with budgets pre-seeded via internal API
+    const second = makeService(redis);
+    await second.refreshAll();
+    second.reserveCapacity(workerId, 0, 'inst-a', 1_000_000_000);
+    // Replace its redis backing for the fresh call
+    (second as unknown as { redis: Redis }).redis = missingRedis;
+    const { budgets } = await second.getFreshBudgetsForResponse(new Set([workerId]));
+    expect(budgets.get(workerId)).toBeDefined();
+    // Budgets map still present (served figure kept), reservations not cleared
+    expect(budgets.get(workerId)!.devices[0].usedBytes).toBe(2_000_000_000);
+    expect(second.getReservationHolders(workerId, 0).size).toBe(1);
+    expect(second.getWorkerBudget(workerId)).not.toBeNull();
+  });
+
+  it('unparseable report keeps the served budget', async () => {
+    const workerId = 'w1';
+    const seeded = freshWorker(4_000_000_000);
+    const { redis } = makeMockRedis({ [workerKey(workerId)]: seeded });
+    const service = makeService(redis);
+    await service.refreshAll();
+    const badRedis = {
+      get: vi.fn().mockResolvedValue('not json'),
+      pipeline: () => ({
+        get: vi.fn().mockReturnThis(),
+        exec: vi.fn().mockResolvedValue([[null, 'not json']]),
+      }),
+      scan: vi.fn().mockResolvedValue(['0', []]),
+      set: vi.fn().mockResolvedValue('OK'),
+      eval: vi.fn().mockResolvedValue(1),
+    } as unknown as Redis;
+    (service as unknown as { redis: Redis }).redis = badRedis;
+    const { budgets } = await service.getFreshBudgetsForResponse(new Set([workerId]));
+    expect(budgets.get(workerId)).toBeDefined();
+    expect(budgets.get(workerId)!.devices[0].usedBytes).toBe(4_000_000_000);
+  });
+
+  it('never assigns this.replicatedHolds on follower path', async () => {
+    const workerId = 'w1';
+    const holdsRaw = JSON.stringify({ [workerId]: { '0': 5_000_000_000 } });
+    const holdsKey = HOLDS_KEY;
+    const get = vi.fn((k: string) => Promise.resolve(k === holdsKey ? holdsRaw : freshWorker(1_000_000_000)));
+    let pending: string[] = [];
+    const pipeline = vi.fn(() => ({
+      get: (k: string) => { pending.push(k); return { exec: undefined } as unknown as never; },
+      exec: async () => {
+        await Promise.resolve();
+        const results: Array<[null, string | null]> = pending.map(() => [null, freshWorker(1_000_000_000)]);
+        pending = [];
+        return results;
+      },
+    }));
+    const redis = { get, scan: vi.fn().mockResolvedValue(['0', []]), pipeline, set: vi.fn().mockResolvedValue('OK'), eval: vi.fn().mockResolvedValue(1) } as unknown as Redis;
+    const service = makeService(redis, () => false);
+    const before = (service as unknown as { replicatedHolds: Map<string, Map<number, number>> }).replicatedHolds.size;
+    await service.getFreshBudgetsForResponse(new Set([workerId]));
+    const after = (service as unknown as { replicatedHolds: Map<string, Map<number, number>> }).replicatedHolds.size;
+    expect(after).toBe(before);
+  });
+
+  it('summary excludes stale budgets', async () => {
+    const workerId = 'w-stale';
+    const staleAt = new Date(Date.now() - 120_000).toISOString();
+    const report = freshWorker(6_000_000_000, staleAt);
+    const get = vi.fn(() => Promise.resolve(report));
+    let pending: string[] = [];
+    const pipeline = vi.fn(() => ({
+      get: (k: string) => { pending.push(k); return { exec: undefined } as unknown as never; },
+      exec: async () => {
+        await Promise.resolve();
+        const results: Array<[null, string | null]> = pending.map(() => [null, report] as [null, string | null]);
+        pending = [];
+        return results;
+      },
+    }));
+    const redis = { get, scan: vi.fn().mockResolvedValue(['0', []]), pipeline, set: vi.fn().mockResolvedValue('OK'), eval: vi.fn().mockResolvedValue(1) } as unknown as Redis;
+    const service = new MemoryBudgetService(redis, KEY_PREFIX, 1, () => true);
+    const { budgets, summary } = await service.getFreshBudgetsForResponse(new Set([workerId]));
+    expect(budgets.get(workerId)?.stale).toBe(true);
+    expect(summary.totalBytes).toBe(0);
+    expect(summary.usedBytes).toBe(0);
+    expect(summary.availableBytes).toBe(0);
+  });
+});

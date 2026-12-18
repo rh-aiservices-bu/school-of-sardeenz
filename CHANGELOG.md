@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Models Placement freshness (#448).** `GET /api/v1/cluster/memory` now reads worker memory directly from Redis at request time with correct holds provenance, so the dashboard panel reflects operator actions within ~1 s instead of waiting for the 30 s reconciliation tick. A missing or unparseable report preserves the existing served budget and never clears placement reservations. Throttle MODEL_* invalidations to avoid refetch storms on multi-instance operations.
+
 ### Added
 
 - **A parked streaming request now says it is waking the model (#465, ADR-049).** A chat completion

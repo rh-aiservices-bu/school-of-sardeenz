@@ -331,3 +331,65 @@ describe('WORKER_MEMORY_UPDATED throttle logic', () => {
     expect(state.pendingTimer).toBeUndefined();
   });
 });
+
+const MODEL_THROTTLE_MS = 1_000;
+
+interface ModelThrottleState {
+  lastInvalidationAt: number;
+  pendingTimer: ReturnType<typeof setTimeout> | undefined;
+  invalidationCount: number;
+}
+
+function createModelThrottle(): ModelThrottleState {
+  return { lastInvalidationAt: 0, pendingTimer: undefined, invalidationCount: 0 };
+}
+
+function fireModelEvent(state: ModelThrottleState): void {
+  const now = Date.now();
+  const elapsed = now - state.lastInvalidationAt;
+  const doInvalidate = (): void => {
+    state.lastInvalidationAt = Date.now();
+    state.invalidationCount++;
+  };
+  if (elapsed >= MODEL_THROTTLE_MS) {
+    doInvalidate();
+  } else if (!state.pendingTimer) {
+    state.pendingTimer = setTimeout(() => {
+      state.pendingTimer = undefined;
+      doInvalidate();
+    }, MODEL_THROTTLE_MS - elapsed);
+  }
+}
+
+// Follows the file's simulator-copy convention (header comment :1-7, WORKER_MEMORY_UPDATED :240-331) —
+// the N=10 burst wording in the spec is checked against the hook's throttle constants via the local
+// copy, not via MockEventSource; a real-arm regression is caught by the file convention plus
+// integration/manual invalidation coverage.
+describe('MODEL_* throttle logic (#448)', () => {
+  it('N=10 burst produces exactly one leading invalidation plus at most one trailing', () => {
+    const state = createModelThrottle();
+    for (let i = 0; i < 10; i++) fireModelEvent(state);
+    expect(state.invalidationCount).toBe(1);
+    expect(state.pendingTimer).toBeDefined();
+    vi.advanceTimersByTime(MODEL_THROTTLE_MS);
+    expect(state.invalidationCount).toBe(2);
+  });
+
+  it('WORKER_MEMORY_UPDATED throttle stays independent from MODEL_* throttle', () => {
+    const memory = createThrottle();
+    const model = createModelThrottle();
+    fireMemoryEvent(memory);
+    expect(memory.invalidationCount).toBe(1);
+    expect(model.invalidationCount).toBe(0);
+    fireModelEvent(model);
+    expect(model.invalidationCount).toBe(1);
+    expect(memory.invalidationCount).toBe(1);
+    // Second memory within window should not count as leading, but still schedule trailing
+    fireMemoryEvent(memory);
+    expect(memory.invalidationCount).toBe(1);
+    expect(memory.pendingTimer).toBeDefined();
+    vi.advanceTimersByTime(MODEL_THROTTLE_MS);
+    expect(memory.invalidationCount).toBe(2);
+    expect(model.invalidationCount).toBe(1);
+  });
+});

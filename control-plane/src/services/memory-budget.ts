@@ -1195,6 +1195,79 @@ export class MemoryBudgetService {
     return JSON.stringify({ workers, summary: { totalBytes, usedBytes, availableBytes } });
   }
 
+  /**
+   * Fresh budgets for GET /cluster/memory (#448): one pipeline GET per worker in the
+   * caller's worker set, parsed against a call-local holds view, with staleness applied.
+   * Holds provenance mirrors refreshAll: leader uses projectHolds(), follower loads the
+   * replicated projection. On a follower availableBytes is computed from the loaded
+   * projection, which may lag the leader's ledger — attribution and usedBytes (what
+   * the panel draws) are exact; availableBytes may briefly overstate spare capacity.
+   * A missing or unparseable report keeps the currently served budget for that worker
+   * in this response — no budget delete, no reservation clear, no snapshot write, no
+   * replicatedHolds assignment, no hold mutation. Call-local composition only.
+   */
+  async getFreshBudgetsForResponse(
+    allWorkerIds: ReadonlySet<string>,
+  ): Promise<{ budgets: Map<string, WorkerBudget>; summary: ClusterSummary }> {
+    const holdsView: HoldsProjection = this.isLeader()
+      ? this.projectHolds()
+      : (await this.loadReplicatedHolds()).view;
+
+    const workerIds = [...allWorkerIds];
+    const rawByWorker = new Map<string, string | null>();
+
+    if (workerIds.length > 0) {
+      const pipeline = this.redis.pipeline();
+      for (const workerId of workerIds) {
+        pipeline.get(workerMemoryKey(this.keyPrefix, workerId));
+      }
+      const results = await pipeline.exec();
+      if (results) {
+        for (let i = 0; i < results.length; i++) {
+          const [err, raw] = results[i] as [unknown, string | null];
+          if (err) {
+            rawByWorker.set(workerIds[i], null);
+            continue;
+          }
+          rawByWorker.set(workerIds[i], typeof raw === 'string' ? raw : null);
+        }
+      }
+    }
+
+    const budgets = new Map<string, WorkerBudget>();
+    for (const workerId of workerIds) {
+      const raw = rawByWorker.get(workerId) ?? null;
+      if (typeof raw === 'string') {
+        const parsed = this.parseReport(raw, workerId, holdsView);
+        if (parsed) {
+          budgets.set(workerId, { ...parsed, stale: this.isStale(parsed.lastReportAt) });
+          continue;
+        }
+      }
+      // Missing or unparseable report — keep the served budget for this response only.
+      const served = this.getWorkerBudget(workerId);
+      if (served) budgets.set(workerId, served);
+    }
+
+    const summary = this.summarizeBudgets(budgets.values());
+    return { budgets, summary };
+  }
+
+  private summarizeBudgets(budgets: Iterable<WorkerBudget>): ClusterSummary {
+    let totalBytes = 0;
+    let usedBytes = 0;
+    let availableBytes = 0;
+    for (const budget of budgets) {
+      if (budget.stale) continue;
+      for (const device of budget.devices) {
+        totalBytes += device.totalBytes;
+        usedBytes += device.usedBytes;
+        availableBytes += device.availableBytes;
+      }
+    }
+    return { totalBytes, usedBytes, availableBytes };
+  }
+
   /** Return the current in-memory budget for a worker, with staleness flag applied. */
   getWorkerBudget(workerId: string): WorkerBudget | null {
     const budget = this.budgets.get(workerId);
@@ -1283,20 +1356,7 @@ export class MemoryBudgetService {
    * separate "measured" figure are exposed here (see the doctrine note at the top of the file).
    */
   getClusterSummary(): ClusterSummary {
-    let totalBytes = 0;
-    let usedBytes = 0;
-    let availableBytes = 0;
-
-    for (const budget of this.getAllBudgets()) {
-      if (budget.stale) continue;
-      for (const device of budget.devices) {
-        totalBytes += device.totalBytes;
-        usedBytes += device.usedBytes;
-        availableBytes += device.availableBytes;
-      }
-    }
-
-    return { totalBytes, usedBytes, availableBytes };
+    return this.summarizeBudgets(this.getAllBudgets());
   }
 
   /**

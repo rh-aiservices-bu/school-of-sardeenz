@@ -56,7 +56,10 @@ export function registerClusterRoutes(app: FastifyInstance, deps: RouteDeps): vo
   app.get('/api/v1/cluster/memory', async (_request, reply) => {
     const allWorkers = deps.workerPool.getAllWorkers();
     const allInstances = await deps.lifecycle.getAllInstances();
-    const memorySummary = deps.memoryBudget.getClusterSummary();
+    const { budgets: freshBudgets, summary: memorySummary } =
+      await deps.memoryBudget.getFreshBudgetsForResponse(
+        new Set(allWorkers.map((w) => w.workerId)),
+      );
 
     const allRecords = await deps.modelRepository.findAll();
     const displayNameByModel = new Map(
@@ -64,7 +67,7 @@ export function registerClusterRoutes(app: FastifyInstance, deps: RouteDeps): vo
     );
 
     const workers = allWorkers.map((w) => {
-      const budget = deps.memoryBudget.getWorkerBudget(w.workerId);
+      const budget = freshBudgets.get(w.workerId) ?? null;
 
       // Attributed measured bytes per instance, scoped to this worker's own report (a worker
       // only ever attributes usage for instances it hosts) — supersedes the old #123/#151
