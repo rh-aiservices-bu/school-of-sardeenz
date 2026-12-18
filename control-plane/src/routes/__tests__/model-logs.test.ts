@@ -107,6 +107,7 @@ function toDeps(mocks: Mocks, deployTimeoutSecs = 5): RouteDeps {
     weightsPolicy: {} as RouteDeps['weightsPolicy'],
     rebalancingSettings: {} as RouteDeps['rebalancingSettings'],
     rebalancer: {} as RouteDeps['rebalancer'],
+    memoryProfiles: {} as RouteDeps['memoryProfiles'],
     weightsPlacement: {} as RouteDeps['weightsPlacement'],
     modelImport: {} as RouteDeps['modelImport'],
     proxyProtocols: {} as RouteDeps['proxyProtocols'],

@@ -999,6 +999,32 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/memory-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lookup the best measured memory profile for a weights location
+         * @description Returns the stored NVML-measured device footprint for a weights location — the
+         *     highest-peak row keyed by that normalized `weightsPath` (ADR-027/047 runner-scope
+         *     only, never a "reserved" figure). An indicator only: it has no meaning once the
+         *     model is loaded, and is not a reservation.
+         *
+         *     Any replica serves it directly from Postgres (no leader gate). The hint the
+         *     dashboard shows comes from this endpoint; it shares no holds or budget path.
+         */
+        get: operations["getMemoryProfile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notifications": {
         parameters: {
             query?: never;
@@ -2565,6 +2591,39 @@ export type components = {
             relativePath: string;
             /** @description Immediate subdirectories, sorted by name. */
             entries: components["schemas"]["WeightsEntry"][];
+        };
+        /**
+         * @description A measured NVML device footprint keyed by a normalized weights location. An
+         *     indicator only: it has no meaning once the model is loaded, and is not a
+         *     reservation. The row is runner-scope only (ADR-027/ADR-047), `source` is
+         *     always `nvml`, and `peakBytes` is monotonic within one qualifier set.
+         */
+        MemoryProfile: {
+            /** @description Normalized absolute path to the weights location that was measured. */
+            weightsPath: string;
+            runnerType: string;
+            engineArgs: string[];
+            tensorParallel: number;
+            deviceType: string;
+            deviceCount: number;
+            /**
+             * Format: int64
+             * @description First ACTIVE sample's bytes (weights + preallocated KV + overhead), nullable when absent.
+             */
+            loadedBytes?: number | null;
+            /**
+             * Format: int64
+             * @description Highest attributed bytes across ACTIVE samples for this qualifier set.
+             */
+            peakBytes: number;
+            samples: number;
+            /** Format: date-time */
+            measuredAt: string;
+            /** @enum {string} */
+            source: MemoryProfileSource;
+        };
+        MemoryProfileResponse: {
+            profile: components["schemas"]["MemoryProfile"] | null;
         };
         /**
          * @description An event emitted on the SSE stream. The `type` field determines
@@ -5435,6 +5494,60 @@ export interface operations {
             };
         };
     };
+    getMemoryProfile: {
+        parameters: {
+            query: {
+                /**
+                 * @description Absolute path to a weights directory. Must be a single non-empty string
+                 *     inside the configured weights root — same containment rule as the deploy
+                 *     `modelPath`.
+                 */
+                weightsPath: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Best profile for this weights location, or null when none is stored */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryProfileResponse"];
+                };
+            };
+            /** @description The `weightsPath` is missing, repeated, or escapes the weights root */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal control plane error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listNotifications: {
         parameters: {
             query?: {
@@ -5855,6 +5968,9 @@ export enum WeightsManifestHintsFormat {
     onnx = "onnx",
     other = "other",
     none = "none"
+}
+export enum MemoryProfileSource {
+    nvml = "nvml"
 }
 export enum RebalanceStateChangedReason {
     mode_changed = "mode-changed",

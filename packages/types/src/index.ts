@@ -49,6 +49,7 @@ export {
   RebalancingStatusPolicy,
   RebalanceConflictReason,
   RebalanceStateChangedReason,
+  MemoryProfileSource,
 } from './generated/control-plane.js';
 
 export type {

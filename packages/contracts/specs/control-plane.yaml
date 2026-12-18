@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Sardeenz Control Plane API
-  version: 0.1.7
+  version: 0.1.8
   description: |
     Admin and orchestration API for the Sardeenz control plane. This is the
     single API surface consumed by both the admin dashboard backend and
@@ -2431,6 +2431,61 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
           description: No provenance sidecar, or it is unparsable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  # ---------------------------------------------------------------------------
+  # Memory Profiles (#449)
+  # ---------------------------------------------------------------------------
+
+  /api/v1/memory-profiles:
+    get:
+      operationId: getMemoryProfile
+      summary: Lookup the best measured memory profile for a weights location
+      description: |
+        Returns the stored NVML-measured device footprint for a weights location — the
+        highest-peak row keyed by that normalized `weightsPath` (ADR-027/047 runner-scope
+        only, never a "reserved" figure). An indicator only: it has no meaning once the
+        model is loaded, and is not a reservation.
+
+        Any replica serves it directly from Postgres (no leader gate). The hint the
+        dashboard shows comes from this endpoint; it shares no holds or budget path.
+      tags:
+        - Models
+      parameters:
+        - name: weightsPath
+          in: query
+          required: true
+          description: |
+            Absolute path to a weights directory. Must be a single non-empty string
+            inside the configured weights root — same containment rule as the deploy
+            `modelPath`.
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        "200":
+          description: Best profile for this weights location, or null when none is stored
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MemoryProfileResponse"
+        "400":
+          description: The `weightsPath` is missing, repeated, or escapes the weights root
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal control plane error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or invalid API token
           content:
             application/json:
               schema:
@@ -4961,6 +5016,70 @@ components:
           items:
             $ref: "#/components/schemas/WeightsEntry"
           description: Immediate subdirectories, sorted by name.
+
+    MemoryProfile:
+      type: object
+      description: |
+        A measured NVML device footprint keyed by a normalized weights location. An
+        indicator only: it has no meaning once the model is loaded, and is not a
+        reservation. The row is runner-scope only (ADR-027/ADR-047), `source` is
+        always `nvml`, and `peakBytes` is monotonic within one qualifier set.
+      required:
+        - weightsPath
+        - runnerType
+        - engineArgs
+        - tensorParallel
+        - deviceType
+        - deviceCount
+        - peakBytes
+        - samples
+        - measuredAt
+        - source
+      properties:
+        weightsPath:
+          type: string
+          description: Normalized absolute path to the weights location that was measured.
+        runnerType:
+          type: string
+        engineArgs:
+          type: array
+          items:
+            type: string
+        tensorParallel:
+          type: integer
+          minimum: 1
+        deviceType:
+          type: string
+        deviceCount:
+          type: integer
+          minimum: 1
+        loadedBytes:
+          type: [integer, 'null']
+          format: int64
+          description: First ACTIVE sample's bytes (weights + preallocated KV + overhead), nullable when absent.
+        peakBytes:
+          type: integer
+          format: int64
+          description: Highest attributed bytes across ACTIVE samples for this qualifier set.
+        samples:
+          type: integer
+          minimum: 0
+        measuredAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          enum: [nvml]
+
+    MemoryProfileResponse:
+      type: object
+      required:
+        - profile
+      properties:
+        profile:
+          oneOf:
+            - $ref: "#/components/schemas/MemoryProfile"
+            - type: "null"
 
     # -------------------------------------------------------------------------
     # Events

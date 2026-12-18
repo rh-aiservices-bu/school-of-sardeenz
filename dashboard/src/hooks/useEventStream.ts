@@ -42,6 +42,7 @@ export const EventStreamEventsContext = createContext<ClusterEvent[]>([]);
  * Mount exactly once at app scope via `EventStreamProvider`.
  */
 const MEMORY_THROTTLE_MS = 1_000;
+const MODEL_THROTTLE_MS = 1_000;
 
 export function useEventStreamConnection(): EventStreamState {
   const queryClient = useQueryClient();
@@ -52,6 +53,8 @@ export function useEventStreamConnection(): EventStreamState {
   const failureCountRef = useRef<number>(0);
   const lastMemoryInvalidationRef = useRef<number>(0);
   const memoryThrottleTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const lastModelInvalidationRef = useRef<number>(0);
+  const modelThrottleTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
   const connect = useCallback(() => {
     if (eventSourceRef.current) {
@@ -76,10 +79,24 @@ export function useEventStreamConnection(): EventStreamState {
         switch (data.type) {
           case ClusterEventType.MODEL_STATE_CHANGED:
           case ClusterEventType.MODEL_DEPLOYED:
-          case ClusterEventType.MODEL_REMOVED:
-            void queryClient.invalidateQueries({ queryKey: ['models'] });
-            void queryClient.invalidateQueries({ queryKey: ['cluster'] });
+          case ClusterEventType.MODEL_REMOVED: {
+            const now = Date.now();
+            const elapsed = now - lastModelInvalidationRef.current;
+            const invalidateModels = (): void => {
+              lastModelInvalidationRef.current = Date.now();
+              void queryClient.invalidateQueries({ queryKey: ['models'] });
+              void queryClient.invalidateQueries({ queryKey: ['cluster'] });
+            };
+            if (elapsed >= MODEL_THROTTLE_MS) {
+              invalidateModels();
+            } else if (!modelThrottleTimerRef.current) {
+              modelThrottleTimerRef.current = setTimeout(() => {
+                modelThrottleTimerRef.current = undefined;
+                invalidateModels();
+              }, MODEL_THROTTLE_MS - elapsed);
+            }
             break;
+          }
           case ClusterEventType.EVICTION_TRIGGERED:
             void queryClient.invalidateQueries({ queryKey: ['models'] });
             void queryClient.invalidateQueries({ queryKey: ['cluster'] });
@@ -190,6 +207,9 @@ export function useEventStreamConnection(): EventStreamState {
       }
       if (memoryThrottleTimerRef.current) {
         clearTimeout(memoryThrottleTimerRef.current);
+      }
+      if (modelThrottleTimerRef.current) {
+        clearTimeout(modelThrottleTimerRef.current);
       }
     };
   }, [connect]);
