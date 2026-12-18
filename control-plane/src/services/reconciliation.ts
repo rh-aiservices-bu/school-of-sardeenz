@@ -2407,24 +2407,56 @@ export class ReconciliationService {
         }
       }
       if (!found || observedBytes === 0) continue;
-      const record = await this.modelRepository?.findByName(inst.modelName);
-      if (!record) continue;
-      const weightsPath = normalizeWeightsPath(record.modelPath);
-      const deviceType =
-        record.deviceType ??
-        budget.devices.find((d) => deviceIndices.includes(d.deviceIndex))?.deviceType ??
-        'unknown';
-      const runnerType = record.runnerType;
-      const engineArgs = record.engineArgs;
-      const tensorParallel = record.tensorParallel ?? 1;
+      // Prefer the launch-time weights path recorded on the instance record itself.
+      // This closes the PUT-vs-/start race: a stopped model can be edited to a new path,
+      // then started from the pre-edit row — without this, A's bytes would be written
+      // under B's key and GREATEST would make it permanent. The model row is kept
+      // as fallback for legacy instances that predate the field.
+      const launchWeightsPath =
+        typeof inst.launchWeightsPath === 'string' && inst.launchWeightsPath.length > 0
+          ? normalizeWeightsPath(inst.launchWeightsPath)
+          : null;
+      let weightsPath: string;
+      let deviceType: string;
+      let runnerType: string;
+      let engineArgs: string[] | null;
+      let tensorParallel: number;
+      if (launchWeightsPath) {
+        weightsPath = launchWeightsPath;
+        const md = await this.modelRepository?.findByName(inst.modelName);
+        // Use the authoritative per-model qualifiers from the model row
+        // (runnerType/engineArgs/tensorParallel/deviceType can change config
+        // even while an instance is running), but never re-derive the path.
+        deviceType =
+          md?.deviceType ??
+          budget.devices.find((d) => deviceIndices.includes(d.deviceIndex))?.deviceType ??
+          'unknown';
+        runnerType = md?.runnerType ?? 'unknown';
+        engineArgs = md?.engineArgs ?? null;
+        tensorParallel = md?.tensorParallel ?? 1;
+        if (!md || runnerType === 'unknown') continue;
+      } else {
+        const md = await this.modelRepository?.findByName(inst.modelName);
+        if (!md) continue;
+        weightsPath = normalizeWeightsPath(md.modelPath);
+        deviceType =
+          md.deviceType ??
+          budget.devices.find((d) => deviceIndices.includes(d.deviceIndex))?.deviceType ??
+          'unknown';
+        runnerType = md.runnerType;
+        engineArgs = md.engineArgs;
+        tensorParallel = md.tensorParallel ?? 1;
+      }
       const deviceCount = deviceIndices.length;
-      // Re-validate the instance is still ACTIVE before attributing its bytes
-      // to this weights path. Between the initial getAllInstances snapshot and
-      // the model row lookup the instance can be stopped and the config edited
-      // to a different path; without this check A's NVML bytes would be stored
-      // under B's qualifiers and GREATEST would make it permanent.
       const live = await this.lifecycle.getInstance(inst.modelName, inst.instanceId);
       if (!live || live.state !== ModelLifecycleState.ACTIVE) continue;
+      if (
+        launchWeightsPath &&
+        typeof live.launchWeightsPath === 'string' &&
+        live.launchWeightsPath.length > 0 &&
+        normalizeWeightsPath(live.launchWeightsPath) !== weightsPath
+      )
+        continue;
       await store.upsertSample({
         weightsPath,
         runnerType,
