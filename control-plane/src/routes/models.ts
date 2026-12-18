@@ -2314,6 +2314,27 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
         );
       }
       try {
+        // Between the pre-claim read above and taking the claim, a /start can read
+        // the pre-edit record and create a PENDING instance. The sampler must not
+        // attribute its bytes to the new path — it now uses launchWeightsPath,
+        // but we also refuse here so the edit does not land while a launch
+        // is borrowing the pre-edit identity.
+        const pendingInstances = await deps.lifecycle.getInstancesForModel(modelName);
+        if (pendingInstances.length > 0) {
+          throw ControlPlaneError.invalidState(
+            modelName,
+            deriveAggregateState(pendingInstances),
+            'modify',
+          );
+        }
+        if (launchingInFlight.has(modelName)) {
+          throw ControlPlaneError.operationInProgress(
+            modelName,
+            'modify',
+            'operation-in-progress',
+            'a lifecycle operation is already in progress',
+          );
+        }
         const updated = await deps.modelRepository.update(modelName, {
           runnerType: body.runnerType,
           modelPath: body.modelPath,
