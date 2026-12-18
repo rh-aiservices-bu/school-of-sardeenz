@@ -2418,6 +2418,13 @@ export class ReconciliationService {
       const engineArgs = record.engineArgs;
       const tensorParallel = record.tensorParallel ?? 1;
       const deviceCount = deviceIndices.length;
+      // Re-validate the instance is still ACTIVE before attributing its bytes
+      // to this weights path. Between the initial getAllInstances snapshot and
+      // the model row lookup the instance can be stopped and the config edited
+      // to a different path; without this check A's NVML bytes would be stored
+      // under B's qualifiers and GREATEST would make it permanent.
+      const live = await this.lifecycle.getInstance(inst.modelName, inst.instanceId);
+      if (!live || live.state !== ModelLifecycleState.ACTIVE) continue;
       await store.upsertSample({
         weightsPath,
         runnerType,

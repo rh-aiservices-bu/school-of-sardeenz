@@ -64,6 +64,7 @@ import { hasLiveRuntimeLogs } from './runtimeLogs';
 
 export function ModelDetail() {
   const [measuredProfile, setMeasuredProfile] = useState<MemoryProfile | null>(null);
+  const [measuredProfilePath, setMeasuredProfilePath] = useState<string | null>(null);
   const { t } = useTranslation('models');
   const { t: tCommon } = useTranslation('common');
   const { modelName } = useParams<{ modelName: string }>();
@@ -87,20 +88,33 @@ export function ModelDetail() {
 
   useEffect(() => {
     const path = model?.modelPath;
-    if (!path) return;
+    if (!path) {
+      setMeasuredProfile(null);
+      setMeasuredProfilePath(null);
+      return;
+    }
+    // Clear stale profile from a previous model/path while the new lookup is in flight.
+    setMeasuredProfile(null);
+    setMeasuredProfilePath(null);
     let cancelled = false;
     void api.memoryProfiles.lookup(path).then(
       (res: { profile: ControlPlaneComponents['schemas']['MemoryProfile'] | null }) => {
-        if (!cancelled) setMeasuredProfile(res.profile);
+        if (!cancelled) {
+          setMeasuredProfile(res.profile);
+          setMeasuredProfilePath(path);
+        }
       },
       () => {
-        if (!cancelled) setMeasuredProfile(null);
+        if (!cancelled) {
+          setMeasuredProfile(null);
+          setMeasuredProfilePath(path);
+        }
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [model?.modelPath]);
+  }, [model?.modelPath, modelName]);
 
   const [showSleepModal, setShowSleepModal] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
@@ -514,7 +528,7 @@ export function ModelDetail() {
           </DescriptionListDescription>
         </DescriptionListGroup>
 
-        {measuredProfile && (
+        {measuredProfile && measuredProfilePath === model?.modelPath && (
           <DescriptionListGroup>
             <DescriptionListTerm>{t('detail.fields.measuredMemory')}</DescriptionListTerm>
             <DescriptionListDescription>

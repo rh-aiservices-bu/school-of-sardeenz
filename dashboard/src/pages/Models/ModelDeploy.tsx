@@ -209,21 +209,32 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
   const [logsModalInstanceId, setLogsModalInstanceId] = useState<string | null>(null);
   const [editInitialized, setEditInitialized] = useState(false);
   const [measuredProfile, setMeasuredProfile] = useState<MemoryProfile | null>(null);
+  const [measuredProfilePath, setMeasuredProfilePath] = useState<string | null>(null);
 
   useEffect(() => {
     const path = form.modelPath.trim();
     if (!path || !path.startsWith('/')) {
       setMeasuredProfile(null);
+      setMeasuredProfilePath(null);
       return;
     }
+    // Clear stale profile from a previous path while the debounced lookup for the new path is pending.
+    setMeasuredProfile(null);
+    setMeasuredProfilePath(null);
     let cancelled = false;
     const timer = setTimeout(() => {
       void (async () => {
         try {
           const res = await api.memoryProfiles.lookup(path);
-          if (!cancelled) setMeasuredProfile(res.profile);
+          if (!cancelled) {
+            setMeasuredProfile(res.profile);
+            setMeasuredProfilePath(path);
+          }
         } catch {
-          if (!cancelled) setMeasuredProfile(null);
+          if (!cancelled) {
+            setMeasuredProfile(null);
+            setMeasuredProfilePath(path);
+          }
         }
       })();
     }, 300);
@@ -541,7 +552,7 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
                 showError={submitted}
                 fieldId="required-memory"
               />
-              {measuredProfile && (
+              {measuredProfile && measuredProfilePath === form.modelPath.trim() && (
                 <FormHelperText>
                   <HelperText>
                     {(() => {
