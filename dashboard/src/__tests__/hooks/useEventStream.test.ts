@@ -402,12 +402,12 @@ describe('MODEL_* throttle logic (#448)', () => {
 // MockEventSource with a mocked QueryClient and assert MODEL_* invalidation keys + throttle.
 
 describe('MODEL_* throttle real hook (#448)', () => {
-  let invalidateSpy: ReturnType<typeof QueryClient['invalidateQueries']>;
+  let invalidateSpy!: ReturnType<typeof vi.fn>;
 
   it('invalidates models and cluster on MODEL_STATE_CHANGED, throttles second event, fires pending after window', async () => {
     vi.useFakeTimers();
     MockEventSource.instances = [];
-    vi.stubGlobal('EventSource', MockEventSource as unknown as typeof EventSource);
+    vi.stubGlobal('EventSource', MockEventSource);
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
 
@@ -420,7 +420,8 @@ describe('MODEL_* throttle real hook (#448)', () => {
     // allow connect effect to run
     await act(async () => { await Promise.resolve(); });
     expect(MockEventSource.instances.length).toBeGreaterThan(0);
-    const es = MockEventSource.instances[0]!;
+    const es = MockEventSource.instances[0];
+    expect(es).toBeDefined();
 
     // First event — leading edge should invalidate
     act(() => {

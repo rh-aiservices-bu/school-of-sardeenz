@@ -50,6 +50,7 @@ describe.skipIf(!AVAILABLE)('Cluster memory freshness — follower GET not gated
       requiredMemory: 0,
     });
     await harness.lifecycle.createInstance(modelName, 'inst-1', WORKER_ID);
+    await harness.lifecycle.transition(modelName, 'inst-1', ModelLifecycleState.STARTING);
     await harness.lifecycle.transition(modelName, 'inst-1', ModelLifecycleState.ACTIVE);
     await harness.redis.set(
       memoryKey,
