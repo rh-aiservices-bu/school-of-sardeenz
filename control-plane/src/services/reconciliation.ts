@@ -2410,7 +2410,10 @@ export class ReconciliationService {
       const record = await this.modelRepository?.findByName(inst.modelName);
       if (!record) continue;
       const weightsPath = normalizeWeightsPath(record.modelPath);
-      const deviceType = record.deviceType ?? budget.devices.find((d) => deviceIndices.includes(d.deviceIndex))?.deviceType ?? 'unknown';
+      const deviceType =
+        record.deviceType ??
+        budget.devices.find((d) => deviceIndices.includes(d.deviceIndex))?.deviceType ??
+        'unknown';
       const runnerType = record.runnerType;
       const engineArgs = record.engineArgs;
       const tensorParallel = record.tensorParallel ?? 1;

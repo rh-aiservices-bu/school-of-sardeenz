@@ -550,15 +550,32 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
                       const parsed = parseEngineArgs(form.engineArgs);
                       const formArgs = parsed.ok ? parsed.args : [];
                       const profileArgs = measuredProfile.engineArgs ?? [];
-                      const argsMatch = formArgs.length === profileArgs.length && formArgs.every((v: string, i: number) => v === profileArgs[i]);
-                      const tpMatch = String(measuredProfile.tensorParallel) === form.tensorParallel;
-                      const deviceMatch = (measuredProfile.deviceType ?? '') === (form.deviceType ?? '');
+                      const argsMatch =
+                        formArgs.length === profileArgs.length &&
+                        formArgs.every((v: string, i: number) => v === profileArgs[i]);
+                      const tpMatch =
+                        String(measuredProfile.tensorParallel) === form.tensorParallel;
+                      const deviceMatch =
+                        (measuredProfile.deviceType ?? '') === (form.deviceType ?? '');
                       const mismatched: string[] = [];
-                      if (!argsMatch) mismatched.push(t('deploy.hints.measuredQualifiers.engineArgs'));
-                      if (!tpMatch) mismatched.push(t('deploy.hints.measuredQualifiers.tensorParallel', { value: measuredProfile.tensorParallel }));
-                      if (!deviceMatch) mismatched.push(t('deploy.hints.measuredQualifiers.deviceType', { value: measuredProfile.deviceType }));
+                      if (!argsMatch)
+                        mismatched.push(t('deploy.hints.measuredQualifiers.engineArgs'));
+                      if (!tpMatch)
+                        mismatched.push(
+                          t('deploy.hints.measuredQualifiers.tensorParallel', {
+                            value: measuredProfile.tensorParallel,
+                          }),
+                        );
+                      if (!deviceMatch)
+                        mismatched.push(
+                          t('deploy.hints.measuredQualifiers.deviceType', {
+                            value: measuredProfile.deviceType,
+                          }),
+                        );
                       const hasMismatch = mismatched.length > 0;
-                      const key = hasMismatch ? 'deploy.hints.measuredMemoryWithQualifiers' : 'deploy.hints.measuredMemory';
+                      const key = hasMismatch
+                        ? 'deploy.hints.measuredMemoryWithQualifiers'
+                        : 'deploy.hints.measuredMemory';
                       const text = t(key, {
                         bytes,
                         deviceType: measuredProfile.deviceType,
@@ -568,7 +585,11 @@ export function ModelDeploy({ edit = false }: { edit?: boolean }) {
                         qualifiers: mismatched.join(', '),
                         count: measuredProfile.samples,
                       });
-                      return <HelperTextItem variant={hasMismatch ? 'warning' : undefined}>{text}</HelperTextItem>;
+                      return (
+                        <HelperTextItem variant={hasMismatch ? 'warning' : undefined}>
+                          {text}
+                        </HelperTextItem>
+                      );
                     })()}
                   </HelperText>
                 </FormHelperText>

@@ -11,9 +11,7 @@ function buildApp(overrides: Partial<{ findBest: ReturnType<typeof vi.fn> }> = {
   app: FastifyInstance;
   findBest: ReturnType<typeof vi.fn>;
 } {
-  const findBest =
-    overrides.findBest ??
-    vi.fn(() => Promise.resolve(null));
+  const findBest = overrides.findBest ?? vi.fn(() => Promise.resolve(null));
   const deps = {
     config: { weightsDir: WEIGHTS_DIR } as unknown as RouteDeps['config'],
     memoryProfiles: { findBest } as unknown as RouteDeps['memoryProfiles'],

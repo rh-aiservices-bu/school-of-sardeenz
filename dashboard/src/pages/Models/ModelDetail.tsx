@@ -90,10 +90,16 @@ export function ModelDetail() {
     if (!path) return;
     let cancelled = false;
     void api.memoryProfiles.lookup(path).then(
-      (res: { profile: ControlPlaneComponents['schemas']['MemoryProfile'] | null }) => { if (!cancelled) setMeasuredProfile(res.profile); },
-      () => { if (!cancelled) setMeasuredProfile(null); },
+      (res: { profile: ControlPlaneComponents['schemas']['MemoryProfile'] | null }) => {
+        if (!cancelled) setMeasuredProfile(res.profile);
+      },
+      () => {
+        if (!cancelled) setMeasuredProfile(null);
+      },
     );
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, [model?.modelPath]);
 
   const [showSleepModal, setShowSleepModal] = useState(false);
@@ -512,7 +518,13 @@ export function ModelDetail() {
           <DescriptionListGroup>
             <DescriptionListTerm>{t('detail.fields.measuredMemory')}</DescriptionListTerm>
             <DescriptionListDescription>
-              {t('detail.fields.measuredMemoryValue', { bytes: formatBytes(measuredProfile.peakBytes), runnerType: measuredProfile.runnerType, deviceType: measuredProfile.deviceType, samples: measuredProfile.samples, date: new Date(measuredProfile.measuredAt).toLocaleDateString() })}
+              {t('detail.fields.measuredMemoryValue', {
+                bytes: formatBytes(measuredProfile.peakBytes),
+                runnerType: measuredProfile.runnerType,
+                deviceType: measuredProfile.deviceType,
+                samples: measuredProfile.samples,
+                date: new Date(measuredProfile.measuredAt).toLocaleDateString(),
+              })}
             </DescriptionListDescription>
           </DescriptionListGroup>
         )}

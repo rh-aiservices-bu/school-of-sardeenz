@@ -14,7 +14,10 @@ export function registerMemoryProfileRoutes(app: FastifyInstance, deps: RouteDep
       }
       const upstream = composeUpstreamSignal(deps.config.upstreamTimeoutMs, reply);
       try {
-        const { status, data } = await deps.controlPlane.getMemoryProfile(weightsPath, upstream.signal);
+        const { status, data } = await deps.controlPlane.getMemoryProfile(
+          weightsPath,
+          upstream.signal,
+        );
         return reply.code(status).send(data);
       } finally {
         upstream.done();

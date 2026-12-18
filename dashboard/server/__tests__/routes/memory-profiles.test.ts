@@ -55,7 +55,9 @@ function buildDeps(overrides: Partial<{ getMemoryProfile: unknown }> = {}): Rout
       getWorker: vi.fn(),
       getClusterStatus: vi.fn(),
       getClusterMemory: vi.fn(),
-      getMemoryProfile: (overrides.getMemoryProfile as RouteDeps['controlPlane']['getMemoryProfile']) ?? vi.fn(() => Promise.resolve({ status: 200, data: { profile: null } })),
+      getMemoryProfile:
+        (overrides.getMemoryProfile as RouteDeps['controlPlane']['getMemoryProfile']) ??
+        vi.fn(() => Promise.resolve({ status: 200, data: { profile: null } })),
       isHealthy: vi.fn(),
     } as unknown as RouteDeps['controlPlane'],
     redis: {
@@ -107,20 +109,30 @@ describe('GET /api/memory-profiles', () => {
   it('returns 401 when not authenticated', async () => {
     const deps = buildDeps();
     const app = await buildApp(deps);
-    const res = await app.inject({ method: 'GET', url: '/api/memory-profiles?weightsPath=/weights/a' });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/memory-profiles?weightsPath=/weights/a',
+    });
     await app.close();
     expect(res.statusCode).toBe(401);
   });
 
   it('proxies to control plane and returns 200 passthrough', async () => {
     const getMemoryProfile = vi.fn(() =>
-      Promise.resolve({ status: 200, data: { profile: { weightsPath: '/weights/a', peakBytes: 1024 } } }),
+      Promise.resolve({
+        status: 200,
+        data: { profile: { weightsPath: '/weights/a', peakBytes: 1024 } },
+      }),
     );
     const deps = buildDeps({ getMemoryProfile });
     const app = await buildApp(deps);
 
     // Sign a token to authenticate
-    const token = app.jwt.sign({ username: 'admin', authMode: 'simple', roles: ['admin', 'admin-readonly'] });
+    const token = app.jwt.sign({
+      username: 'admin',
+      authMode: 'simple',
+      roles: ['admin', 'admin-readonly'],
+    });
     const res = await app.inject({
       method: 'GET',
       url: '/api/memory-profiles?weightsPath=/weights/a',
@@ -137,7 +149,11 @@ describe('GET /api/memory-profiles', () => {
     const getMemoryProfile = vi.fn(() => Promise.reject(BffError.upstreamError('down')));
     const deps = buildDeps({ getMemoryProfile });
     const app = await buildApp(deps);
-    const token = app.jwt.sign({ username: 'admin', authMode: 'simple', roles: ['admin', 'admin-readonly'] });
+    const token = app.jwt.sign({
+      username: 'admin',
+      authMode: 'simple',
+      roles: ['admin', 'admin-readonly'],
+    });
     const res = await app.inject({
       method: 'GET',
       url: '/api/memory-profiles?weightsPath=/weights/a',
@@ -151,7 +167,11 @@ describe('GET /api/memory-profiles', () => {
   it('validates weightsPath presence', async () => {
     const deps = buildDeps();
     const app = await buildApp(deps);
-    const token = app.jwt.sign({ username: 'admin', authMode: 'simple', roles: ['admin', 'admin-readonly'] });
+    const token = app.jwt.sign({
+      username: 'admin',
+      authMode: 'simple',
+      roles: ['admin', 'admin-readonly'],
+    });
     const res = await app.inject({
       method: 'GET',
       url: '/api/memory-profiles',
@@ -164,7 +184,11 @@ describe('GET /api/memory-profiles', () => {
   it('validates repeated weightsPath', async () => {
     const deps = buildDeps();
     const app = await buildApp(deps);
-    const token = app.jwt.sign({ username: 'admin', authMode: 'simple', roles: ['admin', 'admin-readonly'] });
+    const token = app.jwt.sign({
+      username: 'admin',
+      authMode: 'simple',
+      roles: ['admin', 'admin-readonly'],
+    });
     const res = await app.inject({
       method: 'GET',
       url: '/api/memory-profiles?weightsPath=/a&weightsPath=/b',
@@ -178,7 +202,11 @@ describe('GET /api/memory-profiles', () => {
     const getMemoryProfile = vi.fn(() => Promise.resolve({ status: 200, data: { profile: null } }));
     const deps = buildDeps({ getMemoryProfile });
     const app = await buildApp(deps);
-    const token = app.jwt.sign({ username: 'admin', authMode: 'simple', roles: ['admin', 'admin-readonly'] });
+    const token = app.jwt.sign({
+      username: 'admin',
+      authMode: 'simple',
+      roles: ['admin', 'admin-readonly'],
+    });
     const path = '/weights/org/model with spaces';
     const res = await app.inject({
       method: 'GET',

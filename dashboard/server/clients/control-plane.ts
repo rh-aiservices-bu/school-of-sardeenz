@@ -738,7 +738,12 @@ export class ControlPlaneClient {
   }
 
   async getMemoryProfile(weightsPath: string, signal?: AbortSignal): Promise<ProxyResult> {
-    return this.request('GET', `/api/v1/memory-profiles?weightsPath=${encodeURIComponent(weightsPath)}`, undefined, signal);
+    return this.request(
+      'GET',
+      `/api/v1/memory-profiles?weightsPath=${encodeURIComponent(weightsPath)}`,
+      undefined,
+      signal,
+    );
   }
 
   async getClusterMemory(signal?: AbortSignal): Promise<ProxyResult> {
