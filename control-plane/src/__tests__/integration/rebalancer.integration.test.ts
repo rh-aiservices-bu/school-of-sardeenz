@@ -252,7 +252,7 @@ describe.skipIf(!AVAILABLE)(
       expect(tgt.startRequests).toHaveLength(1);
     });
 
-    it('advisory: dismiss suppresses new proposals until the episode closes', async () => {
+    it('advisory: dismiss suppresses new proposals until the episode closes, and stays terminal', async () => {
       await rebalancer.evaluate(RebalancingMode.advisory);
       const proposed = (await status(app)).recommendations[0];
       const res = await app.inject({
@@ -266,20 +266,68 @@ describe.skipIf(!AVAILABLE)(
       let body = await status(app);
       expect(body.recommendations).toHaveLength(1);
       expect(body.recommendations[0]?.status).toBe('DISMISSED');
+      // The route was posted with no actor header, so the ActorHeader default reaches the record.
+      expect(body.recommendations[0]).toMatchObject({ dismissedBy: 'service' });
       expect(body.pressuredDevices[0]?.remedy).toBe('dismissed');
 
-      await setMemory(8 * GB); // 50%: released
+      await setMemory(8 * GB); // 50%: released, so the episode closes and the suppression ends
       await rebalancer.evaluate(RebalancingMode.advisory);
       body = await status(app);
       expect(body.pressuredDevices).toHaveLength(0);
-      expect(body.recommendations[0]?.status).toBe('EXPIRED');
+      // A dismissal is terminal: the episode closing neither rewrites it to EXPIRED nor counts it
+      // as an expiry.
+      expect(body.recommendations.find((r) => r.id === proposed.id)?.status).toBe('DISMISSED');
+      expect(body.recommendations.filter((r) => (r.status as string) === 'EXPIRED')).toHaveLength(
+        0,
+      );
 
-      await setMemory(14 * GB);
+      await setMemory(14 * GB); // a new episode: the old dismissal no longer suppresses it
       await rebalancer.evaluate(RebalancingMode.advisory);
       body = await status(app);
-      expect(body.recommendations.filter((r) => (r.status as string) === 'PROPOSED')).toHaveLength(
-        1,
+      expect(body.recommendations).toHaveLength(2);
+      expect(body.recommendations.find((r) => r.id === proposed.id)?.status).toBe('DISMISSED');
+      const fresh = body.recommendations.filter((r) => (r.status as string) === 'PROPOSED');
+      expect(fresh).toHaveLength(1);
+      expect(fresh[0]?.id).not.toBe(proposed.id);
+      expect(body.recommendations.filter((r) => (r.status as string) === 'EXPIRED')).toHaveLength(
+        0,
       );
+    });
+
+    it('a named asserted actor reaches the record sanitised, through the route and the GET view', async () => {
+      await rebalancer.evaluate(RebalancingMode.advisory);
+      const proposed = (await status(app)).recommendations[0];
+      // The header is honoured only behind the service token (the token hook is what reads it), so
+      // this app carries one; it shares the harness, the ledger and the rebalancer with `app` (the
+      // move service is bound per app, and only the dismiss route is exercised here).
+      const tokenApp = await buildApiApp(
+        harness,
+        {
+          moveOrchestration: harness.moveOrchestration,
+          moveInitiation: new MoveInitiationService(),
+          rebalancer,
+        },
+        { apiToken: 'secret' },
+      );
+      apps.push(tokenApp);
+      const res = await tokenApp.inject({
+        method: 'POST',
+        url: `/api/v1/rebalancing/recommendations/${proposed.id}/dismiss`,
+        // Space-padded on the wire: the stored value must be the sanitised (trimmed) actor. A
+        // fullwidth/zero-width value cannot traverse a real HTTP header (latin1), so the NFKC and
+        // control-character branches are the route unit tests' and `audit-log` tests' business.
+        headers: { authorization: 'Bearer secret', 'x-sardeenz-actor': ' alice ' },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json<{ dismissedBy?: string }>().dismissedBy).toBe('alice');
+
+      // Read through the token-less app: the GET view is the value the shared ledger stores, not an
+      // echo of the writing request's state.
+      const body = await status(app);
+      expect(body.recommendations.find((r) => r.id === proposed.id)).toMatchObject({
+        status: 'DISMISSED',
+        dismissedBy: 'alice',
+      });
     });
 
     it('automatic: one move with actor system:rebalancer, never two in flight, settles APPLIED', async () => {

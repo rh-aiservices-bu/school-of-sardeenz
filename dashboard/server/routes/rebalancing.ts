@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { RebalancingMode } from '@sardeenz/types';
 import { composeUpstreamSignal } from '../clients/upstream-signal.js';
+import { effectiveLeaderRetryBudgetMs } from '../config.js';
 import { BffError } from '../errors.js';
 import type { RouteDeps } from './deps.js';
 
@@ -59,7 +60,10 @@ export function registerRebalancingRoutes(app: FastifyInstance, deps: RouteDeps)
     '/api/rebalancing/recommendations/:id/apply',
     { preHandler: [app.authenticate, app.requireRole('admin')] },
     async (request, reply) => {
-      const upstream = composeUpstreamSignal(deps.config.upstreamTimeoutMs, reply);
+      // Leader-gated: the client's `not-leader` retry class may spend the leader budget, so the
+      // composed signal has to outlive it (both bounds or the wait still ends at the upstream
+      // timeout).
+      const upstream = composeUpstreamSignal(effectiveLeaderRetryBudgetMs(deps.config), reply);
       try {
         if (!RECOMMENDATION_ID_PATTERN.test(request.params.id)) {
           throw BffError.invalidRequest('recommendationId must be a UUID');
@@ -80,7 +84,8 @@ export function registerRebalancingRoutes(app: FastifyInstance, deps: RouteDeps)
     '/api/rebalancing/recommendations/:id/dismiss',
     { preHandler: [app.authenticate, app.requireRole('admin')] },
     async (request, reply) => {
-      const upstream = composeUpstreamSignal(deps.config.upstreamTimeoutMs, reply);
+      // Leader-gated, same as apply: the composed signal must outlive the leader budget.
+      const upstream = composeUpstreamSignal(effectiveLeaderRetryBudgetMs(deps.config), reply);
       try {
         if (!RECOMMENDATION_ID_PATTERN.test(request.params.id)) {
           throw BffError.invalidRequest('recommendationId must be a UUID');

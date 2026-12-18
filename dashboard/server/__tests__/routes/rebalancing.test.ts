@@ -24,6 +24,7 @@ const mockConfig: Config = {
   inferenceUrl: 'http://inference.test',
   maxConcurrentInferenceRequestsPerUser: 4,
   upstreamTimeoutMs: 15_000,
+  leaderRetryBudgetMs: 50_000,
   authMode: 'none',
   adminUsername: 'admin',
   adminPassword: '',
@@ -68,9 +69,9 @@ const setRebalancingModeFn = vi.fn();
 const applyRecommendationFn = vi.fn();
 const dismissRecommendationFn = vi.fn();
 
-function buildDeps(): RouteDeps {
+function buildDeps(routeConfig: Config = mockConfig): RouteDeps {
   return {
-    config: mockConfig,
+    config: routeConfig,
     controlPlane: {
       proxyRequest: vi.fn(),
       getRebalancing: getRebalancingFn,
@@ -81,7 +82,11 @@ function buildDeps(): RouteDeps {
   } as unknown as RouteDeps;
 }
 
-async function buildApp(config: Config = simpleConfig): Promise<FastifyInstance> {
+// `authPlugin` needs an auth-capable config; the routes under test read the second argument.
+async function buildApp(
+  config: Config = simpleConfig,
+  routeConfig: Config = mockConfig,
+): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   app.setErrorHandler((error, _req, reply) => {
     if (error instanceof BffError) {
@@ -90,7 +95,7 @@ async function buildApp(config: Config = simpleConfig): Promise<FastifyInstance>
     return reply.code(500).send({ error: 'Internal error', code: 'INTERNAL_ERROR' });
   });
   await app.register(authPlugin, { config });
-  registerRebalancingRoutes(app, buildDeps());
+  registerRebalancingRoutes(app, buildDeps(routeConfig));
   await app.ready();
   return app;
 }
@@ -239,6 +244,66 @@ describe('BFF rebalancing routes', () => {
     expect(res.statusCode).toBe(202);
     expect(res.json()).toEqual(record);
     expect(applyRecommendationFn).toHaveBeenCalledWith(ID, expect.anything());
+  });
+
+  describe('leader-gated budget (ADR-037, #447)', () => {
+    // Real timers at millisecond scale, on purpose: the composed signal's lifetime is observed
+    // directly instead of through a spy on composeUpstreamSignal, and `AbortSignal.timeout` is a
+    // Node primitive the fake clock does not drive, so deterministic time control cannot work here.
+    const shortConfig: Config = { ...mockConfig, upstreamTimeoutMs: 40, leaderRetryBudgetMs: 300 };
+    const record = { id: ID, status: 'APPLYING' };
+
+    it.each(['apply', 'dismiss'] as const)(
+      "%s's composed signal outlives upstreamTimeoutMs up to the leader budget",
+      async (op) => {
+        const fn = op === 'apply' ? applyRecommendationFn : dismissRecommendationFn;
+        let aborted: boolean | undefined;
+        fn.mockImplementation(
+          (_id: string, signal: AbortSignal) =>
+            new Promise((resolve) => {
+              setTimeout(() => {
+                aborted = signal.aborted;
+                resolve({ status: 202, data: record });
+              }, 120);
+            }),
+        );
+        const app = await buildApp(simpleConfig, shortConfig);
+        const res = await app.inject({
+          method: 'POST',
+          url: `/api/rebalancing/recommendations/${ID}/${op}`,
+          headers: { authorization: `Bearer ${tokenFor(app, ['admin'])}` },
+        });
+        await app.close();
+        expect(res.statusCode).toBe(202);
+        // The 40 ms upstream signal would have fired; only the leader budget keeps the wait
+        // alive, and both halves of the wiring are what this pins.
+        expect(aborted).toBe(false);
+      },
+    );
+
+    it('PUT /mode keeps the upstream bound', async () => {
+      let aborted: boolean | undefined;
+      setRebalancingModeFn.mockImplementation(
+        (_mode: unknown, signal: AbortSignal) =>
+          new Promise((resolve) => {
+            setTimeout(() => {
+              aborted = signal.aborted;
+              resolve({ status: 200, data: STATUS.settings });
+            }, 120);
+          }),
+      );
+      const app = await buildApp(simpleConfig, shortConfig);
+      const res = await app.inject({
+        method: 'PUT',
+        url: '/api/rebalancing/mode',
+        headers: { authorization: `Bearer ${tokenFor(app, ['admin'])}` },
+        payload: { mode: 'automatic' },
+      });
+      await app.close();
+      expect(res.statusCode).toBe(200);
+      // The mode PUT is a Postgres write any replica serves: it is not leader-gated.
+      expect(aborted).toBe(true);
+    });
   });
 
   describe('upstream errors pass through unchanged', () => {

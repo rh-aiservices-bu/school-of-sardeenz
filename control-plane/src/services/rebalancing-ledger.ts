@@ -41,11 +41,21 @@ export interface RebalancingLedgerLogger {
   error(obj: Record<string, unknown>, msg: string): void;
 }
 
-/** A stored open episode: the detector's PressureEpisode plus two internal fields. */
+/** A stored open episode: the detector's PressureEpisode plus four internal fields. */
 export interface LedgerEpisode extends PressureEpisode {
   remedy: 'pending' | 'no-target';
   /** The once-per-episode no-target warning went out. Never served by GET. */
   noTargetNotified: boolean;
+  /** Refused automatic starts for this episode; absent until the first refusal. Never served by GET. */
+  refusalBackoff?: { attempts: number; retryAfter: string };
+  /**
+   * The once-per-episode refusal warning went out. Not cleared by a successful start (which only
+   * restarts the retry delay), so a later refusal in the same episode stays silent. Never served by
+   * GET.
+   */
+  refusalNotified?: boolean;
+  /** The dismissed record suppressing this episode; cleared with the episode. Never served by GET. */
+  dismissedRecordId?: string;
 }
 export interface RebalancingLedgerState {
   episodes: LedgerEpisode[];
@@ -95,6 +105,15 @@ export function isTerminal(r: RebalanceRecommendation): boolean {
 function ms(iso: string): number {
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : 0;
+}
+
+/** Newest-first order for dismissal records: `createdAt`, then `updatedAt`, then `id`. */
+function byNewestDismissal(a: RebalanceRecommendation, b: RebalanceRecommendation): number {
+  return (
+    ms(a.createdAt) - ms(b.createdAt) ||
+    ms(a.updatedAt) - ms(b.updatedAt) ||
+    a.id.localeCompare(b.id)
+  );
 }
 
 /** The newest `n` records of `records` by `updatedAt` (ties keep array order). */
@@ -173,8 +192,8 @@ export function deriveCooldowns(
 /**
  * Retention (D): keeps every non-terminal record, the 50 newest terminal ones, every APPLIED/FAILED
  * record younger than the longest cooldown/window (so EXPIRED churn can never push out cooldown or
- * breaker evidence), the `breakerThreshold` newest system-initiated APPLIED/FAILED records, and any
- * DISMISSED record whose device still has an open episode.
+ * breaker evidence), the `breakerThreshold` newest system-initiated APPLIED/FAILED records, and the
+ * record an open episode's dismissal marker names.
  * Leaves the list newest-created first.
  */
 export function applyRetention(
@@ -198,12 +217,12 @@ export function applyRetention(
   }
   const system = outcomes.filter((r) => r.initiatedBy === REBALANCER_ACTOR);
   for (const r of newestByUpdatedAt(system, config.rebalanceBreakerThreshold)) keep.add(r);
-  // A DISMISSED record on a device with an open episode is live suppression state: churn of newer
+  // The record an open episode's dismissal marker names is live suppression state: churn of newer
   // terminal records must never let the proposal come back.
-  const openKeys = new Set(state.episodes.map((e) => deviceKey(e.workerId, e.deviceIndex)));
-  for (const r of terminal) {
-    if (r.status === DISMISSED && openKeys.has(recordDeviceKey(r))) keep.add(r);
-  }
+  const marked = new Set(
+    state.episodes.map((e) => e.dismissedRecordId).filter((id): id is string => !!id),
+  );
+  for (const r of terminal) if (marked.has(r.id)) keep.add(r);
   state.recommendations = state.recommendations
     .filter((r) => !isTerminal(r) || keep.has(r))
     .map((r, i) => ({ r, i }))
@@ -223,38 +242,48 @@ export function listView(records: readonly RebalanceRecommendation[]): Rebalance
     .map((x) => x.r);
 }
 
-/** The episode's current record: APPLYING over PROPOSED over DISMISSED. */
+/**
+ * The episode's live record: APPLYING over PROPOSED. `DISMISSED` is terminal and is not a live
+ * record; a dismissal suppresses through the episode's `dismissedRecordId` instead.
+ */
 export function currentRecordFor(
   ep: PressureEpisode,
   records: readonly RebalanceRecommendation[],
 ): RebalanceRecommendation | undefined {
   const key = deviceKey(ep.workerId, ep.deviceIndex);
-  // DISMISSED is a terminal status for the list view but still suppresses its device's proposals.
   const onDevice = records.filter(
-    (r) =>
-      (r.status === APPLYING || r.status === PROPOSED || r.status === DISMISSED) &&
-      recordDeviceKey(r) === key,
+    (r) => (r.status === APPLYING || r.status === PROPOSED) && recordDeviceKey(r) === key,
   );
-  return (
-    onDevice.find((r) => r.status === APPLYING) ??
-    onDevice.find((r) => r.status === PROPOSED) ??
-    onDevice.find((r) => r.status === DISMISSED)
-  );
+  return onDevice.find((r) => r.status === APPLYING) ?? onDevice.find((r) => r.status === PROPOSED);
 }
 
-/** Contract PressuredDevice: remedy comes from the device's live record first, else the stored value. */
+/**
+ * Contract PressuredDevice: remedy comes from the device's live record first, then from the
+ * episode's dismissal marker, else the stored value. The object is built explicitly, so no internal
+ * episode field can reach a client.
+ */
 export function toPressuredDevice(
   ep: LedgerEpisode,
   records: readonly RebalanceRecommendation[],
 ): PressuredDevice {
   const rec = currentRecordFor(ep, records);
   let remedy: PressuredDeviceRemedy;
-  if (rec?.status === APPLYING) remedy = PressuredDeviceRemedy.moving;
-  else if (rec?.status === PROPOSED) remedy = PressuredDeviceRemedy.recommended;
-  else if (rec?.status === DISMISSED) remedy = PressuredDeviceRemedy.dismissed;
-  else
+  let recommendationId: string | undefined;
+  if (rec?.status === APPLYING) {
+    remedy = PressuredDeviceRemedy.moving;
+    recommendationId = rec.id;
+  } else if (rec?.status === PROPOSED) {
+    remedy = PressuredDeviceRemedy.recommended;
+    recommendationId = rec.id;
+  } else if (ep.dismissedRecordId) {
+    remedy = PressuredDeviceRemedy.dismissed;
+    // Retention keeps the marked record while the episode is open (applyRetention); the guard keeps
+    // GET honest if that ever changes.
+    if (records.some((r) => r.id === ep.dismissedRecordId)) recommendationId = ep.dismissedRecordId;
+  } else {
     remedy =
       ep.remedy === 'no-target' ? PressuredDeviceRemedy.no_target : PressuredDeviceRemedy.pending;
+  }
   return {
     workerId: ep.workerId,
     deviceIndex: ep.deviceIndex,
@@ -263,7 +292,7 @@ export function toPressuredDevice(
     totalBytes: ep.totalBytes,
     since: ep.since,
     remedy,
-    ...(rec ? { recommendationId: rec.id } : {}),
+    ...(recommendationId ? { recommendationId } : {}),
   };
 }
 
@@ -284,12 +313,34 @@ const MODES: ReadonlySet<unknown> = new Set(Object.values(RebalanceRecommendatio
 
 function asEpisode(value: unknown): LedgerEpisode | undefined {
   if (!isObj(value)) return undefined;
-  const { workerId, deviceIndex, signal, usedBytes, totalBytes, since, remedy, noTargetNotified } =
-    value;
+  const {
+    workerId,
+    deviceIndex,
+    signal,
+    usedBytes,
+    totalBytes,
+    since,
+    remedy,
+    noTargetNotified,
+    refusalBackoff,
+    refusalNotified,
+    dismissedRecordId,
+  } = value;
   if (typeof workerId !== 'string' || !isIndex(deviceIndex) || !SIGNALS.has(signal))
     return undefined;
   if (!isFiniteNum(usedBytes) || !isFiniteNum(totalBytes)) return undefined;
   if (typeof since !== 'string' || Number.isNaN(Date.parse(since))) return undefined;
+  // A malformed internal value drops the field, never the episode: the row carries pressure state.
+  const attempts = isObj(refusalBackoff) ? refusalBackoff['attempts'] : undefined;
+  const retryAfter = isObj(refusalBackoff) ? refusalBackoff['retryAfter'] : undefined;
+  const backoff =
+    isFiniteNum(attempts) &&
+    Number.isInteger(attempts) &&
+    attempts >= 1 &&
+    typeof retryAfter === 'string' &&
+    !Number.isNaN(Date.parse(retryAfter))
+      ? { attempts, retryAfter }
+      : undefined;
   return {
     workerId,
     deviceIndex,
@@ -299,7 +350,39 @@ function asEpisode(value: unknown): LedgerEpisode | undefined {
     since,
     remedy: remedy === 'no-target' ? 'no-target' : 'pending',
     noTargetNotified: noTargetNotified === true,
+    ...(backoff ? { refusalBackoff: backoff } : {}),
+    ...(refusalNotified === true ? { refusalNotified: true } : {}),
+    ...(typeof dismissedRecordId === 'string' ? { dismissedRecordId } : {}),
   };
+}
+
+/**
+ * Upgrade path (2026-12-16, #429): a ledger written before the episode marker existed holds a
+ * `DISMISSED` record and an open episode with no marker, so load-time derivation keeps that
+ * dismissal in force without touching the record. A proposal only exists during its own episode, so
+ * the dismissal that belongs to the open episode is the newest `DISMISSED` record on the same device
+ * whose `createdAt` is at or after the episode's `since` ("newest" = greatest `createdAt`, then
+ * `updatedAt`, then `id`, so equal timestamps never depend on array order); a retained dismissal
+ * from an earlier episode (`createdAt` before `since`) derives nothing and the fresh episode may
+ * still propose. Pure and idempotent: an episode that already carries a marker is returned
+ * unchanged, and the next mutation writes the derived marker back.
+ */
+export function deriveDismissalMarkers(
+  episodes: readonly LedgerEpisode[],
+  records: readonly RebalanceRecommendation[],
+): LedgerEpisode[] {
+  const newestDismissal = new Map<string, RebalanceRecommendation>();
+  for (const r of records) {
+    if (r.status !== DISMISSED) continue;
+    const k = recordDeviceKey(r);
+    const current = newestDismissal.get(k);
+    if (!current || byNewestDismissal(r, current) > 0) newestDismissal.set(k, r);
+  }
+  return episodes.map((ep) => {
+    if (ep.dismissedRecordId) return ep;
+    const r = newestDismissal.get(deviceKey(ep.workerId, ep.deviceIndex));
+    return r && ms(r.createdAt) >= ms(ep.since) ? { ...ep, dismissedRecordId: r.id } : ep;
+  });
 }
 
 function asRecommendation(value: unknown): RebalanceRecommendation | undefined {
@@ -323,7 +406,8 @@ function asRecommendation(value: unknown): RebalanceRecommendation | undefined {
   if (!isObj(target) || typeof target['workerId'] !== 'string') return undefined;
   const indices = target['deviceIndices'];
   if (!Array.isArray(indices) || indices.length === 0 || !indices.every(isIndex)) return undefined;
-  // Optional initiatedBy / replacementInstanceId / failureReason pass through untouched.
+  // Optional initiatedBy / dismissedBy / replacementInstanceId / failureReason pass through
+  // untouched.
   return value as unknown as RebalanceRecommendation;
 }
 
@@ -346,7 +430,11 @@ export function parseLedger(raw: string): { rev: number; state: RebalancingLedge
         .map(asRecommendation)
         .filter((r): r is RebalanceRecommendation => r !== undefined)
     : [];
-  return { rev, state: { episodes, recommendations } };
+  // A value written before the episode marker existed keeps its dismissal in force.
+  return {
+    rev,
+    state: { episodes: deriveDismissalMarkers(episodes, recommendations), recommendations },
+  };
 }
 
 function errorMessage(error: unknown): string {
@@ -362,6 +450,17 @@ export class RebalancingLedger {
   /** The committed local copy could not be persisted (Redis error); the next mutation re-persists. */
   private dirty = false;
   private lock: Promise<unknown> = Promise.resolve();
+  /**
+   * Leadership epoch. `invalidate()` bumps it; a mutation captures it when it starts and refuses to
+   * publish when it changed (see `runMutation`).
+   */
+  private generation = 0;
+  /**
+   * The generation `local` was loaded or last written under, or -1 when there is no local copy. A
+   * mutation reloads first when it disagrees with `generation`, so a dirty draft reinstalled by a
+   * write that failed after a reset can never seed a later mutation of the new epoch.
+   */
+  private loadedGeneration = -1;
 
   constructor(
     private readonly redis: Redis,
@@ -383,13 +482,22 @@ export class RebalancingLedger {
     return this.loaded;
   }
 
+  /** The current leadership epoch; a staged notice records it so a later epoch cannot adopt it. */
+  get epoch(): number {
+    return this.generation;
+  }
+
   /**
-   * Drop the local copy on a leadership change; the next mutation reloads. Serialised through the
-   * ledger lock: a mutation already in flight (e.g. an apply inside `start()`) finishes against the
-   * `rev` it loaded, so the reset can never zero `persistedRev` under it and cause a spurious CAS
-   * failure. Synchronous to call; takes effect once the in-flight mutation has settled.
+   * End this instance's leadership epoch: bump the generation and drop the local copy (the next
+   * mutation reloads). A mutation already in flight refuses to publish once its epoch is gone — it
+   * discards the draft and throws NOT_LEADER — and one whose CAS reply arrives after the change is
+   * converted to NOT_LEADER as well (the write itself cannot be retracted). Synchronous to call; the
+   * local drop takes effect once the in-flight mutation has settled.
    */
   invalidate(): void {
+    // The epoch changes now, not when the deferred drop runs: a mutation already inside its callback
+    // must see it before it publishes.
+    this.generation += 1;
     this.lock = this.lock.then(() => this.dropLocal());
   }
 
@@ -399,6 +507,7 @@ export class RebalancingLedger {
     this.dirty = false;
     this.local = EMPTY_STATE();
     this.persistedRev = 0;
+    this.loadedGeneration = -1;
   }
 
   /** A copy of the committed local copy (empty when not loaded). */
@@ -410,11 +519,16 @@ export class RebalancingLedger {
    * Run `fn` over a draft of the ledger under the leader lock and persist it when it changed.
    * Leader-only: a follower (or a leader demoted mid-flight) gets NOT_LEADER and nothing is
    * written. A throwing `fn` discards the draft.
+   *
+   * `persisted` is false only when a write was due and Redis rejected it: the draft stays
+   * authoritative in this process and the next mutation re-persists it. A mutation that needed no
+   * write reports `true` (the state it describes is already shared), so a caller can announce a
+   * shared-state change exactly when the value that carries it reached Redis.
    */
   mutate<T>(
     fn: (draft: RebalancingLedgerState) => T | Promise<T>,
     now: Date,
-  ): Promise<{ result: T; changed: boolean }> {
+  ): Promise<{ result: T; changed: boolean; persisted: boolean }> {
     const run = this.lock.then(() => this.runMutation(fn, now));
     this.lock = run.catch(() => {});
     return run;
@@ -427,24 +541,45 @@ export class RebalancingLedger {
     this.persistedRev = parsed.rev;
     this.loaded = true;
     this.dirty = false;
+    this.loadedGeneration = this.generation;
   }
 
   private async runMutation<T>(
     fn: (draft: RebalancingLedgerState) => T | Promise<T>,
     now: Date,
-  ): Promise<{ result: T; changed: boolean }> {
-    if (!this.isLeader()) throw ControlPlaneError.notLeader();
-    if (!this.loaded) await this.load();
+  ): Promise<{ result: T; changed: boolean; persisted: boolean }> {
+    if (!this.isLeader()) {
+      // A lost verdict means the local copy is no longer this leader's to publish: drop it, so
+      // `isLoaded` tells every caller that nothing it holds may reach the shared ledger.
+      this.dropLocal();
+      throw ControlPlaneError.notLeader();
+    }
+    // The copy a mutation starts from must belong to the current epoch: a dirty draft reinstalled by
+    // a write that failed after a reset (the failed-before-apply arm below) would otherwise seed a
+    // mutation that captured the new generation and publish the old epoch's state.
+    if (!this.loaded || this.loadedGeneration !== this.generation) await this.load();
+    const generation = this.generation;
 
     const draft = structuredClone(this.local);
     const result = await fn(draft);
+    // The epoch this mutation belongs to must still be this instance's: a leadership change while
+    // `fn` ran discards the draft — and the result built from it — instead of publishing anything
+    // from a superseded epoch, whether or not it changed the draft.
+    if (this.generation !== generation) {
+      this.dropLocal();
+      throw ControlPlaneError.notLeader();
+    }
 
     const changed = JSON.stringify(draft) !== JSON.stringify(this.local);
     if (changed) applyRetention(draft, now, this.config);
 
     if (changed || this.dirty) {
-      // The live verdict gates the write itself: a lease lost while `fn` ran must not land.
-      if (!this.isLeader()) throw ControlPlaneError.notLeader();
+      // The live verdict gates the write itself: a lease lost while `fn` ran must not land, and the
+      // dirty draft it produced must not stay publishable by a later mutation on this instance.
+      if (!this.isLeader()) {
+        this.dropLocal();
+        throw ControlPlaneError.notLeader();
+      }
       const payload = {
         v: LEDGER_FORMAT_VERSION,
         rev: this.persistedRev + 1,
@@ -465,16 +600,25 @@ export class RebalancingLedger {
         // and re-persist on the next mutation (weights-placement `persistOrWarn` posture).
         this.local = draft;
         this.dirty = true;
+        this.loadedGeneration = generation;
         this.logger.warn(
           { err: errorMessage(error) },
           'Failed to write the shared rebalancing ledger; will retry on the next change or tick',
         );
-        return { result, changed };
+        return { result, changed, persisted: false };
+      }
+      // A write already issued cannot be retracted, but this instance must stop acting on a
+      // superseded epoch: convert the acknowledged reply to NOT_LEADER, discard the copy, and let the
+      // next read reload the shared value (which may or may not include this write).
+      if (this.generation !== generation) {
+        this.dropLocal();
+        throw ControlPlaneError.notLeader();
       }
       if (reply === 1) {
         this.local = draft;
         this.persistedRev += 1;
         this.dirty = false;
+        this.loadedGeneration = generation;
       } else {
         this.dropLocal();
         this.logger.error(
@@ -484,6 +628,6 @@ export class RebalancingLedger {
         throw ControlPlaneError.rebalancingLedgerConflict();
       }
     }
-    return { result, changed };
+    return { result, changed, persisted: true };
   }
 }

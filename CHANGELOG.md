@@ -237,8 +237,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the sidecar is absent. Read-only admins see the page and provenance but no control; the BFF keeps
   the write authorization.
 
+### Fixed
+
+- **The two Rebalancing tables no longer wrap identifiers or clip their headers (#430).** At 1440 px
+  a long model name or worker id used to break mid-hyphen while the squeezed columns ellipsized
+  their headers, and the reason text could end up one character per line. Identifiers now stay on
+  one line, the Footprint and Initiated-by headers keep the width of their label, the reason wraps
+  in a bounded block, and a table wider than its card scrolls instead of disappearing behind the
+  card's edge.
+
+- **The "Some GPUs are not monitored" notice no longer says those workers are never considered
+  (#430).** That was untrue with simulated telemetry enabled for development: the notice now says
+  their devices are watched only when the deployment turns simulated telemetry on, and still lists
+  the workers it is talking about.
+
+- **The Rebalancing recommendations table stacks a proposed row's actions (#446).** Apply and
+  Dismiss now sit in a column flex — Apply above Dismiss, centered in the cell and separated by a
+  small gap — instead of two inline siblings joined by a space, so a narrow Actions column no longer
+  wraps them onto touching lines that read as one malformed control. Layout only: same buttons, same
+  action cell, and every other status still renders no buttons.
+
+- **A transient leader refusal no longer reaches the operator on the two leader-gated rebalancing
+  mutations (#447, ADR-037 amendment).** The BFF gives the `not-leader` retry class its own budget
+  (`SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS`, default 50 000 ms; still `max`-clamped against
+  `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS`) on apply and dismiss only, so the scheduled attempts at
+  0/2/7/17/37 s are admitted instead of stopping at 17 s, and when the schedule is spent or its
+  next delay no longer fits, a `not-leader` refusal gets one clamped final attempt
+  inside whatever budget remains (44 s with a full 5 s when the schedule ends at 37 s, ~4.75 s for a
+  refusal at 44.25 s), so the total wait never exceeds the leader budget (50 s by default) and each
+  attempt's ceiling is `max(50 ms, min(5 s, remaining − 1 s))`. The row stays pending for the whole
+  window; a refusal the loop still ends on (the budget spent, or a final attempt cut off by its own
+  ceiling) reaches the operator as an alert — a residual `503 NOT_LEADER` offers **Retry**, which
+  re-issues the same mutation, while a timeout surfaces as the timeout message with no Retry; a
+  lost race degrades to the existing `409 recommendation-not-proposed`
+  warning. Every other route and every other retry class keeps the 20 s upstream budget; the
+  proxy's wake client is unchanged (its 120 s parking budget already covers the window and needs
+  no final attempt).
+
 ### Changed
 
+- **A dismissed recommendation records who dismissed it (#430).** The Rebalancing page's row now
+  reads "Dismissed by <actor>" in the Initiated-by cell instead of an em dash, and
+  `GET /api/v1/rebalancing` returns the value as `dismissedBy`. The actor is the request's asserted
+  `X-Sardeenz-Actor` header, never a value supplied in the request body, and a dismiss with no
+  usable asserted actor records `service`. Recommendations dismissed before this version carry no
+  actor and keep showing the em dash.
 - **Documentation site look and home page.** The MkDocs site uses a Sardeenz theme drawn from the
   logo and the cannery film (`docs/stylesheets/sardeenz.css`: navy, logo blue, cream, coral; self-hosted
   Archivo and Big Shoulders Display fonts, OFL), a new landing page, and a navigation that leads with
@@ -890,6 +933,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   user-workload-monitoring load test.
 
 ### Fixed
+
+- **Dashboard progress bars draw a neutral track with a fill proportional to `value` (#444).**
+  The theme painted PatternFly's progress **track** — `.pf-v6-c-progress__bar`, the full-width
+  element — with the accent colour, while the fill (`.pf-v6-c-progress__indicator`) is painted in
+  the same accent, so every bar in the dashboard read as complete at 0 %: a runner import at 33 %
+  was indistinguishable from a finished one, and the worker GPU memory card looked 100 % used. The
+  track is now `--sdz-bar-free` and the fill `--sdz-accent`, set through PatternFly's own
+  `--pf-v6-c-progress__bar--BackgroundColor` / `--pf-v6-c-progress__indicator--BackgroundColor`
+  properties on `.pf-v6-c-progress` (a `:root` declaration would only be inherited and would lose
+  to PF's own rule on that element). One rule fixes all six bars — runner import, model upload,
+  model start, weights placement, pressured devices, GPU memory — in both themes, with no call-site
+  change.
 
 - **kvcached: every runner owns its pool, and the GPU card shows physical KV memory (ADR-047).**
   Sardeenz pinned one kvcached segment name per GPU so that co-located runners "shared a pool".
@@ -2397,6 +2452,31 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   answer now says so — "(starting…)", "(stopping…)", "(stopped — no response possible)",
   "(error — see the model's page)" — and disables Send while staying stoppable; the sidebar still
   offers only `ACTIVE`/`SLEEPING` models, and a pane still closes when its model is deleted.
+- **The rebalancer stops repeating itself, and a dismissal stays a dismissal (#429).** A refused
+  automatic start now backs off per episode instead of retrying every tick — 30 s doubling to a
+  15 min cap, so at most 8 attempts and 8 `system:rebalancer` audit lines in the first hour against
+  120 before — and the administrator gets one `Automatic move refused` warning per episode instead
+  of none (it is raised only for a backoff that reached the shared ledger, and a successful start
+  restarts the retry delay — re-arming the notice if it had not been announced yet); the backoff
+  rides the shared episode, so a promoted leader does not reset it, and a ledger written before the
+  episode marker existed keeps an existing dismissal in force on upgrade instead of proposing again.
+  Step 5 no longer reuses a step-4 decision: a `no-target` computed under an exclusion the same tick
+  lifted is not reused, so there is no false "no model could be relocated" warning, no false
+  `no_target` count, and no burnt once-per-episode notice, at the cost of one `policy.decide` per
+  open episode per tick (two when step 4 expired that episode's proposal). A frozen tick (settings
+  store unreachable) no longer announces or publishes a breaker transition and no longer consumes
+  it: the edge is announced on the first non-frozen tick by a leader that evaluated the previous
+  state before the freeze, and both the breaker and pressured-devices gauges hold their last
+  evaluated value across it (a leadership change during the freeze resets both until the first
+  non-frozen tick). A settings outage logs `Settings store unreachable` once at onset and
+  `Settings store reachable again` once at recovery per read path (the API and the tick are tracked
+  separately, by design) instead of two lines per tick.
+  `DISMISSED` is terminal: the record keeps its status, is counted once as `dismissed` and never as
+  `expired`, and the suppression it stands for is an internal marker on the shared episode, so it
+  ends exactly when that episode closes (and `off` ends it by closing the episodes).
+  [ADR-045](docs/architecture/adrs/adr-045-pressure-driven-automatic-moves.md) is amended in place:
+  decision 6 gains the refusal backoff and its notice, decision 7's dismissal lifetime is rewritten
+  and its frozen clause gains the deferred breaker edge.
 
 ## [0.2.1] - 2026-10-29
 

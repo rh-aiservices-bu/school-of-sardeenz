@@ -1877,8 +1877,9 @@ paths:
       operationId: dismissRebalanceRecommendation
       summary: Dismiss a proposed recommendation (leader only)
       description: |
-        Marks a `PROPOSED` record `DISMISSED`. A dismissal suppresses new proposals for that
-        device until its pressure episode closes. Audited with the asserted actor.
+        Marks a `PROPOSED` record `DISMISSED` (`dismissedBy` = that actor). A dismissal suppresses
+        new proposals for that device until its pressure episode closes. Audited with the asserted
+        actor.
 
         Leader-only: a `503 NOT_LEADER` is thrown before any work and the request is safe
         to retry (ADR-037). The id is validated before any ledger read.
@@ -4292,6 +4293,15 @@ components:
             `system:rebalancer` for an automatic move. `system:rebalancer` is never a
             client-asserted value (the `system:` prefix is reserved, see `ActorHeader`).
             Absent until the move starts.
+        dismissedBy:
+          type: string
+          maxLength: 256
+          description: |
+            Who dismissed the recommendation: the asserted actor of the dismiss request
+            (ADR-035), never a value taken from a request body — the route has no body.
+            A dismiss with no usable asserted actor records `service` (see `ActorHeader`).
+            Absent unless the record is `DISMISSED`, and absent on records dismissed
+            before this field existed.
         replacementInstanceId:
           type: string
           description: The replacement instance created by the move. Absent until the move starts.

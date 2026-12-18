@@ -57,11 +57,12 @@ on workers).
   either inside the balancer. Telemetry counts only when `isMeasured(budget) && !budget.stale`. The
   mode is read from the settings store on every tick, never cached across ticks or a leadership
   change, and fails safe: a failed read freezes the balancer (settle in-flight moves only; propose,
-  start and expire nothing) and the mode API answers 503; only an explicitly stored `off` expires
-  records. The ledger (`{prefix}:rebalancing:state`) has one writer — the leader, through
-  `RebalancingLedger.mutate` (in-process lock plus a `rev` compare-and-set); apply/dismiss are
-  leader-gated first, GET serves any replica, and cooldowns and the breaker are derived from the
-  records, never stored.
+  start and expire nothing) and the mode API answers 503; an explicitly stored `off` is the only
+  mode change that expires open proposals (an ordinary tick still expires one whose episode closes
+  or whose decision no longer holds), and a dismissal is never expired. The ledger
+  (`{prefix}:rebalancing:state`) has one writer — the leader, through `RebalancingLedger.mutate`
+  (in-process lock plus a `rev` compare-and-set); apply/dismiss are leader-gated first, GET serves
+  any replica, and cooldowns and the breaker are derived from the records, never stored.
 - **Path params validate before Redis:** every route taking `:modelName` calls
   `assertValidModelName`, and every route taking `:instanceId` calls `assertValidInstanceId`,
   before any Redis key or Postgres query — both params flow into keys by plain string join.

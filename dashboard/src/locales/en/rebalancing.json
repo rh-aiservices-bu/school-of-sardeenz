@@ -54,7 +54,7 @@
   "notice": {
     "unmeasured": {
       "title": "Some GPUs are not monitored",
-      "body": "Rebalancing only watches GPUs with measured (NVML) memory telemetry. These workers report simulated or unknown figures and are never considered: {{workers}}."
+      "body": "Rebalancing acts on GPUs with measured (NVML) memory telemetry. These workers report simulated or unknown figures, so their devices are watched only when the deployment enables simulated telemetry for development: {{workers}}."
     }
   },
   "off": {
@@ -121,6 +121,7 @@
     "sufficient": "Expected to relieve the device",
     "partial": "Partial relief",
     "initiatedBySystem": "Automatic (control plane)",
+    "dismissedBy": "Dismissed by {{actor}}",
     "failureReason": "Reason: {{reason}}",
     "apply": "Apply",
     "dismiss": "Dismiss",
