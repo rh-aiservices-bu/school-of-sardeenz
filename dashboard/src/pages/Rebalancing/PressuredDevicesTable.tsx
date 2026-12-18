@@ -34,60 +34,64 @@ export function PressuredDevicesTable({ devices }: { devices: PressuredDevice[] 
           <EmptyStateBody>{t('devices.empty.body')}</EmptyStateBody>
         </EmptyState>
       ) : (
-        <Table aria-label={t('devices.tableLabel')} variant="compact">
-          <Thead>
-            <Tr>
-              <Th>{t('devices.columns.worker')}</Th>
-              <Th>{t('devices.columns.device')}</Th>
-              <Th>{t('devices.columns.signal')}</Th>
-              <Th>{t('devices.columns.usage')}</Th>
-              <Th>{t('devices.columns.since')}</Th>
-              <Th>{t('devices.columns.remedy')}</Th>
-            </Tr>
-          </Thead>
-          <Tbody>
-            {devices.map((d) => (
-              <Tr key={`${d.workerId}:${d.deviceIndex}`}>
-                <Td dataLabel={t('devices.columns.worker')}>
-                  <Link to={`/workers/${encodeURIComponent(d.workerId)}`}>{d.workerId}</Link>
-                </Td>
-                <Td dataLabel={t('devices.columns.device')}>
-                  {t('devices.gpu', { index: d.deviceIndex })}
-                </Td>
-                <Td dataLabel={t('devices.columns.signal')}>{t(`signal.${d.signal}`)}</Td>
-                <Td dataLabel={t('devices.columns.usage')}>
-                  <Progress
-                    value={usedPercent(d.usedBytes, d.totalBytes)}
-                    size={ProgressSize.sm}
-                    measureLocation={ProgressMeasureLocation.none}
-                    aria-label={t('devices.usageAria', {
-                      index: d.deviceIndex,
-                      workerId: d.workerId,
-                    })}
-                  />
-                  <Content component="small">
-                    {t('devices.usage', {
-                      used: formatBytes(d.usedBytes),
-                      total: formatBytes(d.totalBytes),
-                      percent: formatPercentage(d.usedBytes, d.totalBytes),
-                    })}
-                  </Content>
-                </Td>
-                <Td dataLabel={t('devices.columns.since')}>{formatDateTime(d.since)}</Td>
-                <Td dataLabel={t('devices.columns.remedy')}>
-                  <Label color={getRemedyColor(d.remedy)} isCompact>
-                    {t(`devices.remedy.${d.remedy}`)}
-                  </Label>
-                  {d.remedy === PressuredDeviceRemedy.no_target && (
-                    <div>
-                      <Content component="small">{t('devices.noTargetHelp')}</Content>
-                    </div>
-                  )}
-                </Td>
+        <div style={{ overflowX: 'auto' }}>
+          <Table aria-label={t('devices.tableLabel')} variant="compact">
+            <Thead>
+              <Tr>
+                <Th modifier="nowrap">{t('devices.columns.worker')}</Th>
+                <Th modifier="nowrap">{t('devices.columns.device')}</Th>
+                <Th>{t('devices.columns.signal')}</Th>
+                <Th>{t('devices.columns.usage')}</Th>
+                <Th modifier="nowrap">{t('devices.columns.since')}</Th>
+                <Th>{t('devices.columns.remedy')}</Th>
               </Tr>
-            ))}
-          </Tbody>
-        </Table>
+            </Thead>
+            <Tbody>
+              {devices.map((d) => (
+                <Tr key={`${d.workerId}:${d.deviceIndex}`}>
+                  <Td dataLabel={t('devices.columns.worker')} modifier="nowrap">
+                    <Link to={`/workers/${encodeURIComponent(d.workerId)}`}>{d.workerId}</Link>
+                  </Td>
+                  <Td dataLabel={t('devices.columns.device')} modifier="nowrap">
+                    {t('devices.gpu', { index: d.deviceIndex })}
+                  </Td>
+                  <Td dataLabel={t('devices.columns.signal')}>{t(`signal.${d.signal}`)}</Td>
+                  <Td dataLabel={t('devices.columns.usage')}>
+                    <Progress
+                      value={usedPercent(d.usedBytes, d.totalBytes)}
+                      size={ProgressSize.sm}
+                      measureLocation={ProgressMeasureLocation.none}
+                      aria-label={t('devices.usageAria', {
+                        index: d.deviceIndex,
+                        workerId: d.workerId,
+                      })}
+                    />
+                    <Content component="small">
+                      {t('devices.usage', {
+                        used: formatBytes(d.usedBytes),
+                        total: formatBytes(d.totalBytes),
+                        percent: formatPercentage(d.usedBytes, d.totalBytes),
+                      })}
+                    </Content>
+                  </Td>
+                  <Td dataLabel={t('devices.columns.since')} modifier="nowrap">
+                    {formatDateTime(d.since)}
+                  </Td>
+                  <Td dataLabel={t('devices.columns.remedy')}>
+                    <Label color={getRemedyColor(d.remedy)} isCompact>
+                      {t(`devices.remedy.${d.remedy}`)}
+                    </Label>
+                    {d.remedy === PressuredDeviceRemedy.no_target && (
+                      <div>
+                        <Content component="small">{t('devices.noTargetHelp')}</Content>
+                      </div>
+                    )}
+                  </Td>
+                </Tr>
+              ))}
+            </Tbody>
+          </Table>
+        </div>
       )}
     </>
   );

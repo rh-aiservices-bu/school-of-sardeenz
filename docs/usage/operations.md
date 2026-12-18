@@ -918,7 +918,7 @@ requires the model to be fully stopped; leaving the field out keeps the stored v
     --resolve "sardeenz-control-plane.${SARDEENZ_NAMESPACE}.svc:3000:127.0.0.1" \
     -H "Authorization: Bearer $SARDEENZ_API_TOKEN" \
     | jq '{mode: .settings.mode, breaker, pressured: .pressuredDevices,
-           recent: [.recommendations[:5][] | {status, modelName, target, initiatedBy, failureReason}]}'
+           recent: [.recommendations[:5][] | {status, modelName, target, initiatedBy, dismissedBy, failureReason}]}'
   ```
 
   Apply and dismiss (`POST /api/v1/rebalancing/recommendations/<id>/apply` → `202`, `…/dismiss` →

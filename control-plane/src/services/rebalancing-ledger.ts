@@ -406,7 +406,8 @@ function asRecommendation(value: unknown): RebalanceRecommendation | undefined {
   if (!isObj(target) || typeof target['workerId'] !== 'string') return undefined;
   const indices = target['deviceIndices'];
   if (!Array.isArray(indices) || indices.length === 0 || !indices.every(isIndex)) return undefined;
-  // Optional initiatedBy / replacementInstanceId / failureReason pass through untouched.
+  // Optional initiatedBy / dismissedBy / replacementInstanceId / failureReason pass through
+  // untouched.
   return value as unknown as RebalanceRecommendation;
 }
 

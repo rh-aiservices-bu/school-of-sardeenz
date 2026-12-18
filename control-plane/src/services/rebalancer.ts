@@ -804,9 +804,11 @@ export class Rebalancer implements RebalancerTickStep {
 
   /**
    * PROPOSED -> DISMISSED. The record stays terminal; suppression rides a marker on the device's
-   * open episode, so it ends exactly when that episode closes.
+   * open episode, so it ends exactly when that episode closes. `actor` is the request's asserted
+   * actor (ADR-035) and is recorded on the record; nothing is logged here - the route's audit line
+   * carries the attribution.
    */
-  async dismissRecommendation(id: string): Promise<RebalanceRecommendation> {
+  async dismissRecommendation(id: string, actor: string): Promise<RebalanceRecommendation> {
     const now = this.now();
     let result: RebalanceRecommendation;
     let persisted: boolean;
@@ -818,6 +820,7 @@ export class Rebalancer implements RebalancerTickStep {
         if (r.status !== PROPOSED) throw ControlPlaneError.recommendationNotProposed(id, r.status);
         r.status = DISMISSED;
         r.updatedAt = now.toISOString();
+        r.dismissedBy = actor;
         const ep = draft.episodes.find(
           (e) => deviceKey(e.workerId, e.deviceIndex) === recordDeviceKey(r),
         );

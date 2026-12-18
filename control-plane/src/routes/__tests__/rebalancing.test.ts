@@ -246,7 +246,7 @@ describe('rebalancing routes', () => {
         expect(args[1]).toBe('alice');
         expect(typeof args[2]).toBe('string');
       } else {
-        expect(h.dismissRecommendation).toHaveBeenCalledWith(ID);
+        expect(h.dismissRecommendation).toHaveBeenCalledWith(ID, 'alice');
       }
     });
 
@@ -273,6 +273,20 @@ describe('rebalancing routes', () => {
           expect(res.statusCode).toBe(202);
           expect(h.applyRecommendation.mock.lastCall?.[1]).toBe('service');
         }
+      });
+    }
+
+    if (action === 'dismiss') {
+      it('takes the dismisser from the asserted header, never from the body', async () => {
+        h = await build();
+        const res = await h.app.inject({
+          method: 'POST',
+          url: url(ID),
+          headers: { 'x-sardeenz-actor': 'alice' },
+          payload: { actor: 'mallory' },
+        });
+        expect(res.statusCode).toBe(200);
+        expect(h.dismissRecommendation.mock.calls[0]?.[1]).toBe('alice');
       });
     }
 

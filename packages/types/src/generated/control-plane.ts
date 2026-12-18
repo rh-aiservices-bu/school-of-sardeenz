@@ -749,8 +749,9 @@ export type paths = {
         put?: never;
         /**
          * Dismiss a proposed recommendation (leader only)
-         * @description Marks a `PROPOSED` record `DISMISSED`. A dismissal suppresses new proposals for that
-         *     device until its pressure episode closes. Audited with the asserted actor.
+         * @description Marks a `PROPOSED` record `DISMISSED` (`dismissedBy` = that actor). A dismissal suppresses
+         *     new proposals for that device until its pressure episode closes. Audited with the asserted
+         *     actor.
          *
          *     Leader-only: a `503 NOT_LEADER` is thrown before any work and the request is safe
          *     to retry (ADR-037). The id is validated before any ledger read.
@@ -2127,6 +2128,14 @@ export type components = {
              *     Absent until the move starts.
              */
             initiatedBy?: string;
+            /**
+             * @description Who dismissed the recommendation: the asserted actor of the dismiss request
+             *     (ADR-035), never a value taken from a request body — the route has no body.
+             *     A dismiss with no usable asserted actor records `service` (see `ActorHeader`).
+             *     Absent unless the record is `DISMISSED`, and absent on records dismissed
+             *     before this field existed.
+             */
+            dismissedBy?: string;
             /** @description The replacement instance created by the move. Absent until the move starts. */
             replacementInstanceId?: string;
             /** @description Why the move failed. Present only with status `FAILED`. */

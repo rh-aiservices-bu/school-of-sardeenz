@@ -274,6 +274,7 @@ describe('mode off', () => {
     await s.rebalancer.evaluate(advisory);
     const dismissed = await s.rebalancer.dismissRecommendation(
       (await s.recs()).find((r) => r.modelName === 'b')!.id,
+      'service',
     );
     const expiredBefore = await counter('device-memory', 'expired');
     s.evalFn.mockClear();
@@ -417,6 +418,7 @@ describe('step 3 detect', () => {
     await s.rebalancer.evaluate(advisory);
     const dismissed = await s.rebalancer.dismissRecommendation(
       (await s.recs()).find((r) => r.modelName === 'b')!.id,
+      'service',
     );
     const expiredBefore = await counter('device-memory', 'expired');
     const dismissedBefore = await counter('device-memory', 'dismissed');
@@ -440,7 +442,7 @@ describe('step 3 detect', () => {
     f.decisions.set('w1:1', move('b', 'w1', 1));
     await f.rebalancer.evaluate(advisory);
     const dismissedId = (await f.recs()).find((r) => r.modelName === 'a')!.id;
-    await f.rebalancer.dismissRecommendation(dismissedId);
+    await f.rebalancer.dismissRecommendation(dismissedId, 'service');
 
     // New leader process over the same store.
     const g = setup({
@@ -475,7 +477,7 @@ describe('step 3 detect', () => {
     s.decisions.set('w1:0', move('a', 'w1', 0));
     await s.rebalancer.evaluate(advisory);
     const id = (await s.recs())[0].id;
-    await s.rebalancer.dismissRecommendation(id);
+    await s.rebalancer.dismissRecommendation(id, 'service');
     s.truth[0] = { ...e0, signal: RebalanceSignal.device_memory };
     tick(30);
     await s.rebalancer.evaluate(advisory);
@@ -763,7 +765,7 @@ describe('mode switches', () => {
     s.truth.push(ep('w1', 0));
     s.decisions.set('w1:0', move('a', 'w1', 0));
     await s.rebalancer.evaluate(advisory);
-    await s.rebalancer.dismissRecommendation((await s.recs())[0].id);
+    await s.rebalancer.dismissRecommendation((await s.recs())[0].id, 'service');
     tick(30);
     await s.rebalancer.evaluate(automatic);
     expect(s.start).not.toHaveBeenCalled();
@@ -990,7 +992,7 @@ describe('dismiss / apply', () => {
     await s.rebalancer.evaluate(advisory);
     const before = await counter('device-memory', 'dismissed');
     const expiredBefore = await counter('device-memory', 'expired');
-    const dismissed = await s.rebalancer.dismissRecommendation((await s.recs())[0].id);
+    const dismissed = await s.rebalancer.dismissRecommendation((await s.recs())[0].id, 'service');
     expect(dismissed.status).toBe(S.DISMISSED);
     expect(await counter('device-memory', 'dismissed')).toBe(before + 1);
     for (let i = 0; i < 3; i += 1) {
@@ -1015,6 +1017,36 @@ describe('dismiss / apply', () => {
     expect(fresh).toHaveLength(1);
     expect(fresh[0]?.id).not.toBe(dismissed.id);
     expect(state.episodes[0]?.dismissedRecordId).toBeUndefined();
+  });
+
+  it('records the asserted actor as dismissedBy on the stored record', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory);
+    const id = (await s.recs())[0].id;
+
+    const out = await s.rebalancer.dismissRecommendation(id, 'alice');
+    expect(out).toMatchObject({ status: S.DISMISSED, dismissedBy: 'alice' });
+    // The stored value, not only the returned clone.
+    expect((await s.recs()).find((r) => r.id === id)).toMatchObject({
+      status: S.DISMISSED,
+      dismissedBy: 'alice',
+    });
+  });
+
+  it('records `service` when the asserted actor fell back to it', async () => {
+    const s = setup();
+    s.truth.push(ep('w1', 0));
+    s.decisions.set('w1:0', move('a', 'w1', 0));
+    await s.rebalancer.evaluate(advisory);
+    const id = (await s.recs())[0].id;
+
+    await s.rebalancer.dismissRecommendation(id, 'service');
+    expect((await s.recs()).find((r) => r.id === id)).toMatchObject({
+      status: S.DISMISSED,
+      dismissedBy: 'service',
+    });
   });
 
   it('apply: start without actor, requestId passed, APPLYING with initiatedBy = actor; event published', async () => {
@@ -1057,13 +1089,15 @@ describe('dismiss / apply', () => {
     s.decisions.set('w1:0', move('a', 'w1', 0));
     await s.rebalancer.evaluate(advisory);
     const id = (await s.recs())[0].id;
-    await s.rebalancer.dismissRecommendation(id);
+    await s.rebalancer.dismissRecommendation(id, 'service');
     await expect(s.rebalancer.applyRecommendation(id, 'a', 'r')).rejects.toMatchObject({
       statusCode: 409,
       code: 'INVALID_STATE',
       details: { reason: 'recommendation-not-proposed', status: 'DISMISSED' },
     });
-    await expect(s.rebalancer.dismissRecommendation(id)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(s.rebalancer.dismissRecommendation(id, 'service')).rejects.toMatchObject({
+      statusCode: 409,
+    });
   });
 
   it('apply: a start refusal passes through unchanged and the record stays PROPOSED', async () => {
@@ -1113,7 +1147,7 @@ describe('dismiss / apply', () => {
     await s.rebalancer.evaluate(advisory);
     const id = (await s.recs())[0].id;
     const res = await Promise.allSettled([
-      s.rebalancer.dismissRecommendation(id),
+      s.rebalancer.dismissRecommendation(id, 'alice'),
       s.rebalancer.applyRecommendation(id, 'alice', 'r'),
     ]);
     expect(res[0].status).toBe('fulfilled');
@@ -1382,7 +1416,7 @@ describe('round-1 review fixes (#421)', () => {
       s.decisions.set('w1:1', move('b', 'w1', 1));
       await s.rebalancer.evaluate(advisory);
       const b = (await s.recs()).find((r) => r.modelName === 'b')!;
-      await s.rebalancer.dismissRecommendation(b.id);
+      await s.rebalancer.dismissRecommendation(b.id, 'service');
       return s;
     }
 
@@ -1641,7 +1675,7 @@ describe('acceptance round 3 (#429)', () => {
 
     // The dismissal route's write is the first that reaches Redis: it shares `refusalNotified`, so
     // it must emit the notice in the same call rather than leave it to a later tick.
-    await s.rebalancer.dismissRecommendation(id);
+    await s.rebalancer.dismissRecommendation(id, 'service');
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
     const notice = s.createNotification.mock.calls.find(
       (c) => (c[0] as { title: string }).title === 'Automatic move refused',
@@ -1722,13 +1756,13 @@ describe('acceptance round 5 (#429)', () => {
   it('a dismissal whose CAS fails drops the stashed notice with the discarded draft', async () => {
     const s = await staged();
     s.evalFn.mockResolvedValueOnce(0); // another writer bumped rev: the draft is discarded
-    await expect(s.rebalancer.dismissRecommendation(s.id)).rejects.toMatchObject({
+    await expect(s.rebalancer.dismissRecommendation(s.id, 'service')).rejects.toMatchObject({
       code: 'INTERNAL_ERROR',
     });
 
     // The stash described `refusalNotified`/`refusalBackoff` on a copy that no longer exists: the
     // next write that persists emits no notice, because the shared episode never got the flag.
-    await s.rebalancer.dismissRecommendation(s.id);
+    await s.rebalancer.dismissRecommendation(s.id, 'service');
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
     const state = await s.rebalancer.readShared();
     expect(state.recommendations.find((r) => r.id === s.id)?.status).toBe(S.DISMISSED);
@@ -1840,13 +1874,15 @@ describe('acceptance round 7 (#429)', () => {
 
     // A routine rejection (404) discards only the route's own clone: the dirty draft — and the
     // `refusalNotified` flag that spends the quota — stays publishable.
-    await expect(s.rebalancer.dismissRecommendation('no-such-id')).rejects.toMatchObject({
-      statusCode: 404,
-    });
+    await expect(s.rebalancer.dismissRecommendation('no-such-id', 'service')).rejects.toMatchObject(
+      {
+        statusCode: 404,
+      },
+    );
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
 
     // The next mutation publishes the same attempt-1 backoff, so the notice goes out with it.
-    await s.rebalancer.dismissRecommendation(id);
+    await s.rebalancer.dismissRecommendation(id, 'service');
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(1);
     const notice = s.createNotification.mock.calls.find(
       (c) => (c[0] as { title: string }).title === 'Automatic move refused',
@@ -1871,13 +1907,13 @@ describe('acceptance round 8 (#429)', () => {
 
     // A mutation observes NOT_LEADER: the dirty copy it would have published goes with the epoch.
     leader = false;
-    await expect(s.rebalancer.dismissRecommendation(id)).rejects.toMatchObject({
+    await expect(s.rebalancer.dismissRecommendation(id, 'service')).rejects.toMatchObject({
       code: 'NOT_LEADER',
     });
 
     // The same instance reacquires leadership with no leadership-change reset sampled in between.
     leader = true;
-    await s.rebalancer.dismissRecommendation(id);
+    await s.rebalancer.dismissRecommendation(id, 'service');
     const state = await s.rebalancer.readShared();
     expect(state.recommendations.find((r) => r.id === id)?.status).toBe(S.DISMISSED);
     expect(state.episodes[0]?.refusalNotified).toBeUndefined();
@@ -1961,7 +1997,7 @@ describe('acceptance round 9 (#429)', () => {
     expect(s.titles().filter((t) => t === 'Automatic move refused')).toHaveLength(0);
 
     s.rebalancer.resetForLeadershipChange(); // the epoch (and its stash) ends here
-    await s.rebalancer.dismissRecommendation(id); // persists; the shared episode carries no backoff
+    await s.rebalancer.dismissRecommendation(id, 'service'); // persists; the shared episode carries no backoff
     const state = await s.rebalancer.readShared();
     expect(state.episodes).toHaveLength(1);
     expect(state.episodes[0]?.refusalBackoff).toBeUndefined();
@@ -2196,9 +2232,9 @@ describe('acceptance round 13 (#429)', () => {
       await held;
       throw new Error('set down');
     });
-    const first = s.rebalancer.dismissRecommendation(idA);
+    const first = s.rebalancer.dismissRecommendation(idA, 'service');
     await new Promise((resolve) => setImmediate(resolve));
-    const second = s.rebalancer.dismissRecommendation(idB); // queued behind the held write
+    const second = s.rebalancer.dismissRecommendation(idB, 'service'); // queued behind the held write
     s.rebalancer.resetForLeadershipChange(); // new epoch, while the queue still holds the stale copy
     reject();
     await first; // the failed write reinstalls its draft locally, under the dead epoch
@@ -2233,7 +2269,7 @@ describe('acceptance round 13 (#429)', () => {
         return realEval(_s, _n, k, expected, value);
       },
     );
-    const dismissal = s.rebalancer.dismissRecommendation(id);
+    const dismissal = s.rebalancer.dismissRecommendation(id, 'service');
     await new Promise((resolve) => setImmediate(resolve));
     s.rebalancer.resetForLeadershipChange();
     release();

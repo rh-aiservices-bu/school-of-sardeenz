@@ -239,6 +239,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The two Rebalancing tables no longer wrap identifiers or clip their headers (#430).** At 1440 px
+  a long model name or worker id used to break mid-hyphen while the squeezed columns ellipsized
+  their headers, and the reason text could end up one character per line. Identifiers now stay on
+  one line, the Footprint and Initiated-by headers keep the width of their label, the reason wraps
+  in a bounded block, and a table wider than its card scrolls instead of disappearing behind the
+  card's edge.
+
+- **The "Some GPUs are not monitored" notice no longer says those workers are never considered
+  (#430).** That was untrue with simulated telemetry enabled for development: the notice now says
+  their devices are watched only when the deployment turns simulated telemetry on, and still lists
+  the workers it is talking about.
+
 - **The Rebalancing recommendations table stacks a proposed row's actions (#446).** Apply and
   Dismiss now sit in a column flex — Apply above Dismiss, centered in the cell and separated by a
   small gap — instead of two inline siblings joined by a space, so a narrow Actions column no longer
@@ -264,6 +276,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **A dismissed recommendation records who dismissed it (#430).** The Rebalancing page's row now
+  reads "Dismissed by <actor>" in the Initiated-by cell instead of an em dash, and
+  `GET /api/v1/rebalancing` returns the value as `dismissedBy`. The actor is the request's asserted
+  `X-Sardeenz-Actor` header, never a value supplied in the request body, and a dismiss with no
+  usable asserted actor records `service`. Recommendations dismissed before this version carry no
+  actor and keep showing the em dash.
 - **Documentation site look and home page.** The MkDocs site uses a Sardeenz theme drawn from the
   logo and the cannery film (`docs/stylesheets/sardeenz.css`: navy, logo blue, cream, coral; self-hosted
   Archivo and Big Shoulders Display fonts, OFL), a new landing page, and a navigation that leads with

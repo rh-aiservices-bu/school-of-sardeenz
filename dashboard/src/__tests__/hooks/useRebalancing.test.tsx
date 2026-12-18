@@ -5,13 +5,17 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { api, type RebalancingStatus } from '../../api/client';
+import { api, type RebalanceRecommendation, type RebalancingStatus } from '../../api/client';
 import { useEventStreamConnection } from '../../hooks/useEventStream';
-import { useRebalancing } from '../../hooks/useRebalancing';
+import {
+  REBALANCING_QUERY_KEY,
+  useApplyRecommendation,
+  useRebalancing,
+} from '../../hooks/useRebalancing';
 
 vi.mock('../../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api/client')>();
-  return { ...actual, api: { rebalancing: { get: vi.fn() } } };
+  return { ...actual, api: { rebalancing: { get: vi.fn(), apply: vi.fn() } } };
 });
 
 class MockEventSource {
@@ -77,5 +81,51 @@ describe('useRebalancing over SSE', () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(api.rebalancing.get).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * The mutation writes the server-returned record into the cached status on success. With no
+ * `useRebalancing` observer mounted, `onSettled`'s invalidation cannot refetch, so the cache write
+ * is the only way the row can become APPLYING here.
+ */
+describe('useApplyRecommendation cache write', () => {
+  beforeEach(() => {
+    vi.mocked(api.rebalancing.get).mockReset();
+    vi.mocked(api.rebalancing.apply).mockReset();
+  });
+
+  it('swaps the applied record into the cached status without a refetch', async () => {
+    const proposed = { id: 'r1', status: 'PROPOSED' } as unknown as RebalanceRecommendation;
+    const applying = { id: 'r1', status: 'APPLYING' } as unknown as RebalanceRecommendation;
+    vi.mocked(api.rebalancing.apply).mockResolvedValue(applying);
+    // Never resolves: a refetch that happened anyway could not supply the APPLYING row.
+    vi.mocked(api.rebalancing.get).mockReturnValue(new Promise<RebalancingStatus>(() => {}));
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(REBALANCING_QUERY_KEY, { recommendations: [proposed] });
+
+    let run: ((id: string) => void) | undefined;
+    function ApplyOnly() {
+      const { mutate } = useApplyRecommendation();
+      run = (id) => mutate(id);
+      return null;
+    }
+    render(
+      <QueryClientProvider client={client}>
+        <ApplyOnly />
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      run?.(proposed.id);
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      const cached = client.getQueryData<RebalancingStatus>(REBALANCING_QUERY_KEY);
+      expect(cached?.recommendations).toHaveLength(1);
+      expect(cached?.recommendations[0]).toMatchObject({ id: 'r1', status: 'APPLYING' });
+    });
+    expect(api.rebalancing.get).not.toHaveBeenCalled();
   });
 });

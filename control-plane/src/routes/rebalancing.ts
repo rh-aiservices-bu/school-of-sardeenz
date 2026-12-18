@@ -89,7 +89,10 @@ export function registerRebalancingRoutes(
       if (!deps.leaderElection.isLeader) throw ControlPlaneError.notLeader();
       const { recommendationId } = request.params;
       assertValidRecommendationId(recommendationId);
-      const updated = await deps.rebalancer.dismissRecommendation(recommendationId);
+      const updated = await deps.rebalancer.dismissRecommendation(
+        recommendationId,
+        assertedActor(request),
+      );
       return reply.code(200).send(updated);
     },
   );

@@ -16,7 +16,7 @@ import {
   RebalancingSettingsSource,
   RebalancingStatusPolicy,
 } from '@sardeenz/types';
-import '../../i18n';
+import i18n from '../../i18n';
 import {
   ApiError,
   api,
@@ -181,6 +181,12 @@ describe('Rebalancing page', () => {
     }
     expect(screen.queryByRole('button', { name: /Apply recommendation/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /Dismiss recommendation/ })).toBeNull();
+    // The rendered sentence, and the key behind it: a missing `common:auth.readOnlyAction`
+    // would render the key itself instead of the sentence.
+    expect(screen.getByText('Read-only users cannot perform this action.')).toBeInTheDocument();
+    const readOnlyAction: unknown = i18n.getResource('en', 'common', 'auth.readOnlyAction');
+    expect(typeof readOnlyAction).toBe('string');
+    expect(readOnlyAction).not.toBe('');
   });
 
   it('switching to Advisory applies directly', async () => {
@@ -212,10 +218,19 @@ describe('Rebalancing page', () => {
   });
 
   it('switching to Automatic asks for confirmation first', async () => {
-    vi.mocked(api.rebalancing.setMode).mockResolvedValue({
-      mode: RebalancingMode.automatic,
-      source: RebalancingSettingsSource.stored,
-    });
+    vi.mocked(api.rebalancing.setMode).mockImplementation(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve({
+                mode: RebalancingMode.automatic,
+                source: RebalancingSettingsSource.stored,
+              }),
+            50,
+          ),
+        ),
+    );
     renderPage();
     fireEvent.click(await screen.findByRole('button', { name: 'Automatic' }));
     const dialog = await screen.findByRole('dialog');
@@ -227,14 +242,19 @@ describe('Rebalancing page', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(api.rebalancing.setMode).not.toHaveBeenCalled();
 
-    // Confirm path.
+    // Confirm path: a double click on the pending confirmation sends one request.
     fireEvent.click(screen.getByRole('button', { name: 'Automatic' }));
-    fireEvent.click(
-      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Turn on automatic' }),
-    );
+    const confirm = within(await screen.findByRole('dialog')).getByRole('button', {
+      name: 'Turn on automatic',
+    });
+    fireEvent.click(confirm);
+    // Browser clicks are separate tasks: let the pending state render before the second one.
+    await waitFor(() => expect(confirm).toBeDisabled());
+    fireEvent.click(confirm);
     await waitFor(() =>
       expect(api.rebalancing.setMode).toHaveBeenCalledWith(RebalancingMode.automatic),
     );
+    expect(api.rebalancing.setMode).toHaveBeenCalledTimes(1);
   });
 
   it('a 503 DATABASE_ERROR on the switch says the mode was not stored', async () => {
@@ -536,6 +556,34 @@ describe('Rebalancing page', () => {
       expect(screen.queryByRole('button', { name: /Dismiss recommendation/ })).toBeNull(),
     );
     expect(screen.queryByRole('button', { name: /Apply recommendation/ })).toBeNull();
+  });
+
+  it('a dismissed row names its dismisser, and only the dismissed branch changes', async () => {
+    const ID_UNKNOWN = '22222222-2222-4222-8222-222222222222';
+    const ID_PROPOSED = '33333333-3333-4333-8333-333333333333';
+    vi.mocked(api.rebalancing.get).mockResolvedValue(
+      status({
+        recommendations: [
+          proposed({ status: RebalanceRecommendationStatus.DISMISSED, dismissedBy: 'alice' }),
+          proposed({
+            id: ID_UNKNOWN,
+            modelName: 'llama-3-70b',
+            status: RebalanceRecommendationStatus.DISMISSED,
+          }),
+          proposed({ id: ID_PROPOSED, modelName: 'llama-3-405b', initiatedBy: 'bob' }),
+        ],
+      }),
+    );
+    renderPage();
+    // The dismissed value names its own verb: the header still reads "Initiated by".
+    const dismissed = (await screen.findByText('llama-3')).closest('tr') as HTMLElement;
+    expect(within(dismissed).getByText('Dismissed by alice')).toBeInTheDocument();
+    // A record dismissed before the field existed has no actor: today's em dash, not a blank.
+    const unknown = screen.getByText('llama-3-70b').closest('tr') as HTMLElement;
+    expect(within(unknown).getByText('—')).toBeInTheDocument();
+    // The non-dismissed branch is untouched.
+    const proposedRow = screen.getByText('llama-3-405b').closest('tr') as HTMLElement;
+    expect(within(proposedRow).getByText('bob')).toBeInTheDocument();
   });
 
   it('off mode shows the explanatory empty state', async () => {

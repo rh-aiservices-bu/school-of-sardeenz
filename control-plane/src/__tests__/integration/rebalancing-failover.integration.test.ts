@@ -476,7 +476,8 @@ describe.skipIf(!AVAILABLE)('Rebalancing failover gate (#424: two replica graphs
       expect(closed.recommendations.find((r) => r.id === id)?.status).toBe('DISMISSED');
       expect(await expiredMetrics()).toBe(expiredBefore);
 
-      // No internal episode field reaches a client, and the dismissed record carries no new key.
+      // No internal episode field reaches a client, and the dismissed record carries only its public
+      // fields (`dismissedBy` included).
       const payload = JSON.stringify(closed);
       expect(payload).not.toContain('dismissedRecordId');
       expect(payload).not.toContain('refusalBackoff');
@@ -484,6 +485,7 @@ describe.skipIf(!AVAILABLE)('Rebalancing failover gate (#424: two replica graphs
       expect(payload).not.toContain('noTargetNotified');
       expect(Object.keys(closed.recommendations.find((r) => r.id === id) ?? {}).sort()).toEqual([
         'createdAt',
+        'dismissedBy',
         'footprintBytes',
         'id',
         'mode',

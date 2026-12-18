@@ -708,6 +708,7 @@ export class MockControlPlane {
             return reply.code(202).send(record);
           }
           record.status = RebalanceRecommendationStatus.DISMISSED;
+          record.dismissedBy = (req.headers['x-sardeenz-actor'] as string | undefined) ?? 'service';
           if (device) device.remedy = PressuredDeviceRemedy.dismissed;
           return reply.send(record);
         },

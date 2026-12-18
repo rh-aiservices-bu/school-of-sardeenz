@@ -565,6 +565,15 @@ describe('listView / toPressuredDevice / parse', () => {
     });
   });
 
+  it('parseLedger keeps a dismissed record dismissedBy in the stored state and the GET view', () => {
+    const dismissed = rec({ status: S.DISMISSED, dismissedBy: 'alice' });
+    const { state } = parseLedger(
+      JSON.stringify({ rev: 2, episodes: [], recommendations: [dismissed] }),
+    );
+    expect(state.recommendations[0]?.dismissedBy).toBe('alice');
+    expect(listView(state.recommendations)[0]?.dismissedBy).toBe('alice');
+  });
+
   it('malformed internal values drop the field, not the episode', () => {
     const retryAfter = new Date(NOW.getTime() + 30_000).toISOString();
     const rows = [
