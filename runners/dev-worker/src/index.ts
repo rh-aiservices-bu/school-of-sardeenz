@@ -1,4 +1,5 @@
 import { mkdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { loadRootEnv } from './load-env.js';
 import { loadConfig } from './config.js';
 import { loadCatalogCapabilities } from './runner-catalog.js';
@@ -10,6 +11,7 @@ import {
 import { RunnerManager, probePortAvailable, type KVCacheDeviceStats } from './runner-manager.js';
 import { StubLauncher } from './stub-launcher.js';
 import { ApptainerLauncher } from './apptainer-launcher.js';
+import { SimLauncher } from './sim-launcher.js';
 import type { RunnerLauncher } from './launcher.js';
 import { resolveDevices, type DeviceReport } from './gpu-detect.js';
 import { createNvmlReader } from './nvml.js';
@@ -31,6 +33,7 @@ const catalogCapabilities = await loadCatalogCapabilities(
 );
 
 function createLauncher(): RunnerLauncher {
+  if (config.mode === 'sim') return new SimLauncher(config);
   if (config.mode === 'apptainer') {
     // Ensure a writable HOME on node-local scratch exists before the first exec (spike finding:
     // the module PVC is read-only, so Apptainer's config/keys dir must live on /scratch).
@@ -156,6 +159,14 @@ async function start(): Promise<void> {
     `[worker:${config.mode}] ${config.workerId} listening on :${config.workerPort} ` +
       `(${origin} ${summarizeFleet(deviceReport)})`,
   );
+  if (config.mode === 'sim') {
+    const simBin = config.sim?.simBin ?? 'llm-d-inference-sim';
+    const simArgs = config.sim?.simArgs ?? [];
+    console.log(`[worker:sim] mode=sim bin=${simBin} args=[${simArgs.join(', ')}]`);
+    try {
+      spawnSync(simBin, ['--version'], { stdio: 'ignore', timeout: 2000 });
+    } catch {}
+  }
 }
 
 let shuttingDown = false;

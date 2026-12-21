@@ -84,6 +84,8 @@ export interface LaunchHandle {
    * proxy targets the engine, not the management shim.
    */
   enginePort: number;
+  grpcPort?: number;
+  metricsPort?: number;
   pid?: number;
   /**
    * Optional liveness check used to refuse a re-start over a process that would not die (#288):

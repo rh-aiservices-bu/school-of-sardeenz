@@ -29,6 +29,12 @@ export interface RunnerStubConfig {
   sleepDelayMs: number;
   wakeDelayMs: number;
   inferenceDelayMs: number;
+  /**
+   * When false the stub serves only the management API (health/sleep/wake/progress/capabilities)
+   * and memory report — inference is handled by the external sim engine. Default true for
+   * backward compat so plain `stub` mode still serves canned completions on the same port.
+   */
+  serveInference?: boolean;
 }
 
 export interface RunnerStubServer {
@@ -85,18 +91,23 @@ export function createRunnerStub(config: RunnerStubConfig): RunnerStub {
     runnerType: config.runnerType,
     deviceType: config.deviceType,
   });
-  if (isOipRunnerType(config.runnerType)) {
-    registerV2InferenceRoutes(server, stateMachine, {
-      modelName: config.modelName,
-      workerId: config.workerId,
-      inferenceDelayMs: config.inferenceDelayMs,
-    });
-  } else {
-    registerInferenceRoutes(server, stateMachine, {
-      modelName: config.modelName,
-      workerId: config.workerId,
-      inferenceDelayMs: config.inferenceDelayMs,
-    });
+  // Management-only mode for sim: the stub owns health/sleep/wake/progress on spec.port; the
+  // sim binary owns inference on spec.enginePort. Skip both protocol families when
+  // serveInference is false so neither /v1/* nor /v2/models/*/infer is registered.
+  if (config.serveInference !== false) {
+    if (isOipRunnerType(config.runnerType)) {
+      registerV2InferenceRoutes(server, stateMachine, {
+        modelName: config.modelName,
+        workerId: config.workerId,
+        inferenceDelayMs: config.inferenceDelayMs,
+      });
+    } else {
+      registerInferenceRoutes(server, stateMachine, {
+        modelName: config.modelName,
+        workerId: config.workerId,
+        inferenceDelayMs: config.inferenceDelayMs,
+      });
+    }
   }
 
   return {
@@ -117,7 +128,7 @@ export function createRunnerStub(config: RunnerStubConfig): RunnerStub {
     },
     async stop() {
       stateMachine.destroy();
-      await server.close();
+      try { await server.close(); } catch {}
     },
   };
 }
