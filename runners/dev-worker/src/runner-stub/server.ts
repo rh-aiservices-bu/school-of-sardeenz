@@ -1,4 +1,4 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
 import { RunnerStateMachine } from './state.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerMemoryRoutes } from './routes/memory.js';
@@ -31,8 +31,15 @@ export interface RunnerStubConfig {
   inferenceDelayMs: number;
 }
 
+export interface RunnerStubServer {
+  addresses(): ReturnType<FastifyInstance['addresses']>;
+  close(): Promise<void>;
+  listen(opts: { port: number; host: string }): Promise<void>;
+  addHook: FastifyInstance['addHook'];
+}
+
 export interface RunnerStub {
-  server: ReturnType<typeof Fastify>;
+  server: RunnerStubServer;
   stateMachine: RunnerStateMachine;
   /**
    * `onRuntimeLog` (dev only, #437) receives one uvicorn-style access line per inference request
@@ -93,7 +100,7 @@ export function createRunnerStub(config: RunnerStubConfig): RunnerStub {
   }
 
   return {
-    server,
+    server: server as unknown as RunnerStubServer,
     stateMachine,
     async start(onLog?: LogSink, onStartupComplete?: () => void, onRuntimeLog?: LogSink) {
       await server.listen({ port: config.port, host: '0.0.0.0' });
