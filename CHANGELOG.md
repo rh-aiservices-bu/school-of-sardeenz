@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **vLLM 0.31.0 rhaiv.7 runner image (#475).** New versioned runner line under `containers/runners/vllm/0.31.0/` templated from 0.26.0. Pins `quay.io/vllm/vllm-cuda:0.31.0_rhaiv.7` with kvcached autopatch (no `VLLM_USE_V2_MODEL_RUNNER` pin — 0.31 uses V2 natively, unlike 0.24/0.26).
 
+### Documentation
+
+- **Rebalancing notices can repeat once per leadership epoch of an episode (#468, ADR-045 amended).** The no-target warning and the advisory proposal notice are at most once per epoch — a lease flap between the tick's leader sample and the ledger's live write-authority check discards the dirty draft instead of publishing stale state, and the next epoch can re-announce the same episode once. Bounded to one extra notice per flap per episode; no state corrupted, no move duplicated. Intentional trade kept out of scope for a durable outbox; stated in `docs/usage/operations.md#known-behaviour-duplicate-notice-per-epoch` and ADR-045 Decision 6.
+
 ### Fixed
 
 - **Publish cache-bypass guard (#461).** Static check ensuring both publish workflows carry `noCacheFilters: runtime` for the Debian service roles (`control-plane`, `dashboard`) so the ADR-048 security refresh re-runs on every publish. Fail-closed on new roles.

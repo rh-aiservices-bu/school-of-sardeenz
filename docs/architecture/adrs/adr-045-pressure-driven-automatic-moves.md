@@ -16,6 +16,15 @@ pool-pressure stop stays exactly as decided there, but it is no longer the syste
 response — a move tier now sits ahead of it. Builds on the measured-only doctrine (#163) and on
 [ADR-027](adr-027-shim-memory-device-scope.md) (which per-instance figures may be summed).
 
+Amended (2026-12-20, [#468](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/468)):
+the once-per-episode guarantee for the no-target warning and the advisory proposal notice is
+stated as at most once per leadership epoch of the episode: a lease flap between the tick's
+leadership sample and the ledger's live write-authority check discards the dirty draft (the
+trade that publishing stale state is worse than a duplicate notice) and the next epoch can
+re-announce the same episode once; bounded to one extra notice per flap, no state corrupted and no
+move duplicated (the refusal path stays epoch-fenced). A durable outbox is out of scope; noted in
+`docs/usage/operations.md` § *Known behaviour: duplicate notice per epoch*.
+
 Amended (2026-12-16, [#429](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/429) / M32):
 decision 6 gains the refused-start backoff and its once-per-episode notice; decision 7's dismissal
 lifetime is rewritten (`DISMISSED` is terminal, suppression ends with the episode, and `off` no
@@ -125,7 +134,8 @@ place to add further operator-selectable policies.
 
 6. **A move that cannot happen never becomes a stop.** If the selected candidate has no target the
    next candidate is tried; when none can be placed the episode is recorded as having no remedy and
-   the administrator is notified once per episode (notification, cluster event, metric). A refused
+   the administrator is notified once per leadership epoch of the episode — see the duplicate-notice
+   note below (notification, cluster event, metric). A refused
    automatic start backs off per episode rather than retrying every tick: the delay starts at one
    shipped tick (30 s) and doubles to a 15 min cap, so the refusals of a persistent determinism cost
    at most 8 attempts in the first hour and 100 in the first day. The backoff lives on the shared
