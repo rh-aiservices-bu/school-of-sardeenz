@@ -859,7 +859,10 @@ same ones.
 episode the control plane raises a warning notification ("GPU under memory pressure — no model could
 be relocated"), a `REBALANCE_STATE_CHANGED` event (`reason: no-target`) and increments
 `sardeenz_control_plane_rebalance_recommendations_total{outcome="no_target"}`, which
-`SardeenzControlPlaneRebalanceNoTarget` alerts on. Nothing is stopped. The balancer keeps evaluating
+`SardeenzControlPlaneRebalanceNoTarget` alerts on. The guarantee for both the no-target warning and
+the advisory proposal notice is **at most once per leadership epoch of the episode** (§ [Known
+behaviour: duplicate notice per epoch](#known-behaviour-duplicate-notice-per-epoch)). Nothing is
+stopped. The balancer keeps evaluating
 every tick and proposes as soon as a target exists. What you can do: free or add capacity on another
 GPU (room below its release target); make a candidate eligible (`allowAutoMove`, or wait out the
 minimum active age or a cooldown); move or stop a model by hand; or wait for usage to fall to the
@@ -943,6 +946,20 @@ it). A transition is announced on the first non-frozen tick only if the leader h
 previous state before the freeze and the transition still holds; a leader that never evaluated it —
 frozen from boot, or promoted during the freeze — announces nothing. A leadership change during the
 freeze also resets both gauges to `0`, and the first non-frozen tick re-evaluates them.
+
+### Known behaviour: duplicate notice per epoch {#known-behaviour-duplicate-notice-per-epoch}
+
+A lease flap can repeat an effects-based notice once per leadership epoch for the same episode
+(#468, follow-up to [#429](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/429)): the
+no-target warning and the advisory proposal notice are derived from the in-memory episode and
+published together with the ledger mutation that carries `noTargetNotified` or the new `PROPOSED`
+record. When a leadership check fails inside that mutation the local draft is deliberately discarded
+rather than publishing stale state, and if the previous leader's tick sampled leadership before the
+failure while the next tick reacquires it before sampling, the same notice is raised again for the
+same episode. At most **one additional notice per lease flap per episode**; no state is corrupted and
+no move is duplicated — the refusal-notice path is epoch-fenced (rounds 12–14). The deliberate
+trade is that stale dirty state is worse than a duplicate notice; a durable per-episode outbox would
+close the gap and is kept out of scope here.
 
 ### Known behaviours
 
