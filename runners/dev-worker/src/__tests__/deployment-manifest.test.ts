@@ -188,32 +188,31 @@ describe('SIF runner deployment manifests (#181)', () => {
 });
 
 describe('vLLM kvcached runner compatibility', () => {
-  // vLLM selects Model Runner V2 from the 0.24 line onwards, and kvcached only autopatches that
-  // path from 0.28 — so every kvcached runner image in the 0.24+ range must bake the V1 pin.
-  const modelRunnerV2Versions = readdirSync(resolve(repoRoot, 'containers/runners/vllm'), {
-    withFileTypes: true,
-  })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .filter((version) => {
-      const [major = 0, minor = 0] = version.split('.').map(Number);
-      return major > 0 || minor >= 24;
-    })
-    .sort();
+  // kvcached patches V1 for vLLM 0.20-0.28 and V2 from 0.29 onwards. 0.24/0.26 default to V2 and
+  // need VLLM_USE_V2_MODEL_RUNNER=0; 0.31+ uses V2 natively and must not have the pin.
+  const v1RequiredVersions = ['0.24.0', '0.26.0'];
+  const v1ForbiddenVersions = ['0.31.0'];
 
   it('covers the versioned vLLM runner images', () => {
-    expect(modelRunnerV2Versions.length).toBeGreaterThan(0);
+    const allVersions = readdirSync(resolve(repoRoot, 'containers/runners/vllm'), { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name);
+    expect(allVersions.length).toBeGreaterThan(0);
   });
 
-  it.each(modelRunnerV2Versions)(
+  it.each(v1RequiredVersions)(
     'forces Model Runner V1 in the vLLM %s runner image because kvcached cannot patch V2',
     (version) => {
-      const containerfile = readFileSync(
-        resolve(repoRoot, 'containers/runners/vllm', version, 'Containerfile'),
-        'utf8',
-      );
-
+      const containerfile = readFileSync(resolve(repoRoot, 'containers/runners/vllm', version, 'Containerfile'), 'utf8');
       expect(containerfile).toMatch(/VLLM_USE_V2_MODEL_RUNNER=0/);
+    },
+  );
+
+  it.each(v1ForbiddenVersions)(
+    'does not force Model Runner V1 in vLLM %s (uses V2 natively)',
+    (version) => {
+      const containerfile = readFileSync(resolve(repoRoot, 'containers/runners/vllm', version, 'Containerfile'), 'utf8');
+      expect(containerfile).not.toMatch(/VLLM_USE_V2_MODEL_RUNNER=0/);
     },
   );
 });

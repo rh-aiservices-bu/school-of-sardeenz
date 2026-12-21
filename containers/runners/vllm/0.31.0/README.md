@@ -13,7 +13,7 @@ container directly.
 | Base OCI index       | `sha256:96e33b87c4c120a011b4e9e5da6e6329c269bf60bd7806ca1d550ebdcf9985a9` | Immutable pin; amd64 runtime image only       |
 | Upstream vLLM        | `0.31.0`                                                                  | Version packaged by the base                  |
 | Python               | `3.12`                                                                    | Version supplied by the base                  |
-| CUDA toolkit         | `13.0.2` (torch `2.11.0+cu130`)                                           | Versions supplied by the base                 |
+| CUDA toolkit         | `13.0.2` (torch `2.13.0+cu130`)                                           | Versions supplied by the base                 |
 | CUDA driver stub RPM | `cuda-driver-devel-13-0-13.0.96-1`                                        | Matches the base's CUDA 13.0 component build  |
 | kvcached commit      | `92c512d6970b1cbe0dc858ca9c64c6711e161481`                                | unified pin; post-v0.1.6                      |
 | posix_ipc / wrapt    | `1.3.2` / `2.4.0`                                                         | kvcached runtime deps the 0.31 base no longer ships |
@@ -53,9 +53,7 @@ using its digest-pinned ORAS reference.
 - `ENABLE_KVCACHED=true` and `KVCACHED_AUTOPATCH=1` enable import-time vLLM patching. kvcached
   v0.1.6 arms the patch hooks from a `site-packages` `.pth` at interpreter startup, which is why
   `wrapt` must be importable in the runtime image.
-- `VLLM_USE_V2_MODEL_RUNNER=0` forces vLLM Model Runner V1. kvcached only patches the Model
-  Runner V2 path from vLLM 0.28 onwards, so a 0.31 engine must stay on V1. The worker also passes
-  this variable explicitly when launching `vllm-0.31.sif`, allowing an already-published SIF to
-  work after a worker upgrade.
+- vLLM 0.31.0 ships Model Runner V2 and kvcached patches that path from 0.29 onwards, so no
+  `VLLM_USE_V2_MODEL_RUNNER` pin is needed (unlike 0.24/0.26 which must stay on V1).
 - Re-run the kvcached co-tenancy gate (spike Gate 9d) before publishing any change to the base or
   the kvcached pin.

@@ -29,7 +29,6 @@ const RESERVED_ENGINE_FLAGS = new Set([
 const VLLM_MODEL_RUNNER_V1_MODULES: Record<string, true> = {
   'vllm-0.24': true,
   'vllm-0.26': true,
-  'vllm-0.31': true,
 };
 
 // Production launcher: `apptainer exec`s an engine SIF from the shared module volume.
