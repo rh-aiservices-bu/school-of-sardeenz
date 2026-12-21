@@ -65,8 +65,18 @@ const defaultHealthCheck: HealthCheckFn = async (url, signal) => {
   try {
     const res = await fetch(url, { signal });
     if (!res.ok) return null;
-    const body = (await res.json()) as { state?: string; message?: string };
-    return { state: body.state ?? 'UNKNOWN', message: body.message };
+    // llm-d sim /health returns 200 with empty body — any 2xx means healthy.
+    // Try parsing Sardeenz shim {state} as fallback (never expected from sim).
+    try {
+      const text = await res.text();
+      if (!text) return { state: 'READY' };
+      const body = JSON.parse(text) as { state?: string; message?: string };
+      if (body.state) return { state: body.state, message: body.message };
+      return { state: 'READY' };
+    } catch {
+      // Non-JSON 2xx body — still healthy for sim probe.
+      return { state: 'READY' };
+    }
   } catch {
     return null;
   }
@@ -180,13 +190,12 @@ export class SimLauncher implements RunnerLauncher {
       throw err;
     }
 
-    // Capture sim stdout/stderr through splitter into onLog + podLog + runtimeLog.
-    // Piped stdio from defaultSpawn; injected fakes may lack stdout/stderr.
+    let capturing = true;
     const handleSimOutput = (stream: 'stdout' | 'stderr', chunk: Buffer | string): void => {
       const text = typeof chunk === 'string' ? chunk : chunk.toString();
       lines.write(stream, text);
       lines.flush(stream);
-      onLog?.(stream, text);
+      if (capturing) onLog?.(stream, text);
     };
     const attachChildStream = (stream: ChildHandle['stdout'], name: 'stdout' | 'stderr'): void => {
       if (!stream || typeof (stream as { on?: unknown }).on !== 'function') return;
@@ -223,12 +232,21 @@ export class SimLauncher implements RunnerLauncher {
     };
     onLaunchHandle?.(handle);
 
-    // 4) Start stub and wait for sim readiness concurrently.
-    // The stub's simulateStartup emits STARTING phases + READY to onLog while we poll.
-    const stubStarted = stub.start(stubSink, startupComplete, writeLine).catch(() => {});
+    let stubError: unknown;
+    const stubStarted = stub.start(stubSink, startupComplete, writeLine).catch((e) => { stubError = e; });
+
+    // Wire crash reaper early — before health poll so exits in the startup window are caught.
+    let healthy = false;
+    if (_onExit) {
+      const reaper = (): void => { if (healthy) _onExit(); };
+      child.once('exit', reaper);
+      child.once('error', reaper);
+    }
 
     try {
       await this.waitUntilHealthy(spec.enginePort, () => exited);
+      healthy = true;
+      if (exited && _onExit) _onExit();
     } catch (err) {
       if (spawnError?.code === 'ENOENT') {
         await stub.stop().catch(() => {});
@@ -241,19 +259,17 @@ export class SimLauncher implements RunnerLauncher {
       throw err;
     }
 
-    // Ensure stub finished its startup sequence before signalling completion.
     await stubStarted;
+    if (stubError) {
+      await this.stopChild(child, stub, () => exited).catch(() => {});
+      throw stubError;
+    }
 
     if (!started) {
       started = true;
       onStartupComplete?.();
     }
-
-    // Wire post-healthy crash reaper — RunnerManager frees memory/reservations on exit.
-    if (_onExit) {
-      child.once('exit', () => _onExit());
-      child.once('error', () => _onExit());
-    }
+    capturing = false;
 
     return handle;
   }
