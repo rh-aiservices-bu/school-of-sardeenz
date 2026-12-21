@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **GPU-less simulation via llm-d-inference-sim (#413).** New `SARDEENZ_WORKER_MODE=sim` runs the Sardeenz contract stub on the management port and spawns `llm-d-inference-sim` (v0.9.0) on the engine port for realistic OpenAI inference without GPUs or weights. Supports variable-length responses, completions/embeddings, configurable TTFT/inter-token latency, and failure injection. `stub` remains the default.
 
-- **vLLM 0.31.0 rhaiv.7 runner image (#475).** New versioned runner line under `containers/runners/vllm/0.31.0/` templated from 0.26.0. Pins `quay.io/vllm/vllm-cuda:0.31.0_rhaiv.7` with `VLLM_USE_V2_MODEL_RUNNER=0` via kvcached autopatch.
+- **vLLM 0.31.0 rhaiv.7 runner image (#475).** New versioned runner line under `containers/runners/vllm/0.31.0/` templated from 0.26.0. Pins `quay.io/vllm/vllm-cuda:0.31.0_rhaiv.7` with kvcached autopatch (no `VLLM_USE_V2_MODEL_RUNNER` pin — 0.31 uses V2 natively, unlike 0.24/0.26).
 
 ### Fixed
 
