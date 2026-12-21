@@ -1,6 +1,11 @@
 // Launch mode: 'stub' forks in-process runner stubs (dev, Phase 3.6); 'apptainer' execs engine
 // SIFs off the shared module volume (prod, Phase 4). Both share registration/management/heartbeat.
-export type WorkerMode = 'stub' | 'apptainer';
+export type WorkerMode = 'stub' | 'apptainer' | 'sim';
+
+export interface SimConfig {
+  simBin: string;
+  simArgs: string[];
+}
 
 export interface ApptainerConfig {
   apptainerBin: string;
@@ -13,6 +18,7 @@ export interface ApptainerConfig {
   verifySif: boolean;
   healthTimeoutMs: number;
   healthIntervalMs: number;
+  healthProbeTimeoutMs?: number;
   stopGraceMs: number;
   advertiseHost: string;
   mlserverParallelWorkers?: number;
@@ -22,6 +28,7 @@ export interface ApptainerConfig {
 
 export interface DevWorkerConfig {
   mode: WorkerMode;
+  sim?: SimConfig;
   redisUrl: string;
   redisKeyPrefix: string;
   workerId: string;
@@ -94,7 +101,7 @@ function envList(key: string, fallback: string[]): string[] {
 }
 
 // Resolve the launch mode from `--mode <m>` / `--mode=<m>` (argv wins) then SARDEENZ_WORKER_MODE.
-function resolveMode(argv: string[] = process.argv.slice(2)): WorkerMode {
+export function resolveMode(argv: string[] = process.argv.slice(2)): WorkerMode {
   let value: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -102,9 +109,9 @@ function resolveMode(argv: string[] = process.argv.slice(2)): WorkerMode {
     else if (arg.startsWith('--mode=')) value = arg.slice('--mode='.length);
   }
   value = value ?? process.env.SARDEENZ_WORKER_MODE;
-  if (value === 'apptainer' || value === 'stub') return value;
+  if (value === 'apptainer' || value === 'stub' || value === 'sim') return value;
   if (value !== undefined) {
-    throw new Error(`Invalid worker mode: ${value} (expected 'stub' or 'apptainer')`);
+    throw new Error(`Invalid worker mode: ${value} (expected 'stub', 'apptainer' or 'sim')`);
   }
   return 'stub';
 }
@@ -164,6 +171,10 @@ export function loadConfig(): DevWorkerConfig {
   }
   return {
     mode: resolveMode(),
+    sim: {
+      simBin: envStr('SARDEENZ_INFERENCE_SIM_BIN', 'llm-d-inference-sim'),
+      simArgs: envList('SARDEENZ_INFERENCE_SIM_ARGS', []),
+    },
     redisUrl: envStr('SARDEENZ_REDIS_URL', 'redis://localhost:6379'),
     redisKeyPrefix: envStr('SARDEENZ_REDIS_KEY_PREFIX', 'sardeenz'),
     workerId: envStr('SARDEENZ_WORKER_ID', 'dev-worker-0'),

@@ -1,4 +1,5 @@
 import Fastify from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { RunnerStateMachine } from './state.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerMemoryRoutes } from './routes/memory.js';
@@ -29,10 +30,23 @@ export interface RunnerStubConfig {
   sleepDelayMs: number;
   wakeDelayMs: number;
   inferenceDelayMs: number;
+  /**
+   * When false the stub serves only the management API (health/sleep/wake/progress/capabilities)
+   * and memory report — inference is handled by the external sim engine. Default true for
+   * backward compat so plain `stub` mode still serves canned completions on the same port.
+   */
+  serveInference?: boolean;
+}
+
+export interface RunnerStubServer {
+  addresses(): ReturnType<FastifyInstance['addresses']>;
+  close(): Promise<void>;
+  listen(opts: { port: number; host: string }): Promise<void>;
+  addHook: FastifyInstance['addHook'];
 }
 
 export interface RunnerStub {
-  server: ReturnType<typeof Fastify>;
+  server: RunnerStubServer;
   stateMachine: RunnerStateMachine;
   /**
    * `onRuntimeLog` (dev only, #437) receives one uvicorn-style access line per inference request
@@ -78,22 +92,27 @@ export function createRunnerStub(config: RunnerStubConfig): RunnerStub {
     runnerType: config.runnerType,
     deviceType: config.deviceType,
   });
-  if (isOipRunnerType(config.runnerType)) {
-    registerV2InferenceRoutes(server, stateMachine, {
-      modelName: config.modelName,
-      workerId: config.workerId,
-      inferenceDelayMs: config.inferenceDelayMs,
-    });
-  } else {
-    registerInferenceRoutes(server, stateMachine, {
-      modelName: config.modelName,
-      workerId: config.workerId,
-      inferenceDelayMs: config.inferenceDelayMs,
-    });
+  // Management-only mode for sim: the stub owns health/sleep/wake/progress on spec.port; the
+  // sim binary owns inference on spec.enginePort. Skip both protocol families when
+  // serveInference is false so neither /v1/* nor /v2/models/*/infer is registered.
+  if (config.serveInference !== false) {
+    if (isOipRunnerType(config.runnerType)) {
+      registerV2InferenceRoutes(server, stateMachine, {
+        modelName: config.modelName,
+        workerId: config.workerId,
+        inferenceDelayMs: config.inferenceDelayMs,
+      });
+    } else {
+      registerInferenceRoutes(server, stateMachine, {
+        modelName: config.modelName,
+        workerId: config.workerId,
+        inferenceDelayMs: config.inferenceDelayMs,
+      });
+    }
   }
 
   return {
-    server,
+    server: server as unknown as RunnerStubServer,
     stateMachine,
     async start(onLog?: LogSink, onStartupComplete?: () => void, onRuntimeLog?: LogSink) {
       await server.listen({ port: config.port, host: '0.0.0.0' });
@@ -110,7 +129,7 @@ export function createRunnerStub(config: RunnerStubConfig): RunnerStub {
     },
     async stop() {
       stateMachine.destroy();
-      await server.close();
+      try { await server.close(); } catch { /* server may already be closed */ }
     },
   };
 }

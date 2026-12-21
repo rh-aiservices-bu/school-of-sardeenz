@@ -8,6 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+#### Runner engine lines and GPU-less simulation (M34)
+
+- **GPU-less simulation via llm-d-inference-sim (#413).** New `SARDEENZ_WORKER_MODE=sim` runs the Sardeenz contract stub on the management port and spawns `llm-d-inference-sim` (v0.9.0) on the engine port for realistic OpenAI inference without GPUs or weights. Supports variable-length responses, completions/embeddings, configurable TTFT/inter-token latency, and failure injection. `stub` remains the default.
+
+- **vLLM 0.31.0 rhaiv.7 runner image (#475).** New versioned runner line under `containers/runners/vllm/0.31.0/` templated from 0.26.0. Pins `quay.io/vllm/vllm-cuda:0.31.0_rhaiv.7` with kvcached autopatch (no `VLLM_USE_V2_MODEL_RUNNER` pin — 0.31 uses V2 natively, unlike 0.24/0.26).
+
+### Fixed
+
+- **Publish cache-bypass guard (#461).** Static check ensuring both publish workflows carry `noCacheFilters: runtime` for the Debian service roles (`control-plane`, `dashboard`) so the ADR-048 security refresh re-runs on every publish. Fail-closed on new roles.
+
+- **Semver 7.8.6+ closes CVE-2026-137201 (#462).** `semver@7.7.4` via `fastify@5.12.8` updated to `7.8.6` in the shipped production tree, closing the MEDIUM fixable npm finding in both service images with no base digest change.
+
+### Added
+
 - **Measured memory hint per weights location (#449).** The platform now persists each model's NVML-measured device footprint keyed by normalized weights path (runner-scope attribution only) and surfaces it as a hint under the Required Memory field when deploying or editing a model on known weights, plus on the Model Detail page (declared vs measured). Sampling runs on the leader reconciliation tick after the holds projection; the lookup endpoint is read-only on any replica and the dashboard hint never auto-fills the field.
 
 ### Fixed

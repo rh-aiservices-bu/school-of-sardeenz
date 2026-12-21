@@ -669,6 +669,94 @@ for (const service of ['control-plane', 'dashboard']) {
   );
 }
 
+// ADR-048 cache-bypass: both publish workflows must pass no-cache-filters: runtime for
+// the Debian service roles so the security refresh re-runs on every publish.
+// Any new role must be explicitly classified (fail-closed). Static read cannot prove
+// cache behaviour — the publish run's Trivy inventory does.
+function assertPublishCacheBypass(workflow, text) {
+  const withRuntime = new Set(['control-plane', 'dashboard']);
+  const withoutRuntime = new Set(['proxy', 'worker-base']);
+  const lines = text.split('\n');
+  const allRoles = [];
+  const roleHasRuntime = new Map();
+  let currentRole = null;
+  for (const line of lines) {
+    const rm = line.match(/^\s*-\s*role:\s*(\S+)/);
+    if (rm) {
+      currentRole = rm[1];
+      allRoles.push(currentRole);
+    }
+    if (currentRole) {
+      const fm = line.match(/noCacheFilters:\s*(\S+)/);
+      if (fm) {
+        roleHasRuntime.set(currentRole, fm[1] === 'runtime');
+        currentRole = null;
+      }
+    }
+  }
+  for (const role of withRuntime) {
+    assert(roleHasRuntime.get(role) === true, `${workflow}: role '${role}' must carry noCacheFilters: runtime`);
+  }
+  for (const role of withoutRuntime) {
+    assert(!roleHasRuntime.get(role), `${workflow}: role '${role}' must not carry noCacheFilters: runtime`);
+  }
+  for (const role of allRoles) {
+    assert(withRuntime.has(role) || withoutRuntime.has(role), `${workflow}: unexpected publish role '${role}' — add to allow-list`);
+  }
+  assert(text.includes('no-cache-filters: ${{ matrix.noCacheFilters }}'), `${workflow}: build step must forward no-cache-filters from matrix`);
+  for (const service of ['control-plane', 'dashboard']) {
+    const df = readFileSync(join(repositoryRoot, `containers/${service}/Dockerfile`), 'utf8');
+    assert(parseStages(df).has('runtime'), `${service} Dockerfile must have stage named 'runtime'`);
+  }
+}
+
+for (const workflow of ['publish-images.yml', 'publish-platform-images.yml']) {
+  const text = readFileSync(join(repositoryRoot, `.github/workflows/${workflow}`), 'utf8');
+  assertPublishCacheBypass(workflow, text);
+}
+
+// Fixtures + negative controls so the guard cannot rot into a no-op.
+const cacheBypassFixture = [
+  '- role: control-plane',
+  '  repository: sardeenz-control-plane',
+  '  noCacheFilters: runtime',
+  '- role: dashboard',
+  '  repository: sardeenz-dashboard',
+  '  noCacheFilters: runtime',
+  '- role: proxy',
+  '  repository: sardeenz-proxy',
+].join('\n');
+assertPublishCacheBypass('fixture', cacheBypassFixture + '\nno-cache-filters: ${{ matrix.noCacheFilters }}\nFROM base AS runtime\n');
+expectPackagingRejected(
+  cacheBypassFixture.replace('  noCacheFilters: runtime\n- role: dashboard', '- role: dashboard'),
+  "role 'control-plane' must carry noCacheFilters: runtime",
+  (src) => assertPublishCacheBypass('fixture', src + '\nno-cache-filters: ${{ matrix.noCacheFilters }}\nFROM base AS runtime\n'),
+);
+expectPackagingRejected(
+  cacheBypassFixture.replace(
+    '- role: proxy\n  repository: sardeenz-proxy',
+    '- role: proxy\n  repository: sardeenz-proxy\n  noCacheFilters: runtime',
+  ),
+  "role 'proxy' must not carry noCacheFilters: runtime",
+  (src) => assertPublishCacheBypass('fixture', src + '\nno-cache-filters: ${{ matrix.noCacheFilters }}\nFROM base AS runtime\n'),
+);
+expectPackagingRejected(
+  cacheBypassFixture.replace(
+    'no-cache-filters: ${{ matrix.noCacheFilters }}',
+    'no-cache-filters: runtime',
+  ),
+  'build step must forward no-cache-filters from matrix',
+  (src) => assertPublishCacheBypass('fixture', src + '\nFROM base AS runtime\n'),
+);
+expectPackagingRejected(
+  cacheBypassFixture.replace(
+    '- role: proxy',
+    '- role: api\n  repository: sardeenz-api\n- role: proxy',
+  ),
+  "unexpected publish role 'api'",
+  (src) => assertPublishCacheBypass('fixture', src + '\nno-cache-filters: ${{ matrix.noCacheFilters }}\nFROM base AS runtime\n'),
+);
+
 const workerBaseContainerfile = readFileSync(
   join(repositoryRoot, 'containers/worker-base/Containerfile'),
   'utf8',

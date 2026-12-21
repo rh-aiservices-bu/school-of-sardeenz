@@ -113,6 +113,12 @@ updates:
     groups: {minor-and-patch: {update-types: ["minor", "patch"]}}
 
   - package-ecosystem: "docker"
+    directory: "/containers/runners/vllm/0.31.0"
+    schedule: {interval: "weekly", day: "monday"}
+    open-pull-requests-limit: 10
+    groups: {minor-and-patch: {update-types: ["minor", "patch"]}}
+
+  - package-ecosystem: "docker"
     directory: "/containers/runners/mlserver/1.7.1"
     schedule: {interval: "weekly", day: "monday"}
     open-pull-requests-limit: 10

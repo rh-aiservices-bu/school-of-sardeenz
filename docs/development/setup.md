@@ -99,7 +99,59 @@ PLACEMENT_FAILED`, so set a value (e.g. `dev-weights-token`) on the control plan
 > in `deployment/**`. A simulated figure is the worker's own allocation ledger, and with the flag on
 > it can move a model.
 
+## GPU-less simulation (stub vs sim)
+
+The dev worker has three modes (``SARDEENZ_WORKER_MODE``):
+
+- **stub** (default) — in-process Fastify stub, no external binary, canned inference.
+- **sim** — stub for management (health/sleep/wake/progress/memory) plus
+  ``llm-d-inference-sim`` for inference. No GPU required.
+- **apptainer** — real engine SIF via Apptainer (requires GPU + SIF).
+
+### Sim prerequisites
+
+Build the simulator (Go) or pull the image:
+
+```bash
+go install github.com/llm-d/llm-d-inference-sim@latest
+# or
+podman pull ghcr.io/llm-d/llm-d-inference-sim:v0.9.0
+podman run --rm ghcr.io/llm-d/llm-d-inference-sim:v0.9.0 --help
+```
+
+### Sim configuration
+
+```bash
+# .env
+SARDEENZ_WORKER_MODE=sim
+SARDEENZ_INFERENCE_SIM_BIN=llm-d-inference-sim
+SARDEENZ_INFERENCE_SIM_ARGS=--mode=random,--time-to-first-token=300ms
+SARDEENZ_WEIGHTS_DIR=/home/you/sardeenz/weights   # must be absolute
+```
+
+``SARDEENZ_WEIGHTS_DIR`` must be absolute (lexical containment check is unchanged).
+``SARDEENZ_INFERENCE_SIM_ARGS`` is a comma/space split list; a value that itself contains a
+comma splits into two args (e.g. ``--failure-types=timeout,rate_limit`` becomes
+``--failure-types=timeout`` and ``rate_limit``). A JSON-array form is planned as follow-up.
+
+### Port split
+
+```
+control plane  --->  stub:port        (health / sleep / wake / progress)
+proxy          --->  sim:enginePort   (/openai/v1/* inference)
+```
+
+The worker allocates a 4-port block per runner; ``sim`` uses ``port`` for management and
+``enginePort`` for inference. ``grpcPort``/``metricsPort`` are reserved but unused in v1
+(sim gRPC if any sits on ``enginePort``; stub ``/metrics`` stays the scrape target).
+
+### Limitations
+
+Sleep/wake stays Sardeenz-level (sim ``/sleep`` unused); metrics are stub-fabricated;
+gRPC is not separately served. The host binary is the only distribution (no SIF).
+
 ## Project Structure
+
 
 The monorepo uses npm workspaces for TypeScript and a Cargo workspace for Rust:
 
