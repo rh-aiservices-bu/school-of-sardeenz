@@ -158,13 +158,18 @@ export class SimLauncher implements RunnerLauncher {
     // 2) Spawn sim child — binary on PATH or absolute simBin.
     const simArgv = ['--model', spec.modelName, '--port', String(spec.enginePort), ...this.simArgs];
     let child: ChildHandle;
+    // Minimal env for the sim child — do not leak worker token / Redis credentials.
+    const cleanEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      TMPDIR: process.env.TMPDIR,
+      LANG: process.env.LANG,
+    };
     try {
-      child = this.spawn(this.simBin, simArgv, { env: { ...process.env } });
+      child = this.spawn(this.simBin, simArgv, { env: cleanEnv });
     } catch (err) {
-      // Best-effort: surface ENOENT with the env-var name so the operator knows which knob to fix.
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') {
-        // Tear down stub (no port leak) before rejecting.
         await stub.stop().catch(() => {});
         const msg = err instanceof Error ? err.message : String(err);
         throw new Error(
@@ -198,10 +203,11 @@ export class SimLauncher implements RunnerLauncher {
       attachChildEnd(child.stderr, 'stderr');
     }
 
-    // Track child exit state — hasExited closes over `exited`.
+    // Track child exit state — also capture ENOENT for diagnostic message.
     let exited = false;
+    let spawnError: NodeJS.ErrnoException | undefined;
     child.once('exit', () => { exited = true; });
-    child.once('error', () => { exited = true; });
+    child.once('error', (err: NodeJS.ErrnoException) => { exited = true; spawnError = err; });
 
     // 3) Build handle (includes pid/isAlive for RunnerManager attribution) and fire onLaunchHandle
     // before stub start completes — matches StubLauncher ordering.
@@ -224,7 +230,12 @@ export class SimLauncher implements RunnerLauncher {
     try {
       await this.waitUntilHealthy(spec.enginePort, () => exited);
     } catch (err) {
-      // Do not leak either side on failure.
+      if (spawnError?.code === 'ENOENT') {
+        await stub.stop().catch(() => {});
+        throw new Error(
+          `Failed to start inference simulator (SARDEENZ_INFERENCE_SIM_BIN="${this.simBin}"): ${spawnError.message ?? String(spawnError)}`,
+        );
+      }
       if (!exited) await this.stopChild(child, stub, () => exited).catch(() => {});
       else await stub.stop().catch(() => {});
       throw err;
@@ -233,11 +244,15 @@ export class SimLauncher implements RunnerLauncher {
     // Ensure stub finished its startup sequence before signalling completion.
     await stubStarted;
 
-    // If waitUntilHealthy already set started (via stub's simulateStartup), don't re-fire.
-    // Otherwise startupComplete above already fired via stub.start.
     if (!started) {
       started = true;
       onStartupComplete?.();
+    }
+
+    // Wire post-healthy crash reaper — RunnerManager frees memory/reservations on exit.
+    if (_onExit) {
+      child.once('exit', () => _onExit());
+      child.once('error', () => _onExit());
     }
 
     return handle;

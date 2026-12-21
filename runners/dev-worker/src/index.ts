@@ -163,9 +163,10 @@ async function start(): Promise<void> {
     const simBin = config.sim?.simBin ?? 'llm-d-inference-sim';
     const simArgs = config.sim?.simArgs ?? [];
     console.log(`[worker:sim] mode=sim bin=${simBin} args=[${simArgs.join(', ')}]`);
-    try {
-      spawnSync(simBin, ['--version'], { stdio: 'ignore', timeout: 2000 });
-    } catch {}
+    const ver = spawnSync(simBin, ['--version'], { stdio: 'ignore', timeout: 2000 });
+    if (ver.error) {
+      console.warn(`[worker:sim] unable to probe sim binary "${simBin}": ${ver.error.message}`);
+    }
   }
 }
 
