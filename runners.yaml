@@ -127,6 +127,33 @@ runners:
       toolUse: true
       kvCacheOffload: false
       prefixCaching: true
+  - id: vllm-0.31
+    title: vLLM 0.31 (+ kvcached)
+    description: >-
+      vLLM (0.31) with kvcached, latest publishable rhaiv 0.31 line on Python
+      3.12 + CUDA 13.0. Uses Model Runner V2 (not the legacy V1 pin of 0.24/0.26);
+      runs side by side with older versions — hot-add without recycling workers.
+    engine: vLLM
+    runnerType: vllm
+    version: '0.31'
+    image: oras://quay.io/rh-aiservices-bu/sardeenz-runners/vllm:0.31-ci-d5c3bd8@sha256:f56313e3b5baf3f5f19d28ac9491fd681bae1babd6863c112d141567721cb4f1
+    shimSource: d5c3bd800f93993f895196fd39caf2b487c9384e
+    sifName: vllm-0.31
+    protocol: openai
+    tags: [llm, cuda, kvcached, openai]
+    minVRAMGiB: 16
+    license: Apache-2.0
+    supportedModelTypes: [LLM]
+    supportedDeviceTypes: [CUDA]
+    supportedSleepLevels: [L1_HOST_RAM]
+    maxTensorParallelism: 8
+    kvCacheElasticSharing: true
+    features:
+      streamingInference: true
+      chatTemplate: true
+      toolUse: true
+      kvCacheOffload: false
+      prefixCaching: true
   - id: mlserver-1.7.1
     title: MLServer 1.7.1 (KServe V2)
     description: >-
