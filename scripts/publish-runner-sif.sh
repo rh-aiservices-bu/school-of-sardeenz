@@ -9,7 +9,7 @@
 # Usage:
 #   scripts/publish-runner-sif.sh <runner> <version> [options]
 #
-#   vllm 0.21 | 0.24 | 0.26, mlserver 1.7.1
+#   vllm 0.21 | 0.24 | 0.26 | 0.31, mlserver 1.7.1
 #
 # Options:
 #   --tag TAG             OCI/ORAS tag (default <version>-ci-<sha7>, suffixed on collision)
@@ -97,8 +97,9 @@ case "$RUNNER/$VERSION" in
   vllm/0.21 | vllm/0.21.0) VERSION="0.21"; DIR="containers/runners/vllm/0.21.0" ;;
   vllm/0.24 | vllm/0.24.0) VERSION="0.24"; DIR="containers/runners/vllm/0.24.0" ;;
   vllm/0.26 | vllm/0.26.0) VERSION="0.26"; DIR="containers/runners/vllm/0.26.0" ;;
+  vllm/0.31 | vllm/0.31.0) VERSION="0.31"; DIR="containers/runners/vllm/0.31.0" ;;
   mlserver/1.7.1) VERSION="1.7.1"; DIR="containers/runners/mlserver/1.7.1" ;;
-  *) usage_error "unknown runner/version '$RUNNER $VERSION' (supported: vllm 0.21|0.24|0.26, mlserver 1.7.1)" ;;
+  *) usage_error "unknown runner/version '$RUNNER $VERSION' (supported: vllm 0.21|0.24|0.26|0.31, mlserver 1.7.1)" ;;
 esac
 
 command -v oc >/dev/null || die "oc is required"
