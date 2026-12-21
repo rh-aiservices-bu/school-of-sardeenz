@@ -121,7 +121,7 @@ stayed at 5,934 of 23,034 MiB. The run surfaced four follow-up bugs
 | M24       | Encrypted Internal Hops & Weights Lifecycle (merged via #374…#380; decisions ADR-041/ADR-042) — native TLS on the BFF→CP and proxy→CP hops with one CA knob and TLS-on manifests (#369), weights discovery + Weights page + realpath deploy validation (#370), data-store TLS client support (`rediss`/`sslmode` + CA, proxy `tokio-rustls-comp`) with the shipped PoC stores left plaintext (#371, follow-ups #377), digest-pinned ORAS weights placement with the single-writer guard, dedicated write token and admission policy (#372), and the dashboard placement surface with provenance (#373)                                                                                                                                                                                                                                                                                                                                                                      |
 | M25       | Backlog Hardening (merged via #391 → `6ce5582`) — one bounded control-plane startup wait for all TLS material (#384), a tested SSE-degraded placements poll and the `Config` hint (#385), the e2e mock's startup-logs route (#386), a synchronous `stopChild` exit (#387), the shim unhandled-500 request id on the flat error envelope (#388), and token-aware Rust test exclusions in the Prometheus rule gate (#389). ADR-041 §6 and ADR-039's known-gap consequence updated                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | M28       | Backlog (merged to `dev` as `033a85a` via PR #407) — instances of a worker that vanished before discovery are reaped after a proven-absence window (`SARDEENZ_WORKER_VANISHED_AFTER_TICKS`, #403); #351/#352 re-checked and #356 re-triaged, both retained/open; #315's SCC tightening validated on OKD and merged (#412)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| M29       | Automatic GPU Rebalancing (implemented on `milestone-M29`; ADR-045 accepted) — runtime rebalancing mode off/advisory/automatic (#417), per-model `allowAutoMove` (#418), measured-only memory source (#419), pressure detector and pressure-relief policy (#420), rebalancer with ledger, apply/dismiss, cooldowns and breaker (#421), Rebalancing page (#422), manifests, two alerts and docs (#423), verification in CI and on stub workers (#424; GPU cluster gate owner-run, pending)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| M29       | Automatic GPU Rebalancing (merged to `dev` as `e112ca1` via PR #431; ADR-045 accepted) — runtime rebalancing mode off/advisory/automatic (#417), per-model `allowAutoMove` (#418), measured-only memory source (#419), pressure detector and pressure-relief policy (#420), rebalancer with ledger, apply/dismiss, cooldowns and breaker (#421), Rebalancing page (#422), manifests, two alerts and docs (#423), verification in CI and on stub workers (#424; GPU cluster gate owner-run, pending)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | M30       | Base-image pin and CVE re-triage sweep (merged to `dev` as `9c1c4a4`, PR #455) — the shared `node:22-slim` pin moves to `sha256:bb1bfa8e…`/Node 22.24.0 on a package-identical base (88 packages, no version moved), so the bump ships a runtime patch and closes **zero** findings while #351 stayed open on `libpam` (M35 closed it); #352's distroless tag re-probed unmoved (record only); #356's `zlib1g` accepted risk re-triaged from the 2026-12-14 inventory sweep, re-worded and retained, its trigger renamed to vendor/base movement. The 51 fixable findings per service image are #454 (milestone **M35**)                                                                                                                                                                                                                                                                                                                                                    |
 | M31       | Control-plane correctness and test hygiene (merged as `2d0108e`, PR #459) — the migration runner applies a version missing below the highest recorded one, warns on the gap fill, ignores a misnamed `.sql` with a warning and refuses a pending duplicate version at startup (#428); a parser-rejected request body answers its own 4xx status in the project envelope (#426); the 10 001-entry weights-extract test declares a 30-second timeout (#427)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | M35       | Base-image security refresh (merged to `dev` as `012b085`, PR #463; published, `latest` promoted, signatures verified) — both Debian service images apply `bookworm-security` at build time in their `runtime` stage (`apt-get update --error-on=any`, blanket `upgrade` with the dpkg conffile options, cache/list purge), the publish workflows pass `no-cache-filters: runtime` for the two legs so the refresh re-runs on every publish, ADR-048 amends ADR-030's provenance claim, and the packaging guard asserts the idiom: 51 fixable findings per image → **0 Debian** (one new npm advisory tracked in #462), #351 closed on `libpam 1.5.2-6+deb12u3`                                                                                                                                                                                                                                                                                                             |
@@ -947,7 +947,7 @@ empty package diff. **Not provable here (owner-run):** the publish run of the bu
 is no container daemon in this container — so a green build + scan is the post-merge evidence, and
 its fixable set is expected to be **identical** to the previous run (zero closures by design).
 
-## M29 — Automatic GPU Rebalancing (implemented on `milestone-M29`)
+## M29 — Automatic GPU Rebalancing (merged to `dev` as `e112ca1` via PR #431)
 
 A shared GPU whose measured memory (or kvcached pool) stays above a threshold is relieved by
 **moving one model** to another GPU with the existing make-before-break move transaction, never by
@@ -994,7 +994,7 @@ hardware, threshold tuning) and a real two-replica leader handoff in the middle 
 
 Verification on the integrated tree: recorded at milestone merge.
 
-## M28 — Backlog (implemented on `milestone/m28-backlog`)
+## M28 — Backlog (merged to `dev` as `033a85a` via PR #407)
 
 Planned as the five Backlog issues; only one could change code here. **#403** ran the Full pipeline
 (blueprint → implement → conformance/quality reviews plus a security seat → verify → independent
@@ -1114,7 +1114,7 @@ revision except where #278 changed the follow-through:
   2026-11-17**: pre-existing `models` rows survived the upgrade with `allow_co_location`
   defaulting to false, and the flag round-tripped through stop → config-edit → start cycles.
 
-M31's own boundaries (implemented on the milestone branch):
+M31's own boundaries (as implemented):
 
 - **#428's two-replica boot race and pod-log visibility** — the migration harness runs in one
   process, so the advisory lock's serialisation is asserted through query order, not against two
@@ -1129,7 +1129,7 @@ M31's own boundaries (implemented on the milestone branch):
   extraction, so the `ENOTEMPTY` teardown noise can only follow a timeout that already fails the
   test. The 30-second budget buys headroom; it does not fix teardown.
 
-M23's own boundaries (implemented on the milestone branch):
+M23's own boundaries (as implemented):
 
 - **Cluster-gated two-pod kill / TTR** — #329's live failover measurement (hard kill of the leader
   with one parked request, recording the elapsed time and the retry lines) needs a cluster; the
@@ -1168,7 +1168,7 @@ M23's own boundaries (implemented on the milestone branch):
   with zero Redis records hits the #328 row guard; those rows persist with only the guard's
   mass-divergence signal and never count toward a stall (designed conservative direction, D1).
 
-M35's own boundaries (implemented on the milestone branch):
+M35's own boundaries (as implemented):
 
 - **The runtime smoke is not a container smoke.** This container has no
   `docker`/`podman`/`buildah`/`apptainer`, so the smoke pulled each published digest, extracted every
@@ -1184,7 +1184,7 @@ M35's own boundaries (implemented on the milestone branch):
   per stage, so the trim and the `COPY`s after the refresh re-execute too (tens of seconds per
   image). Layers before `runtime` stay cached.
 
-M30's own boundaries (implemented on the milestone branch):
+M30's own boundaries (as implemented):
 
 - **The publish run is post-merge.** There is no container daemon in this container, so neither
   bumped image was built or started here; the branch's evidence is the pin validator, the
@@ -1201,7 +1201,7 @@ M30's own boundaries (implemented on the milestone branch):
   `CRITICAL,HIGH`), so they will not appear on the code-scanning board however often the tag is
   re-probed.
 
-M28's own boundaries (implemented on the milestone branch):
+M28's own boundaries (as implemented):
 
 - **The vanished-worker reap's bookkeeping is process-local** — the confirmation window, in-flight
   teardown ownership and the once-per-absence announcement live in memory, not in shared storage, so
@@ -1287,7 +1287,7 @@ From M30 (merged in `9c1c4a4`, published and scanned):
 - **The durable fix is #454 / M35**, not another base-tag watch — see the image-triage block below
   for the current re-entry reading (#351/#352) and the accepted-risk trigger (#356).
 
-From M29 (implemented on `milestone-M29`):
+From M29 (merged to `dev` as `e112ca1` via PR #431):
 
 - **O27 ratified by the project lead on 2026-12-11 (closed).** A failed settings read (Postgres down) freezes the
   balancer — no proposals, starts or expiry; episodes, dismissals and debounce counts are kept —
@@ -1540,7 +1540,7 @@ M30 — Base-image pin and CVE re-triage sweep (2026-12-15, merged in `9c1c4a4`)
   findings are `UNKNOWN`-severity inventory rows that the report scan never uploads, so #352 remains
   a record-only probe.
 
-M29 — Automatic GPU Rebalancing (2026-12-11, implemented on `milestone-M29`):
+M29 — Automatic GPU Rebalancing (2026-12-11, merged to `dev` as `e112ca1` via PR #431):
 
 - A leader-only **rebalancer** relieves measured memory pressure on a shared GPU by moving one model
   with the existing move transaction. The runtime mode is `off` (default), `advisory` (recommend,

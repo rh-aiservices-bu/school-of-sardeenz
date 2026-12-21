@@ -341,7 +341,20 @@ export type components = {
              */
             timestamp: string;
         };
-        /** @description Error response returned by any endpoint on failure. */
+        /**
+         * @description Error response returned by any endpoint on failure.
+         *
+         *     A request body rejected by the content-type parser answers that parser's own 4xx status with
+         *     `code: INVALID_REQUEST`: `400` for an empty or malformed JSON body, a
+         *     `__proto__`/`constructor`-poisoned body or a `Content-Length` mismatch, and `415` for an
+         *     unsupported media type, carrying the parser's fixed message in `error`; a body the parser
+         *     rejects for exceeding the transport limit answers `413` with the platform's own
+         *     `Request body too large`. These replies carry no `details`.
+         *
+         *     The proxy treats every non-2xx as terminal except the retryable classes
+         *     documented per-operation (`503 NOT_LEADER`, `502`, `504`); a `400`/`415`/
+         *     `413` `INVALID_REQUEST` is terminal and is not retried.
+         */
         ErrorResponse: {
             /** @description Human-readable error message. */
             error: string;
