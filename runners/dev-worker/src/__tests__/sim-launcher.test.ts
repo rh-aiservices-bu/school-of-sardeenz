@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 vi.setConfig({ testTimeout: 10000 });
 import { EventEmitter } from 'node:events';
 import { SimLauncher, type ChildHandle, type SimLauncherDeps, type SpawnFn } from '../sim-launcher.js';
@@ -84,21 +84,23 @@ function makeLauncher(
   deps: Partial<SimLauncherDeps> = {},
 ): { launcher: SimLauncher; child: FakeChild; spawn: ReturnType<typeof vi.fn> } {
   const child = new FakeChild();
-  const spawn = (deps.spawn as unknown as ReturnType<typeof vi.fn<SpawnFn>>) ?? (vi.fn(() => child as unknown as ChildHandle) as unknown as ReturnType<typeof vi.fn<SpawnFn>>);
   const config = makeConfig({
     ...configOverrides,
     sim: { simBin: 'llm-d-inference-sim', simArgs: [], ...(configOverrides.sim ?? {}), ...simOverrides },
   });
   let nowVal = 0;
-  const advanceSleep = async (): Promise<void> => { nowVal += config.apptainer.healthIntervalMs; };
+  const advanceSleep = (): Promise<void> => { nowVal += config.apptainer.healthIntervalMs; return Promise.resolve(); };
+  const spawn: SpawnFn | undefined = deps.spawn;
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion -- Mock -> SpawnFn narrowing
+  const effectiveSpawn: SpawnFn = (spawn ?? vi.fn(() => child)) as unknown as SpawnFn;
   const launcher = new SimLauncher(config, {
-    spawn,
-    sleep: (deps.sleep as SimLauncherDeps['sleep']) ?? advanceSleep,
-    now: (deps.now as SimLauncherDeps['now']) ?? (() => nowVal),
-    healthCheck: (deps.healthCheck as SimLauncherDeps['healthCheck']) ?? (async () => ({ state: 'READY' } as const)),
+    spawn: effectiveSpawn,
+    sleep: deps.sleep ?? advanceSleep,
+    now: deps.now ?? (() => nowVal),
+    healthCheck: deps.healthCheck ?? (() => Promise.resolve({ state: 'READY' } as const)),
     podLogWriter: deps.podLogWriter,
   });
-  return { launcher, child, spawn };
+  return { launcher, child, spawn: effectiveSpawn } as unknown as { launcher: SimLauncher; child: FakeChild; spawn: ReturnType<typeof vi.fn> };
 }
 
 describe('SimLauncher', () => {
@@ -123,7 +125,7 @@ describe('SimLauncher', () => {
   });
 
   it('readiness polls http://127.0.0.1:<enginePort>/health at least once', async () => {
-    const healthCheck = vi.fn(async () => ({ state: 'READY' }));
+    const healthCheck = vi.fn(() => Promise.resolve({ state: 'READY' } as const));
     const { launcher } = makeLauncher({}, {}, { healthCheck });
     const s = makeSpec();
     await launcher.start(s);
@@ -135,12 +137,12 @@ describe('SimLauncher', () => {
 
   it('readiness retries bounded healthTimeoutMs/healthIntervalMs', async () => {
     let calls = 0;
-    const healthCheck = vi.fn(async () => {
+    const healthCheck = vi.fn(() => {
       calls++;
-      if (calls < 3) return null;
-      return { state: 'READY' };
+      if (calls < 3) return Promise.resolve(null);
+      return Promise.resolve({ state: 'READY' } as const);
     });
-    const sleep = vi.fn(async () => {});
+    const sleep = vi.fn(() => Promise.resolve());
     const { launcher } = makeLauncher({}, {}, { healthCheck, sleep });
     await launcher.start(makeSpec());
     expect(healthCheck).toHaveBeenCalledTimes(3);
@@ -150,12 +152,12 @@ describe('SimLauncher', () => {
   it('stub phases emit progress onLog before readiness', async () => {
     const onLog = vi.fn();
     let healthCalls = 0;
-    const healthCheck = vi.fn(async () => {
+    const healthCheck = vi.fn(() => {
       healthCalls++;
-      if (healthCalls < 2) return null;
-      return { state: 'READY' };
+      if (healthCalls < 2) return Promise.resolve(null);
+      return Promise.resolve({ state: 'READY' } as const);
     });
-    const { launcher } = makeLauncher({}, {}, { healthCheck, sleep: async () => {} });
+    const { launcher } = makeLauncher({}, {}, { healthCheck, sleep: () => Promise.resolve() });
     await launcher.start(makeSpec(), onLog);
     // Stub startupDelayMs=100, simulateStartup emits phases; healthCheck retries give time for onLog
     // At least one call should have been made (stub's startup logs)
@@ -164,14 +166,15 @@ describe('SimLauncher', () => {
   });
 
   it('missing binary ENOENT rejects naming env var', async () => {
-    const spawn = vi.fn((): import('../sim-launcher.js').ChildHandle => {
+    const spawn: SpawnFn = (): ChildHandle => {
       throw Object.assign(new Error('spawn llm-d-inference-sim ENOENT'), { code: 'ENOENT' });
-    });
-    const { launcher } = makeLauncher({}, { simBin: '/no/such/sim' }, { spawn });
+    };
+    const launcher2 = makeLauncher({}, { simBin: '/no/such/sim' }, { spawn });
+    const { launcher } = launcher2;
     await expect(launcher.start(makeSpec())).rejects.toThrow('SARDEENZ_INFERENCE_SIM_BIN');
   });
 
-  it('no leak on failure — handle not retained (stub torn down)', async () => {
+  it('no leak on failure - handle not retained (stub torn down)', async () => {
     const spawn = vi.fn(() => {
       throw Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
     });
@@ -180,9 +183,9 @@ describe('SimLauncher', () => {
     // If we can start again, stub was torn down (no port leak)
     const spawn2 = vi.fn(() => {
       const c = new FakeChild();
-      return c as unknown as ChildHandle;
+      return c;
     });
-    const { launcher: launcher2 } = makeLauncher({}, {}, { spawn: spawn2, healthCheck: async () => ({ state: 'READY' }), sleep: async () => {} });
+    const { launcher: launcher2 } = makeLauncher({}, {}, { spawn: spawn2, healthCheck: () => Promise.resolve({ state: 'READY' } as const), sleep: () => Promise.resolve() });
     const handle = await launcher2.start(makeSpec());
     expect(handle.port).toBeGreaterThan(0);
     expect(handle.enginePort).toBeGreaterThan(0);
@@ -190,7 +193,7 @@ describe('SimLauncher', () => {
   });
 
   it('handle.stop() SIGTERM then SIGKILL after grace', async () => {
-    const { launcher, child } = makeLauncher({}, {}, { healthCheck: async () => ({ state: 'READY' }), sleep: async () => {} });
+    const { launcher, child } = makeLauncher({}, {}, { healthCheck: () => Promise.resolve({ state: 'READY' } as const), sleep: () => Promise.resolve() });
     const handle = await launcher.start(makeSpec());
     child.kill.mockImplementation((sig?: string) => {
       if (sig === 'SIGTERM') setTimeout(() => child.emit('exit'), 5);
@@ -203,7 +206,7 @@ describe('SimLauncher', () => {
   });
 
   it('stop() is idempotent — second call no-op when already exited', async () => {
-    const { launcher, child } = makeLauncher({}, {}, { healthCheck: async () => ({ state: 'READY' }), sleep: async () => {} });
+    const { launcher, child } = makeLauncher({}, {}, { healthCheck: () => Promise.resolve({ state: 'READY' } as const), sleep: () => Promise.resolve() });
     const handle = await launcher.start(makeSpec());
     child.emit('exit');
     await handle.stop();
@@ -213,7 +216,7 @@ describe('SimLauncher', () => {
 
   it('onLaunchHandle fired before stub start completes', async () => {
     const onLaunchHandle = vi.fn();
-    const { launcher } = makeLauncher({}, {}, { healthCheck: async () => ({ state: 'READY' }), sleep: async () => {} });
+    const { launcher } = makeLauncher({}, {}, { healthCheck: () => Promise.resolve({ state: 'READY' } as const), sleep: () => Promise.resolve() });
     await launcher.start(makeSpec(), undefined, undefined, undefined, onLaunchHandle);
     expect(onLaunchHandle).toHaveBeenCalledTimes(1);
     const handle = onLaunchHandle.mock.calls[0][0] as { port: number; enginePort: number };
@@ -223,8 +226,8 @@ describe('SimLauncher', () => {
 
   it('log plumbing — sim stdout through splitter to podLog', async () => {
     const podLogWriter = vi.fn();
-    const healthCheck = vi.fn(async () => ({ state: 'READY' }));
-    const { launcher } = makeLauncher({}, {}, { healthCheck, sleep: async () => {}, podLogWriter });
+    const healthCheck = vi.fn(() => Promise.resolve({ state: 'READY' } as const));
+    const { launcher } = makeLauncher({}, {}, { healthCheck, sleep: () => Promise.resolve(), podLogWriter });
     const spec = makeSpec();
     const handle = await launcher.start(spec);
     // podLogWriter receives stub startup lines (e.g. INFO [engine.py])

@@ -1,4 +1,5 @@
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { RunnerStateMachine } from './state.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerMemoryRoutes } from './routes/memory.js';
@@ -128,7 +129,7 @@ export function createRunnerStub(config: RunnerStubConfig): RunnerStub {
     },
     async stop() {
       stateMachine.destroy();
-      try { await server.close(); } catch {}
+      try { await server.close(); } catch { /* server may already be closed */ }
     },
   };
 }
