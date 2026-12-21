@@ -59,7 +59,7 @@ export interface SimLauncherDeps {
 
 // Re-export defaultHealthCheck shape for consistency with ApptainerLauncher consumers.
 const defaultSpawn: SpawnFn = (command, args, options) =>
-  nodeSpawn(command, args, { env: options.env, stdio: ['ignore', 'pipe', 'pipe'] }) as unknown as ChildHandle;
+  nodeSpawn(command, args, { env: options.env, stdio: ['ignore', 'pipe', 'pipe'] });
 
 const defaultHealthCheck: HealthCheckFn = async (url, signal) => {
   try {
@@ -262,7 +262,7 @@ export class SimLauncher implements RunnerLauncher {
     await stubStarted;
     if (stubError) {
       await this.stopChild(child, stub, () => exited).catch(() => {});
-      throw stubError;
+      throw stubError as Error;
     }
 
     if (!started) {
@@ -333,7 +333,7 @@ export class SimLauncher implements RunnerLauncher {
         stub.stop().then(resolve, resolve);
       };
       const killTimer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch {}
+        try { child.kill('SIGKILL'); } catch { /* ignore — child may have exited */ }
       }, this.stopGraceMs);
       if (typeof (killTimer as NodeJS.Timeout & { unref?: () => void }).unref === 'function') {
         (killTimer as NodeJS.Timeout & { unref: () => void }).unref();
