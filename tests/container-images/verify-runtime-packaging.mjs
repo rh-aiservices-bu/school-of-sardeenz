@@ -669,6 +669,42 @@ for (const service of ['control-plane', 'dashboard']) {
   );
 }
 
+// ADR-048 cache-bypass: both publish workflows must pass no-cache-filters: runtime for
+// the Debian service roles so the security refresh re-runs on every publish.
+// Allow-list check: any new role must be explicitly classified.
+{
+  const withRuntime = new Set(['control-plane', 'dashboard']);
+  const withoutRuntime = new Set(['proxy', 'worker-base']);
+  for (const workflow of ['publish-images.yml', 'publish-platform-images.yml']) {
+    const text = readFileSync(join(repositoryRoot, `.github/workflows/${workflow}`), 'utf8');
+    const lines = text.split('\n');
+    let currentRole = null;
+    const roleHasRuntime = new Map();
+    for (const line of lines) {
+      const rm = line.match(/role:\s*(\S+)/);
+      if (rm) currentRole = rm[1];
+      if (currentRole && line.includes('noCacheFilters:')) {
+        roleHasRuntime.set(currentRole, line.includes('runtime'));
+        currentRole = null;
+      }
+    }
+    for (const role of withRuntime) {
+      assert(roleHasRuntime.get(role) === true, `${workflow}: role '${role}' must carry noCacheFilters: runtime`);
+    }
+    for (const role of withoutRuntime) {
+      assert(!roleHasRuntime.get(role), `${workflow}: role '${role}' must not carry noCacheFilters: runtime`);
+    }
+    for (const [role] of roleHasRuntime) {
+      assert(withRuntime.has(role) || withoutRuntime.has(role), `${workflow}: unexpected publish role '${role}' — add to allow-list`);
+    }
+    assert(text.includes('no-cache-filters: ${{ matrix.noCacheFilters }}'), `${workflow}: build step must forward no-cache-filters from matrix`);
+  }
+  for (const service of ['control-plane', 'dashboard']) {
+    const df = readFileSync(join(repositoryRoot, `containers/${service}/Dockerfile`), 'utf8');
+    assert(parseStages(df).has('runtime'), `${service} Dockerfile must have stage named 'runtime'`);
+  }
+}
+
 const workerBaseContainerfile = readFileSync(
   join(repositoryRoot, 'containers/worker-base/Containerfile'),
   'utf8',
