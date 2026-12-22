@@ -364,25 +364,19 @@ async function main(): Promise<void> {
     notifications,
     instanceRepository,
     modelRepository,
-    createWorkerClient,
+    (baseUrl: string) => new WorkerClient({ baseUrl }),
     moveOrchestration,
     startupLogCapture,
-    // Phase 5 (#277): the same wired engine the routes use — breaker + maxPerCycle shared,
-    // never a second engine; sleepWake gives the stop action its proven teardown path.
     eviction,
     sleepWake,
     stateRecovery,
-    // #406: placements adoption/abort on leadership change.
     weightsPlacement,
-    // Import ledger adoption/abort on leadership change (same pattern).
     modelImport,
-    // #416: move-initiation seam (the rebalancer starts its moves through it).
     moveInitiation,
-    // #417: mode gauge every tick; the same read feeds the rebalancer step.
     rebalancingSettings,
-    // #421: the leader-only rebalancer step (same instance the routes use).
     rebalancer,
     memoryProfiles,
+    (host: string, port: number) => new RunnerClient({ host, port }),
   );
 
   // Leader election runs before the one-shot startup tick below so `isLeader` already reflects
