@@ -5,16 +5,17 @@
 Fixes land on `dev` and are released from `main` by merging `dev`. Reports are handled against the
 current `dev` and the latest tagged release; older tags are not backported.
 
-| Version                                  | Supported |
-| ---------------------------------------- | --------- |
-| `dev` (branch)                           | Yes       |
-| `v0.3.0` (latest tagged release)         | Yes       |
-| `v0.2.0`                                 | No        |
-| `0.2.1` (`CHANGELOG.md` entry, untagged) | No        |
-| older tags                               | No        |
+| Version                                    | Supported |
+| ------------------------------------------ | --------- |
+| `dev` (branch)                             | Yes       |
+| `v0.3.0` (tag on the `dev` → `main` merge) | Yes       |
+| `v0.2.0` (latest tag until then)           | Yes       |
+| `0.2.1` (`CHANGELOG.md` entry, untagged)   | No        |
+| older tags                                 | No        |
 
-Note: `CHANGELOG.md` records `0.2.1` (2026-10-29) but no `v0.2.1` tag or GitHub release exists. `v0.3.0`
-is the release line that carries fixes.
+Note: `CHANGELOG.md` records `0.2.1` (2026-10-29) but no `v0.2.1` tag or GitHub release exists. `0.3.0`
+is the release line that carries fixes once the `dev` → `main` merge lands and the `v0.3.0` tag is placed;
+until then `v0.2.0` remains the latest tag on `main` and is supported alongside `dev`.
 
 ## Reporting a Vulnerability
 
