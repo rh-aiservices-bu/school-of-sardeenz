@@ -20,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Deterministic Models placement order (#484).** Workers (Pods) are now sorted alphabetically by `workerId` and GPUs within a worker by `deviceIndex`, so the Models placement panel no longer shuffles on every poll. Frontend-only fix in `ModelsPlacementPanel.tsx`; no API change.
+
 - **Publish cache-bypass guard (#461).** Static check ensuring both publish workflows carry `noCacheFilters: runtime` for the Debian service roles (`control-plane`, `dashboard`) so the ADR-048 security refresh re-runs on every publish. Fail-closed on new roles.
 
 - **Semver 7.8.6+ closes CVE-2026-137201 (#462).** `semver@7.7.4` via `fastify@5.12.8` updated to `7.8.6` in the shipped production tree, closing the MEDIUM fixable npm finding in both service images with no base digest change.
