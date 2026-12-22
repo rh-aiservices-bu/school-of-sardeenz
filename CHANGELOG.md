@@ -24,6 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Semver 7.8.6+ closes CVE-2026-137201 (#462).** `semver@7.7.4` via `fastify@5.12.8` updated to `7.8.6` in the shipped production tree, closing the MEDIUM fixable npm finding in both service images with no base digest change.
 
+- **jsdom 31.3.0 closes GHSA-wp8c-jm64-5g84 (#347).** `jsdom@25.0.1` pulled `parse5@7.3.0` (vulnerable `7.0.0–8.1.0`, `preprocessor#_processSurrogate` DoS on `low+low` surrogates, `CVSS 7.5`); bump to `31.3.0` (`parse5@8.1.1`) was the `30→31` semver-major chain. Test-only (`dashboard` `jsdom` env), no runtime surface — `npm audit` now `0 high / 0 critical`.
+
 ### Added
 
 - **Measured memory hint per weights location (#449).** The platform now persists each model's NVML-measured device footprint keyed by normalized weights path (runner-scope attribution only) and surfaces it as a hint under the Required Memory field when deploying or editing a model on known weights, plus on the Model Detail page (declared vs measured). Sampling runs on the leader reconciliation tick after the holds projection; the lookup endpoint is read-only on any replica and the dashboard hint never auto-fills the field.
