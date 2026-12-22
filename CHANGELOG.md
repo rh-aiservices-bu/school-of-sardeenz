@@ -22,6 +22,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Deterministic Models placement order (#484).** Workers (Pods) are now sorted alphabetically by `workerId` and GPUs within a worker by `deviceIndex`, so the Models placement panel no longer shuffles on every poll. Frontend-only fix in `ModelsPlacementPanel.tsx`; no API change.
 
+- **STARTING auto-heal via health poller.** The leader reconciliation tick now re-polls any `STARTING` instance older than 30 s whose runner already reports `READY`/`BUSY` and promotes it to `ACTIVE` (adding the routing endpoint, releasing the reservation and marking startup logs). This closes the gap where a deploy-task's one-shot health poll missed the transition and left a healthy runner stuck until the 15-minute timeout fired a spurious "stuck in STARTING" `ERROR`.
+
 - **Publish cache-bypass guard (#461).** Static check ensuring both publish workflows carry `noCacheFilters: runtime` for the Debian service roles (`control-plane`, `dashboard`) so the ADR-048 security refresh re-runs on every publish. Fail-closed on new roles.
 
 - **Semver 7.8.6+ closes CVE-2026-137201 (#462).** `semver@7.7.4` via `fastify@5.12.8` updated to `7.8.6` in the shipped production tree, closing the MEDIUM fixable npm finding in both service images with no base digest change.
