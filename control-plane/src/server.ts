@@ -16,6 +16,7 @@ import { registerClusterRoutes } from './routes/cluster.js';
 import { registerInternalRoutes } from './routes/internal.js';
 import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerCatalogRoutes } from './routes/catalog.js';
+import { registerMemoryProfileRoutes } from './routes/memory-profiles.js';
 import { registerWeightsRoutes } from './routes/weights.js';
 import { registerRebalancingRoutes } from './routes/rebalancing.js';
 import { registerAuditHooks } from './utils/audit-log.js';
@@ -83,6 +84,12 @@ export async function buildServer(deps: ServerDeps) {
       return reply.code(413).send({ error: 'Request body too large', code: 'INVALID_REQUEST' });
     }
 
+    if (isContentTypeParserClientError(error)) {
+      const { statusCode, message } = error as { statusCode: number; message: string };
+      request.log.warn({ err: error }, 'Rejected request');
+      return reply.code(statusCode).send({ error: message, code: 'INVALID_REQUEST' });
+    }
+
     if (error instanceof ControlPlaneError) {
       return reply.code(error.statusCode).send(error.toResponse());
     }
@@ -124,6 +131,7 @@ export async function buildServer(deps: ServerDeps) {
   registerInternalRoutes(app, deps.routes);
   registerNotificationRoutes(app, deps.routes);
   registerCatalogRoutes(app, deps.routes);
+  registerMemoryProfileRoutes(app, deps.routes);
   registerWeightsRoutes(app, deps.routes);
   registerRebalancingRoutes(app, deps.routes, deps.routes.rebalancingSettings);
 
@@ -140,6 +148,28 @@ function isBodyTooLarge(error: unknown): boolean {
     error !== null &&
     'code' in error &&
     error.code === 'FST_ERR_CTP_BODY_TOO_LARGE'
+  );
+}
+
+/**
+ * The content-type parser (or its media-type check) rejected the request before any handler ran:
+ * an empty or malformed JSON body, a `Content-Length` mismatch, or a media type no parser accepts.
+ * Gated on a 4xx `statusCode`, so the parser's programming-error codes keep the 500 fallback
+ * (`FST_ERR_CTP_INVALID_PARSE_TYPE`, `FST_ERR_CTP_INVALID_HANDLER`) and a 413 keeps its own branch
+ * (`isBodyTooLarge`). `FST_ERR_CTP_INSTANCE_ALREADY_STARTED` is a 400 that only registration-time
+ * APIs throw, so a request can never reach here with it.
+ */
+function isContentTypeParserClientError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    error.code.startsWith('FST_ERR_CTP_') &&
+    'statusCode' in error &&
+    typeof error.statusCode === 'number' &&
+    error.statusCode >= 400 &&
+    error.statusCode < 500
   );
 }
 

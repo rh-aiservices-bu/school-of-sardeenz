@@ -7,6 +7,7 @@ proxy; this shim only implements the Sardeenz runner-contract management API.
 
 from __future__ import annotations
 
+import logging
 import os
 import signal
 import subprocess
@@ -15,7 +16,9 @@ from typing import Optional
 import httpx
 
 from .cli import RunnerArgs, build_vllm_command
-from .kvcached_pools import kvcached_ipc_name_for_env
+from . import kvcached_pools
+
+logger = logging.getLogger(__name__)
 
 
 class VllmEngine:
@@ -34,12 +37,25 @@ class VllmEngine:
         # it, and turn on vLLM's dev endpoints (/sleep, /wake_up) which back the runner contract.
         env.setdefault("ENABLE_KVCACHED", "true")
         env.setdefault("KVCACHED_AUTOPATCH", "1")
-        # Pin the pool's shared-memory segment name to the v1 per-GPU form so co-located runners
-        # on the same device(s) join one pool (the elastic-sharing mechanism) and /memory-report
-        # can read their combined pool state from it.
-        ipc_name = kvcached_ipc_name_for_env(os.environ.get("SARDEENZ_DEVICE_INDICES"))
-        if ipc_name and "KVCACHED_IPC_NAME" not in env:
+        # Give this runner its own pool segment. A kvcached segment belongs to one engine
+        # instance (it carries that instance's limit and usage counters, and the instance
+        # unlinks it on exit), so co-located runners must not share a name; they share the GPU
+        # through kvcached's own free-memory check. /memory-report reads this segment back.
+        # An operator-pinned KVCACHED_IPC_NAME still wins, but its figures are reported
+        # unscoped: the name may be shared, and the worker must count such a segment once.
+        external_name = env.get("KVCACHED_IPC_NAME") or None
+        ipc_name = external_name or kvcached_pools.kvcached_ipc_name_for_env(
+            os.environ.get("SARDEENZ_DEVICE_INDICES"), self._args.port
+        )
+        if ipc_name:
             env["KVCACHED_IPC_NAME"] = ipc_name
+        if external_name:
+            logger.warning(
+                "KVCACHED_IPC_NAME is operator-set to %r; reporting its kvcached pool figures "
+                "unscoped so co-located runners sharing the name are counted once, not summed",
+                external_name,
+            )
+        kvcached_pools.set_runner_ipc_name(ipc_name, own=external_name is None)
         env["VLLM_SERVER_DEV_MODE"] = "1"
         cmd = build_vllm_command(self._args)
         # New process group so we can signal the whole vLLM tree on stop.
@@ -82,3 +98,9 @@ class VllmEngine:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                return
+        # A killed engine cannot unlink its own pool segment; do it once it is gone.
+        kvcached_pools.remove_runner_segments()

@@ -27,6 +27,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     inferenceUrl: 'http://inference.test',
     maxConcurrentInferenceRequestsPerUser: 4,
     upstreamTimeoutMs: 15_000,
+    leaderRetryBudgetMs: 50_000,
     authMode: 'none',
     adminUsername: 'admin',
     adminPassword: 'secret123',
@@ -1006,6 +1007,22 @@ describe('Query-token fallback restricted to SSE routes (issue #237)', () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.payload).toContain('boot');
+  });
+
+  it('accepts ?token=<valid> on GET /api/models/:name/instances/:instanceId/runtime-logs (SSE, #437)', async () => {
+    proxyRequestFn.mockResolvedValue(
+      makeUpstreamResponse(['event: log\ndata: {"content":"runtime"}\n\n']),
+    );
+    const app = await buildApp(makeConfig({ authMode: 'simple' }));
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/models/llama-3/instances/inst-b/runtime-logs?token=${signAdminToken(app)}`,
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(200);
+    expect(res.payload).toContain('runtime');
   });
 
   it('accepts ?token=<valid> with percent-encoded parametric ids (segment count stable)', async () => {

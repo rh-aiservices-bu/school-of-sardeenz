@@ -1,7 +1,7 @@
 import type { Redis } from 'ioredis';
 import type { DevWorkerConfig } from './config.js';
 import type { DetectedDevice } from './gpu-detect.js';
-import type { KVCacheDeviceStats } from './runner-manager.js';
+import { clampPoolToDevice, type KVCacheDeviceStats } from './kvcache-pool.js';
 
 export interface CatalogCapabilityOverrides {
   supportedModelTypes?: string[];
@@ -61,12 +61,13 @@ export type MeasuredMemoryProvider = () => Promise<MeasuredMemorySample | null>;
 // for a sleeping runner despite being ledger-derived rather than NVML-derived.
 export type LedgerInstancesProvider = () => Promise<MeasuredInstanceSample[]>;
 
-// Per-device kvcached pool stats (issue #165), relayed verbatim from the runners' own
-// /memory-report kvCache blocks. Owned by src/index.ts, which composes
+// Per-device kvcached pool stats (issue #165): the sum of the pool blocks the runners on each
+// device report in /memory-report. Owned by src/index.ts, which composes
 // RunnerManager.getKvCacheDeviceStats(). Returns null when nothing is available (no running
 // runners, every query failed); a device missing from the Map simply gets no kvCache field.
-// Relayed to the control plane verbatim; since Phase 5 (#276) its elastic co-location branch
-// reads freeBytes/preallocBytes as bounded headroom — never feeds this worker's own ledger.
+// buildMemoryReport bounds each block by its device's memory before publishing it; since Phase 5
+// (#276) the control plane's elastic co-location branch reads freeBytes/preallocBytes as bounded
+// headroom — the figures never feed this worker's own ledger.
 export type KVCacheDeviceProvider = () => Promise<Map<number, KVCacheDeviceStats> | null>;
 
 export class WorkerRegistration {
@@ -255,7 +256,7 @@ export class WorkerRegistration {
     // (`fleetMeasured`; a configured fleet never is) and THIS report's figures all came from an NVML
     // sample — a provider that is absent, resolved null, threw, or left any advertised device to
     // the ledger fallback below makes the whole report `simulated`. Decided per report, so a tick
-    // whose NVML read fails is stamped `simulated` even on an NVML host. kvCache is unaffected.
+    // whose NVML read fails is stamped `simulated` even on an NVML host. kvCache is reported either way.
     const source: MemoryReportSource =
       this.fleetMeasured &&
       measured &&
@@ -286,9 +287,17 @@ export class WorkerRegistration {
       }
       // kvcached pool telemetry is independent of the NVML-vs-ledger choice above: it comes from
       // the runners themselves in every mode, and absence (no pool reported for this device)
-      // means the field is omitted, never zeroed.
+      // means the field is omitted, never zeroed. The runners' figures are pool limits sized
+      // against the whole device; bound them by this device's memory so the published block
+      // says what the pools can physically reach.
       const kvStats = kvCache?.get(device.deviceIndex);
-      if (kvStats !== undefined) out.kvCache = kvStats;
+      if (kvStats !== undefined) {
+        out.kvCache = clampPoolToDevice(
+          kvStats,
+          device.memoryTotalBytes,
+          out.memoryUsedBytes as number,
+        );
+      }
       return out;
     });
 

@@ -495,6 +495,7 @@ mod tests {
                 max_per_model: 10,
                 max_global: 100,
                 max_bytes: 1_048_576,
+                callback_interval: std::time::Duration::from_secs(5),
             },
             RoutingMapCache::new(),
             WakeTriggerClient::new("http://127.0.0.1:1", None, None),

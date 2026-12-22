@@ -4,7 +4,7 @@
  * stay real and `api.*` is mocked; full flows live in `dashboard/e2e/rebalancing.spec.ts`.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
@@ -16,7 +16,7 @@ import {
   RebalancingSettingsSource,
   RebalancingStatusPolicy,
 } from '@sardeenz/types';
-import '../../i18n';
+import i18n from '../../i18n';
 import {
   ApiError,
   api,
@@ -146,6 +146,24 @@ function renderPageWithClient() {
   };
 }
 
+/**
+ * PatternFly 6's `Alert` renders no `role="alert"` (only `aria-live` when `isLiveRegion`, off
+ * here), so cases locate the alert by its title and walk to the container.
+ */
+function alertFor(title: string): HTMLElement {
+  const alert = screen.getByText(title).closest('.pf-v6-c-alert');
+  if (!alert) throw new Error(`no alert titled "${title}"`);
+  return alert as HTMLElement;
+}
+
+/** Apply the first proposed recommendation through the confirmation dialog. */
+async function applyViaModal(): Promise<void> {
+  fireEvent.click(await screen.findByRole('button', { name: 'Apply recommendation for llama-3' }));
+  fireEvent.click(
+    within(await screen.findByRole('dialog')).getByRole('button', { name: 'Move instance' }),
+  );
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(useAuth).mockReturnValue(authState(true));
@@ -163,6 +181,12 @@ describe('Rebalancing page', () => {
     }
     expect(screen.queryByRole('button', { name: /Apply recommendation/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /Dismiss recommendation/ })).toBeNull();
+    // The rendered sentence, and the key behind it: a missing `common:auth.readOnlyAction`
+    // would render the key itself instead of the sentence.
+    expect(screen.getByText('Read-only users cannot perform this action.')).toBeInTheDocument();
+    const readOnlyAction: unknown = i18n.getResource('en', 'common', 'auth.readOnlyAction');
+    expect(typeof readOnlyAction).toBe('string');
+    expect(readOnlyAction).not.toBe('');
   });
 
   it('switching to Advisory applies directly', async () => {
@@ -194,10 +218,19 @@ describe('Rebalancing page', () => {
   });
 
   it('switching to Automatic asks for confirmation first', async () => {
-    vi.mocked(api.rebalancing.setMode).mockResolvedValue({
-      mode: RebalancingMode.automatic,
-      source: RebalancingSettingsSource.stored,
-    });
+    vi.mocked(api.rebalancing.setMode).mockImplementation(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve({
+                mode: RebalancingMode.automatic,
+                source: RebalancingSettingsSource.stored,
+              }),
+            50,
+          ),
+        ),
+    );
     renderPage();
     fireEvent.click(await screen.findByRole('button', { name: 'Automatic' }));
     const dialog = await screen.findByRole('dialog');
@@ -209,14 +242,19 @@ describe('Rebalancing page', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(api.rebalancing.setMode).not.toHaveBeenCalled();
 
-    // Confirm path.
+    // Confirm path: a double click on the pending confirmation sends one request.
     fireEvent.click(screen.getByRole('button', { name: 'Automatic' }));
-    fireEvent.click(
-      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Turn on automatic' }),
-    );
+    const confirm = within(await screen.findByRole('dialog')).getByRole('button', {
+      name: 'Turn on automatic',
+    });
+    fireEvent.click(confirm);
+    // Browser clicks are separate tasks: let the pending state render before the second one.
+    await waitFor(() => expect(confirm).toBeDisabled());
+    fireEvent.click(confirm);
     await waitFor(() =>
       expect(api.rebalancing.setMode).toHaveBeenCalledWith(RebalancingMode.automatic),
     );
+    expect(api.rebalancing.setMode).toHaveBeenCalledTimes(1);
   });
 
   it('a 503 DATABASE_ERROR on the switch says the mode was not stored', async () => {
@@ -370,6 +408,134 @@ describe('Rebalancing page', () => {
     );
   });
 
+  it('a residual NOT_LEADER renders the alert with a Retry action', async () => {
+    vi.mocked(api.rebalancing.apply).mockRejectedValue(
+      new ApiError(503, 'no leader', 'NOT_LEADER'),
+    );
+    renderPage();
+    await applyViaModal();
+
+    expect(
+      await screen.findByText('The recommendation for llama-3 was not applied'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('No control-plane leader is available right now. Try again in a moment.'),
+    ).toBeInTheDocument();
+    const alert = alertFor('The recommendation for llama-3 was not applied');
+    expect(within(alert).getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+  });
+
+  it('Retry re-issues the same mutation without reopening the confirmation', async () => {
+    vi.mocked(api.rebalancing.apply)
+      .mockRejectedValueOnce(new ApiError(503, 'no leader', 'NOT_LEADER'))
+      .mockResolvedValueOnce(proposed({ status: RebalanceRecommendationStatus.APPLYING }));
+    renderPage();
+    await applyViaModal();
+
+    await screen.findByText('The recommendation for llama-3 was not applied');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const alert = alertFor('The recommendation for llama-3 was not applied');
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => expect(api.rebalancing.apply).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.rebalancing.apply).mock.calls.map((call) => call[0])).toEqual([ID, ID]);
+    // Nothing re-opened the confirmation, and the alert clears only once the retry succeeded.
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await waitFor(() =>
+      expect(screen.queryByText('The recommendation for llama-3 was not applied')).toBeNull(),
+    );
+  });
+
+  it('a retried apply that lost the race degrades to the existing 409 warning', async () => {
+    vi.mocked(api.rebalancing.apply)
+      .mockRejectedValueOnce(new ApiError(503, 'no leader', 'NOT_LEADER'))
+      .mockRejectedValueOnce(
+        new ApiError(409, 'not proposed', 'INVALID_STATE', {
+          reason: 'recommendation-not-proposed',
+        }),
+      );
+    renderPage();
+    await applyViaModal();
+
+    await screen.findByText('The recommendation for llama-3 was not applied');
+    fireEvent.click(
+      within(alertFor('The recommendation for llama-3 was not applied')).getByRole('button', {
+        name: 'Retry',
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        'This recommendation is no longer proposed: it was applied, dismissed or expired in the meantime.',
+      ),
+    ).toBeInTheDocument();
+    const alert = alertFor('The recommendation for llama-3 was not applied');
+    expect(alert.className).toContain('pf-m-warning');
+    // A lost race cannot be retried: the record is gone from the proposed set.
+    expect(within(alert).queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('offers no Retry for a failure other than a leader refusal', async () => {
+    vi.mocked(api.rebalancing.apply).mockRejectedValue(
+      new ApiError(503, 'db down', 'DATABASE_ERROR'),
+    );
+    renderPage();
+    await applyViaModal();
+
+    await screen.findByText('The recommendation for llama-3 was not applied');
+    const alert = alertFor('The recommendation for llama-3 was not applied');
+    expect(within(alert).queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('keeps the mutation pending for the whole BFF window and shows the alert after it', async () => {
+    let rejectApply: (error: unknown) => void = () => {};
+    // `Promise.withResolvers` is unavailable: the BFF's tsconfig lib predates ES2024.
+    vi.mocked(api.rebalancing.apply).mockImplementation(
+      () =>
+        new Promise<RebalanceRecommendation>((_resolve, reject) => {
+          rejectApply = reject;
+        }),
+    );
+    renderPage();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Apply recommendation for llama-3' }),
+    );
+    const confirm = within(await screen.findByRole('dialog')).getByRole('button', {
+      name: 'Move instance',
+    });
+
+    // The whole multi-attempt window (≈44 s at the defaults) belongs to the BFF, so the browser
+    // must not arm a timer of its own.
+    // Fake timers start before the click (a UI-side timeout would be scheduled there), then the
+    // clock jumps past any plausible UI timeout while the mock is still pending: a regression that
+    // re-enabled the confirm, or failed the action, on a timer is what this kills.
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(confirm);
+      // Flush the pending render and its effects before the clock moves: this is where a UI-side
+      // timeout registers its timer, and a timer registered after the jump would never fire here.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+
+      expect(confirm).toBeDisabled();
+      expect(screen.getByRole('dialog')).toBeInTheDocument();
+      expect(screen.queryByText('The recommendation for llama-3 was not applied')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    rejectApply(new ApiError(503, 'no leader', 'NOT_LEADER'));
+
+    expect(
+      await screen.findByText('The recommendation for llama-3 was not applied'),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
   it('Dismiss calls api.rebalancing.dismiss and the row loses its actions after refetch', async () => {
     vi.mocked(api.rebalancing.dismiss).mockResolvedValue(
       proposed({ status: RebalanceRecommendationStatus.DISMISSED }),
@@ -390,6 +556,34 @@ describe('Rebalancing page', () => {
       expect(screen.queryByRole('button', { name: /Dismiss recommendation/ })).toBeNull(),
     );
     expect(screen.queryByRole('button', { name: /Apply recommendation/ })).toBeNull();
+  });
+
+  it('a dismissed row names its dismisser, and only the dismissed branch changes', async () => {
+    const ID_UNKNOWN = '22222222-2222-4222-8222-222222222222';
+    const ID_PROPOSED = '33333333-3333-4333-8333-333333333333';
+    vi.mocked(api.rebalancing.get).mockResolvedValue(
+      status({
+        recommendations: [
+          proposed({ status: RebalanceRecommendationStatus.DISMISSED, dismissedBy: 'alice' }),
+          proposed({
+            id: ID_UNKNOWN,
+            modelName: 'llama-3-70b',
+            status: RebalanceRecommendationStatus.DISMISSED,
+          }),
+          proposed({ id: ID_PROPOSED, modelName: 'llama-3-405b', initiatedBy: 'bob' }),
+        ],
+      }),
+    );
+    renderPage();
+    // The dismissed value names its own verb: the header still reads "Initiated by".
+    const dismissed = (await screen.findByText('llama-3')).closest('tr') as HTMLElement;
+    expect(within(dismissed).getByText('Dismissed by alice')).toBeInTheDocument();
+    // A record dismissed before the field existed has no actor: today's em dash, not a blank.
+    const unknown = screen.getByText('llama-3-70b').closest('tr') as HTMLElement;
+    expect(within(unknown).getByText('—')).toBeInTheDocument();
+    // The non-dismissed branch is untouched.
+    const proposedRow = screen.getByText('llama-3-405b').closest('tr') as HTMLElement;
+    expect(within(proposedRow).getByText('bob')).toBeInTheDocument();
   });
 
   it('off mode shows the explanatory empty state', async () => {

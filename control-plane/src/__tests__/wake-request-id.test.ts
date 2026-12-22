@@ -202,6 +202,7 @@ async function buildHarness(apiToken = ''): Promise<Harness> {
     proxyProtocols: {},
     createRunnerClient,
     createWorkerClient: vi.fn(() => ({})),
+    memoryProfiles: {} as unknown as RouteDeps['memoryProfiles'],
   } as unknown as RouteDeps;
 
   const app = await buildServer({

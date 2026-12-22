@@ -27,6 +27,8 @@ export default tseslint.config(
       '**/coverage/',
       'logs/',
       'site/',
+      // Local Python venv for the runner shims (`make test-python-deps`); gitignored, local only.
+      '**/.venv/',
       // Code-drawn explainer films, kept byte-identical to their source (docs/how-it-works)
       'docs/assets/films/',
       '**/.claude/',

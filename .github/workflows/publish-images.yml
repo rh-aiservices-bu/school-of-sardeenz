@@ -15,6 +15,9 @@ name: Publish impacted images
 #   dashboard/**    or containers/dashboard/**   → dashboard
 #   packages/**, package.json, package-lock.json,
 #   tsconfig*.json (shared code)                 → control-plane + dashboard
+#   runners/dev-worker/**, packages/types/**,
+#   package.json, package-lock.json,
+#   tsconfig*.json (worker build inputs)         → worker (the agent it compiles)
 #   containers/worker-base/**                    → worker-base, then worker
 #   containers/worker/**                         → worker (from last worker-base)
 #   nothing matching (docs, CI, CHANGELOG only)  → no build, job exits green
@@ -173,6 +176,13 @@ jobs:
             dashboard=true
           fi
 
+          # The worker image compiles runners/dev-worker against packages/types and the root
+          # npm/tsconfig graph (containers/worker/Containerfile COPY graph) — a change to the
+          # agent itself is a worker change even when containers/worker/ is untouched.
+          if has '^(runners/dev-worker/|packages/types/|package\.json$|package-lock\.json$|tsconfig[^/]*\.json$)'; then
+            worker=true
+          fi
+
           if has '^containers/worker-base/'; then
             worker_base=true
             worker=true
@@ -222,11 +232,13 @@ jobs:
             context: .
             file: ./containers/control-plane/Dockerfile
             repository: sardeenz-control-plane
+            noCacheFilters: runtime
           - role: dashboard
             build: ${{ needs.detect.outputs.dashboard == 'true' }}
             context: .
             file: ./containers/dashboard/Dockerfile
             repository: sardeenz-dashboard
+            noCacheFilters: runtime
           - role: worker-base
             build: ${{ needs.detect.outputs.worker-base == 'true' }}
             context: ./containers/worker-base
@@ -280,6 +292,10 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           platforms: linux/amd64
           push: true
+          # ADR-048: the `runtime` stage re-runs the Debian security transaction on every publish,
+          # so new archive uploads reach the image instead of being served from the layer cache.
+          # Roles without a matrix value pass an empty list — no flag, unchanged behaviour.
+          no-cache-filters: ${{ matrix.noCacheFilters }}
           cache-from: type=gha,scope=publish-${{ matrix.role }}
           cache-to: type=gha,mode=max,scope=publish-${{ matrix.role }},ignore-error=true
 

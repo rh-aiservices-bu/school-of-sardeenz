@@ -152,11 +152,11 @@ export function useWorkspaceState(): WorkspaceState & WorkspaceActions {
 
   const clearPaneAssignments = useCallback(() => setPaneAssignments({}), []);
 
-  const syncSessions = useCallback((deployableModels: ModelInfo[]) => {
+  const syncSessions = useCallback((models: ModelInfo[]) => {
     // Called from an effect after render, so the ref holds the committed sessions map.
     const prev = sessionsRef.current;
     const persisted = prev.size === 0 ? loadPersistedSessionData() : null;
-    const result = syncSessionsState(prev, deployableModels, persisted);
+    const result = syncSessionsState(prev, models, persisted);
     hydratedRef.current = true;
     if (!result.changed) return;
     setSessions(result.sessions);

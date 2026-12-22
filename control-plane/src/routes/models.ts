@@ -16,6 +16,7 @@ import {
 } from '../errors.js';
 import { wakeClaimFailuresTotal } from '../health/metrics.js';
 import { isContainedIn } from '../utils/path-containment.js';
+import { normalizeWeightsPath } from '../utils/normalize-weights-path.js';
 import {
   assertModelNameRoutableForProtocol,
   assertValidModelName,
@@ -591,7 +592,13 @@ async function deployFromRecord(
 
   let redisCreated = false;
   try {
-    await deps.lifecycle.createInstance(record.name, instanceId, null, runnerMeta.protocol);
+    await deps.lifecycle.createInstance(
+      record.name,
+      instanceId,
+      null,
+      runnerMeta.protocol,
+      normalizeWeightsPath(record.modelPath),
+    );
     redisCreated = true;
 
     // Refresh budgets before the first placement, mirroring the eviction-retry path below.
@@ -2285,7 +2292,49 @@ export function registerModelRoutes(app: FastifyInstance, deps: RouteDeps): void
       }
 
       configurationUpdateInFlight.add(modelName);
+      // Between the pre-claim read above and taking the claim, a /start can read
+      // the pre-edit record and create a PENDING instance. The sampler must not
+      // attribute its bytes to the new path — it now uses launchWeightsPath,
+      // but we also refuse here so the edit does not land while a launch
+      // is borrowing the pre-edit identity.
+      const pendingInstances = await deps.lifecycle.getInstancesForModel(modelName);
+      if (pendingInstances.length > 0) {
+        throw ControlPlaneError.invalidState(
+          modelName,
+          deriveAggregateState(pendingInstances),
+          'modify',
+        );
+      }
+      if (launchingInFlight.has(modelName)) {
+        throw ControlPlaneError.operationInProgress(
+          modelName,
+          'modify',
+          'operation-in-progress',
+          'a lifecycle operation is already in progress',
+        );
+      }
       try {
+        // Between the pre-claim read above and taking the claim, a /start can read
+        // the pre-edit record and create a PENDING instance. The sampler must not
+        // attribute its bytes to the new path — it now uses launchWeightsPath,
+        // but we also refuse here so the edit does not land while a launch
+        // is borrowing the pre-edit identity.
+        const pendingInstances = await deps.lifecycle.getInstancesForModel(modelName);
+        if (pendingInstances.length > 0) {
+          throw ControlPlaneError.invalidState(
+            modelName,
+            deriveAggregateState(pendingInstances),
+            'modify',
+          );
+        }
+        if (launchingInFlight.has(modelName)) {
+          throw ControlPlaneError.operationInProgress(
+            modelName,
+            'modify',
+            'operation-in-progress',
+            'a lifecycle operation is already in progress',
+          );
+        }
         const updated = await deps.modelRepository.update(modelName, {
           runnerType: body.runnerType,
           modelPath: body.modelPath,

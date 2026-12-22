@@ -111,6 +111,7 @@ endif
 test-deployment: ## Test deployment/publishing shell orchestration (no cluster required)
 	./tests/deployment/test-build-sif.sh
 	./tests/deployment/test-build-runner-sif.sh
+	./tests/deployment/test-publish-runner-sif.sh
 	./tests/deployment/test-install.sh
 
 test-integration: ## Integration tests (needs compose services; self-skips when unavailable — CI asserts executed counts)

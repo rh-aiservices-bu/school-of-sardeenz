@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 
-import { loadConfig } from '../config.js';
+import { loadConfig, resolveMode } from '../config.js';
 
 describe('loadConfig', () => {
   const savedEnv: Record<string, string | undefined> = {};
@@ -11,6 +11,11 @@ describe('loadConfig', () => {
     'SARDEENZ_RUNNER_CATALOG_URL',
     'SARDEENZ_ALLOW_INSECURE_CATALOG',
     'SARDEENZ_SERVICE_CA_PATH',
+    'SARDEENZ_RUNNER_LOGS_TO_STDOUT',
+    'SARDEENZ_RUNNER_RUNTIME_LOG_LINES',
+    'SARDEENZ_WORKER_MODE',
+    'SARDEENZ_INFERENCE_SIM_BIN',
+    'SARDEENZ_INFERENCE_SIM_ARGS',
   ];
 
   beforeEach(() => {
@@ -126,5 +131,96 @@ describe('loadConfig', () => {
     process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
     process.env['SARDEENZ_SERVICE_CA_PATH'] = '/etc/sardeenz/service-ca/service-ca.crt';
     expect(loadConfig().serviceCaPath).toBe('/etc/sardeenz/service-ca/service-ca.crt');
+  });
+
+  it('defaults SARDEENZ_RUNNER_LOGS_TO_STDOUT to on, for both launchers', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    const config = loadConfig();
+    expect(config.mirrorRunnerLogs).toBe(true);
+    expect(config.apptainer.mirrorRunnerLogs).toBe(true);
+  });
+
+  it('disables runner log mirroring with SARDEENZ_RUNNER_LOGS_TO_STDOUT=false', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_RUNNER_LOGS_TO_STDOUT'] = 'false';
+    const config = loadConfig();
+    expect(config.mirrorRunnerLogs).toBe(false);
+    expect(config.apptainer.mirrorRunnerLogs).toBe(false);
+  });
+
+  it('defaults SARDEENZ_RUNNER_RUNTIME_LOG_LINES to 1000 and reads an override', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    expect(loadConfig().runtimeLogLines).toBe(1000);
+    process.env['SARDEENZ_RUNNER_RUNTIME_LOG_LINES'] = '0';
+    expect(loadConfig().runtimeLogLines).toBe(0);
+  });
+
+  it('keeps the runtime-log buffer when the pod-log mirror is off', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_RUNNER_LOGS_TO_STDOUT'] = 'false';
+    expect(loadConfig().runtimeLogLines).toBe(1000);
+  });
+
+  it('rejects a negative SARDEENZ_RUNNER_RUNTIME_LOG_LINES', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_RUNNER_RUNTIME_LOG_LINES'] = '-1';
+    expect(() => loadConfig()).toThrow('Invalid SARDEENZ_RUNNER_RUNTIME_LOG_LINES');
+  });
+
+  it("parses SARDEENZ_WORKER_MODE=sim", () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_WORKER_MODE'] = 'sim';
+    expect(loadConfig().mode).toBe('sim');
+  });
+
+  it('defaults SARDEENZ_INFERENCE_SIM_BIN to llm-d-inference-sim', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_WORKER_MODE'] = 'sim';
+    expect(loadConfig().sim?.simBin).toBe('llm-d-inference-sim');
+  });
+
+  it('honours SARDEENZ_INFERENCE_SIM_BIN override', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_INFERENCE_SIM_BIN'] = '/opt/sim';
+    expect(loadConfig().sim?.simBin).toBe('/opt/sim');
+  });
+
+  it('parses SARDEENZ_INFERENCE_SIM_ARGS comma-separated', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_INFERENCE_SIM_ARGS'] = '--mode=random,--seed=42';
+    expect(loadConfig().sim?.simArgs).toEqual(['--mode=random', '--seed=42']);
+  });
+
+  it('parses SARDEENZ_INFERENCE_SIM_ARGS mixed comma+space', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_INFERENCE_SIM_ARGS'] = 'a, b  c';
+    expect(loadConfig().sim?.simArgs).toEqual(['a', 'b', 'c']);
+  });
+
+  it('defaults SARDEENZ_INFERENCE_SIM_ARGS empty to []', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_INFERENCE_SIM_ARGS'] = '';
+    expect(loadConfig().sim?.simArgs).toEqual([]);
+  });
+
+  it('documents comma-embedded value splits (#413)', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_INFERENCE_SIM_ARGS'] = '--failure-types=timeout,rate_limit';
+    expect(loadConfig().sim?.simArgs).toEqual(['--failure-types=timeout', 'rate_limit']);
+  });
+
+  it('throws on invalid worker mode with updated message', () => {
+    process.env['SARDEENZ_WORKER_TOKEN'] = 'test-worker-token';
+    process.env['SARDEENZ_WORKER_MODE'] = 'bad';
+    expect(() => loadConfig()).toThrow("Invalid worker mode: bad (expected 'stub', 'apptainer' or 'sim')");
+  });
+
+  it('resolves --mode=sim argv over env stub', () => {
+    process.env['SARDEENZ_WORKER_MODE'] = 'stub';
+    expect(resolveMode(['--mode=sim'])).toBe('sim');
+  });
+
+  it('resolves --mode sim space form', () => {
+    expect(resolveMode(['--mode', 'sim'])).toBe('sim');
   });
 });

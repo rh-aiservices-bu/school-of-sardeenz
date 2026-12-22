@@ -1,9 +1,4 @@
-import {
-  ClusterEventType,
-  ModelLifecycleState,
-  RebalancingMode,
-  WorkerStatus,
-} from '@sardeenz/types';
+import { ClusterEventType, ModelLifecycleState, RebalancingMode, WorkerStatus } from '@sardeenz/types';
 import type { ControlPlaneComponents } from '@sardeenz/types';
 import type { Redis } from '../clients/redis.js';
 import { redisKey } from '../clients/redis.js';
@@ -34,6 +29,9 @@ import type {
 import type { WorkerClient } from '../clients/worker.js';
 import type { MoveOrchestrationService } from './move-orchestration.js';
 import { WorkerHttpError, type RunnerSummary } from '../clients/worker.js';
+import type { RunnerClient } from '../clients/runner.js';
+import { isMeasured, runnerScopeBytesOnDevice } from './memory-budget.js';
+import { normalizeWeightsPath } from '../utils/normalize-weights-path.js';
 import {
   reconciliationTicksTotal,
   recordRebalanceMode,
@@ -129,6 +127,8 @@ const INSTANCE_TABLE_EPISODE_KEY = 'instance-table';
 /** The three series emitted per device by refreshMetrics (#254). */
 const DEVICE_MEMORY_STATES = ['total', 'used', 'available'] as const;
 
+/** Health poller grace for STARTING instances before polling their runner readiness (#484). */
+const STARTING_HEALTH_POLL_GRACE_SECS = 30;
 /** The four pool series emitted per device that reports a `kvCache` block (#341). */
 const POOL_BYTES_STATES = ['total', 'used', 'prealloc', 'free'] as const;
 
@@ -266,6 +266,20 @@ export class ReconciliationService {
     private readonly rebalancingSettings?: RebalancingModeSource,
     // #421 (ADR-045 D5-D7): the leader-only rebalancer step. Optional like the collaborators above.
     private readonly rebalancer?: RebalancerTickStep,
+    // #449: leader-only measured memory profiling by weights location. Optional like collaborators above.
+    private readonly memoryProfileStore?: {
+      upsertSample(input: {
+        weightsPath: string;
+        runnerType: string;
+        engineArgs: string[] | null;
+        tensorParallel: number;
+        deviceType: string;
+        deviceCount: number;
+        observedBytes: number;
+        measuredAt: Date;
+      }): Promise<void>;
+    },
+    private readonly createRunnerClient?: (host: string, port: number) => RunnerClient,
   ) {
     this.clusterEventsChannel = redisKey(keyPrefix, CLUSTER_EVENTS_CHANNEL);
   }
@@ -443,6 +457,8 @@ export class ReconciliationService {
       // budget snapshot was built from).
       await this.safeStep('publishMemoryHolds', () => this.memoryBudget.publishHolds());
 
+      await this.safeStep('sampleMemoryProfiles', () => this.sampleMemoryProfiles());
+
       // #421 (ADR-045 D6): moves get the first chance — after the holds projection, before the
       // ADR-029 pool-pressure stop. Never stops, sleeps or evicts.
       await this.safeStep(
@@ -473,6 +489,11 @@ export class ReconciliationService {
         'resumeStartupLogCapture',
         () => this.startupLogCapture?.resumeIncomplete() ?? Promise.resolve(),
       );
+      // Health poller: STARTING instances whose runner is already READY flip to ACTIVE here so a
+      // missed initial deploy-task transition (worker blip, deploy-task loss) does not wait for the
+      // stuck-instance timeout to fire. Runs before recoverStuckInstances so it can rescue within
+      // the 30 s grace window that recoverStuckInstances exempts for vanished-worker STARTING only.
+      await this.safeStep('promoteReadyStarting', () => this.promoteReadyStarting());
       await this.safeStep('recoverStuckInstances', () => this.recoverStuckInstances(discovery));
       await this.safeStep('recoverAmbiguousStarts', () => this.recoverAmbiguousStarts());
       await this.safeStep('reconcileMissingRunners', () => this.reconcileMissingRunners());
@@ -1003,6 +1024,65 @@ export class ReconciliationService {
       }
       this.workerPool.removeWorker(worker.workerId);
       this.memoryBudget.clearWorkerReservations(worker.workerId);
+    }
+  }
+
+  /**
+   * STARTING instances whose runner already reports READY/BUSY are promoted to ACTIVE so a missed
+   * initial deploy-task transition (worker restart, task loss) recovers within one reconciliation
+   * tick instead of waiting for the 15-minute stuck timeout. Only STARTING instances beyond
+   * STARTING_HEALTH_POLL_GRACE_SECS are polled; errors are treated as not-ready (deploy path
+   * handles true failures via RunnerState.ERROR → timeout → ERROR). Uses runnerHost/runnerPort
+   * already persisted by deploy-orchestration before waitForReady; skips records missing endpoint.
+   */
+  private async promoteReadyStarting(): Promise<void> {
+    if (!this.createRunnerClient) return;
+    const all = await this.lifecycle.getAllInstances();
+    const now = Date.now();
+    for (const inst of all) {
+      if (inst.state !== ModelLifecycleState.STARTING) continue;
+      if (!inst.runnerHost || !inst.runnerPort) continue;
+      const ageSecs = (now - new Date(inst.stateChangedAt).getTime()) / 1000;
+      if (!Number.isFinite(ageSecs) || ageSecs < STARTING_HEALTH_POLL_GRACE_SECS) continue;
+      try {
+        const runnerClient = this.createRunnerClient(inst.runnerHost, inst.runnerPort);
+        const health = await runnerClient.getHealth();
+        if ((health.state as string) !== 'READY' && (health.state as string) !== 'BUSY') continue;
+        await this.lifecycle.transition(inst.modelName, inst.instanceId, ModelLifecycleState.ACTIVE, {
+          runnerHost: inst.runnerHost,
+          runnerPort: inst.runnerPort,
+          runnerEnginePort: inst.runnerEnginePort ?? inst.runnerPort,
+          runnerId: inst.runnerId ?? undefined,
+        });
+        await this.routingMap.addEndpoint(
+          inst.modelName,
+          {
+            host: inst.runnerHost,
+            port: inst.runnerEnginePort ?? inst.runnerPort,
+            weight: 1,
+            healthy: true,
+            ...(inst.runnerId ? { runnerId: inst.runnerId } : {}),
+          },
+          inst.protocol,
+        );
+        await refreshModelRoutingState(this.lifecycle, this.routingMap, inst.modelName);
+        this.memoryBudget.releaseInstanceReservations(inst.instanceId);
+        await this.startupLogCapture?.markSucceeded(inst.instanceId).catch(() => {});
+        this.logger.info(
+          { modelName: inst.modelName, instanceId: inst.instanceId, workerId: inst.workerId },
+          'Promoted STARTING instance to ACTIVE after health poller found READY',
+        );
+        this.notifications
+          ?.createNotification({
+            title: 'Model deployed',
+            description: `${inst.modelName} (${inst.instanceId}) is now active`,
+            variant: 'success',
+            source: { type: 'model', name: inst.modelName },
+          })
+          .catch(() => {});
+      } catch {
+        // Deploy still in flight or runner unreachable — not ready, keep STARTING.
+      }
     }
   }
 
@@ -2360,6 +2440,96 @@ export class ReconciliationService {
         { eventType: event.type, err: err instanceof Error ? err.message : String(err) },
         'Failed to publish cluster event',
       );
+    }
+  }
+
+  /** #449 — leader-only sampling of measured NVML footprints by weights location.
+   * Per ACTIVE instance with measured, fresh, runner-scope attribution: sum
+   * runnerScopeBytesOnDevice across deviceIndices, then upsert into memory_profiles
+   * keyed by normalized weights path. Failures are non-fatal (safeStep swallows them). */
+  private async sampleMemoryProfiles(): Promise<void> {
+    if (!this.memoryProfileStore) return;
+    const instances = await this.lifecycle.getAllInstances();
+    const store = this.memoryProfileStore;
+    for (const inst of instances) {
+      if (inst.state !== ModelLifecycleState.ACTIVE) continue;
+      const deviceIndices = inst.deviceIndices;
+      if (!deviceIndices || deviceIndices.length === 0) continue;
+      const workerId = inst.workerId;
+      if (!workerId) continue;
+      const budget = this.memoryBudget.getWorkerBudget(workerId);
+      if (!budget) continue;
+      if (!isMeasured(budget) || budget.stale) continue;
+      let observedBytes = 0;
+      let found = false;
+      for (const idx of deviceIndices) {
+        const bytes = runnerScopeBytesOnDevice(budget.instanceMeasurements, inst.instanceId, idx);
+        if (bytes !== undefined) {
+          observedBytes += bytes;
+          found = true;
+        }
+      }
+      if (!found || observedBytes === 0) continue;
+      // Prefer the launch-time weights path recorded on the instance record itself.
+      // This closes the PUT-vs-/start race: a stopped model can be edited to a new path,
+      // then started from the pre-edit row — without this, A's bytes would be written
+      // under B's key and GREATEST would make it permanent. The model row is kept
+      // as fallback for legacy instances that predate the field.
+      const launchWeightsPath =
+        typeof inst.launchWeightsPath === 'string' && inst.launchWeightsPath.length > 0
+          ? normalizeWeightsPath(inst.launchWeightsPath)
+          : null;
+      let weightsPath: string;
+      let deviceType: string;
+      let runnerType: string;
+      let engineArgs: string[] | null;
+      let tensorParallel: number;
+      if (launchWeightsPath) {
+        weightsPath = launchWeightsPath;
+        const md = await this.modelRepository?.findByName(inst.modelName);
+        // Use the authoritative per-model qualifiers from the model row
+        // (runnerType/engineArgs/tensorParallel/deviceType can change config
+        // even while an instance is running), but never re-derive the path.
+        deviceType =
+          md?.deviceType ??
+          budget.devices.find((d) => deviceIndices.includes(d.deviceIndex))?.deviceType ??
+          'unknown';
+        runnerType = md?.runnerType ?? 'unknown';
+        engineArgs = md?.engineArgs ?? null;
+        tensorParallel = md?.tensorParallel ?? 1;
+        if (!md || runnerType === 'unknown') continue;
+      } else {
+        const md = await this.modelRepository?.findByName(inst.modelName);
+        if (!md) continue;
+        weightsPath = normalizeWeightsPath(md.modelPath);
+        deviceType =
+          md.deviceType ??
+          budget.devices.find((d) => deviceIndices.includes(d.deviceIndex))?.deviceType ??
+          'unknown';
+        runnerType = md.runnerType;
+        engineArgs = md.engineArgs;
+        tensorParallel = md.tensorParallel ?? 1;
+      }
+      const deviceCount = deviceIndices.length;
+      const live = await this.lifecycle.getInstance(inst.modelName, inst.instanceId);
+      if (!live || live.state !== ModelLifecycleState.ACTIVE) continue;
+      if (
+        launchWeightsPath &&
+        typeof live.launchWeightsPath === 'string' &&
+        live.launchWeightsPath.length > 0 &&
+        normalizeWeightsPath(live.launchWeightsPath) !== weightsPath
+      )
+        continue;
+      await store.upsertSample({
+        weightsPath,
+        runnerType,
+        engineArgs,
+        tensorParallel,
+        deviceType,
+        deviceCount,
+        observedBytes,
+        measuredAt: new Date(),
+      });
     }
   }
 

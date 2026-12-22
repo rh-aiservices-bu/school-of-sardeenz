@@ -95,6 +95,15 @@ The container's entrypoint **fails fast** instead of silently running unverified
 comes up. Distribute the ConfigMap before serving real modules, or set `SARDEENZ_VERIFY_SIF=false`
 for environments (e.g. dev) that intentionally run unsigned SIFs.
 
+## Runner logs
+
+The worker writes every runner's stdout/stderr, startup and runtime, to its own pod log as
+`[runner <runnerId> <modelName> <stdout|stderr>] <line>`. `SARDEENZ_RUNNER_LOGS_TO_STDOUT=false`
+turns this off (default `true`, so the Deployment does not set it). The worker also keeps the last
+`SARDEENZ_RUNNER_RUNTIME_LOG_LINES` (default 1000) runtime lines of each running runner in memory
+for the dashboard's on-demand live view. How to read and filter both:
+[Runner logs](../../docs/usage/operations.md#runner-logs).
+
 ## Prerequisites & caveats
 
 - OpenShift/OKD **4.15+** (4.21 tested), `crun`, a shared RWX StorageClass, rights to create an SCC.

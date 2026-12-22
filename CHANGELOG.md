@@ -6,7 +6,63 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Added
+
+#### Runner engine lines and GPU-less simulation (M34)
+
+- **GPU-less simulation via llm-d-inference-sim (#413).** New `SARDEENZ_WORKER_MODE=sim` runs the Sardeenz contract stub on the management port and spawns `llm-d-inference-sim` (v0.9.0) on the engine port for realistic OpenAI inference without GPUs or weights. Supports variable-length responses, completions/embeddings, configurable TTFT/inter-token latency, and failure injection. `stub` remains the default.
+
+- **vLLM 0.31.0 rhaiv.7 runner image (#475).** New versioned runner line under `containers/runners/vllm/0.31.0/` templated from 0.26.0. Pins `quay.io/vllm/vllm-cuda:0.31.0_rhaiv.7` with kvcached autopatch (no `VLLM_USE_V2_MODEL_RUNNER` pin — 0.31 uses V2 natively, unlike 0.24/0.26).
+
+- **Measured memory hint per weights location (#449).** The platform now persists each model's NVML-measured device footprint keyed by normalized weights path (runner-scope attribution only) and surfaces it as a hint under the Required Memory field when deploying or editing a model on known weights, plus on the Model Detail page (declared vs measured). Sampling runs on the leader reconciliation tick after the holds projection; the lookup endpoint is read-only on any replica and the dashboard hint never auto-fills the field.
+
+- **A parked streaming request now says it is waking the model (#465, ADR-049).** A chat completion
+  sent with `"stream": true` to a sleeping or starting model is answered immediately with
+  `200 text/event-stream` instead of waiting silently and failing with a `503`: the stream opens
+  with `: sardeenz:waking <model>`, repeats `: sardeenz:keepalive` every
+  `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5 s, `0` turns the callback off and restores the
+  old silent park), and then either carries the runner's tokens through to `data: [DONE]` or — when the failure
+  happens at or before the proxy accepts the runner's response — closes with `: sardeenz:error <code>`
+  (`model_unavailable`, `parking_timeout`, `upstream_error`, …); a compressed runner body or a
+  non-`text/event-stream` answer that would have to be decoded is refused the same way, and not only
+  the first `Content-Encoding` field is checked — though the forward first asks the runner for an
+  identity encoding (`Accept-Encoding: identity` instead of the caller's, which browsers and
+  `undici` set to `gzip, deflate` by default), so a runner that negotiates answers plain SSE
+  instead of being refused. An ordinary request still forwards the caller's `Accept-Encoding`
+  unchanged. Once that response is accepted its body is passed
+  through as-is, so a failure or EOF — even before any `data:` frame — truncates the stream without a
+  comment, and a client must treat a close without `data: [DONE]` as a failed turn, which the reader does. The committed stream holds only
+  the buffered-body budget until the request is handed off (an ordinary request dropped it at handler
+  return; the callback releases it at the forward transition), not for the response's lifetime. Every
+  outcome after the commit is a stream event, never a second status code. Comments are
+  invisible to a standard SSE client, so nothing lands in completion content. Non-streaming
+  requests keep today's `503` exactly. New counter `sardeenz_proxy_parked_callback_total{result}`
+  counts parked streams by outcome, and the Playground shows "waking the model…" under the reply
+  bubble until the first token. The dashboard's reader now treats a stream that closes without
+  `data: [DONE]` as a failed turn instead of a finished reply, so a proxy or network failure
+  mid-stream can no longer render as a truncated answer. Where to look: [Operator runbook](docs/usage/operations.md#proxy-saturation-and-parking-rejections).
+- **Runner output after startup: in the worker pod log and as a live view in the dashboard
+  (#437).** The worker now mirrors every runner's stdout/stderr, startup and runtime, to its own
+  stdout as `[runner <runnerId> <modelName> <stdout|stderr>] <line>`, so engine errors, tracebacks
+  and out-of-memory messages after startup show up in `oc logs` on the worker pod instead of being
+  dropped. Chunks are re-assembled into whole lines per stream, the control-endpoint poll lines and
+  the shim's engine `/metrics` scrape lines are filtered, and `SARDEENZ_RUNNER_LOGS_TO_STDOUT=false`
+  turns the mirror off (default `true`). On a model's detail page, a running instance (`ACTIVE`,
+  `SLEEPING`, `DRAINING`) now also offers **Live logs**: a live tail of the runner's output after
+  startup, replayed from a bounded per-runner buffer on the worker (last 1000 lines,
+  `SARDEENZ_RUNNER_RUNTIME_LOG_LINES`; 16 KiB per line; dropped when the runner stops) and then
+  followed live. Nothing is streamed unless the view is open: the worker's new
+  `GET /runners/by-instance/{instanceId}/runtime-logs` is relayed by the control plane's
+  `GET /api/v1/models/{modelName}/instances/{instanceId}/runtime-logs` and the BFF's
+  `GET /api/models/:name/instances/:instanceId/runtime-logs` only while a browser holds it, and
+  closing the view tears the chain down. Admin roles only, like the startup logs, since runtime
+  output can contain prompt fragments. Contracts change additively (one new route in
+  `worker-agent.yaml` and in `control-plane.yaml`); no NetworkPolicy change. Stub mode mirrors its
+  simulated startup lines and, dev only, prints one access line per inference request so the live
+  view has data locally. The launch-log stream ("View starting logs") is unchanged and still ends at
+  startup. Where to look: [Runner logs](docs/usage/operations.md#runner-logs).
 
 - **Documentation site: "How it works" section and in-browser films.** Five new pages under
   `docs/how-it-works/` explain the mechanisms for newcomers — the wasted corner, packing by size,
@@ -191,8 +247,263 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the sidecar is absent. Read-only admins see the page and provenance but no control; the BFF keeps
   the write authorization.
 
+- **Weights discovery, a Weights page, and a filesystem-backed `modelPath` check (#370).**
+  `WeightsEntry` reports `relativePath`, `sizeBytes`, `fileCount`, `sizeCapped` and filename-only
+  `manifestHints` from a bounded walk (≤ 4 directory levels, ≤ 5000 regular files per entry and
+  ≤ 20000 per listing response across all entries, 4 entries scanned at a time, symlinks not
+  followed, per-request memo — never a recursive `du`), and a standalone **Weights** page beside
+  Runner Catalog renders them (a capped figure renders as a lower bound, `≥`). The listing's own
+  `path` is `realpath(2)`-checked, so a symlink planted inside the root neither escapes it nor
+  appears as a descendable directory. `POST`/`PUT /api/v1/models` and every start now resolve
+  `modelPath` with `realpath(2)`, re-check containment, and — only while the weights root is
+  readable — refuse an absent or marker-less directory (`400`, one 250 ms retry for CephFS lag);
+  `allowUnsafeWeights` skips the marker check only, and an unreadable root fails open with one
+  `weights-validation-skipped` warning. `POST /api/v1/models/{modelName}/instances` documents the
+  same `400` (its launcher re-checks the stored record), an entry whose directory cannot be
+  read reports `sizeCapped: true` instead of an exact empty total, and a nested directory the
+  scan cannot read makes the entry's totals a lower bound rather than an exact figure. Pickle
+  formats are no longer described as model markers, and ADR-032 records the courtesy/strictness
+  split, the real-path rule, the one marker list, the request-wide measurement budget and the
+  CephFS residual.
+- **Two decision records for M23 (#241, #342).** [ADR-038](docs/architecture/adrs/adr-038-evidence-based-ledger-pruning.md) records that the instance ledger is pruned and reaped only on positive evidence — no episode-scoped state, no time-based retirement — and names the operator's leader-gated delete as the exit for a permanently gone worker. [ADR-039](docs/architecture/adrs/adr-039-one-request-id-rule.md) records the single request-id validation rule, its seven adoption edges and the response-layer echo that makes a new route unable to forget the id.
+- **End-to-end `x-request-id` (#342)** — one correlation id per request, adopted from
+  `x-request-id` when the caller sends a valid one (1–128 chars of `[A-Za-z0-9._:-]`) and
+  generated otherwise, echoed on every response including error replies. It rides the proxy →
+  control-plane wake trigger (header and the contract's `requestId`), the background wake's child
+  logger, control-plane → worker and → runner calls, proxy → runner inference, and the dashboard
+  BFF → control plane / playground hops; the worker agent and both runner shims log it. See
+  `docs/usage/request-ids.md`.
+- **Operator runbook and upgrade path (#250).** `docs/usage/operations.md` is the single
+  operator page for upgrading the stack — forward-only migrations applied at control-plane
+  startup under a Postgres advisory lock, control plane rolled before the proxy, with the
+  enum exception — and for the stuck states: the #241 Redis-loss recovery episode and its
+  `sardeenz_control_plane_recovery_stalled` gauge with the operator remedy (retire the model
+  or instance through the leader-gated delete API), the #328 mass-divergence guard, the #135
+  admin listener that now serves `/metrics`, the post-#329 readiness meaning and leader-loss
+  window, proxy parking saturation, pool pressure, routing-map health, and following a request
+  id. `deployment/README.md`'s upgrade-order section became a pointer to the page, whose
+  eleven headings are the stable anchors #341's alerts link.
+- **Parallel agent sessions have a committed coordination contract.** Two sessions share one
+  checkout, one test database and one CPU, so the rules now live in the repository instead of in a
+  prompt: `docs/development/parallel-sessions.md` (CPU lock around every heavy command with an
+  absolute lock path, the shared `_test` database taken before the CPU lock, the message bus, and
+  the dev-merge claim), `scripts/session-bus/bus.sh` with a 20-case self-test
+  (`scripts/session-bus/bus.test.sh`) implementing the bus, the claim and a join banner, and a
+  pointer from `AGENTS.md`. A worktree has its own untracked `logs/`, so every path is absolute —
+  a relative lock would serialise nothing.
+- **Runner-shim provenance and staleness gate (#287).** The catalog accepts an optional
+  `shimSource` — the full 40-char git commit of the runner-shim tree an image was built from
+  (the librarian job's logged `Source commit`) — validated at catalog ingest; the imported module's
+  sidecar is now `schemaVersion: 2` and records it (a v1 sidecar still reads as digest-only, and a
+  catalog without `shimSource`, e.g. mlserver, keeps digest-only semantics). `GET /api/v1/catalog`
+  items gain `updateReason` (`digest-changed` / `shim-source-advanced` / `unprovenanced`),
+  `catalogShimSource` and `importedShimSource`, and the dashboard shows a reason-specific label
+  plus a `Shim source:` line. A maintainer script
+  (`control-plane/scripts/check-catalog-shim-source.mts`, manual only — never a CI gate because
+  published digests lag `dev`) compares the catalog against `git log -1 -- runners/vllm`, and
+  `docs/usage/runner-catalog.md` plus `deployment/librarian/README.md` gain a republish runbook
+  (`rc2` tags, digest + `shimSource` bump, re-import verification). Operational consequence: the
+  existing vLLM modules (v1 sidecars, `rc1` digests still matching the catalog) now report
+  `updateAvailable: true`, `updateReason: "unprovenanced"` until re-imported after the `rc2`
+  republish.
+
+- **Worker `GET /runners` + reverse reconciliation (#286).** The worker agent can now report its
+  own runner registry (`GET /runners`: every READY runner plus any launch still in flight as
+  `STARTING`), and the leader reconciliation loop gained `reconcileUnclaimedRunners`, which lists
+  each reachable worker's registry and stops runners whose `instanceId` has no control-plane
+  record — after two consecutive observations, publishing `RUNNER_ORPHANED`
+  (`data.reason: 'unclaimed'`), a warning notification, and
+  `sardeenz_control_plane_reconciliation_unclaimed_runners_total{action}`. With zero instance
+  records in Redis the sweep refuses (`action: 'refused'`, `data.reason: 'mass-divergence'`) and
+  leaves adopt-vs-reap to #241. Operational consequence: a runner started out-of-band on a worker
+  is now stopped within two reconciliation intervals (60 s at the default). The registry read is
+  bounded (1 MiB) and validated against the contract before the sweep acts on it — a hostile or
+  broken worker yields an inconclusive probe, not a control-plane OOM or an aborted sweep — reaps
+  are capped per reconciliation cycle, and the refusal publishes one event per worker per
+  divergence episode instead of one per tick.
+
+- **Automated dependency updates start: `.github/dependabot.yml` (issue #233).**
+  GitHub now opens weekly version-update PRs (Mondays) across 14 entries — npm
+  (root lockfile, all workspaces), cargo (`proxy/`), pip (docs requirements +
+  the three runner shims), GitHub Actions workflows, and Docker base images
+  (×7: the six Dockerfile/Containerfile directories under `containers/` plus
+  the shipped `proxy/` image; current runner versions only) — with minor+patch
+  updates grouped into one PR per entry (`open-pull-requests-limit: 10`);
+  major bumps and security updates stay individual. Complements the M14-style
+  manual alert chasing (#224–#229).
+
+- **Phase 5 Gate 9b run recorded on-cluster (2026-11-17) —
+  `docs/project/phase5-gate9b-run.md`.** Two `allowCoLocation: true` vLLM models were placed on
+  one L4 by the control plane: both ACTIVE on device 0, both `/memory-report` `kvCache` blocks
+  satisfying the `KVCachePoolStats` partition invariant with the same pool, elastic admission of
+  a 20 GiB requirement against 18.01 GiB of available device memory, the same requirement
+  refused (`503`) with the opt-in off, and NVML peaking at 5,934 of 23,034 MiB while both models
+  served. The note states what the run does _not_ prove (the virtual `freeBytes` headroom was
+  never pressured) and records four defects it surfaced: #286 (instance record dropped without
+  stopping its runner), #287 (published runner modules predate #275 — no `attribution`), #288
+  (duplicate `POST /runners` per instance), #289 (stock `deployment/` cannot advertise
+  `kvCacheElasticSharing`). `docs/project/status.md` flips its Gate 9b and migration-008
+  deploy-only entries accordingly.
+
+- **vLLM 0.26 runner image (`containers/runners/vllm/0.26.0/`).** A second current vLLM line,
+  built from `quay.io/vllm/vllm-cuda:0.26.0_rhaiv.9` pinned to the OCI index digest
+  `sha256:a16d7271…` (amd64 runtime plus attestation, as with 0.24), with Python 3.12, CUDA
+  toolkit 13.0.2 and torch 2.11.0+cu130. kvcached is pinned to v0.1.6 (`2235a9ec…`), the first
+  release that supports vLLM 0.26 and later. This base no longer ships kvcached's `posix_ipc` and
+  `wrapt` dependencies (the 0.24 base did), so the builder also emits their wheels
+  (`posix_ipc 1.3.2`, `wrapt 2.4.0`) and the runtime stage keeps installing `--no-index` from
+  `/wheels`. Build-time assertions cover `cuda-toolkit 13.0.2`, vLLM `0.26.0`, torch's CUDA 13.0
+  build, the compiler/Ninja toolchain and `Python.h`; the driver-stub RPM pin is unchanged
+  (`cuda-driver-devel-13-0-13.0.96-1`). `VLLM_USE_V2_MODEL_RUNNER=0` is baked into the SIF, and the
+  worker now forces Model Runner V1 for every kvcached module in the 0.24+ range (`vllm-0.24`,
+  `vllm-0.26`) because kvcached only patches Model Runner V2 from vLLM 0.28. The catalog entry is
+  pinned to the published `vllm:0.26-rc1` SIF (`sha256:075b3057…`).
+- **CI gate for Dependabot coverage and prereq image pins (#339).**
+  `tests/container-images/verify-dependabot-coverage.mjs` (node builtins only;
+  `make verify-dependabot-coverage`; a step of the CI `quality` job) keys the check on the
+  `runners.yaml` catalog rather than on a blanket directory rule: each catalog entry resolves to its
+  build directories via `runnerType.toLowerCase()` plus a version prefix (`0.26` → `0.26.0`), and
+  each of those directories must have a `docker` entry in `.github/dependabot.yml` or be one of the
+  two documented #233 skips (`vllm` 0.21.0/0.24.0, decision named in the script comment — a stale
+  skip fails too). It also fails when a `docker` entry points at a directory that no longer exists
+  or at a runner directory with no build file, on duplicate docker directories, on a shipped catalog
+  entry with no build directory, and on any `deployment/prereq/` image that is not
+  `name:dated-tag@sha256:<64 hex>` (a `:latest` or digest-less reference). The four platform bases
+  that keep `:latest` by policy are out of scope. `.github/dependabot.yml`, the runner-publishing and
+  republish runbooks, `containers/README.md`, `deployment/AGENTS.md` and
+  `deployment/prereq/README.md` document the entry as a required step and the manual prereq bump.
+- **Secret scanning blocks PRs and advisories are tracked in an issue (#338).** A `secrets` job
+  in CI runs gitleaks 8.30.1 (downloaded by checksum-pinned release, `--redact`) over the pushed
+  commit range on every PR and direct push, with a reviewed `.gitleaks.toml` allowlist scoped to
+  the two credential _templates_ (`targetRules`, so a real AWS key in the same file still fails).
+  A new nightly `advisories.yml` sweeps `npm audit`, `cargo audit` and `pip-audit` (the latter
+  over `#182`'s constrained CI install, never the SIF runtime trees) and files or updates a
+  single `area/security` tracking issue — findings leave the run green, a check that could not
+  execute turns it red. `tests/security/report-advisories.mjs` renders the issue body with
+  committed rehearsal fixtures, neutralising markdown in upstream advisory fields. A new
+  `.github/CODEOWNERS` routes the gates' own configuration (`.gitleaks.toml`, the workflows,
+  Dependabot, the CI constraints and the runner/prereq image inputs) to the maintainer, since a PR
+  can otherwise edit the gate in the same diff as what it catches; it blocks only once
+  **Require review from Code Owners** is enabled on `dev` (repo-owner action).
+- **Four decision records from M22 (#344).** `ADR-032` (pickle-based weights refused at runner
+  startup, shim-enforced, with a persisted per-model opt-in), `ADR-033` (untrusted text rendered
+  into a rendered surface is sanitised by per-field whitelist, never escaped — the rule the advisory
+  renderer converged on after three escaping rounds each found another survivable character),
+  `ADR-034` (CI configuration is code-owned via CODEOWNERS, including the file itself, with the
+  branch-protection prerequisite and the self-deletion ceiling stated), and `ADR-035` (the audit line
+  records an asserted actor, never an authenticated one; attribution for investigation, never an
+  authorization input).
+
+- **The proxy's inference port can carry an optional static API key (#332).** Setting
+  `SARDEENZ_PROXY_INFERENCE_API_KEY` (sourced from `sardeenz-service-tokens` with `optional: true`,
+  so existing installs are unaffected) makes every `/openai/*` and `/oip/*` request carry
+  `Authorization: Bearer <key>` or receive `401` in the proxy's JSON envelope
+  (`type: "authentication_error"`), evaluated before the body is read and before any parking or
+  wake trigger. Keys are compared in constant time against every comma-separated value, so
+  rotation needs no downtime; a blank segment fails startup, and the client's `Authorization`
+  header is never forwarded to the runner while the key is enabled. The admin port stays
+  unauthenticated, and the dashboard BFF reads the same Secret key server-side
+  (`SARDEENZ_INFERENCE_API_KEY`), presenting the first key of the list, so the playground keeps
+  working through a rotation without the browser ever seeing it. This is a single shared secret
+  for quick protection of a test or demo Route — no per-client identity, quotas or rate limiting;
+  a gateway remains the production answer.
+- **The proxy bounds the aggregate of concurrently buffered inference bodies (#300).**
+  `SARDEENZ_PROXY_MAX_BUFFERED_BYTES` (default `268435456`, 256 MiB; `0` = unlimited, a WARN-logged
+  opt-out) counts every byte the `/openai/*` and `/oip/*` surfaces hold buffered — through parking
+  and forwarding — against one per-process budget (each replica enforces its own), released on
+  completion or cancellation, and rejects a request that would cross it with the existing `503`
+  envelope (`type: "overloaded"`, message naming the variable) before or during the read.
+  Per-request over-limit behaviour (413 `request_too_large`) is unchanged and takes precedence; the
+  count is frame-based, so a lying or absent `Content-Length` cannot bypass it. The manifest sets
+  256 MiB against the proxy's 1 GiB memory limit (a parked body counts against both this budget and
+  `SARDEENZ_PARKING_MAX_BYTES`), and a new `sardeenz_proxy_buffered_body_bytes` gauge exposes the
+  in-use bytes.
+
+- **ADR-031 records that in-namespace traffic is plaintext by design (#333).** The new ADR
+  (`docs/architecture/adrs/adr-031-in-namespace-plaintext-traffic.md`) tabulates every hop that
+  carries a credential or user payload — the service tokens on the proxy→control-plane,
+  BFF→control-plane and control-plane→worker calls, the opt-in inference key (#332), the Valkey
+  `requirepass` password and the PostgreSQL password embedded in their connection URLs, and the
+  unauthenticated runner engine and management ports — together with the trust assumptions the
+  posture rests on (dedicated namespace, a CNI that enforces NetworkPolicy, no untrusted workloads
+  in it) and what an in-namespace attacker gets from it. Its mitigation inventory is the post-M21
+  one — default-deny plus per-flow allows (ADR-025), fail-closed service tokens (ADR-022), the
+  inference-port key (#332) and the buffered-body bound (#300), none of which encrypts — and it
+  pins the TLS-client facts for Backlog #334: ioredis turns a `rediss://` URL into `tls: true` and
+  `pg` honours `sslmode=` in the connection string, both with no code change, while the Rust
+  proxy's `redis` dependency enables no TLS feature and rejects `rediss://`, so a cluster-wide
+  Redis TLS migration waits on the proxy.
+- **The routing proxy is actually highly available, and drains instead of being killed (#330).** The
+  Deployment defaults to two replicas with a PodDisruptionBudget (`minAvailable: 1`) and soft
+  hostname topology spread (`ScheduleAnyway`, so a single-node cluster still schedules both), which
+  makes a node drain evict one replica while the survivor serves. Shutdown is bounded instead of
+  unbounded: a 5 s `preStop` httpGet on the admin port serves the endpoint-propagation delay (the
+  image is distroless — no shell, no `sleep`) and a 180 s `terminationGracePeriodSeconds` covers a
+  **derived** in-process deadline, `SARDEENZ_PARKING_TIMEOUT_SECS + SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS`
+  (165 s at the defaults; the manifest comment records the
+  `terminationGracePeriodSeconds ≥ preStop + parking timeout + drain secs` invariant). SIGTERM
+  flips `/readyz` to `503` so the pod leaves the Service's endpoints and new work is declined, then
+  in-flight requests finish; past the deadline the proxy warns with the parked count and exits, so
+  only streams longer than the deadline are cut (client sees a reset). Parked requests always
+  resolve first — served, or their ordinary parking 503. Two-replica behaviour is now proven rather
+  than assumed: the control plane deduplicates concurrent wake triggers from both replicas into one
+  wake (both get 2xx, `wakeModel` runs once), each replica still fires exactly one trigger for its
+  own parked herd, parking limits stay per replica, and both replicas hold distinct presence leases
+  and acknowledge a routing propagation barrier.
+- **Scripted failure scenarios in both integration harnesses (#340).** Nothing in the suites killed
+  a dependency while the platform was working, so the M21 resilience fixes were proven by review
+  instead of by a test. The control-plane half
+  (`control-plane/src/__tests__/integration/failure-scenarios.integration.test.ts`, blocking
+  `integration` job) flushes the test keyspace and asserts the #328 guard on all three of its
+  surfaces (Postgres rows retained, one `mass-divergence` event, the `refused` counter) plus a
+  clean re-announce afterwards; strands a wake across a rebuilt service graph and asserts recovery
+  to terminal `ERROR` with the sibling still ACTIVE (the "reported, not swallowed" half of #303);
+  kills a worker mid-launch and asserts terminal `ERROR`, released capacity and a successful
+  retry; and races two wake triggers, asserting both 2xx (a lost CAS is the benign 202) while
+  exactly one wake executes (runner-side `/wake` count and the metric agree). The proxy half
+  (`proxy/tests/integration/test_failure_scenarios.rs`, `make test`) asserts a routing-state loss
+  fails inference with the clean `model_unavailable` 503 before the first load and after a
+  mid-flight disconnect, and recovers; a parked caller fast-fails with the error-state message; two
+  replicas on one cache each fire their own trigger and both herds resolve; and a killed replica
+  leaves the shared cache serving through the survivor. The harness gained the in-process
+  control-plane-loss seam (`rebuildHarnessGraph` over the same Redis/Postgres, never re-truncating),
+  the mock runner a wake counter and a hang knob (a wake parked on the socket models a restart
+  stranding it), the mock worker the `GET /runners/:runnerId` liveness probe (without it
+  reconciliation reaps a live sibling on a harness gap), and `TestProxy` readiness toggles plus a
+  replica-drop `shutdown()`.
+- **Alert rules, the metrics they needed, and a `promtool` gate (#341).** `deployment/monitoring/`
+  gains `prometheusrule.yaml` — 24 alerts in a `sardeenz.proxy` and a `sardeenz.control-plane`
+  group (scrape failure, Redis loss, stale routing map, open circuit breakers, wake failures and
+  fast-fails, parking saturation and every rejection reason, leader loss, reconciliation stalls and
+  step errors, stalled Redis-loss recovery, the ledger guard's refusals, offline workers, stuck
+  transitional states, kvcached pool pressure, slow wakes) — with every description linking one of
+  the operator runbook's fixed anchors, and every leader-only gauge read gated on
+  `sardeenz_control_plane_leader_is_leader`. The metrics those rules needed: the proxy's
+  `sardeenz_proxy_request_rejections_total{reason}` (a dedicated counter, so each 503 cause is
+  attributable without relabelling `sardeenz_proxy_requests_total`; the buffered-body budget gets
+  its own `ProxyError` variant with a byte-identical response), `sardeenz_proxy_redis_connected`,
+  `sardeenz_proxy_routing_map_sync_age_seconds` and the configured parking limits — the routing map
+  now also resyncs in full every 60 s off the presence heartbeat, so an idle cluster's age stays
+  bounded and a dropped pub/sub update heals; and the control plane's
+  `sardeenz_control_plane_pool_bytes{worker_id,device_index,state}` and
+  `sardeenz_control_plane_instance_state_age_seconds{state}`, with the same emit-and-remove
+  discipline as the device-memory series (`models_total`'s help text now says what it always
+  measured: instances, not logical models). A new `monitoring` CI job installs a pinned,
+  checksum-verified `promtool` (the gitleaks pattern) and runs `promtool check rules` over the
+  groups extracted by `tests/deployment/verify-prometheus-rules.mjs`, which resolves every metric an
+  expression names against `proxy/src`/`control-plane/src` (cluster-provided `up`/`kube_*` only on
+  an explicit allowlist), checks anchors against the runbook page and enforces the leader gate.
+  `deployment/README.md` documents the set, the add-an-alert recipe and the cluster-gated
+  user-workload-monitoring load test.
+
 ### Changed
 
+- **A dismissed recommendation records who dismissed it (#430).** The Rebalancing page's row now
+  reads "Dismissed by <actor>" in the Initiated-by cell instead of an em dash, and
+  `GET /api/v1/rebalancing` returns the value as `dismissedBy`. The actor is the request's asserted
+  `X-Sardeenz-Actor` header, never a value supplied in the request body, and a dismiss with no
+  usable asserted actor records `service`. Recommendations dismissed before this version carry no
+  actor and keep showing the em dash.
 - **Documentation site look and home page.** The MkDocs site uses a Sardeenz theme drawn from the
   logo and the cannery film (`docs/stylesheets/sardeenz.css`: navy, logo blue, cream, coral; self-hosted
   Archivo and Big Shoulders Display fonts, OFL), a new landing page, and a navigation that leads with
@@ -573,258 +884,141 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   procedure with the time-to-recover measured. ADR-037 records why a leader-only Service and a
   redirect were rejected.
 
-### Added
+- **The `node:22-slim` base moves to Node 22.24.0 (#351).** Both service images' shared line-1 pin
+  moves from `sha256:be979e55…` to `sha256:bb1bfa8e…` (the 2026-12-09 `node:22-slim` index build).
+  That base is package-identical to the one it replaces — 88 packages, all versions unchanged, the
+  four `libpam*` packages still `1.5.2-6+deb12u2` — so the bump ships the Node 22.23.5 → 22.24.0
+  runtime patch and clears none of the images' fixable findings. #351's `libpam` re-entry condition
+  is unchanged: bookworm main still ships `deb12u2`.
 
-- **Weights discovery, a Weights page, and a filesystem-backed `modelPath` check (#370).**
-  `WeightsEntry` reports `relativePath`, `sizeBytes`, `fileCount`, `sizeCapped` and filename-only
-  `manifestHints` from a bounded walk (≤ 4 directory levels, ≤ 5000 regular files per entry and
-  ≤ 20000 per listing response across all entries, 4 entries scanned at a time, symlinks not
-  followed, per-request memo — never a recursive `du`), and a standalone **Weights** page beside
-  Runner Catalog renders them (a capped figure renders as a lower bound, `≥`). The listing's own
-  `path` is `realpath(2)`-checked, so a symlink planted inside the root neither escapes it nor
-  appears as a descendable directory. `POST`/`PUT /api/v1/models` and every start now resolve
-  `modelPath` with `realpath(2)`, re-check containment, and — only while the weights root is
-  readable — refuse an absent or marker-less directory (`400`, one 250 ms retry for CephFS lag);
-  `allowUnsafeWeights` skips the marker check only, and an unreadable root fails open with one
-  `weights-validation-skipped` warning. `POST /api/v1/models/{modelName}/instances` documents the
-  same `400` (its launcher re-checks the stored record), an entry whose directory cannot be
-  read reports `sizeCapped: true` instead of an exact empty total, and a nested directory the
-  scan cannot read makes the entry's totals a lower bound rather than an exact figure. Pickle
-  formats are no longer described as model markers, and ADR-032 records the courtesy/strictness
-  split, the real-path rule, the one marker list, the request-wide measurement budget and the
-  CephFS residual.
-- **Two decision records for M23 (#241, #342).** [ADR-038](docs/architecture/adrs/adr-038-evidence-based-ledger-pruning.md) records that the instance ledger is pruned and reaped only on positive evidence — no episode-scoped state, no time-based retirement — and names the operator's leader-gated delete as the exit for a permanently gone worker. [ADR-039](docs/architecture/adrs/adr-039-one-request-id-rule.md) records the single request-id validation rule, its seven adoption edges and the response-layer echo that makes a new route unable to forget the id.
-- **End-to-end `x-request-id` (#342)** — one correlation id per request, adopted from
-  `x-request-id` when the caller sends a valid one (1–128 chars of `[A-Za-z0-9._:-]`) and
-  generated otherwise, echoed on every response including error replies. It rides the proxy →
-  control-plane wake trigger (header and the contract's `requestId`), the background wake's child
-  logger, control-plane → worker and → runner calls, proxy → runner inference, and the dashboard
-  BFF → control plane / playground hops; the worker agent and both runner shims log it. See
-  `docs/usage/request-ids.md`.
-- **Operator runbook and upgrade path (#250).** `docs/usage/operations.md` is the single
-  operator page for upgrading the stack — forward-only migrations applied at control-plane
-  startup under a Postgres advisory lock, control plane rolled before the proxy, with the
-  enum exception — and for the stuck states: the #241 Redis-loss recovery episode and its
-  `sardeenz_control_plane_recovery_stalled` gauge with the operator remedy (retire the model
-  or instance through the leader-gated delete API), the #328 mass-divergence guard, the #135
-  admin listener that now serves `/metrics`, the post-#329 readiness meaning and leader-loss
-  window, proxy parking saturation, pool pressure, routing-map health, and following a request
-  id. `deployment/README.md`'s upgrade-order section became a pointer to the page, whose
-  eleven headings are the stable anchors #341's alerts link.
-- **Parallel agent sessions have a committed coordination contract.** Two sessions share one
-  checkout, one test database and one CPU, so the rules now live in the repository instead of in a
-  prompt: `docs/development/parallel-sessions.md` (CPU lock around every heavy command with an
-  absolute lock path, the shared `_test` database taken before the CPU lock, the message bus, and
-  the dev-merge claim), `scripts/session-bus/bus.sh` with a 20-case self-test
-  (`scripts/session-bus/bus.test.sh`) implementing the bus, the claim and a join banner, and a
-  pointer from `AGENTS.md`. A worktree has its own untracked `logs/`, so every path is absolute —
-  a relative lock would serialise nothing.
-- **Runner-shim provenance and staleness gate (#287).** The catalog accepts an optional
-  `shimSource` — the full 40-char git commit of the runner-shim tree an image was built from
-  (the librarian job's logged `Source commit`) — validated at catalog ingest; the imported module's
-  sidecar is now `schemaVersion: 2` and records it (a v1 sidecar still reads as digest-only, and a
-  catalog without `shimSource`, e.g. mlserver, keeps digest-only semantics). `GET /api/v1/catalog`
-  items gain `updateReason` (`digest-changed` / `shim-source-advanced` / `unprovenanced`),
-  `catalogShimSource` and `importedShimSource`, and the dashboard shows a reason-specific label
-  plus a `Shim source:` line. A maintainer script
-  (`control-plane/scripts/check-catalog-shim-source.mts`, manual only — never a CI gate because
-  published digests lag `dev`) compares the catalog against `git log -1 -- runners/vllm`, and
-  `docs/usage/runner-catalog.md` plus `deployment/librarian/README.md` gain a republish runbook
-  (`rc2` tags, digest + `shimSource` bump, re-import verification). Operational consequence: the
-  existing vLLM modules (v1 sidecars, `rc1` digests still matching the catalog) now report
-  `updateAvailable: true`, `updateReason: "unprovenanced"` until re-imported after the `rc2`
-  republish.
+- **The `zlib1g` `CVE-2023-45853` accepted risk is re-triaged and retained, and its threat-model row wording
+  corrected (#356).** The 2026-12-14 five-role inventory sweep (run 49320966323, `3da6fb3`) still reports one
+  CRITICAL `CVE-2023-45853` on `zlib1g 1:1.2.13.dfsg-1` with an empty fixed version in both the dashboard and
+  control-plane images, and that run's headSha pinned the `node:22-slim` digest those images shipped with
+  (`sha256:be979e55…`); #351 has since moved the pin to the package-identical `sha256:bb1bfa8e…` (88 packages,
+  empty diff), so the scan still describes the shipped package set. Debian's tracker (fetched 2026-12-15) still
+  marks bookworm `zlib` vulnerable in both `bookworm` and `bookworm-security` (`nodsa_reason=ignored`; fixed in
+  trixie/sid only). The row no longer claims "no fixed `zlib1g` exists for bookworm": bookworm-security's
+  `1:1.2.13.dfsg-1+deb12u1` fixes a different pair of CVEs on the same package (`CVE-2026-85091`, HIGH, and
+  `CVE-2026-27171`, MEDIUM) but not `CVE-2023-45853`. A dated re-triage-log row records the evidence; the row
+  stays until the vendor fixes it or the images leave bookworm.
 
-- **Worker `GET /runners` + reverse reconciliation (#286).** The worker agent can now report its
-  own runner registry (`GET /runners`: every READY runner plus any launch still in flight as
-  `STARTING`), and the leader reconciliation loop gained `reconcileUnclaimedRunners`, which lists
-  each reachable worker's registry and stops runners whose `instanceId` has no control-plane
-  record — after two consecutive observations, publishing `RUNNER_ORPHANED`
-  (`data.reason: 'unclaimed'`), a warning notification, and
-  `sardeenz_control_plane_reconciliation_unclaimed_runners_total{action}`. With zero instance
-  records in Redis the sweep refuses (`action: 'refused'`, `data.reason: 'mass-divergence'`) and
-  leaves adopt-vs-reap to #241. Operational consequence: a runner started out-of-band on a worker
-  is now stopped within two reconciliation intervals (60 s at the default). The registry read is
-  bounded (1 MiB) and validated against the contract before the sweep acts on it — a hostile or
-  broken worker yields an inconclusive probe, not a control-plane OOM or an aborted sweep — reaps
-  are capped per reconciliation cycle, and the refusal publishes one event per worker per
-  divergence episode instead of one per tick.
+- **`scripts/load-test.sh` asks for the request shape and has `--help`.** The interactive generator
+  now prompts for prompt size (`WORDS`), `max_tokens` and the per-request timeout (`TIMEOUT`) —
+  previously only the parallelism was asked and the rest came from the environment — with the
+  environment value (or 2000/1024/300) as the default answer, and repeats all three in the start
+  banner. `--help`/`-h` prints the environment defaults, prompts, log format and examples; any
+  other argument exits 2. Non-2xx response bodies are now appended to each log line (truncated to
+  400 characters) and echoed once to the terminal, so an engine error such as the context-length
+  400 is visible where the request fails.
 
-- **Automated dependency updates start: `.github/dependabot.yml` (issue #233).**
-  GitHub now opens weekly version-update PRs (Mondays) across 14 entries — npm
-  (root lockfile, all workspaces), cargo (`proxy/`), pip (docs requirements +
-  the three runner shims), GitHub Actions workflows, and Docker base images
-  (×7: the six Dockerfile/Containerfile directories under `containers/` plus
-  the shipped `proxy/` image; current runner versions only) — with minor+patch
-  updates grouped into one PR per entry (`open-pull-requests-limit: 10`);
-  major bumps and security updates stay individual. Complements the M14-style
-  manual alert chasing (#224–#229).
+- **All vLLM runner images share one kvcached pin (`92c512d`).** The 0.21, 0.24 and 0.26 images
+  previously pinned different kvcached commits; they now build the same one, which supports vLLM
+  ≥0.20 (tested to 0.34) and writes the `KVCOFD01` control-segment protocol. Its 24-byte payload
+  is unchanged and the shim reads both the 24-byte and 32-byte forms. A runner whose
+  `KVCACHED_IPC_NAME` is set by the operator now reports its pool unscoped: that name may be
+  shared by co-located runners, so the worker counts it once instead of summing it. The
+  per-runner pools only take effect once the runner SIFs are republished and the kvcached
+  co-tenancy gate (spike Gate 9d) is re-run.
 
-- **Phase 5 Gate 9b run recorded on-cluster (2026-11-17) —
-  `docs/project/phase5-gate9b-run.md`.** Two `allowCoLocation: true` vLLM models were placed on
-  one L4 by the control plane: both ACTIVE on device 0, both `/memory-report` `kvCache` blocks
-  satisfying the `KVCachePoolStats` partition invariant with the same pool, elastic admission of
-  a 20 GiB requirement against 18.01 GiB of available device memory, the same requirement
-  refused (`503`) with the opt-in off, and NVML peaking at 5,934 of 23,034 MiB while both models
-  served. The note states what the run does _not_ prove (the virtual `freeBytes` headroom was
-  never pressured) and records four defects it surfaced: #286 (instance record dropped without
-  stopping its runner), #287 (published runner modules predate #275 — no `attribution`), #288
-  (duplicate `POST /runners` per instance), #289 (stock `deployment/` cannot advertise
-  `kvCacheElasticSharing`). `docs/project/status.md` flips its Gate 9b and migration-008
-  deploy-only entries accordingly.
+- **One command to publish a runner SIF.** `scripts/publish-runner-sif.sh <runner> <version>`
+  (`vllm 0.21|0.24|0.26`, `mlserver 1.7.1`) resolves the Containerfile and Quay destinations,
+  submits the librarian Job for the current commit, follows it, and prints the SIF digest plus the
+  `runners.yaml` `image`/`shimSource` pair. `--dry-run` renders the Job offline; `--ref`, `--tag`,
+  `--sign`, `--builder-image`, `--namespace` and `--no-follow` cover the rest. Tests in
+  `tests/deployment/test-publish-runner-sif.sh` run with a fake `oc` (no cluster, no network).
 
-- **vLLM 0.26 runner image (`containers/runners/vllm/0.26.0/`).** A second current vLLM line,
-  built from `quay.io/vllm/vllm-cuda:0.26.0_rhaiv.9` pinned to the OCI index digest
-  `sha256:a16d7271…` (amd64 runtime plus attestation, as with 0.24), with Python 3.12, CUDA
-  toolkit 13.0.2 and torch 2.11.0+cu130. kvcached is pinned to v0.1.6 (`2235a9ec…`), the first
-  release that supports vLLM 0.26 and later. This base no longer ships kvcached's `posix_ipc` and
-  `wrapt` dependencies (the 0.24 base did), so the builder also emits their wheels
-  (`posix_ipc 1.3.2`, `wrapt 2.4.0`) and the runtime stage keeps installing `--no-index` from
-  `/wheels`. Build-time assertions cover `cuda-toolkit 13.0.2`, vLLM `0.26.0`, torch's CUDA 13.0
-  build, the compiler/Ninja toolchain and `Python.h`; the driver-stub RPM pin is unchanged
-  (`cuda-driver-devel-13-0-13.0.96-1`). `VLLM_USE_V2_MODEL_RUNNER=0` is baked into the SIF, and the
-  worker now forces Model Runner V1 for every kvcached module in the 0.24+ range (`vllm-0.24`,
-  `vllm-0.26`) because kvcached only patches Model Runner V2 from vLLM 0.28. The catalog entry is
-  pinned to the published `vllm:0.26-rc1` SIF (`sha256:075b3057…`).
-- **CI gate for Dependabot coverage and prereq image pins (#339).**
-  `tests/container-images/verify-dependabot-coverage.mjs` (node builtins only;
-  `make verify-dependabot-coverage`; a step of the CI `quality` job) keys the check on the
-  `runners.yaml` catalog rather than on a blanket directory rule: each catalog entry resolves to its
-  build directories via `runnerType.toLowerCase()` plus a version prefix (`0.26` → `0.26.0`), and
-  each of those directories must have a `docker` entry in `.github/dependabot.yml` or be one of the
-  two documented #233 skips (`vllm` 0.21.0/0.24.0, decision named in the script comment — a stale
-  skip fails too). It also fails when a `docker` entry points at a directory that no longer exists
-  or at a runner directory with no build file, on duplicate docker directories, on a shipped catalog
-  entry with no build directory, and on any `deployment/prereq/` image that is not
-  `name:dated-tag@sha256:<64 hex>` (a `:latest` or digest-less reference). The four platform bases
-  that keep `:latest` by policy are out of scope. `.github/dependabot.yml`, the runner-publishing and
-  republish runbooks, `containers/README.md`, `deployment/AGENTS.md` and
-  `deployment/prereq/README.md` document the entry as a required step and the manual prereq bump.
-- **Secret scanning blocks PRs and advisories are tracked in an issue (#338).** A `secrets` job
-  in CI runs gitleaks 8.30.1 (downloaded by checksum-pinned release, `--redact`) over the pushed
-  commit range on every PR and direct push, with a reviewed `.gitleaks.toml` allowlist scoped to
-  the two credential _templates_ (`targetRules`, so a real AWS key in the same file still fails).
-  A new nightly `advisories.yml` sweeps `npm audit`, `cargo audit` and `pip-audit` (the latter
-  over `#182`'s constrained CI install, never the SIF runtime trees) and files or updates a
-  single `area/security` tracking issue — findings leave the run green, a check that could not
-  execute turns it red. `tests/security/report-advisories.mjs` renders the issue body with
-  committed rehearsal fixtures, neutralising markdown in upstream advisory fields. A new
-  `.github/CODEOWNERS` routes the gates' own configuration (`.gitleaks.toml`, the workflows,
-  Dependabot, the CI constraints and the runner/prereq image inputs) to the maintainer, since a PR
-  can otherwise edit the gate in the same diff as what it catches; it blocks only once
-  **Require review from Code Owners** is enabled on `dev` (repo-owner action).
-- **Four decision records from M22 (#344).** `ADR-032` (pickle-based weights refused at runner
-  startup, shim-enforced, with a persisted per-model opt-in), `ADR-033` (untrusted text rendered
-  into a rendered surface is sanitised by per-field whitelist, never escaped — the rule the advisory
-  renderer converged on after three escaping rounds each found another survivable character),
-  `ADR-034` (CI configuration is code-owned via CODEOWNERS, including the file itself, with the
-  branch-protection prerequisite and the self-deletion ceiling stated), and `ADR-035` (the audit line
-  records an asserted actor, never an authenticated one; attribution for investigation, never an
-  authorization input).
+### Documentation
 
-- **The proxy's inference port can carry an optional static API key (#332).** Setting
-  `SARDEENZ_PROXY_INFERENCE_API_KEY` (sourced from `sardeenz-service-tokens` with `optional: true`,
-  so existing installs are unaffected) makes every `/openai/*` and `/oip/*` request carry
-  `Authorization: Bearer <key>` or receive `401` in the proxy's JSON envelope
-  (`type: "authentication_error"`), evaluated before the body is read and before any parking or
-  wake trigger. Keys are compared in constant time against every comma-separated value, so
-  rotation needs no downtime; a blank segment fails startup, and the client's `Authorization`
-  header is never forwarded to the runner while the key is enabled. The admin port stays
-  unauthenticated, and the dashboard BFF reads the same Secret key server-side
-  (`SARDEENZ_INFERENCE_API_KEY`), presenting the first key of the list, so the playground keeps
-  working through a rotation without the browser ever seeing it. This is a single shared secret
-  for quick protection of a test or demo Route — no per-client identity, quotas or rate limiting;
-  a gateway remains the production answer.
-- **The proxy bounds the aggregate of concurrently buffered inference bodies (#300).**
-  `SARDEENZ_PROXY_MAX_BUFFERED_BYTES` (default `268435456`, 256 MiB; `0` = unlimited, a WARN-logged
-  opt-out) counts every byte the `/openai/*` and `/oip/*` surfaces hold buffered — through parking
-  and forwarding — against one per-process budget (each replica enforces its own), released on
-  completion or cancellation, and rejects a request that would cross it with the existing `503`
-  envelope (`type: "overloaded"`, message naming the variable) before or during the read.
-  Per-request over-limit behaviour (413 `request_too_large`) is unchanged and takes precedence; the
-  count is frame-based, so a lying or absent `Content-Length` cannot bypass it. The manifest sets
-  256 MiB against the proxy's 1 GiB memory limit (a parked body counts against both this budget and
-  `SARDEENZ_PARKING_MAX_BYTES`), and a new `sardeenz_proxy_buffered_body_bytes` gauge exposes the
-  in-use bytes.
-
-- **ADR-031 records that in-namespace traffic is plaintext by design (#333).** The new ADR
-  (`docs/architecture/adrs/adr-031-in-namespace-plaintext-traffic.md`) tabulates every hop that
-  carries a credential or user payload — the service tokens on the proxy→control-plane,
-  BFF→control-plane and control-plane→worker calls, the opt-in inference key (#332), the Valkey
-  `requirepass` password and the PostgreSQL password embedded in their connection URLs, and the
-  unauthenticated runner engine and management ports — together with the trust assumptions the
-  posture rests on (dedicated namespace, a CNI that enforces NetworkPolicy, no untrusted workloads
-  in it) and what an in-namespace attacker gets from it. Its mitigation inventory is the post-M21
-  one — default-deny plus per-flow allows (ADR-025), fail-closed service tokens (ADR-022), the
-  inference-port key (#332) and the buffered-body bound (#300), none of which encrypts — and it
-  pins the TLS-client facts for Backlog #334: ioredis turns a `rediss://` URL into `tls: true` and
-  `pg` honours `sslmode=` in the connection string, both with no code change, while the Rust
-  proxy's `redis` dependency enables no TLS feature and rejects `rediss://`, so a cluster-wide
-  Redis TLS migration waits on the proxy.
-- **The routing proxy is actually highly available, and drains instead of being killed (#330).** The
-  Deployment defaults to two replicas with a PodDisruptionBudget (`minAvailable: 1`) and soft
-  hostname topology spread (`ScheduleAnyway`, so a single-node cluster still schedules both), which
-  makes a node drain evict one replica while the survivor serves. Shutdown is bounded instead of
-  unbounded: a 5 s `preStop` httpGet on the admin port serves the endpoint-propagation delay (the
-  image is distroless — no shell, no `sleep`) and a 180 s `terminationGracePeriodSeconds` covers a
-  **derived** in-process deadline, `SARDEENZ_PARKING_TIMEOUT_SECS + SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS`
-  (165 s at the defaults; the manifest comment records the
-  `terminationGracePeriodSeconds ≥ preStop + parking timeout + drain secs` invariant). SIGTERM
-  flips `/readyz` to `503` so the pod leaves the Service's endpoints and new work is declined, then
-  in-flight requests finish; past the deadline the proxy warns with the parked count and exits, so
-  only streams longer than the deadline are cut (client sees a reset). Parked requests always
-  resolve first — served, or their ordinary parking 503. Two-replica behaviour is now proven rather
-  than assumed: the control plane deduplicates concurrent wake triggers from both replicas into one
-  wake (both get 2xx, `wakeModel` runs once), each replica still fires exactly one trigger for its
-  own parked herd, parking limits stay per replica, and both replicas hold distinct presence leases
-  and acknowledge a routing propagation barrier.
-- **Scripted failure scenarios in both integration harnesses (#340).** Nothing in the suites killed
-  a dependency while the platform was working, so the M21 resilience fixes were proven by review
-  instead of by a test. The control-plane half
-  (`control-plane/src/__tests__/integration/failure-scenarios.integration.test.ts`, blocking
-  `integration` job) flushes the test keyspace and asserts the #328 guard on all three of its
-  surfaces (Postgres rows retained, one `mass-divergence` event, the `refused` counter) plus a
-  clean re-announce afterwards; strands a wake across a rebuilt service graph and asserts recovery
-  to terminal `ERROR` with the sibling still ACTIVE (the "reported, not swallowed" half of #303);
-  kills a worker mid-launch and asserts terminal `ERROR`, released capacity and a successful
-  retry; and races two wake triggers, asserting both 2xx (a lost CAS is the benign 202) while
-  exactly one wake executes (runner-side `/wake` count and the metric agree). The proxy half
-  (`proxy/tests/integration/test_failure_scenarios.rs`, `make test`) asserts a routing-state loss
-  fails inference with the clean `model_unavailable` 503 before the first load and after a
-  mid-flight disconnect, and recovers; a parked caller fast-fails with the error-state message; two
-  replicas on one cache each fire their own trigger and both herds resolve; and a killed replica
-  leaves the shared cache serving through the survivor. The harness gained the in-process
-  control-plane-loss seam (`rebuildHarnessGraph` over the same Redis/Postgres, never re-truncating),
-  the mock runner a wake counter and a hang knob (a wake parked on the socket models a restart
-  stranding it), the mock worker the `GET /runners/:runnerId` liveness probe (without it
-  reconciliation reaps a live sibling on a harness gap), and `TestProxy` readiness toggles plus a
-  replica-drop `shutdown()`.
-- **Alert rules, the metrics they needed, and a `promtool` gate (#341).** `deployment/monitoring/`
-  gains `prometheusrule.yaml` — 24 alerts in a `sardeenz.proxy` and a `sardeenz.control-plane`
-  group (scrape failure, Redis loss, stale routing map, open circuit breakers, wake failures and
-  fast-fails, parking saturation and every rejection reason, leader loss, reconciliation stalls and
-  step errors, stalled Redis-loss recovery, the ledger guard's refusals, offline workers, stuck
-  transitional states, kvcached pool pressure, slow wakes) — with every description linking one of
-  the operator runbook's fixed anchors, and every leader-only gauge read gated on
-  `sardeenz_control_plane_leader_is_leader`. The metrics those rules needed: the proxy's
-  `sardeenz_proxy_request_rejections_total{reason}` (a dedicated counter, so each 503 cause is
-  attributable without relabelling `sardeenz_proxy_requests_total`; the buffered-body budget gets
-  its own `ProxyError` variant with a byte-identical response), `sardeenz_proxy_redis_connected`,
-  `sardeenz_proxy_routing_map_sync_age_seconds` and the configured parking limits — the routing map
-  now also resyncs in full every 60 s off the presence heartbeat, so an idle cluster's age stays
-  bounded and a dropped pub/sub update heals; and the control plane's
-  `sardeenz_control_plane_pool_bytes{worker_id,device_index,state}` and
-  `sardeenz_control_plane_instance_state_age_seconds{state}`, with the same emit-and-remove
-  discipline as the device-memory series (`models_total`'s help text now says what it always
-  measured: instances, not logical models). A new `monitoring` CI job installs a pinned,
-  checksum-verified `promtool` (the gitleaks pattern) and runs `promtool check rules` over the
-  groups extracted by `tests/deployment/verify-prometheus-rules.mjs`, which resolves every metric an
-  expression names against `proxy/src`/`control-plane/src` (cluster-provided `up`/`kube_*` only on
-  an explicit allowlist), checks anchors against the runbook page and enforces the leader gate.
-  `deployment/README.md` documents the set, the add-an-alert recipe and the cluster-gated
-  user-workload-monitoring load test.
+- **Rebalancing notices can repeat once per leadership epoch of an episode (#468, ADR-045 amended).** The no-target warning and the advisory proposal notice are at most once per epoch — a lease flap between the tick's leader sample and the ledger's live write-authority check discards the dirty draft instead of publishing stale state, and the next epoch can re-announce the same episode once. Bounded to one extra notice per flap per episode; no state corrupted, no move duplicated. Intentional trade kept out of scope for a durable outbox; stated in `docs/usage/operations.md#known-behaviour-duplicate-notice-per-epoch` and ADR-045 Decision 6.
 
 ### Fixed
+
+- **Deterministic Models placement order (#484).** Workers (Pods) are now sorted alphabetically by `workerId` and GPUs within a worker by `deviceIndex`, so the Models placement panel no longer shuffles on every poll. Frontend-only fix in `ModelsPlacementPanel.tsx`; no API change.
+
+- **STARTING auto-heal via health poller (#486).** The leader reconciliation tick now re-polls any `STARTING` instance older than 30 s whose runner already reports `READY`/`BUSY` and promotes it to `ACTIVE` (adding the routing endpoint, releasing the reservation and marking startup logs). This closes the gap where a deploy-task's one-shot health poll missed the transition and left a healthy runner stuck until the 15-minute timeout fired a spurious "stuck in STARTING" `ERROR`.
+
+- **Publish cache-bypass guard (#461).** Static check ensuring both publish workflows carry `noCacheFilters: runtime` for the Debian service roles (`control-plane`, `dashboard`) so the ADR-048 security refresh re-runs on every publish. Fail-closed on new roles.
+
+- **Semver 7.8.6+ closes CVE-2026-137201 (#462).** `semver@7.7.4` via `fastify@5.12.8` updated to `7.8.6` in the shipped production tree, closing the MEDIUM fixable npm finding in both service images with no base digest change.
+
+- **jsdom 31.3.0 closes GHSA-wp8c-jm64-5g84 (#347).** `jsdom@25.0.1` pulled `parse5@7.3.0` (vulnerable `7.0.0–8.1.0`, `preprocessor#_processSurrogate` DoS on `low+low` surrogates, `CVSS 7.5`); bump to `31.3.0` (`parse5@8.1.1`) was the `30→31` semver-major chain. Test-only (`dashboard` `jsdom` env), no runtime surface — `npm audit` now `0 high / 0 critical`.
+
+- **Models Placement freshness (#448).** `GET /api/v1/cluster/memory` now reads worker memory directly from Redis at request time with correct holds provenance, so the dashboard panel reflects operator actions within ~1 s instead of waiting for the 30 s reconciliation tick. A missing or unparseable report preserves the existing served budget and never clears placement reservations. Throttle MODEL_* invalidations to avoid refetch storms on multi-instance operations.
+
+- **Measured-memory sampling no longer misattributes a concurrent start to the wrong weights (#471).** A model edit that lands while another request has already created a `PENDING` instance for a start now keeps the sampler honest: the new `launchWeightsPath` on `InstanceState` pins the instance to the pre-edit weights path, preferred by `sampleMemoryProfiles` with a live path-match guard, and a `PUT /api/v1/models/{name}` that would have silently reparented the in-flight launch is refused instead.
+
+- **A concurrent model edit no longer leaks the update claim (#471).** The `configurationUpdateInFlight` guard for `PUT /api/v1/models/{name}` now releases inside the same `try/finally` that runs the post-claim liveness checks, so a refusal that throws after the claim is taken cannot leave the claim held and block future edits or moves.
+
+- **The two Rebalancing tables no longer wrap identifiers or clip their headers (#430).** At 1440 px
+  a long model name or worker id used to break mid-hyphen while the squeezed columns ellipsized
+  their headers, and the reason text could end up one character per line. Identifiers now stay on
+  one line, the Footprint and Initiated-by headers keep the width of their label, the reason wraps
+  in a bounded block, and a table wider than its card scrolls instead of disappearing behind the
+  card's edge.
+
+- **The "Some GPUs are not monitored" notice no longer says those workers are never considered
+  (#430).** That was untrue with simulated telemetry enabled for development: the notice now says
+  their devices are watched only when the deployment turns simulated telemetry on, and still lists
+  the workers it is talking about.
+
+- **The Rebalancing recommendations table stacks a proposed row's actions (#446).** Apply and
+  Dismiss now sit in a column flex — Apply above Dismiss, centered in the cell and separated by a
+  small gap — instead of two inline siblings joined by a space, so a narrow Actions column no longer
+  wraps them onto touching lines that read as one malformed control. Layout only: same buttons, same
+  action cell, and every other status still renders no buttons.
+
+- **A transient leader refusal no longer reaches the operator on the two leader-gated rebalancing
+  mutations (#447, ADR-037 amendment).** The BFF gives the `not-leader` retry class its own budget
+  (`SARDEENZ_BFF_LEADER_RETRY_BUDGET_MS`, default 50 000 ms; still `max`-clamped against
+  `SARDEENZ_BFF_UPSTREAM_TIMEOUT_MS`) on apply and dismiss only, so the scheduled attempts at
+  0/2/7/17/37 s are admitted instead of stopping at 17 s, and when the schedule is spent or its
+  next delay no longer fits, a `not-leader` refusal gets one clamped final attempt
+  inside whatever budget remains (44 s with a full 5 s when the schedule ends at 37 s, ~4.75 s for a
+  refusal at 44.25 s), so the total wait never exceeds the leader budget (50 s by default) and each
+  attempt's ceiling is `max(50 ms, min(5 s, remaining − 1 s))`. The row stays pending for the whole
+  window; a refusal the loop still ends on (the budget spent, or a final attempt cut off by its own
+  ceiling) reaches the operator as an alert — a residual `503 NOT_LEADER` offers **Retry**, which
+  re-issues the same mutation, while a timeout surfaces as the timeout message with no Retry; a
+  lost race degrades to the existing `409 recommendation-not-proposed`
+  warning. Every other route and every other retry class keeps the 20 s upstream budget; the
+  proxy's wake client is unchanged (its 120 s parking budget already covers the window and needs
+  no final attempt).
+
+- **Dashboard progress bars draw a neutral track with a fill proportional to `value` (#444).**
+  The theme painted PatternFly's progress **track** — `.pf-v6-c-progress__bar`, the full-width
+  element — with the accent colour, while the fill (`.pf-v6-c-progress__indicator`) is painted in
+  the same accent, so every bar in the dashboard read as complete at 0 %: a runner import at 33 %
+  was indistinguishable from a finished one, and the worker GPU memory card looked 100 % used. The
+  track is now `--sdz-bar-free` and the fill `--sdz-accent`, set through PatternFly's own
+  `--pf-v6-c-progress__bar--BackgroundColor` / `--pf-v6-c-progress__indicator--BackgroundColor`
+  properties on `.pf-v6-c-progress` (a `:root` declaration would only be inherited and would lose
+  to PF's own rule on that element). One rule fixes all six bars — runner import, model upload,
+  model start, weights placement, pressured devices, GPU memory — in both themes, with no call-site
+  change.
+
+- **kvcached: every runner owns its pool, and the GPU card shows physical KV memory (ADR-047).**
+  Sardeenz pinned one kvcached segment name per GPU so that co-located runners "shared a pool".
+  kvcached's segment is one engine instance's control block, so two runners on one name overwrote
+  each other's usage figures, resized each other's pools (each instance treats the segment's total
+  as its own limit) and lost the segment when either stopped; the worker then relayed the first
+  runner's block, whose total is a virtual limit sized against the whole device (10.6 GiB of
+  "pool" on a 15 GiB T4 with 5.5 GiB free). Now the vLLM shim names its segment
+  `kvcached_vllm_GPU<indices>_p<management port>`, reports only its own pool
+  (`kvCache.scope: "runner"`, additive in `engine-runner.yaml`) and removes its segment after a
+  killed engine; the worker sums the runners' pools per device and bounds the sum by the device's
+  memory, so `kvCache.totalBytes` is the KV memory the pools hold plus what they can still grow
+  into (free memory less kvcached's 5% reserve) and `usedBytes/totalBytes` reaches 100% when
+  kvcached can map no further page. The dashboard's KVCache line reads
+  _used · preallocated · room to grow_ and never shows more room than the GPU has free. The four
+  `kvCache` fields are unchanged in `worker-agent.yaml` and `control-plane.yaml`; their
+  descriptions now say physical. **Behaviour to review:** the co-location headroom
+  (`SARDEENZ_COLOCATION_MAX_POOL_HEADROOM_PERCENT`) is now a percentage of the reachable pool, so
+  it admits less; with `SARDEENZ_POOL_PRESSURE_ENABLED=true` or rebalancing on, the pool ratio
+  now rises as the GPU fills and can trigger where it never could (both default off), and the
+  `SardeenzControlPlanePoolPressure` alert follows the same ratio. **Runner images must be
+  republished** for per-runner segments to take effect (re-run the co-tenancy gate first); older
+  images keep working, their shared segment counted once. Not yet verified on a GPU.
 
 - **The throughput chart names its model-less series.** `sum by (model)` turns every failed
   inference request into one `model=""` series (the proxy only sets the label on a successful
@@ -1504,6 +1698,99 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   leader overwrites it at promotion.
   Placement admission, eviction, and the documented meaning of available memory (capacity net of
   in-flight holds) are unchanged, and the API contract gains no field.
+
+- **The control-plane unit suite no longer flakes on the 10 001-entry weights-extract case (#427).**
+  That case builds an archive of 10 001 entries to prove the extractor's 10 000-entry bound, which
+  takes a few seconds on a loaded machine and used to hit Vitest's 5-second default during a
+  parallel `make test`; it now declares a 30-second timeout of its own. The test, its fixture, the
+  bound and its message are unchanged.
+
+- **A migration file whose version is missing below the highest recorded one is now applied (#428).**
+  The runner used to apply only versions above `schema_migrations`' maximum, so a database that had
+  recorded a later migration first — a shared development or test database that ran a feature
+  branch's file — skipped the lower file forever and created, in M29, a `settings` table without
+  `updated_by`. It now reads every recorded version, selects every file whose version is absent,
+  sorts numerically and applies each in its own transaction under the same advisory lock, warning
+  once per gap-filled file with the file name, its version and the highest recorded version. A
+  migration is now a `.sql` file whose name starts with its version and a hyphen (`NNN-slug.sql`): a `.sql` file without that prefix
+  (`012b-foo.sql`) was applied by accident under its leading digits (`parseInt('012b')` is `12`) and
+  is now ignored with a warning; a non-`.sql` file is ignored silently, as before. Two _pending_
+  files sharing a version stop startup with both names and the version before either runs, where a
+  pending duplicate used to fail on the `schema_migrations` primary key mid-transaction; a stray
+  second file for an already-recorded version stays inert, and recorded versions with no file stay
+  ignored. A gap fill runs an older file against a
+  newer schema, so migration files must be idempotent (`docs/usage/operations.md`, "Upgrade and
+  migration order").
+
+- **A request body the content-type parser rejects is answered as a client error (#426).** An empty
+  or malformed JSON body, a `__proto__`/`constructor`-poisoned body, a `Content-Length` mismatch and
+  an unsupported media type all fell through the global error handler to `500 INTERNAL_ERROR` with
+  an "Unhandled error" line, on every JSON route — including `POST /api/v1/models`, whose contract
+  already promised a `400`. The handler now answers the parser's own 4xx status in the project
+  envelope: `400`, or `415` for a media type no parser accepts, with the parser's fixed message in
+  `error`, `code: INVALID_REQUEST` and no `details`, logged at `warn` under the request id.
+  `POST /api/v1/model-imports` keeps its own `400 IMPORT_DOCUMENT_INVALID`/`too-large` for an
+  over-size document; the parser's 500s (`FST_ERR_CTP_INVALID_PARSE_TYPE`,
+  `FST_ERR_CTP_INVALID_HANDLER`) still reach the "Unhandled error" branch. `ErrorResponse`'s
+  contract description records the rule and the import exception.
+
+- **The Models placement panel lists a model only on the GPU that holds it.** GpuCard appended
+  every worker model without measured bytes on _that_ device as a 0-byte action row, so a
+  multi-GPU worker repeated each model on every GPU card — GPU 1 showed the models placed on
+  GPU 0, each at 0 B. Rows (and the bar/legend behind them) now share one ownership predicate
+  with `attributeModelsToDevice`: a model appears only on the devices its `deviceIndices` name,
+  with the single-device fallback unchanged; an instance with no attribution on a multi-device
+  worker is listed once at worker level as "Placement unknown" instead of on every card. An
+  empty GPU now renders only its Free legend (and Other when the device reports unattributed
+  usage), and 0-byte rows keep their model's assigned color instead of an unstyled dot.
+
+- **The Models placement compact view shows one line per GPU instead of one worker-wide bar.**
+  The single aggregate bar could not show which GPU held which model. The compact view now keeps
+  a per-worker header (status, worker link, GPU/model/VRAM summary, aggregate actions) and adds one
+  line per device with that device's own inline bar, tooltip and measured used/total — the same
+  per-device attribution as the card view, so an empty GPU renders just its Free bar. The
+  worker-level bar builder and its tests are gone with the aggregate row.
+
+- **A worker-agent change now republishes the worker image.** The per-merge `publish-images.yml`
+  impact map watched `containers/worker/**` and `containers/worker-base/**` only, while the worker
+  image compiles `runners/dev-worker/**` against `packages/types` and the root npm/tsconfig files.
+  The #437 worker commits (the runner pod-log mirror and `GET /runners/by-instance/{id}/runtime-logs`)
+  therefore produced no worker tag: the merge published only the dashboard and control plane, so
+  existing worker pods kept the old agent — runner output stayed out of `oc logs` and the dashboard's
+  Live logs reached a worker route that did not exist. Those paths now map to the worker image.
+
+- **The Playground keeps a chat pane open while its model wakes (#465).** Open sessions are now
+  reconciled against every model the control plane reports instead of only the chattable ones, so
+  a wake (which passes through `STARTING`) no longer closes the pane and cancels the reply mid
+  flight, and a reload during a wake restores the pane. A pane whose model is present but cannot
+  answer now says so — "(starting…)", "(stopping…)", "(stopped — no response possible)",
+  "(error — see the model's page)" — and disables Send while staying stoppable; the sidebar still
+  offers only `ACTIVE`/`SLEEPING` models, and a pane still closes when its model is deleted.
+- **The rebalancer stops repeating itself, and a dismissal stays a dismissal (#429).** A refused
+  automatic start now backs off per episode instead of retrying every tick — 30 s doubling to a
+  15 min cap, so at most 8 attempts and 8 `system:rebalancer` audit lines in the first hour against
+  120 before — and the administrator gets one `Automatic move refused` warning per episode instead
+  of none (it is raised only for a backoff that reached the shared ledger, and a successful start
+  restarts the retry delay — re-arming the notice if it had not been announced yet); the backoff
+  rides the shared episode, so a promoted leader does not reset it, and a ledger written before the
+  episode marker existed keeps an existing dismissal in force on upgrade instead of proposing again.
+  Step 5 no longer reuses a step-4 decision: a `no-target` computed under an exclusion the same tick
+  lifted is not reused, so there is no false "no model could be relocated" warning, no false
+  `no_target` count, and no burnt once-per-episode notice, at the cost of one `policy.decide` per
+  open episode per tick (two when step 4 expired that episode's proposal). A frozen tick (settings
+  store unreachable) no longer announces or publishes a breaker transition and no longer consumes
+  it: the edge is announced on the first non-frozen tick by a leader that evaluated the previous
+  state before the freeze, and both the breaker and pressured-devices gauges hold their last
+  evaluated value across it (a leadership change during the freeze resets both until the first
+  non-frozen tick). A settings outage logs `Settings store unreachable` once at onset and
+  `Settings store reachable again` once at recovery per read path (the API and the tick are tracked
+  separately, by design) instead of two lines per tick.
+  `DISMISSED` is terminal: the record keeps its status, is counted once as `dismissed` and never as
+  `expired`, and the suppression it stands for is an internal marker on the shared episode, so it
+  ends exactly when that episode closes (and `off` ends it by closing the episodes).
+  [ADR-045](docs/architecture/adrs/adr-045-pressure-driven-automatic-moves.md) is amended in place:
+  decision 6 gains the refusal backoff and its notice, decision 7's dismissal lifetime is rewritten
+  and its frozen clause gains the deferred breaker edge.
 
 ### Security
 
@@ -2188,24 +2475,26 @@ sardeenz-control-plane-serving-cert` and `appProtocol: https`, and the pod mount
   worker's wait, and ADR-031 §3 carries the pointer to ADR-041 §8, which supersedes its
   pre-#371 data-store text.
 
-### Fixed
-
-- **The Models placement panel lists a model only on the GPU that holds it.** GpuCard appended
-  every worker model without measured bytes on _that_ device as a 0-byte action row, so a
-  multi-GPU worker repeated each model on every GPU card — GPU 1 showed the models placed on
-  GPU 0, each at 0 B. Rows (and the bar/legend behind them) now share one ownership predicate
-  with `attributeModelsToDevice`: a model appears only on the devices its `deviceIndices` name,
-  with the single-device fallback unchanged; an instance with no attribution on a multi-device
-  worker is listed once at worker level as "Placement unknown" instead of on every card. An
-  empty GPU now renders only its Free legend (and Other when the device reports unattributed
-  usage), and 0-byte rows keep their model's assigned color instead of an unstyled dot.
-
-- **The Models placement compact view shows one line per GPU instead of one worker-wide bar.**
-  The single aggregate bar could not show which GPU held which model. The compact view now keeps
-  a per-worker header (status, worker link, GPU/model/VRAM summary, aggregate actions) and adds one
-  line per device with that device's own inline bar, tooltip and measured used/total — the same
-  per-device attribution as the card view, so an empty GPU renders just its Free bar. The
-  worker-level bar builder and its tests are gone with the aggregate row.
+- **Both service images apply Debian security updates when they are built (#454).** The
+  `sardeenz-control-plane` and `sardeenz-dashboard` images now run one `apt-get upgrade` in their
+  `runtime` stage, as root and before their `USER`, against the `bookworm-security` suite the pinned
+  `node:22-slim` base already configures — the baseline inventory carried **51 fixable findings per
+  image** (16 HIGH / 25 MEDIUM / 10 LOW) on five package families the archive already fixes, which a
+  base bump cannot deliver (the M30 bump moved no package version), so the next published
+  inventories are expected to read 0 fixable rows. The base digest is unchanged; the upgrade passes
+  `--force-confdef --force-confold` with an inline `DEBIAN_FRONTEND=noninteractive`
+  because the move set carries conffiles and debconf postinsts, chains with `&&` only, and purges the
+  apt cache and lists. `apt-get update --error-on=any` keeps the refresh fail-closed: a partial index
+  fetch would otherwise only warn and the upgrade would run on stale lists. Never `dist-upgrade`.
+  [ADR-048](docs/architecture/adrs/adr-048-build-time-security-updates.md) amends ADR-030's
+  provenance statement: the digest pins the base, the published digest records the package set that
+  shipped. `tests/container-images/verify-runtime-packaging.mjs` asserts the refresh idiom — inline
+  frontend, both dpkg options, upgrade before any install, before the effective `USER` — with two
+  positive and eight negative fixtures. Both publish workflows pass `no-cache-filters: runtime` for
+  the two service roles, so every publish re-runs the `runtime` stage — the apt transaction and the
+  instructions after it, with the earlier stages cached — instead of being served from the layer
+  cache. ADR-048 also amends ADR-030 beyond its text: decision 1 pinned the `FROM` digests and was
+  silent on build inputs, and the Non-goals line left base-refresh automation to Dependabot.
 
 ## [0.2.1] - 2026-10-29
 

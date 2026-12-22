@@ -3,7 +3,7 @@ import { describe, it, expect, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { ModelLifecycleState, WorkerStatus } from '@sardeenz/types';
 import { registerClusterRoutes } from '../cluster.js';
-import type { RouteDeps } from '../deps.js';
+
 
 const worker = {
   workerId: 'w1',
@@ -53,7 +53,32 @@ function buildApp(opts: {
       ),
     },
     modelRepository: { findAll: vi.fn(() => Promise.resolve(opts.records ?? [])) },
-  } as unknown as RouteDeps;
+  } as unknown as import('../deps.js').RouteDeps;
+
+  {
+    const candidate = deps.memoryBudget as unknown as object;
+    if (!('getFreshBudgetsForResponse' in candidate)) {
+      const pool = deps.workerPool as unknown as { getAllWorkers: () => Array<{ workerId: string }> };
+      const budgetDeps = deps.memoryBudget as unknown as {
+        getWorkerBudget(id: string): unknown;
+        getClusterSummary(): { totalBytes: number; usedBytes: number; availableBytes: number };
+      };
+      const syntheticDeps = { pool, budgetDeps };
+      const makeSyntheticBudgets = (): Map<string, unknown> => {
+        const m = new Map<string, unknown>();
+        for (const w of syntheticDeps.pool.getAllWorkers()) {
+          const b = syntheticDeps.budgetDeps.getWorkerBudget(w.workerId);
+          if (b) m.set(w.workerId, b);
+        }
+        return m;
+      };
+      (candidate as { getFreshBudgetsForResponse: unknown }).getFreshBudgetsForResponse = vi.fn(() => {
+        const budgets = makeSyntheticBudgets();
+        const summary = syntheticDeps.budgetDeps.getClusterSummary();
+        return Promise.resolve({ budgets, summary });
+      });
+    }
+  }
 
   const app = Fastify({ logger: false });
   app.setErrorHandler((error: Error & { statusCode?: number; code?: string }, _req, reply) => {
@@ -459,5 +484,82 @@ describe('GET /api/v1/cluster/memory — memorySource (#419)', () => {
 
   it('omits memorySource when the worker has no budget', async () => {
     expect('memorySource' in (await firstWorker())).toBe(false);
+  });
+});
+
+describe('GET /api/v1/cluster/memory — fresh read (#448)', () => {
+  it('surfaces the fresh budgets helper output over in-process budgets', async () => {
+    const freshWorkerId = 'w1';
+    const freshDevice = {
+      deviceIndex: 0,
+      deviceType: 'CUDA',
+      totalBytes: 16 * 1024 ** 3,
+      usedBytes: 10 * 1024 ** 3,
+      availableBytes: 6 * 1024 ** 3,
+    };
+    const staleBudget = {
+      workerId: freshWorkerId,
+      devices: [
+        {
+          deviceIndex: 0,
+          deviceType: 'CUDA',
+          totalBytes: 16 * 1024 ** 3,
+          usedBytes: 1 * 1024 ** 3,
+          availableBytes: 15 * 1024 ** 3,
+        },
+      ],
+      lastReportAt: new Date().toISOString(),
+      stale: false,
+      instanceMeasurements: [],
+    };
+    const freshBudget = {
+      workerId: freshWorkerId,
+      devices: [freshDevice],
+      lastReportAt: new Date().toISOString(),
+      stale: false,
+      instanceMeasurements: [] as unknown[],
+    };
+    const freshSummary = {
+      totalBytes: freshDevice.totalBytes,
+      usedBytes: freshDevice.usedBytes,
+      availableBytes: freshDevice.availableBytes,
+    };
+
+    const getFreshBudgetsForResponse = vi.fn(() => Promise.resolve({
+      budgets: new Map([[freshWorkerId, freshBudget]]),
+      summary: freshSummary
+    }));
+    const getWorkerBudget = vi.fn(() => staleBudget);
+    const getClusterSummary = vi.fn(() => ({
+      totalBytes: 16 * 1024 ** 3,
+      usedBytes: 1 * 1024 ** 3,
+      availableBytes: 15 * 1024 ** 3,
+    }));
+
+    const deps = {
+      leaderElection: { isLeader: true },
+      workerPool: {
+        getAllWorkers: vi.fn(() => [
+          { workerId: freshWorkerId, status: WorkerStatus.ONLINE, devices: [{ deviceIndex: 0, deviceType: 'CUDA', memoryTotalBytes: 16 * 1024 ** 3 }] },
+        ]),
+      },
+      lifecycle: { getAllInstances: vi.fn(() => Promise.resolve([])) },
+      memoryBudget: { getWorkerBudget, getClusterSummary, getFreshBudgetsForResponse },
+      modelRepository: { findAll: vi.fn(() => Promise.resolve([])) },
+    } as unknown as import('../deps.js').RouteDeps;
+    const app = Fastify({ logger: false });
+    app.setErrorHandler((error: Error & { statusCode?: number; code?: string }, _req, reply) => reply.code(error.statusCode ?? 500).send({ error: error.message, code: error.code }));
+    registerClusterRoutes(app, deps);
+
+    const res = await app.inject({ method: 'GET', url: '/api/v1/cluster/memory' });
+    expect(res.statusCode).toBe(200);
+    const body = res.json<{ summary: { usedBytes: number }; workers: Array<{ devices: Array<{ memoryUsedBytes: number }> }> }>();
+    // Fresh figure must win over stale one.
+    expect(body.summary.usedBytes).toBe(freshSummary.usedBytes);
+    expect(body.workers[0]?.devices[0]?.memoryUsedBytes).toBe(freshDevice.usedBytes);
+    expect(getFreshBudgetsForResponse).toHaveBeenCalledOnce();
+    // Route must not fall back to in-process helpers for workers in the fresh map.
+    expect(getWorkerBudget).not.toHaveBeenCalled();
+    expect(getClusterSummary).not.toHaveBeenCalled();
   });
 });

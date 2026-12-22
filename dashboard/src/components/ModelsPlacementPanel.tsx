@@ -669,6 +669,8 @@ function GpuCard({
         KVCache mini-bar (issue #165, v1 parity): renders when the worker reports a kvcached
         pool for this device (DeviceInfo.kvCache) and the worker has models — otherwise omitted
         entirely, exactly like the device stats above (absent means absent, not an empty bar).
+        All three figures are physical memory: used and preallocated pages are already inside
+        the VRAM bar above, and "room to grow" is bounded by this GPU's free memory.
       */}
       {kvcache && (
         <div
@@ -685,10 +687,13 @@ function GpuCard({
               marginBottom: '2px',
             }}
           >
-            {t('overview.modelsPlacement.gpu.kvCacheLine', {
-              used: formatBytes(kvcache.usedBytes),
-              total: formatBytes(kvcache.totalBytes),
-            })}
+            <span title={t('overview.modelsPlacement.gpu.kvCacheHint')}>
+              {t('overview.modelsPlacement.gpu.kvCacheLine', {
+                used: formatBytes(kvcache.usedBytes),
+                prealloc: formatBytes(kvcache.preallocBytes),
+                free: formatBytes(kvcache.freeBytes),
+              })}
+            </span>
           </div>
           <StackedBar segments={kvcache.segments} height={12} cornerRadius={3} />
         </div>
@@ -719,6 +724,10 @@ function WorkerCard({
   const { usedPercent } = summarizeWorkerVram(worker.devices);
   const statusColor = status ? getWorkerStatusColor(status) : undefined;
   const statusLabel = status ? status.charAt(0) + status.slice(1).toLowerCase() : null;
+  const sortedDevices = useMemo(
+    () => [...worker.devices].sort((a, b) => a.deviceIndex - b.deviceIndex),
+    [worker.devices],
+  );
 
   // Instances no device can claim (no `deviceIndices` once another model carries attribution, or
   // on a multi-device worker) are listed once at worker level — never copied onto every GPU card,
@@ -795,21 +804,21 @@ function WorkerCard({
           borderRadius: '0 0 var(--sdz-radius-inset) var(--sdz-radius-inset)',
           display: 'grid',
           gridTemplateColumns:
-            worker.devices.length === 1 ? '1fr' : 'repeat(auto-fit, minmax(300px, 1fr))',
+            sortedDevices.length === 1 ? '1fr' : 'repeat(auto-fit, minmax(300px, 1fr))',
           gap: 'var(--pf-t--global--spacer--sm)',
         }}
       >
-        {worker.devices.map((device) => (
+        {sortedDevices.map((device) => (
           <GpuCard
             key={device.deviceIndex}
             device={device}
-            workerDeviceCount={worker.devices.length}
+            workerDeviceCount={sortedDevices.length}
             models={worker.models}
             onMove={(source) => onMove({ ...source, workerId: worker.workerId })}
             canMove={canMove}
           />
         ))}
-        {worker.devices.length === 0 && (
+        {sortedDevices.length === 0 && (
           <span
             style={{
               fontSize: 'var(--pf-t--global--font--size--xs)',
@@ -1022,6 +1031,10 @@ function WorkerRow({
   const stopInstance = useDeleteInstance();
   const [openMenu, setOpenMenu] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const sortedDevices = useMemo(
+    () => [...worker.devices].sort((a, b) => a.deviceIndex - b.deviceIndex),
+    [worker.devices],
+  );
 
   const modelRows = worker.models ?? [];
   const modelCount = modelRows.length;
@@ -1155,12 +1168,12 @@ function WorkerRow({
           </DropdownList>
         </Dropdown>
       </div>
-      {worker.devices.map((device) => (
+      {sortedDevices.map((device) => (
         <DeviceCompactRow
           key={device.deviceIndex}
           workerId={worker.workerId}
           device={device}
-          workerDeviceCount={worker.devices.length}
+          workerDeviceCount={sortedDevices.length}
           models={worker.models}
           colorFor={colorFor}
         />
@@ -1217,6 +1230,11 @@ export function ModelsPlacementPanel({ fullViewTo }: { fullViewTo?: string } = {
       // storage unavailable (private mode, SSR) — session-only choice is fine
     }
   };
+
+  const sortedWorkers = useMemo(
+    () => [...(memory?.workers ?? [])].sort((a, b) => a.workerId.localeCompare(b.workerId)),
+    [memory],
+  );
 
   const totals = useMemo(() => {
     const allDevices = (memory?.workers ?? []).flatMap((w) => w.devices);
@@ -1359,7 +1377,7 @@ export function ModelsPlacementPanel({ fullViewTo }: { fullViewTo?: string } = {
                   alignItems: 'start',
                 }}
               >
-                {memory.workers.map((worker) => (
+                {sortedWorkers.map((worker) => (
                   <WorkerCard
                     key={worker.workerId}
                     worker={worker}
@@ -1371,7 +1389,7 @@ export function ModelsPlacementPanel({ fullViewTo }: { fullViewTo?: string } = {
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column' }}>
-                {memory.workers.map((worker) => (
+                {sortedWorkers.map((worker) => (
                   <WorkerRow
                     key={worker.workerId}
                     worker={worker}

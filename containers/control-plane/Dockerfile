@@ -1,4 +1,4 @@
-FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS base
+FROM node:22-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS base
 
 WORKDIR /app
 
@@ -66,7 +66,14 @@ RUN rm -rf /usr/local/lib/node_modules/npm \
 # bump deliberately, and update APPTAINER_DEB_SHA256 to match (sha256 of the .deb release asset).
 ARG APPTAINER_VERSION=1.3.6
 ARG APPTAINER_DEB_SHA256=2723b2928cfc30edf687723c49556ec4e013f0bf7cdb43a5a76bca7bd3c70792
-RUN apt-get update && \
+# Debian security updates (ADR-048): the pinned base tracks bookworm main, which is frozen; every
+# fixable finding these images carry is published in bookworm-security, which the base's
+# debian.sources already lists. Applied first, so the installs below never re-version a package this
+# layer just moved. DEBIAN_FRONTEND is inline: an ENV would persist into the service image. Never
+# dist-upgrade; --no-install-recommends shapes new dependencies, not the move set.
+RUN apt-get update --error-on=any && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold && \
     apt-get install -y --no-install-recommends ca-certificates wget && \
     wget -q "https://github.com/apptainer/apptainer/releases/download/v${APPTAINER_VERSION}/apptainer_${APPTAINER_VERSION}_amd64.deb" -O /tmp/apptainer.deb && \
     echo "${APPTAINER_DEB_SHA256}  /tmp/apptainer.deb" | sha256sum -c - && \

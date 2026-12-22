@@ -29,6 +29,7 @@ const mockConfig: Config = {
   inferenceUrl: 'http://inference.test',
   maxConcurrentInferenceRequestsPerUser: 4,
   upstreamTimeoutMs: 15_000,
+  leaderRetryBudgetMs: 50_000,
   authMode: 'none',
   adminUsername: 'admin',
   adminPassword: '',

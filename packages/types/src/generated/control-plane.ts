@@ -167,6 +167,43 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/models/{modelName}/instances/{instanceId}/runtime-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Follow one running instance's live runtime output
+         * @description Server-Sent Events (SSE) relay of the worker's
+         *     `GET /runners/by-instance/{instanceId}/runtime-logs`: what the instance's
+         *     runner prints **after** startup (engine request errors, tracebacks,
+         *     out-of-memory messages), replayed from the worker's bounded per-runner
+         *     buffer and then followed live. Opened on demand by the dashboard's live
+         *     log view; the worker connection exists only while a caller holds this
+         *     stream, and is closed when the caller disconnects. Any replica serves it.
+         *
+         *     Unlike the startup-log routes, nothing here is persisted, and the stream
+         *     does not end at startup: it ends when the runner stops.
+         *
+         *     Event frames (passed through verbatim from the worker):
+         *     - `log` — one runtime line; `data` is a `RunnerLogLine` JSON object.
+         *     - `end` — the runner stopped or exited; the stream will close.
+         *
+         *     Runtime output can contain request content (prompt fragments, paths)
+         *     depending on the engine's log level; the dashboard restricts the view to
+         *     admin roles.
+         */
+        get: operations["streamInstanceRuntimeLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/models/{modelName}/sleep": {
         parameters: {
             query?: never;
@@ -712,8 +749,9 @@ export type paths = {
         put?: never;
         /**
          * Dismiss a proposed recommendation (leader only)
-         * @description Marks a `PROPOSED` record `DISMISSED`. A dismissal suppresses new proposals for that
-         *     device until its pressure episode closes. Audited with the asserted actor.
+         * @description Marks a `PROPOSED` record `DISMISSED` (`dismissedBy` = that actor). A dismissal suppresses
+         *     new proposals for that device until its pressure episode closes. Audited with the asserted
+         *     actor.
          *
          *     Leader-only: a `503 NOT_LEADER` is thrown before any work and the request is safe
          *     to retry (ADR-037). The id is validated before any ledger read.
@@ -953,6 +991,32 @@ export type paths = {
          *     feature, or a hand-edited sidecar), never a platform error.
          */
         get: operations["getWeightsProvenance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/memory-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lookup the best measured memory profile for a weights location
+         * @description Returns the stored NVML-measured device footprint for a weights location — the
+         *     highest-peak row keyed by that normalized `weightsPath` (ADR-027/047 runner-scope
+         *     only, never a "reserved" figure). An indicator only: it has no meaning once the
+         *     model is loaded, and is not a reservation.
+         *
+         *     Any replica serves it directly from Postgres (no leader gate). The hint the
+         *     dashboard shows comes from this endpoint; it shares no holds or budget path.
+         */
+        get: operations["getMemoryProfile"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1786,9 +1850,12 @@ export type components = {
             /** @description GPU temperature in °C at report time. Absent when unavailable. */
             temperatureC?: number;
             /**
-             * @description Measured state of the kvcached elastic KV-cache pool on this
-             *     device (prealloc/used/free breakdown), relayed from the worker's
-             *     memory report. Since Phase 5 (#276), the placement pipeline's
+             * @description State of the kvcached elastic KV-cache pools on this device, in
+             *     physical memory (prealloc/used/free breakdown), relayed from the
+             *     worker's memory report: the sum over the runners on the device,
+             *     bounded by the device's measured memory, so `totalBytes` is the KV
+             *     capacity the pools can reach — not a reserved or virtual figure.
+             *     Since Phase 5 (#276), the placement pipeline's
              *     elastic co-location branch reads `freeBytes`/`preallocBytes` as
              *     bounded headroom (see `allowCoLocation` on
              *     ModelDeploymentRequest); every other consumer — and all
@@ -1799,8 +1866,10 @@ export type components = {
             kvCache?: {
                 /**
                  * Format: int64
-                 * @description Pool's reserved virtual capacity in bytes (the pool's initial
-                 *     limit; it does not change as the pool elastically resizes).
+                 * @description KV capacity the device's pools can reach, in bytes:
+                 *     `usedBytes + preallocBytes + freeBytes`. It moves with the
+                 *     device's memory use, and `usedBytes / totalBytes` reaches 1 when
+                 *     kvcached can map no further page.
                  */
                 totalBytes: number;
                 /**
@@ -1817,8 +1886,9 @@ export type components = {
                 preallocBytes: number;
                 /**
                  * Format: int64
-                 * @description Virtual capacity not yet backed by physical memory
-                 *     (`totalBytes - usedBytes - preallocBytes`).
+                 * @description KV memory the pools can still grow into: the smaller of their
+                 *     remaining limits and the device's free memory less kvcached's
+                 *     reserve (5% of the device total).
                  */
                 freeBytes: number;
             };
@@ -2084,6 +2154,14 @@ export type components = {
              *     Absent until the move starts.
              */
             initiatedBy?: string;
+            /**
+             * @description Who dismissed the recommendation: the asserted actor of the dismiss request
+             *     (ADR-035), never a value taken from a request body — the route has no body.
+             *     A dismiss with no usable asserted actor records `service` (see `ActorHeader`).
+             *     Absent unless the record is `DISMISSED`, and absent on records dismissed
+             *     before this field existed.
+             */
+            dismissedBy?: string;
             /** @description The replacement instance created by the move. Absent until the move starts. */
             replacementInstanceId?: string;
             /** @description Why the move failed. Present only with status `FAILED`. */
@@ -2515,6 +2593,39 @@ export type components = {
             entries: components["schemas"]["WeightsEntry"][];
         };
         /**
+         * @description A measured NVML device footprint keyed by a normalized weights location. An
+         *     indicator only: it has no meaning once the model is loaded, and is not a
+         *     reservation. The row is runner-scope only (ADR-027/ADR-047), `source` is
+         *     always `nvml`, and `peakBytes` is monotonic within one qualifier set.
+         */
+        MemoryProfile: {
+            /** @description Normalized absolute path to the weights location that was measured. */
+            weightsPath: string;
+            runnerType: string;
+            engineArgs: string[];
+            tensorParallel: number;
+            deviceType: string;
+            deviceCount: number;
+            /**
+             * Format: int64
+             * @description First ACTIVE sample's bytes (weights + preallocated KV + overhead), nullable when absent.
+             */
+            loadedBytes?: number | null;
+            /**
+             * Format: int64
+             * @description Highest attributed bytes across ACTIVE samples for this qualifier set.
+             */
+            peakBytes: number;
+            samples: number;
+            /** Format: date-time */
+            measuredAt: string;
+            /** @enum {string} */
+            source: MemoryProfileSource;
+        };
+        MemoryProfileResponse: {
+            profile: components["schemas"]["MemoryProfile"] | null;
+        };
+        /**
          * @description An event emitted on the SSE stream. The `type` field determines
          *     which data fields are populated.
          */
@@ -2561,7 +2672,8 @@ export type components = {
         };
         /**
          * @description A single captured line of runner output, streamed as the `data` of a
-         *     `log` SSE frame from `GET /api/v1/models/{modelName}/logs`. Mirrors the
+         *     `log` SSE frame from `GET /api/v1/models/{modelName}/logs` (and the
+         *     instance startup-log and runtime-log streams). Mirrors the
          *     worker-agent `RunnerLogLine` schema (the control plane proxies these
          *     frames through verbatim).
          */
@@ -2646,7 +2758,19 @@ export type components = {
          * @enum {string}
          */
         ConflictReason: ConflictReason;
-        /** @description Error response returned by any endpoint on failure. */
+        /**
+         * @description Error response returned by any endpoint on failure.
+         *
+         *     A request body rejected by the content-type parser answers that parser's own 4xx status with
+         *     `code: INVALID_REQUEST`: `400` for an empty or malformed JSON body, a
+         *     `__proto__`/`constructor`-poisoned body or a `Content-Length` mismatch, and `415` for an
+         *     unsupported media type, carrying the parser's fixed message in `error`; a body the parser
+         *     rejects for exceeding the transport limit answers `413` with the platform's own
+         *     `Request body too large`. These
+         *     replies carry no `details`. One exception predates this rule: an over-size document
+         *     submitted to `POST /api/v1/model-imports` answers that operation's own `400` with
+         *     `code: IMPORT_DOCUMENT_INVALID` and `details.reason: too-large`, not the transport `413`.
+         */
         ErrorResponse: {
             /** @description Human-readable error message. */
             error: string;
@@ -3219,6 +3343,80 @@ export interface operations {
             };
             /** @description No startup-log session exists for this model and instance */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    streamInstanceRuntimeLogs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The model name (routing key) */
+                modelName: string;
+                /** @description The instance whose runner output to follow */
+                instanceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description SSE runtime log stream */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["RunnerLogLine"];
+                };
+            };
+            /** @description Invalid model name or instance id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description The model or instance does not exist (`code: MODEL_NOT_FOUND`), or the
+             *     instance has no launching or running runner on its worker
+             *     (`code: RUNNER_UNAVAILABLE`: not placed, stopped, or its launch failed).
+             */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal control plane error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The instance's worker could not be reached or answered an error (`code: RUNNER_UNAVAILABLE`) */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5296,6 +5494,60 @@ export interface operations {
             };
         };
     };
+    getMemoryProfile: {
+        parameters: {
+            query: {
+                /**
+                 * @description Absolute path to a weights directory. Must be a single non-empty string
+                 *     inside the configured weights root — same containment rule as the deploy
+                 *     `modelPath`.
+                 */
+                weightsPath: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Best profile for this weights location, or null when none is stored */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryProfileResponse"];
+                };
+            };
+            /** @description The `weightsPath` is missing, repeated, or escapes the weights root */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Missing or invalid API token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal control plane error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     listNotifications: {
         parameters: {
             query?: {
@@ -5716,6 +5968,9 @@ export enum WeightsManifestHintsFormat {
     onnx = "onnx",
     other = "other",
     none = "none"
+}
+export enum MemoryProfileSource {
+    nvml = "nvml"
 }
 export enum RebalanceStateChangedReason {
     mode_changed = "mode-changed",

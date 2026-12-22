@@ -77,7 +77,7 @@ connect to whatever host ports you configured.
 >
 > The weights placement write routes need their own token even under the escape hatch: with
 > `SARDEENZ_WEIGHTS_API_TOKEN` blank the control plane starts but every placement answers `503
-> PLACEMENT_FAILED`, so set a value (e.g. `dev-weights-token`) on the control plane **and** the BFF
+PLACEMENT_FAILED`, so set a value (e.g. `dev-weights-token`) on the control plane **and** the BFF
 > to exercise placement locally. Two knobs bound a job:
 > `SARDEENZ_WEIGHTS_PLACEMENT_TIMEOUT_SECS` (default 3600) and the optional
 > `SARDEENZ_WEIGHTS_MAX_UNCOMPRESSED_BYTES` (default: 4x the layer's declared size).
@@ -99,7 +99,59 @@ connect to whatever host ports you configured.
 > in `deployment/**`. A simulated figure is the worker's own allocation ledger, and with the flag on
 > it can move a model.
 
+## GPU-less simulation (stub vs sim)
+
+The dev worker has three modes (``SARDEENZ_WORKER_MODE``):
+
+- **stub** (default) — in-process Fastify stub, no external binary, canned inference.
+- **sim** — stub for management (health/sleep/wake/progress/memory) plus
+  ``llm-d-inference-sim`` for inference. No GPU required.
+- **apptainer** — real engine SIF via Apptainer (requires GPU + SIF).
+
+### Sim prerequisites
+
+Build the simulator (Go) or pull the image:
+
+```bash
+go install github.com/llm-d/llm-d-inference-sim@latest
+# or
+podman pull ghcr.io/llm-d/llm-d-inference-sim:v0.9.0
+podman run --rm ghcr.io/llm-d/llm-d-inference-sim:v0.9.0 --help
+```
+
+### Sim configuration
+
+```bash
+# .env
+SARDEENZ_WORKER_MODE=sim
+SARDEENZ_INFERENCE_SIM_BIN=llm-d-inference-sim
+SARDEENZ_INFERENCE_SIM_ARGS=--mode=random,--time-to-first-token=300ms
+SARDEENZ_WEIGHTS_DIR=/home/you/sardeenz/weights   # must be absolute
+```
+
+``SARDEENZ_WEIGHTS_DIR`` must be absolute (lexical containment check is unchanged).
+``SARDEENZ_INFERENCE_SIM_ARGS`` is a comma/space split list; a value that itself contains a
+comma splits into two args (e.g. ``--failure-types=timeout,rate_limit`` becomes
+``--failure-types=timeout`` and ``rate_limit``). A JSON-array form is planned as follow-up.
+
+### Port split
+
+```
+control plane  --->  stub:port        (health / sleep / wake / progress)
+proxy          --->  sim:enginePort   (/openai/v1/* inference)
+```
+
+The worker allocates a 4-port block per runner; ``sim`` uses ``port`` for management and
+``enginePort`` for inference. ``grpcPort``/``metricsPort`` are reserved but unused in v1
+(sim gRPC if any sits on ``enginePort``; stub ``/metrics`` stays the scrape target).
+
+### Limitations
+
+Sleep/wake stays Sardeenz-level (sim ``/sleep`` unused); metrics are stub-fabricated;
+gRPC is not separately served. The host binary is the only distribution (no SIF).
+
 ## Project Structure
+
 
 The monorepo uses npm workspaces for TypeScript and a Cargo workspace for Rust:
 
@@ -487,9 +539,11 @@ Dev servers running on the host write their output to the `logs/` directory in t
 
 `logs/` is excluded from ESLint (`.eslintrc`-style global `ignores` in `eslint.config.js` — ESLint 9 does
 not read `.gitignore`, so `eslint .` would otherwise lint throwaway verification scripts parked
-there) and from Prettier (`.prettierignore`). TypeScript and Vitest cannot see it at all: `tsc
---build` is reference-scoped to each project's `include`, and the root `vitest.config.ts` lists only
-workspace projects. Scratch files in `logs/` therefore never affect `make lint`, `make format` or
+there) and from Prettier (`.prettierignore`); the local Python virtualenv (`.venv/`, created with
+`python3 -m venv .venv` and filled by `make test-python-deps`) carries the same `ignores` entry, so
+its vendored JavaScript never reaches `make lint`. TypeScript and Vitest cannot see either directory at all: `tsc --build` is
+reference-scoped to each project's `include`, and the root `vitest.config.ts` lists only workspace
+projects. Scratch files in `logs/` therefore never affect `make lint`, `make format` or
 `make format-check`.
 
 Parallel sessions coordinate through the same directory — CPU lock, shared test database and a

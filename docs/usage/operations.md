@@ -29,6 +29,20 @@ against the same database by design: one waits on the lock, then finds `schema_m
 and applies nothing. Each file runs in its own transaction; a failing file rolls back and the
 process exits instead of serving on a half-migrated schema.
 
+A database that is missing a version **below** its highest recorded one — a shared development or
+test database that ran a feature branch's later file first, for example — has that file applied at
+the next startup, and the control plane logs a warning naming the file, its version and the highest
+recorded version. Because a gap fill re-runs an older file against a newer schema, migration files
+must be idempotent: `IF NOT EXISTS` on every `CREATE`/`ALTER` statement and never a bare `CREATE`,
+`ALTER` or DDL that would fail on the second run.
+
+A migration file starts with its version: leading digits, then a hyphen, then the rest of the name —
+`NNN-slug.sql`, zero-padded to three digits by convention. A `.sql` file whose name does not start
+with digits and a hyphen (for example `012b-foo.sql`) is ignored with a warning naming it; a
+non-`.sql` file in the directory is ignored silently. Two **pending** files that declare the same
+version stop startup with an error naming both files and the version, before either runs; a stray
+second file for an already-recorded version is inert and ignored.
+
 The evidence that a pod started on a current schema. Both replicas run the migration step, so read
 all of them — a label selector with `--prefix`, never `deploy/…`, which resolves to one pod per
 call:
@@ -562,12 +576,13 @@ When a request targets a sleeping model the proxy parks it and triggers a wake. 
 and its limits are knobs in
 [`proxy/src/config.rs`](../../proxy/src/config.rs):
 
-| Variable                         | Default      | Bounds                                |
-| -------------------------------- | ------------ | ------------------------------------- |
-| `SARDEENZ_PARKING_TIMEOUT_SECS`  | `120`        | How long one request waits            |
-| `SARDEENZ_PARKING_MAX_PER_MODEL` | `1000`       | Parked requests per model             |
-| `SARDEENZ_PARKING_MAX_GLOBAL`    | `10000`      | Parked requests per proxy             |
-| `SARDEENZ_PARKING_MAX_BYTES`     | `1073741824` | Parked request bodies, summed (1 GiB) |
+| Variable                                 | Default      | Bounds                                            |
+| ---------------------------------------- | ------------ | ------------------------------------------------- |
+| `SARDEENZ_PARKING_TIMEOUT_SECS`          | `120`        | How long one request waits                        |
+| `SARDEENZ_PARKING_MAX_PER_MODEL`         | `1000`       | Parked requests per model                         |
+| `SARDEENZ_PARKING_MAX_GLOBAL`            | `10000`      | Parked requests per proxy                         |
+| `SARDEENZ_PARKING_MAX_BYTES`             | `1073741824` | Parked request bodies, summed (1 GiB)             |
+| `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` | `5`          | Keepalive cadence for a parked stream; 0 disables |
 
 The byte row counts only the bodies of requests currently **parked**. It is not
 `SARDEENZ_PROXY_MAX_BUFFERED_BYTES` (256 MiB, further down), which counts every in-flight body,
@@ -581,7 +596,28 @@ proxy also counts every admission rejection on
 `sardeenz_proxy_request_rejections_total{reason}`: `reason` is one of those five values plus
 `body_budget` (`SARDEENZ_PROXY_MAX_BUFFERED_BYTES`), a fixed set — never a model or endpoint name.
 Every rejection is still counted as `status="503"` on `sardeenz_proxy_requests_total`; alert on the
-`reason` series.
+`reason` series — with the parked-stream exception stated below.
+
+A **streaming** request (`"stream": true`) no longer gets that `503` for a wake it has to wait for.
+It gets `200 text/event-stream` immediately, then `: sardeenz:waking <model>`, then
+`: sardeenz:keepalive` every `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS` (default 5; `0` disables the
+callback and restores the silent park and the `503`). A failure **at or before the point the proxy
+accepts the runner's response** — a wake that cannot be triggered, the parking deadline, an up-front
+refusal such as a dead endpoint set, or an answer that is not a 2xx `text/event-stream` with an
+identity `Content-Encoding` — ends the stream with `: sardeenz:error <code>` and a close. On this
+forward the proxy asks for an identity representation (`Accept-Encoding: identity` instead of the
+caller's value), so a runner or gateway that negotiates between plain and compressed SSE answers
+what the committed stream can carry; one that compresses anyway is refused the same way. Once that
+response is accepted its body is passed through unchanged, so a failure or an EOF truncates the
+stream **without** a comment — even when it arrives before any `data:` frame — and a close that does
+not end with `data: [DONE]` must be treated as a failed turn ([ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md)). So for these requests
+`sardeenz_proxy_requests_total{status="200"}` no longer implies a completed completion — the outcome
+is `sardeenz_proxy_parked_callback_total{result}` — and
+`sardeenz_proxy_request_duration_seconds` has no sample for them. Unlike an admission `503`, a
+stream that ends with `: sardeenz:error upstream_error`, `internal_error` or `model_not_found` is
+**not** counted on `sardeenz_proxy_request_rejections_total`: those codes are failures, not
+admission rejections, and never carried a `reason` series, so an alert on `reason` alone does not
+see them — cover them from `sardeenz_proxy_parked_callback_total{result}`.
 
 Where to look:
 
@@ -590,6 +626,8 @@ Where to look:
 - `sardeenz_proxy_wake_triggers_total` — wakes sent to the control plane.
 - `sardeenz_proxy_wake_herd_fastfail_total{model}` — piggybacked requests failed fast because the
   shared wake trigger failed.
+- `sardeenz_proxy_parked_callback_total{result}` — parked streams by outcome (`woke`, or the
+  terminal error).
 - The rejection's own message names the exact limit, and it is in the response body, not in the
   logs: the `503`'s `error.message` reads
   `parking limit reached for model: parking byte budget exceeded` or
@@ -625,6 +663,14 @@ whose KV-pool `usedBytes/totalBytes` stays at or above the threshold for the deb
 eviction wave. Stale worker reports never trigger — absent or stale pool telemetry is treated as
 absent, never as zero.
 
+`usedBytes` and `totalBytes` are physical memory. Every model has its own kvcached pool; the worker
+adds up the pools on a GPU and bounds the result by the GPU's memory, so `totalBytes` is the KV
+memory the pools hold plus what they can still grow into (free GPU memory less kvcached's 5%
+reserve). The ratio reaches 100% when kvcached can map no further page — which also happens when
+the GPU fills up for any other reason, even with little KV cache in use. The dashboard's GPU card
+shows the same figures as _used · preallocated · room to grow_
+([ADR-047](../architecture/adrs/adr-047-per-runner-kvcached-pools-physical-device-figures.md)).
+
 Evidence: `sardeenz_control_plane_evictions_total{reason}`,
 `sardeenz_control_plane_eviction_duration_seconds`, and the `EVICTION_TRIGGERED` cluster event. The
 ratio itself is not a metric. It is worker telemetry, and the value the evaluator acted on is
@@ -642,8 +688,10 @@ readable two ways today:
   and the victims it selected.
 
 `sardeenz_control_plane_device_memory_bytes` is **not** that ratio: it exports NVML device memory,
-the physical device's total/used/available, which moves independently of the kvcached pool — a
-device can sit near full on NVML with a half-empty pool, or the reverse. Waves are capped by
+the physical device's total/used/available. The two are related — the pool's `totalBytes` is
+bounded by the device's free memory — but not the same: a device can sit at 60% on NVML with a
+pool that is nearly full, because most of what is left is inside kvcached's reserve or the pools
+have reached their own limits. Waves are capped by
 `SARDEENZ_EVICTION_MAX_PER_CYCLE` (default 3) per tick.
 
 Two distinctions that trip people up. Device memory is **NVML-measured** — that is the truth —
@@ -695,11 +743,11 @@ Only a device that is all of the following is evaluated:
 
 ### Modes
 
-| Mode            | What happens                                                                                                                                                                                                                       |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `off` (default) | Nothing is tracked, recommended or moved. Switching to `off` expires open proposals and dismissals and closes every episode in one write; nothing is written while it stays `off`.                                                 |
-| `advisory`      | Each episode gets one recommendation (`PROPOSED`). An administrator applies it — the ordinary move path, which re-validates everything — or dismisses it, which suppresses new proposals for that device until its episode closes. |
-| `automatic`     | The same recommendation is created and started at once and settles `APPLIED` or `FAILED`. A proposal left standing from advisory mode is started on the next tick.                                                                 |
+| Mode            | What happens                                                                                                                                                                                                                                            |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `off` (default) | Nothing is tracked, recommended or moved. Switching to `off` expires open proposals and closes every episode in one write; a dismissal keeps its `DISMISSED` status and its suppression ends with the episode; nothing is written while it stays `off`. |
+| `advisory`      | Each episode gets one recommendation (`PROPOSED`). An administrator applies it — the ordinary move path, which re-validates everything — or dismisses it, which suppresses new proposals for that device until its episode closes.                      |
+| `automatic`     | The same recommendation is created and started at once and settles `APPLIED` or `FAILED`. A proposal left standing from advisory mode is started on the next tick.                                                                                      |
 
 The mode is a runtime setting stored in Postgres and read by every replica on every tick.
 `SARDEENZ_REBALANCE_DEFAULT_MODE` (shipped `off`) applies only while no mode has been stored. Start in
@@ -794,9 +842,13 @@ weights claim.
   `system:rebalancer`; moves an administrator applied do not count) open it: no automatic move starts
   until `SARDEENZ_REBALANCE_BREAKER_WINDOW_SECS` after the last failure. Proposals are still recorded
   and can be applied by hand. Opening and closing raise a notification ("Automatic rebalancing
-  paused" / "resumed"; not sent in mode `off`, nor on the first tick after a leader change), a `REBALANCE_STATE_CHANGED` event (`reason: breaker-changed`) and set
-  `sardeenz_control_plane_rebalance_breaker_open`; `SardeenzControlPlaneRebalanceBreakerOpen` alerts
-  on it in `automatic` mode. Read the `failureReason` of the `FAILED` records before the window ends.
+  paused" / "resumed"; not sent in mode `off`, nor on the first tick after a leader change, nor by a
+  frozen tick — § [When Postgres is unreachable](#when-postgres-is-unreachable): the first non-frozen
+  tick announces a transition the leader had evaluated before the freeze and that still holds, and a
+  leader that never evaluated the previous state announces nothing), a `REBALANCE_STATE_CHANGED`
+  event (`reason: breaker-changed`) and set `sardeenz_control_plane_rebalance_breaker_open`;
+  `SardeenzControlPlaneRebalanceBreakerOpen` alerts on it in `automatic` mode. Read the
+  `failureReason` of the `FAILED` records before the window ends.
 
 Cooldowns and the breaker are derived from the stored records, so a newly elected leader computes the
 same ones.
@@ -807,7 +859,10 @@ same ones.
 episode the control plane raises a warning notification ("GPU under memory pressure — no model could
 be relocated"), a `REBALANCE_STATE_CHANGED` event (`reason: no-target`) and increments
 `sardeenz_control_plane_rebalance_recommendations_total{outcome="no_target"}`, which
-`SardeenzControlPlaneRebalanceNoTarget` alerts on. Nothing is stopped. The balancer keeps evaluating
+`SardeenzControlPlaneRebalanceNoTarget` alerts on. The guarantee for both the no-target warning and
+the advisory proposal notice is **at most once per leadership epoch of the episode** (§ [Known
+behaviour: duplicate notice per epoch](#known-behaviour-duplicate-notice-per-epoch)). Nothing is
+stopped. The balancer keeps evaluating
 every tick and proposes as soon as a target exists. What you can do: free or add capacity on another
 GPU (room below its release target); make a candidate eligible (`allowAutoMove`, or wait out the
 minimum active age or a cooldown); move or stop a model by hand; or wait for usage to fall to the
@@ -866,7 +921,7 @@ requires the model to be fully stopped; leaving the field out keeps the stored v
     --resolve "sardeenz-control-plane.${SARDEENZ_NAMESPACE}.svc:3000:127.0.0.1" \
     -H "Authorization: Bearer $SARDEENZ_API_TOKEN" \
     | jq '{mode: .settings.mode, breaker, pressured: .pressuredDevices,
-           recent: [.recommendations[:5][] | {status, modelName, target, initiatedBy, failureReason}]}'
+           recent: [.recommendations[:5][] | {status, modelName, target, initiatedBy, dismissedBy, failureReason}]}'
   ```
 
   Apply and dismiss (`POST /api/v1/rebalancing/recommendations/<id>/apply` → `202`, `…/dismiss` →
@@ -877,26 +932,53 @@ requires the model to be fully stopped; leaving the field out keeps the stored v
 
 The mode cannot be read, so the balancer is **frozen**: it proposes, starts and expires nothing, and
 keeps its episodes, proposals, dismissals and debounce counts; moves already running still settle.
-`GET` and `PUT` on the rebalancing routes answer `503 DATABASE_ERROR`, the mode gauge reads `off`,
-and every tick counts an error for the step `refreshRebalanceMode`
-(`SardeenzControlPlaneReconciliationErrors`). When Postgres is back the next tick resumes with the
-stored mode. Side effects of the freeze: the pressured-devices gauge keeps its last value, a breaker
-window that elapses during the outage is still announced as "resumed", a device that was one tick
-short of the debounce can open its episode on its first pressured tick afterwards, and an
-administrator can still apply a standing proposal (the move path re-validates it).
+`GET` and `PUT` on the rebalancing routes answer `503 DATABASE_ERROR` and the mode gauge reads `off`.
+The store's own failure is logged once at onset (`Settings store unreachable`) and once at recovery
+(`Settings store reachable again`) per read path — the API and the tick are tracked separately, so an
+outage touched through both reports one pair for each, by design — while each affected tick still logs
+exactly one `Reconciliation step failed` (`step: refreshRebalanceMode`) and increments
+`SardeenzControlPlaneReconciliationErrors`. When Postgres is back the next tick resumes with the
+stored mode. Side effects of the freeze: both the breaker gauge and the pressured-devices gauge keep
+their last evaluated value, a breaker whose state changes during the freeze is not announced while
+frozen, a device that was one tick short of the debounce can open its episode on its first pressured
+tick afterwards, and an administrator can still apply a standing proposal (the move path re-validates
+it). A transition is announced on the first non-frozen tick only if the leader had evaluated the
+previous state before the freeze and the transition still holds; a leader that never evaluated it —
+frozen from boot, or promoted during the freeze — announces nothing. A leadership change during the
+freeze also resets both gauges to `0`, and the first non-frozen tick re-evaluates them.
+
+### Known behaviour: duplicate notice per epoch {#known-behaviour-duplicate-notice-per-epoch}
+
+A lease flap can repeat an effects-based notice once per leadership epoch for the same episode
+(#468, follow-up to [#429](https://github.com/rh-aiservices-bu/school-of-sardeenz/issues/429)): the
+no-target warning and the advisory proposal notice are derived from the in-memory episode and
+published together with the ledger mutation that carries `noTargetNotified` or the new `PROPOSED`
+record. When a leadership check fails inside that mutation the local draft is deliberately discarded
+rather than publishing stale state, and if the previous leader's tick sampled leadership before the
+failure while the next tick reacquires it before sampling, the same notice is raised again for the
+same episode. At most **one additional notice per lease flap per episode**; no state is corrupted and
+no move is duplicated — the refusal-notice path is epoch-fenced (rounds 12–14). The deliberate
+trade is that stale dirty state is worse than a duplicate notice; a durable per-episode outbox would
+close the gap and is kept out of scope here.
 
 ### Known behaviours
 
-- A refused automatic start (for example the target no longer fits) is retried every tick: each
-  attempt logs one `system:rebalancer` audit line with the refusal and an
-  `Automatic move refused; retrying next tick` line, until the decision changes.
+- A refused automatic start (for example the target no longer fits) is retried after an exponentially
+  growing delay — 30 s doubling to a 15 min cap, so at most 8 attempts in the first hour at the
+  shipped 30 s tick. Each attempt logs one `system:rebalancer` audit line with the refusal and one
+  `Automatic move refused; backing off` line carrying `attempts` and `retryAfterMs`. The
+  administrator gets one `Automatic move refused` warning per episode, not per attempt: it is raised
+  only for a backoff that reached the shared ledger (a route's own rejection never consumes it), a
+  successful start that supersedes an unannounced notice re-arms the episode's one notice, and a
+  closed episode drops a notice that was never announced.
 - In `advisory`, when the best decision for a device changes between ticks (the emptiest target
   changes, or a candidate becomes busy or enters a cooldown), the standing proposal expires and a new
   one is proposed, each with its own notification.
 - In `automatic` while starts are paused (breaker open, or another move running), a new record raises
   the "Rebalancing recommendation" notification and later "Automatic move started".
-- A dismissed record turns `EXPIRED` when its episode closes or the mode goes `off`: the history then
-  shows it as expired, and both `dismissed` and `expired` were counted for it.
+- A dismissed record stays `DISMISSED` when its episode closes or the mode goes `off`: it is counted
+  once as `dismissed` and never as `expired`, and its suppression ends exactly when the episode
+  closes, so a fresh episode on the same device can propose again.
 - For up to one tick after switching to `off`, a standing proposal can still be applied.
 
 ### Known limits
@@ -950,6 +1032,60 @@ A failed catalog import is not a routing problem and stays documented on its own
 procedure for a bad runner image is
 [there too](runner-catalog.md#republishing-a-runner-and-recording-its-shim-source).
 
+## Runner logs
+
+Everything a runner prints, from its first startup line until it stops, is written to the **worker
+pod's log**, one line per runner output line, prefixed with the runner id, the model name and the
+stream:
+
+```text
+[runner 3f9c2a1e-… llama-3-8b stderr] torch.OutOfMemoryError: CUDA out of memory. Tried to allocate …
+```
+
+Several runners share one worker, so filter on the model name or the runner id:
+
+```bash
+oc logs deploy/sardeenz-worker -n "$SARDEENZ_NAMESPACE" | grep '^\[runner [^ ]* llama-3-8b '
+# Errors only, live:
+oc logs -f deploy/sardeenz-worker -n "$SARDEENZ_NAMESPACE" | grep '^\[runner .* stderr\]'
+```
+
+This is where to look for engine errors at runtime: vLLM request failures, tracebacks, CUDA or
+kvcached out-of-memory messages, an engine that died. Cluster log collection picks these lines up
+with the rest of the pod log. The dashboard's "View starting logs" still shows only the startup
+output and stops once the model is serving.
+
+The access-log lines of the control-plane polls (`/health`, `/progress` and the other runner control
+endpoints) and of the shim's `/metrics` scrapes are left out. Per-request access lines, such as
+`POST /v1/chat/completions`, are kept, and can be chatty under load. Set
+`SARDEENZ_RUNNER_LOGS_TO_STDOUT=false` on the worker to turn the mirror off (default `true`), for
+example through the chart's `worker.env` map; runner output after startup is then visible only in
+the dashboard's live view below.
+
+### Live runner output in the dashboard
+
+On a model's detail page, each instance whose runner is up (`ACTIVE`, `SLEEPING` or `DRAINING`)
+offers **Live logs** next to "View starting logs". It opens a live tail of that runner's output
+after startup: the worker first replays the most recent lines it holds, then follows new lines as
+the engine prints them. The view ends with "Runner stopped" when the runner stops.
+
+- **Nothing is streamed unless the view is open.** Opening it starts one stream from the worker
+  through the control plane and the dashboard to the browser; closing it ends the whole chain. No
+  log traffic reaches the control plane or the dashboard otherwise.
+- **The worker keeps a bounded history per runner**: the last 1000 lines
+  (`SARDEENZ_RUNNER_RUNTIME_LOG_LINES`, `0` keeps none so the view shows only new lines), each cut
+  at 16 KiB, dropped when the runner stops. It is kept whatever `SARDEENZ_RUNNER_LOGS_TO_STDOUT`
+  says, and filtered the same way as the pod log.
+- **It is not a log store.** Nothing is persisted; after a worker restart or once the runner has
+  stopped, the pod log (and your cluster log collection) is the record.
+- **Admin roles only.** Depending on the engine's log level, runtime output can contain request
+  content such as prompt fragments or file paths, so the view, like the startup logs, needs the
+  `admin` or `admin-readonly` role on the dashboard. Treat access to it like access to the requests
+  themselves.
+
+The stream reuses the existing dashboard → control plane → worker connections, so it needs no
+NetworkPolicy change.
+
 ## Following a request id
 
 Every Sardeenz request carries one `x-request-id` from the client to the runner, echoed on every
@@ -977,7 +1113,8 @@ oc logs deploy/sardeenz-worker -n "$SARDEENZ_NAMESPACE" | grep "requestId=$ID"
 
 The field names differ per component and are fixed: proxy `request_id`, control plane `requestId`,
 worker agent `requestId=` inside its `[worker] …` line, runner shims `request_id=` inside their
-message text. The runner shims' own logs carry the same id when the control plane called them.
+message text. The runner shims' own logs carry the same id when the control plane called them; they
+appear in the worker pod log as `[runner …]` lines ([Runner logs](#runner-logs)).
 
 For a wake triggered by a herd, exactly one `wake correlation` line is emitted per episode on the
 proxy: `request_id` is the first parked request's id, `piggyback_requests` (at most 8) and

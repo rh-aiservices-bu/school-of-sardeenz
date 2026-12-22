@@ -12,23 +12,9 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 
+use crate::common::poll_until;
 use crate::common::proxy_builder::TestProxyConfig;
 use crate::common::{insert_sleeping_model, MockControlPlaneBuilder, MockRunner, TestProxy};
-
-/// Poll `f` until it returns `true` or `timeout` elapses, returning the last
-/// observed value.
-async fn poll_until<F: Fn() -> bool>(f: F, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if f() {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
 
 #[tokio::test]
 async fn test_disconnect_reclaims_parking_slot() {

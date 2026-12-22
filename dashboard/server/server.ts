@@ -23,6 +23,7 @@ import { registerMetricsRoutes } from './routes/metrics.js';
 import { registerEventRoutes } from './routes/events.js';
 import { registerNotificationRoutes } from './routes/notifications.js';
 import { registerCatalogRoutes } from './routes/catalog.js';
+import { registerMemoryProfileRoutes } from './routes/memory-profiles.js';
 import { registerWeightsRoutes } from './routes/weights.js';
 import { registerRebalancingRoutes } from './routes/rebalancing.js';
 import { reqSerializer } from './log-redaction.js';
@@ -142,6 +143,7 @@ export async function buildServer(deps: ServerDeps) {
   registerEventRoutes(app, deps.routes);
   registerNotificationRoutes(app, deps.routes);
   registerCatalogRoutes(app, deps.routes);
+  registerMemoryProfileRoutes(app, deps.routes);
   registerWeightsRoutes(app, deps.routes);
   registerRebalancingRoutes(app, deps.routes);
 

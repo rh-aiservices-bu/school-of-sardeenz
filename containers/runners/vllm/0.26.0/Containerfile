@@ -27,10 +27,10 @@ RUN test "${CUDA_MAJOR}.${CUDA_MINOR}" = "13.0" && \
 # CUDA-devel stack or NCCL packages to the runtime image.
 FROM vllm-base AS kvcached-builder
 
-# kvcached v0.1.6 is the first release that supports vLLM 0.26 (and later) and it also carries the
-# vLLM 0.24/0.25 reshape and block-pool compatibility work. Re-run the kvcached co-tenancy gate
-# whenever this pin or the base image changes.
-ARG KVCACHED_VERSION=2235a9ecbcdeb79f805c48b051d8d536d06c427f
+# Unified pin across the three vLLM runner images (post-v0.1.6; kvcached supports vLLM >=0.20,
+# tested to 0.34), so the control-segment protocol is the same on every runner. Re-run the
+# kvcached co-tenancy gate whenever this pin or the base image changes.
+ARG KVCACHED_VERSION=92c512d6970b1cbe0dc858ca9c64c6711e161481
 ARG CUDA_DRIVER_DEVEL_VERSION=13.0.96-1
 # kvcached's only non-obvious runtime dependencies. The 0.24 base happened to ship both; this base
 # does not, so their wheels are built here and the runtime stage installs everything offline.

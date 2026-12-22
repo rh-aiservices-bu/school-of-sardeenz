@@ -210,6 +210,7 @@ mod tests {
                 max_per_model: 7,
                 max_global: 70,
                 max_bytes: 4096,
+                callback_interval: Duration::from_secs(5),
             },
             circuit_breaker: CircuitBreakerConfig {
                 failure_threshold: 5,

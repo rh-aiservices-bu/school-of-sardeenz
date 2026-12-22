@@ -86,6 +86,9 @@ export interface InstanceState {
   runnerEnginePort?: number | null;
   runnerId: string | null;
   deviceIndices: number[] | null;
+  /** Normalized weights path captured at launch (deployFromRecord), used as the sampler's identity.
+   * Absent on legacy rows — fallback to the current model row in reconciliation. */
+  launchWeightsPath?: string | null;
   lastInferenceAt: string | null;
   stateChangedAt: string;
   errorMessage: string | null;
@@ -256,6 +259,7 @@ export class ModelLifecycleService {
     instanceId: string,
     workerId?: string | null,
     protocol?: Protocol,
+    launchWeightsPath?: string | null,
   ): Promise<InstanceState> {
     const key = instanceStateKey(this.keyPrefix, modelName, instanceId);
 
@@ -271,6 +275,7 @@ export class ModelLifecycleService {
       runnerId: null,
       deviceIndices: null,
       lastInferenceAt: null,
+      launchWeightsPath: launchWeightsPath ?? null,
       stateChangedAt: new Date().toISOString(),
       errorMessage: null,
     };
@@ -312,6 +317,7 @@ export class ModelLifecycleService {
         | 'runnerEnginePort'
         | 'runnerId'
         | 'deviceIndices'
+        | 'launchWeightsPath'
         | 'errorMessage'
         | 'runnerStartAmbiguous'
       >

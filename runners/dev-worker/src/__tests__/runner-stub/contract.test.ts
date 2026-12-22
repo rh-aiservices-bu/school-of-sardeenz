@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import type { FastifyInstance } from 'fastify';
 import { createRunnerStub, type RunnerStub } from '../../runner-stub/server.js';
 import type {
   HealthResponse,
@@ -40,8 +39,7 @@ describe('Runner Stub Contract Endpoints', () => {
     await stub.start();
 
     // Get the assigned port from the server
-    const server = stub.server as FastifyInstance;
-    const addresses = server.addresses();
+    const addresses = stub.server.addresses();
     const port = (addresses[0] as { port: number }).port;
     baseUrl = `http://127.0.0.1:${port}`;
 

@@ -26,6 +26,7 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     inferenceUrl: 'http://inference.test',
     maxConcurrentInferenceRequestsPerUser: 4,
     upstreamTimeoutMs: 15_000,
+    leaderRetryBudgetMs: 50_000,
     authMode: 'none',
     adminUsername: 'admin',
     adminPassword: 'secret123',
@@ -302,5 +303,129 @@ describe('GET /api/models/:name/logs', () => {
       expect(res.statusCode).toBe(403);
       expect(proxyRequestFn).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('GET /api/models/:name/instances/:instanceId/runtime-logs (#437)', () => {
+  beforeEach(() => {
+    proxyRequestFn.mockReset();
+  });
+
+  /** An upstream body that never ends on its own (a running runner), recording its cancel. */
+  function openUpstream(): { response: Response; cancelled: () => boolean } {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode('event: log\ndata: {"content":"runtime line"}\n\n'),
+        );
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { response: new Response(body, { status: 200 }), cancelled: () => cancelled };
+  }
+
+  it('relays the control-plane runtime stream by model and instance id', async () => {
+    proxyRequestFn.mockResolvedValue(
+      makeUpstreamResponse([
+        'event: log\ndata: {"content":"engine dead"}\n\n',
+        'event: end\ndata: {}\n\n',
+      ]),
+    );
+
+    const app = await buildApp(makeConfig());
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/models/my%2Fmodel/instances/inst-b/runtime-logs',
+    });
+    await app.close();
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['content-type']).toBe('text/event-stream');
+    expect(response.body).toContain('engine dead');
+    expect(proxyRequestFn).toHaveBeenCalledWith(
+      'GET',
+      '/api/v1/models/my%2Fmodel/instances/inst-b/runtime-logs',
+    );
+  });
+
+  it('passes a control-plane 404 (runner not running) through as JSON', async () => {
+    proxyRequestFn.mockResolvedValue(
+      new Response(JSON.stringify({ error: 'not running', code: 'RUNNER_UNAVAILABLE' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const app = await buildApp(makeConfig());
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/models/llama-3/instances/inst-b/runtime-logs',
+    });
+    await app.close();
+
+    expect(res.statusCode).toBe(404);
+    expect(res.json()).toMatchObject({ code: 'RUNNER_UNAVAILABLE' });
+  });
+
+  it('requires a JWT and the admin-readonly role', async () => {
+    const app = await buildApp(makeConfig({ authMode: 'simple' }));
+    const viewer = app.jwt.sign(
+      { username: 'viewer', roles: [], authMode: 'simple' },
+      { expiresIn: 3600 },
+    );
+
+    const anonymous = await app.inject({
+      method: 'GET',
+      url: '/api/models/llama-3/instances/inst-b/runtime-logs',
+    });
+    const forbidden = await app.inject({
+      method: 'GET',
+      url: '/api/models/llama-3/instances/inst-b/runtime-logs',
+      headers: { authorization: `Bearer ${viewer}` },
+    });
+    await app.close();
+
+    expect(anonymous.statusCode).toBe(401);
+    expect(forbidden.statusCode).toBe(403);
+    expect(proxyRequestFn).not.toHaveBeenCalled();
+  });
+
+  it('cancels the upstream stream when the browser closes the view', async () => {
+    const upstream = openUpstream();
+    proxyRequestFn.mockResolvedValue(upstream.response);
+    const app = await buildApp(makeConfig());
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+
+    const client = new AbortController();
+    const res = await fetch(`${address}/api/models/llama-3/instances/inst-b/runtime-logs`, {
+      signal: client.signal,
+    });
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toContain('runtime line');
+    client.abort();
+
+    await vi.waitFor(() => expect(upstream.cancelled()).toBe(true));
+    await app.close();
+  });
+
+  it('ends an open stream from the shutdown closers so close() does not hang', async () => {
+    const upstream = openUpstream();
+    proxyRequestFn.mockResolvedValue(upstream.response);
+    const app = await buildApp(makeConfig());
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+
+    const res = await fetch(`${address}/api/models/llama-3/instances/inst-b/runtime-logs`);
+    const reader = res.body!.getReader();
+    await reader.read();
+
+    await app.close();
+    expect(upstream.cancelled()).toBe(true);
+    // The server ended the response: the browser sees the stream finish.
+    let done = false;
+    while (!done) done = (await reader.read()).done;
   });
 });

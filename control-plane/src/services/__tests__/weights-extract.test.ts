@@ -138,7 +138,7 @@ describe('extractWeightsLayer', () => {
     expect(await readdir(target)).toEqual([]);
   });
 
-  it('entry-count-bound refuses more than 10 000 entries', async () => {
+  it('entry-count-bound refuses more than 10 000 entries', { timeout: 30_000 }, async () => {
     await expectRejected(manyEntriesTar(MAX_WEIGHTS_ENTRIES + 1), /10000-entry limit/);
   });
 

@@ -38,7 +38,16 @@
       "allowUnsafeWeights": "Pickle-based weights (.bin, .pt, .pth, .ckpt, .pkl, .pickle, .joblib) can execute arbitrary code on the worker when loaded. Only enable this for weights from a source you trust — prefer safetensors.",
       "engineConfig": "Optional engine-specific configuration. Must be valid JSON if provided.",
       "engineArgs": "One engine CLI flag per line (--flag=value, --flag value, or --flag). Passed verbatim to the engine. Blank lines and # comments are ignored.",
-      "runnerTypeFallback": "No worker capabilities are available yet — showing default runner types. The list will update once workers come online."
+      "runnerTypeFallback": "No worker capabilities are available yet — showing default runner types. The list will update once workers come online.",
+      "measuredMemory_one": "Measured {{bytes}} on {{deviceType}} ({{runnerType}}, {{samples}} sample, {{date}})",
+      "measuredMemory_other": "Measured {{bytes}} on {{deviceType}} ({{runnerType}}, {{samples}} samples, {{date}})",
+      "measuredMemoryWithQualifiers_one": "Measured {{bytes}} on {{deviceType}} ({{runnerType}}, {{samples}} sample, {{date}}) — measured with different {{qualifiers}}",
+      "measuredMemoryWithQualifiers_other": "Measured {{bytes}} on {{deviceType}} ({{runnerType}}, {{samples}} samples, {{date}}) — measured with different {{qualifiers}}",
+      "measuredQualifiers": {
+        "engineArgs": "engine arguments",
+        "tensorParallel": "tensor parallelism ({{value}})",
+        "deviceType": "device type ({{value}})"
+      }
     },
     "validation": {
       "displayNameLength": "Display name must be 1–200 characters.",
@@ -184,6 +193,8 @@
       "modelPath": "Model Path",
       "servedModelName": "Served Model Name",
       "requiredMemory": "Required Memory (placement indicator)",
+      "measuredMemory": "Measured Memory",
+      "measuredMemoryValue": "{{bytes}} — {{runnerType}} / {{deviceType}} ({{samples}} samples, {{date}})",
       "deviceType": "Device Type",
       "tensorParallel": "Tensor Parallelism",
       "runtimeModule": "Runtime Module",
@@ -253,6 +264,7 @@
         "endpoint": "Endpoint",
         "created": "Created",
         "startupLogs": "Startup logs",
+        "logs": "Logs",
         "actions": "Actions"
       }
     },
@@ -311,6 +323,9 @@
     "viewLogs": {
       "button": "View starting logs"
     },
+    "liveLogs": {
+      "button": "Live logs"
+    },
     "inference": {
       "title": "Inference",
       "description": "Paste-ready request using this model's routing name (the model field clients send).",
@@ -333,7 +348,13 @@
     "successTitle": "Model started successfully",
     "successBody": "The model is now active.",
     "failureTitle": "Model failed to start",
-    "failureBodyFallback": "The model entered an error state. Check the logs above for details."
+    "failureBodyFallback": "The model entered an error state. Check the logs above for details.",
+    "runtime": {
+      "modalTitle": "Live runner output",
+      "description": "What the runner prints after startup, followed live: request errors, tracebacks, out-of-memory messages. Recent lines are replayed first. Depending on the engine log level this output can include request content, such as prompt fragments. The stream ends when the runner stops.",
+      "ended": "Runner stopped",
+      "noOutput": "The runner printed nothing before it stopped."
+    }
   },
   "export": {
     "menuLabel": "Export models",

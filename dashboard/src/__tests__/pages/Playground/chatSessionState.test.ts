@@ -7,6 +7,7 @@ import {
   abortTurn,
   failTurn,
   clearHistory,
+  markWaking,
   setStreaming,
   tokensPerSecond,
 } from '../../../pages/Playground/chatSessionState';
@@ -38,6 +39,42 @@ describe('chatSessionState', () => {
     state = appendDelta(state, 'b1', 'lo');
     expect(state.messages[1]).toMatchObject({ content: 'Hello', isLoading: false });
     expect(state.isGenerating).toBe(true);
+  });
+
+  it('markWaking flags the bot message and leaves isGenerating alone', () => {
+    let state = beginTurn(initialChatSessionState(), 'hi', ids, at);
+    state = markWaking(state, 'b1');
+    expect(state.messages[1].waking).toBe(true);
+    expect(state.isGenerating).toBe(true);
+    expect(state.messages[1].isLoading).toBe(true);
+  });
+
+  it('appendDelta clears the waking flag', () => {
+    let state = beginTurn(initialChatSessionState(), 'hi', ids, at);
+    state = markWaking(state, 'b1');
+    state = appendDelta(state, 'b1', 'H');
+    expect(state.messages[1].waking).toBe(false);
+  });
+
+  it('completeTurn clears the waking flag', () => {
+    let state = beginTurn(initialChatSessionState(), 'hi', ids, at);
+    state = markWaking(state, 'b1');
+    state = completeTurn(state, 'b1', { latencyMs: 5 }, 'done');
+    expect(state.messages[1].waking).toBe(false);
+  });
+
+  it('failTurn clears the waking flag', () => {
+    let state = beginTurn(initialChatSessionState(), 'hi', ids, at);
+    state = markWaking(state, 'b1');
+    state = failTurn(state, 'b1', { message: 'boom' });
+    expect(state.messages[1].waking).toBe(false);
+  });
+
+  it('abortTurn clears the waking flag', () => {
+    let state = beginTurn(initialChatSessionState(), 'hi', ids, at);
+    state = markWaking(state, 'b1');
+    state = abortTurn(state, 'b1');
+    expect(state.messages[1].waking).toBe(false);
   });
 
   it('appendDelta is a no-op for an unknown message id', () => {

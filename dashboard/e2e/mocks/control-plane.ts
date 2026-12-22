@@ -151,7 +151,12 @@ export interface MockCatalogItem {
     sifName: string;
     protocol: 'openai' | 'oip';
   };
-  status: { id: string; state: 'NOT_IMPORTED' | 'IMPORTING' | 'IMPORTED' | 'FAILED' };
+  status: {
+    id: string;
+    state: 'NOT_IMPORTED' | 'IMPORTING' | 'IMPORTED' | 'FAILED';
+    /** Import progress while IMPORTING (CatalogItemStatus.percentComplete, control-plane.yaml). */
+    percentComplete?: number;
+  };
   updateAvailable: boolean;
   updateReason?: 'digest-changed' | 'shim-source-advanced' | 'unprovenanced';
   catalogShimSource?: string;
@@ -174,6 +179,7 @@ export interface MockSseEvent {
   message?: string;
 }
 
+export type MockMemoryProfile = ControlPlaneComponents['schemas']['MemoryProfile'];
 type MockNotification = ControlPlaneComponents['schemas']['Notification'];
 
 /** One weights placement (#373). */
@@ -210,6 +216,7 @@ interface MockState {
   placements: MockWeightsPlacement[];
   /** Provenance sidecars keyed by root-relative directory path — #373. */
   provenance: Record<string, MockWeightsProvenance>;
+  memoryProfiles: Record<string, MockMemoryProfile>;
   /** Rebalancing status (M29). */
   rebalancing: MockRebalancingStatus;
   /** One-shot failure injected into the next apply/dismiss call. */
@@ -232,6 +239,8 @@ export class MockControlPlane {
   private _port = 0;
   private placementSeq = 0;
   private importSeq = 0;
+  /** Runtime-log SSE connections currently open (#437) — read by specs via openRuntimeLogStreams(). */
+  private runtimeLogStreams = 0;
 
   constructor() {
     this.app = Fastify({ logger: false });
@@ -273,6 +282,7 @@ export class MockControlPlane {
         pressuredDevices: [],
         recommendations: [],
       },
+      memoryProfiles: {},
       rebalancingFailNext: null,
       imports: [],
       importRequests: [],
@@ -577,6 +587,13 @@ export class MockControlPlane {
       return reply.send(this.state.clusterMemory);
     });
 
+    app.get('/api/v1/memory-profiles', async (request, reply) => {
+      const { weightsPath } = request.query as { weightsPath?: string };
+      if (!weightsPath) return reply.send({ profile: null });
+      const profile = this.state.memoryProfiles[weightsPath] ?? null;
+      return reply.send({ profile });
+    });
+
     // Runner catalog (#155) — merged catalog + import state the deploy form reads.
     app.get('/api/v1/catalog', async (_req, reply) => {
       return reply.send(this.state.catalog);
@@ -701,6 +718,7 @@ export class MockControlPlane {
             return reply.code(202).send(record);
           }
           record.status = RebalanceRecommendationStatus.DISMISSED;
+          record.dismissedBy = (req.headers['x-sardeenz-actor'] as string | undefined) ?? 'service';
           if (device) device.remedy = PressuredDeviceRemedy.dismissed;
           return reply.send(record);
         },
@@ -871,6 +889,53 @@ export class MockControlPlane {
       const offset = query['offset'] ? Number(query['offset']) : 0;
       return reply.send({ notifications: this.state.notifications.slice(offset, offset + limit) });
     });
+
+    // Live runtime output of one instance (#437). Mirrors the real relay's preconditions loosely:
+    // 404 RUNNER_UNAVAILABLE unless the instance exists and is placed, then a replay of two canned
+    // runtime lines and an open stream until the client disconnects. The open-connection count lets
+    // a spec prove that closing the view closes the stream (no standing load).
+    app.get<{ Params: { name: string; instanceId: string } }>(
+      '/api/v1/models/:name/instances/:instanceId/runtime-logs',
+      async (req, reply) => {
+        const instance = this.instancesFor(req.params.name).find(
+          (i) => i.instanceId === req.params.instanceId,
+        );
+        if (!instance?.workerId) {
+          return reply
+            .code(404)
+            .send({ error: 'runner is not running', code: 'RUNNER_UNAVAILABLE' });
+        }
+        reply.hijack();
+        reply.raw.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        reply.raw.flushHeaders();
+        this.runtimeLogStreams += 1;
+        const ts = new Date().toISOString();
+        for (const [stream, content] of [
+          ['stdout', 'INFO:     10.0.0.7:41000 - "POST /v1/chat/completions HTTP/1.1" 200 OK'],
+          ['stderr', 'ERROR Engine core proc EngineCore_0 died unexpectedly'],
+        ]) {
+          reply.raw.write(`event: log\ndata: ${JSON.stringify({ ts, stream, content })}\n\n`);
+        }
+
+        let cleanedUp = false;
+        const cleanup = () => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          this.runtimeLogStreams -= 1;
+          reply.raw.end();
+        };
+        req.raw.on('close', cleanup);
+        req.raw.on('error', cleanup);
+        await new Promise<void>((resolve) => {
+          req.raw.on('close', resolve);
+          req.raw.on('error', resolve);
+        });
+      },
+    );
 
     // SSE — push events from sseEmitter
     app.get('/api/v1/events', async (req, reply) => {
@@ -1047,6 +1112,11 @@ export class MockControlPlane {
     this.state.provenance = provenance;
   }
 
+  /** Replace the stored memory profiles returned by the control plane (#449), keyed by normalized weightsPath. */
+  setMemoryProfiles(profiles: Record<string, MockMemoryProfile>): void {
+    this.state.memoryProfiles = profiles;
+  }
+
   /** Shallow-merge into the rebalancing status returned by the control plane (M29). */
   setRebalancing(status: Partial<MockRebalancingStatus>): void {
     this.state.rebalancing = { ...this.state.rebalancing, ...status };
@@ -1167,6 +1237,11 @@ export class MockControlPlane {
    */
   lastImport(): MockModelImport | undefined {
     return this.state.imports[0];
+  }
+
+  /** Number of runtime-log streams (#437) currently held open by clients. */
+  openRuntimeLogStreams(): number {
+    return this.runtimeLogStreams;
   }
 
   /** Reset to default empty state. */

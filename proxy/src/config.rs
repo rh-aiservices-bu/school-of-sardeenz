@@ -100,6 +100,11 @@ pub struct ParkingConfig {
     pub max_per_model: usize,
     pub max_global: usize,
     pub max_bytes: usize,
+    /// Cadence of the SSE keepalive a parked *streaming* request emits, and therefore the
+    /// callback's on/off switch: `SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS`, default 5 s. `0`
+    /// disables the callback entirely — a streaming park then waits silently and answers its
+    /// usual `503`, exactly as before ADR-049.
+    pub callback_interval: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +168,10 @@ impl Config {
                 max_per_model: parse_env("SARDEENZ_PARKING_MAX_PER_MODEL", "1000")?,
                 max_global: parse_env("SARDEENZ_PARKING_MAX_GLOBAL", "10000")?,
                 max_bytes: parse_env("SARDEENZ_PARKING_MAX_BYTES", "1073741824")?,
+                callback_interval: Duration::from_secs(parse_env(
+                    "SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS",
+                    "5",
+                )?),
             },
             circuit_breaker: CircuitBreakerConfig {
                 failure_threshold: parse_env("SARDEENZ_CB_FAILURE_THRESHOLD", "5")?,
@@ -336,6 +345,7 @@ mod tests {
             "SARDEENZ_PROXY_MAX_BODY_BYTES",
             "SARDEENZ_PROXY_MAX_BUFFERED_BYTES",
             "SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS",
+            "SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS",
         ] {
             std::env::remove_var(key);
         }
@@ -345,6 +355,11 @@ mod tests {
         assert_eq!(config.parking.timeout, Duration::from_secs(120));
         assert_eq!(config.parking.max_per_model, 1000);
         assert_eq!(config.parking.max_bytes, 1_073_741_824);
+        assert_eq!(
+            config.parking.callback_interval,
+            Duration::from_secs(5),
+            "the parked-stream callback is on by default at 5 s (ADR-049)"
+        );
         assert_eq!(config.upstream_timeout, Duration::from_secs(300));
         assert_eq!(config.circuit_breaker.failure_threshold, 5);
         assert_eq!(config.api_token, None);
@@ -385,6 +400,38 @@ mod tests {
         let error = config.expect_err("a non-numeric drain margin must fail startup");
         assert!(
             error.to_string().contains("invalid value for SARDEENZ_PROXY_SHUTDOWN_DRAIN_SECS"),
+            "message should name the variable: {error}"
+        );
+    }
+
+    #[test]
+    fn explicit_callback_interval_parses() {
+        let _env = env_lock();
+        std::env::set_var("SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS", "100");
+        let config = Config::from_env();
+        std::env::remove_var("SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS");
+        assert_eq!(config.unwrap().parking.callback_interval, Duration::from_secs(100));
+    }
+
+    #[test]
+    fn zero_callback_interval_parses() {
+        let _env = env_lock();
+        std::env::set_var("SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS", "0");
+        let config = Config::from_env();
+        std::env::remove_var("SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS");
+        // The documented disable value: the callback is skipped, the park stays silent (ADR-049).
+        assert_eq!(config.unwrap().parking.callback_interval, Duration::ZERO);
+    }
+
+    #[test]
+    fn invalid_callback_interval_fails() {
+        let _env = env_lock();
+        std::env::set_var("SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS", "banana");
+        let config = Config::from_env();
+        std::env::remove_var("SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS");
+        let error = config.expect_err("a non-numeric callback interval must fail startup");
+        assert!(
+            error.to_string().contains("invalid value for SARDEENZ_PARKED_CALLBACK_INTERVAL_SECS"),
             "message should name the variable: {error}"
         );
     }

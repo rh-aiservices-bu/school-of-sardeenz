@@ -29,7 +29,7 @@
 - [ADR-027](adr-027-shim-memory-device-scope.md) — Shim Memory Figures Are Device-Scope Observations, Not Attributions _(extends ADR-010/ADR-011)_
 - [ADR-028](adr-028-drain-signal-semantics.md) — The Drain Signal Is Two-Valued: Unknown Never Means Drained _(extends ADR-010)_
 - [ADR-029](adr-029-colocation-hold-and-pressure-stop.md) — Co-location Keeps Sleep's Hold, and Pressure Evicts by Stopping _(extends ADR-011/ADR-014; amends ADR-011; amended by ADR-045)_
-- [ADR-030](adr-030-platform-image-signing-and-scanning.md) — Platform Images Are Digest-Pinned, Trivy-Gated and Cosign-Signed in CI _(clarifies ADR-017; amended by ADR-036)_
+- [ADR-030](adr-030-platform-image-signing-and-scanning.md) — Platform Images Are Digest-Pinned, Trivy-Gated and Cosign-Signed in CI _(clarifies ADR-017; amended by ADR-036 and ADR-048)_
 - [ADR-031](adr-031-in-namespace-plaintext-traffic.md) — In-Namespace Traffic Is Plaintext by Design at This Stage _(extends ADR-022/ADR-025; amended by ADR-041)_
 - [ADR-032](adr-032-pickle-weights-refusal.md) — Pickle-Based Weights Are Refused at Runner Startup, With a Per-Model Opt-In _(extends ADR-016; amended 2026-11-30, #370)_
 - [ADR-033](adr-033-sanitise-not-escape.md) — Untrusted Text Rendered Into a Rendered Surface Is Sanitised by Whitelist, Never Escaped
@@ -46,3 +46,6 @@
 - [ADR-044](adr-044-owned-error-teardown-scope.md) — Vanished-Worker Teardown Admits Only the ERROR Records It Owns; Ownership Is Instance-Scoped _(refines ADR-019; applies ADR-043)_
 - [ADR-045](adr-045-pressure-driven-automatic-moves.md) — Memory Pressure on a Shared GPU Is Relieved by Moving a Model First; the Mode Is a Runtime Setting _(extends ADR-011/ADR-019; amends ADR-029)_
 - [ADR-046](adr-046-helm-chart-alongside-kustomize.md) — A Helm Chart and an Installer Ship Alongside the Kustomize Bases, Which Stay the Source of Truth _(proposed; refines ADR-026)_
+- [ADR-047](adr-047-per-runner-kvcached-pools-physical-device-figures.md) — Every Runner Owns Its kvcached Pool; the Worker Reports the Device's Pools in Physical Memory _(accepted; applies ADR-029 Decision 3's clamp, closes the ADR-045 virtual-total gap)_
+- [ADR-048](adr-048-build-time-security-updates.md) — Platform Images Apply the Distribution's Security Archive at Build Time _(accepted; amends ADR-030)_
+- [ADR-049](adr-049-parked-stream-callback.md) — A Parked Streaming Request Commits 200 and Reports Its Wake as SSE Comments _(refines ADR-037)_

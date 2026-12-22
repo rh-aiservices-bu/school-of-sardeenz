@@ -51,3 +51,38 @@ async fn test_active_model_streaming() {
 
     assert_eq!(runner.request_count(), 1);
 }
+
+// An ordinary (non-parked) forward hands the caller's `Accept-Encoding` to the runner byte for
+// byte: the caller negotiated that representation and the response is passed back untouched, so
+// the identity override must stay private to the parked-stream callback (ADR-049 decision 6).
+// Mutation killed: making `AcceptEncoding::Identity` the forwarding default (or skipping the
+// caller's header unconditionally) reddens this assertion.
+#[tokio::test]
+async fn test_active_model_forwards_the_callers_accept_encoding() {
+    let model = "mistralai/Mistral-7B-Instruct-v0.3";
+
+    let runner = MockRunner::spawn(model).await;
+    let proxy = TestProxy::spawn("http://127.0.0.1:1").await;
+    insert_active_model(&proxy.routing_cache, model, runner.addr).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/openai/v1/chat/completions", proxy.proxy_url()))
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip, deflate")
+        .json(&serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "Count to three"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), StatusCode::OK, "expected 200 OK");
+    // Drain the stream so the forwarded request has certainly reached the runner.
+    let _ = resp.bytes().await;
+
+    assert_eq!(
+        runner.last_accept_encoding().as_deref(),
+        Some("gzip, deflate"),
+        "an ordinary forward must pass the caller's Accept-Encoding through unchanged"
+    );
+}

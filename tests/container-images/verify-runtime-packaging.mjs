@@ -396,6 +396,202 @@ expectPackagingRejected(
   assertRuntimeUsesProductionDependencies,
 );
 
+// #454 (ADR-048): both service images apply the distribution's security archive in their `runtime`
+// stage, as root and before their effective USER, so a fixable finding in `bookworm-security` leaves
+// the image without waiting for a point release to promote it into main. A static read cannot prove
+// the image contents — the Trivy inventory does — but it catches a deleted layer, a dropped dpkg
+// option, an upgrade placed after an install, a swallowed failure and a refresh moved after USER.
+function assertRuntimeAppliesSecurityUpdates(containerfile, label) {
+  const runtime = parseStages(containerfile).get('runtime');
+  assert(runtime, `${label} must declare a runtime stage`);
+
+  const refreshes = runtime.filter(
+    (instruction) =>
+      /^RUN\s/.test(instruction) &&
+      instruction.includes('apt-get update') &&
+      /apt-get\s+upgrade\b/.test(instruction),
+  );
+  assert(
+    refreshes.length > 0,
+    `${label} runtime stage must apply the Debian security archive (ADR-048): no RUN runs apt-get update with apt-get upgrade -y --no-install-recommends`,
+  );
+  assert(
+    refreshes.length === 1,
+    `${label} runtime stage must apply the Debian security archive in exactly one RUN (ADR-048): found ${refreshes.length}`,
+  );
+  const refresh = refreshes[0];
+  const segments = refresh.split('&&').map((segment) => segment.trim());
+  const upgradeIndex = segments.findIndex((segment) => /apt-get\s+upgrade\b/.test(segment));
+  const upgrade = segments[upgradeIndex];
+
+  assert(
+    upgrade.includes('DEBIAN_FRONTEND=noninteractive'),
+    `${label} security refresh must set DEBIAN_FRONTEND=noninteractive inline (an ENV would persist)`,
+  );
+  assert(
+    upgrade.includes('-o Dpkg::Options::=--force-confdef') &&
+      upgrade.includes('-o Dpkg::Options::=--force-confold'),
+    `${label} security refresh must pass --force-confdef and --force-confold (conffiles and debconf postinsts)`,
+  );
+  assert(
+    upgrade.includes('--no-install-recommends'),
+    `${label} security refresh must upgrade with --no-install-recommends (ADR-048)`,
+  );
+  assert(
+    /(^|\s)-y(\s|$)/.test(upgrade),
+    `${label} security refresh must run apt-get upgrade with -y (ADR-048)`,
+  );
+  const updateIndex = segments.findIndex((segment) => segment.includes('apt-get update'));
+  assert(
+    updateIndex < upgradeIndex,
+    `${label} security refresh must run apt-get update before the upgrade (ADR-048)`,
+  );
+  const update = segments[updateIndex];
+  assert(
+    /(^|\s)--error-on=any(\s|$)/.test(update),
+    `${label} security refresh must run apt-get update with --error-on=any: an index that fails to fetch only warns, so the upgrade would run on stale lists and ship the old package set`,
+  );
+  const installIndex = segments.findIndex((segment) => /apt-get\s+install\b/.test(segment));
+  assert(
+    installIndex === -1 || upgradeIndex < installIndex,
+    `${label} security refresh must upgrade before it installs`,
+  );
+  assert(
+    !refresh.includes('||') && !refresh.includes(';'),
+    `${label} security refresh must chain with && only (no || and no ;)`,
+  );
+  const tail = segments.slice(upgradeIndex + 1);
+  assert(
+    tail.some((segment) => segment.includes('apt-get clean')) &&
+      tail.some((segment) => segment.includes('rm -rf /var/lib/apt/lists/*')),
+    `${label} security refresh must purge the apt lists and cache after the upgrade`,
+  );
+
+  const effectiveUser = runtime.findLastIndex((instruction) => /^USER\s+/.test(instruction));
+  assert(effectiveUser !== -1, `${label} runtime stage must declare a USER instruction`);
+  const refreshIndex = runtime.lastIndexOf(refresh);
+  assert(
+    refreshIndex < effectiveUser,
+    `${label} must apply the security refresh as root, before its USER instruction (ADR-048)`,
+  );
+}
+
+// Positive and negative controls, so the check cannot rot into a no-op.
+const securityRefreshInstruction = [
+  'RUN apt-get update --error-on=any && \\',
+  '    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \\',
+  '        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold && \\',
+  '    apt-get clean && rm -rf /var/lib/apt/lists/*',
+].join('\n');
+
+const securityRefreshFixture = [
+  'FROM node:22-slim@sha256:' + '0'.repeat(64) + ' AS base',
+  '',
+  'FROM base AS runtime',
+  '',
+  'ENV NODE_ENV=production',
+  '',
+  runtimeTrimInstruction,
+  '',
+  securityRefreshInstruction,
+  '',
+  'USER sardeenz',
+].join('\n');
+
+const securityRefreshWithInstallInstruction = [
+  'RUN apt-get update --error-on=any && \\',
+  '    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \\',
+  '        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold && \\',
+  '    apt-get install -y --no-install-recommends ca-certificates wget && \\',
+  '    wget -q "https://example.invalid/apptainer.deb" -O /tmp/apptainer.deb && \\',
+  '    echo "0000  /tmp/apptainer.deb" | sha256sum -c - && \\',
+  '    apt-get install -y --no-install-recommends /tmp/apptainer.deb && \\',
+  '    rm -f /tmp/apptainer.deb && \\',
+  '    apt-get clean && rm -rf /var/lib/apt/lists/*',
+].join('\n');
+
+const securityRefreshWithInstallFixture = securityRefreshFixture.replace(
+  securityRefreshInstruction,
+  securityRefreshWithInstallInstruction,
+);
+
+const securityRefreshInstallBeforeUpgradeInstruction = [
+  'RUN apt-get update --error-on=any && \\',
+  '    apt-get install -y --no-install-recommends ca-certificates && \\',
+  '    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \\',
+  '        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold && \\',
+  '    apt-get clean && rm -rf /var/lib/apt/lists/*',
+].join('\n');
+
+assertRuntimeAppliesSecurityUpdates(securityRefreshFixture, 'fixture');
+assertRuntimeAppliesSecurityUpdates(securityRefreshWithInstallFixture, 'fixture');
+
+expectPackagingRejected(
+  securityRefreshFixture
+    .replace(securityRefreshInstruction, '')
+    .replace(
+      'FROM base AS runtime',
+      `FROM base AS build\n\n${securityRefreshInstruction}\n\nFROM base AS runtime`,
+    ),
+  'no RUN runs apt-get update with apt-get upgrade -y --no-install-recommends',
+  assertRuntimeAppliesSecurityUpdates,
+);
+expectPackagingRejected(
+  securityRefreshFixture
+    .replace(securityRefreshInstruction, '')
+    .replace('USER sardeenz', `USER sardeenz\n\n${securityRefreshInstruction}`),
+  'must apply the security refresh as root, before its USER instruction (ADR-048)',
+  assertRuntimeAppliesSecurityUpdates,
+);
+expectPackagingRejected(
+  securityRefreshFixture.replace(
+    securityRefreshInstruction,
+    securityRefreshInstruction.replace(
+      '-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold',
+      '',
+    ),
+  ),
+  'must pass --force-confdef and --force-confold',
+  assertRuntimeAppliesSecurityUpdates,
+);
+expectPackagingRejected(
+  securityRefreshFixture.replace('apt-get clean', 'apt-get clean || true'),
+  'must chain with && only (no || and no ;)',
+  assertRuntimeAppliesSecurityUpdates,
+);
+expectPackagingRejected(
+  securityRefreshFixture.replace(
+    securityRefreshInstruction,
+    securityRefreshInstruction.replace('DEBIAN_FRONTEND=noninteractive ', ''),
+  ),
+  'must set DEBIAN_FRONTEND=noninteractive inline (an ENV would persist)',
+  assertRuntimeAppliesSecurityUpdates,
+);
+expectPackagingRejected(
+  securityRefreshFixture.replace(
+    securityRefreshInstruction,
+    securityRefreshInstruction.replace(' --no-install-recommends', ''),
+  ),
+  'must upgrade with --no-install-recommends (ADR-048)',
+  assertRuntimeAppliesSecurityUpdates,
+);
+expectPackagingRejected(
+  securityRefreshFixture.replace(
+    securityRefreshInstruction,
+    securityRefreshInstallBeforeUpgradeInstruction,
+  ),
+  'must upgrade before it installs',
+  assertRuntimeAppliesSecurityUpdates,
+);
+expectPackagingRejected(
+  securityRefreshFixture.replace(
+    securityRefreshInstruction,
+    securityRefreshInstruction.replace('apt-get update --error-on=any', 'apt-get update'),
+  ),
+  'must run apt-get update with --error-on=any',
+  assertRuntimeAppliesSecurityUpdates,
+);
+
 for (const service of ['control-plane', 'dashboard']) {
   const dockerfile = readFileSync(join(repositoryRoot, `containers/${service}/Dockerfile`), 'utf8');
   const dockerignore = readFileSync(
@@ -420,6 +616,7 @@ for (const service of ['control-plane', 'dashboard']) {
   }
   assertRuntimeShipsNoPackageManager(dockerfile, service);
   assertRuntimeUsesProductionDependencies(dockerfile, service);
+  assertRuntimeAppliesSecurityUpdates(dockerfile, service);
   assert(
     dockerignore.includes('# This Dockerfile builds from the repository root.'),
     `${service} must use a Dockerfile-specific ignore file for its root build context`,
@@ -471,6 +668,94 @@ for (const service of ['control-plane', 'dashboard']) {
     `${service} Docker ignore must not re-include paths after its terminal exclusions`,
   );
 }
+
+// ADR-048 cache-bypass: both publish workflows must pass no-cache-filters: runtime for
+// the Debian service roles so the security refresh re-runs on every publish.
+// Any new role must be explicitly classified (fail-closed). Static read cannot prove
+// cache behaviour — the publish run's Trivy inventory does.
+function assertPublishCacheBypass(workflow, text) {
+  const withRuntime = new Set(['control-plane', 'dashboard']);
+  const withoutRuntime = new Set(['proxy', 'worker-base']);
+  const lines = text.split('\n');
+  const allRoles = [];
+  const roleHasRuntime = new Map();
+  let currentRole = null;
+  for (const line of lines) {
+    const rm = line.match(/^\s*-\s*role:\s*(\S+)/);
+    if (rm) {
+      currentRole = rm[1];
+      allRoles.push(currentRole);
+    }
+    if (currentRole) {
+      const fm = line.match(/noCacheFilters:\s*(\S+)/);
+      if (fm) {
+        roleHasRuntime.set(currentRole, fm[1] === 'runtime');
+        currentRole = null;
+      }
+    }
+  }
+  for (const role of withRuntime) {
+    assert(roleHasRuntime.get(role) === true, `${workflow}: role '${role}' must carry noCacheFilters: runtime`);
+  }
+  for (const role of withoutRuntime) {
+    assert(!roleHasRuntime.get(role), `${workflow}: role '${role}' must not carry noCacheFilters: runtime`);
+  }
+  for (const role of allRoles) {
+    assert(withRuntime.has(role) || withoutRuntime.has(role), `${workflow}: unexpected publish role '${role}' — add to allow-list`);
+  }
+  assert(text.includes('no-cache-filters: ${{ matrix.noCacheFilters }}'), `${workflow}: build step must forward no-cache-filters from matrix`);
+  for (const service of ['control-plane', 'dashboard']) {
+    const df = readFileSync(join(repositoryRoot, `containers/${service}/Dockerfile`), 'utf8');
+    assert(parseStages(df).has('runtime'), `${service} Dockerfile must have stage named 'runtime'`);
+  }
+}
+
+for (const workflow of ['publish-images.yml', 'publish-platform-images.yml']) {
+  const text = readFileSync(join(repositoryRoot, `.github/workflows/${workflow}`), 'utf8');
+  assertPublishCacheBypass(workflow, text);
+}
+
+// Fixtures + negative controls so the guard cannot rot into a no-op.
+const cacheBypassFixture = [
+  '- role: control-plane',
+  '  repository: sardeenz-control-plane',
+  '  noCacheFilters: runtime',
+  '- role: dashboard',
+  '  repository: sardeenz-dashboard',
+  '  noCacheFilters: runtime',
+  '- role: proxy',
+  '  repository: sardeenz-proxy',
+].join('\n');
+assertPublishCacheBypass('fixture', cacheBypassFixture + '\nno-cache-filters: ${{ matrix.noCacheFilters }}\nFROM base AS runtime\n');
+expectPackagingRejected(
+  cacheBypassFixture.replace('  noCacheFilters: runtime\n- role: dashboard', '- role: dashboard'),
+  "role 'control-plane' must carry noCacheFilters: runtime",
+  (src) => assertPublishCacheBypass('fixture', src + '\nno-cache-filters: ${{ matrix.noCacheFilters }}\nFROM base AS runtime\n'),
+);
+expectPackagingRejected(
+  cacheBypassFixture.replace(
+    '- role: proxy\n  repository: sardeenz-proxy',
+    '- role: proxy\n  repository: sardeenz-proxy\n  noCacheFilters: runtime',
+  ),
+  "role 'proxy' must not carry noCacheFilters: runtime",
+  (src) => assertPublishCacheBypass('fixture', src + '\nno-cache-filters: ${{ matrix.noCacheFilters }}\nFROM base AS runtime\n'),
+);
+expectPackagingRejected(
+  cacheBypassFixture.replace(
+    'no-cache-filters: ${{ matrix.noCacheFilters }}',
+    'no-cache-filters: runtime',
+  ),
+  'build step must forward no-cache-filters from matrix',
+  (src) => assertPublishCacheBypass('fixture', src + '\nFROM base AS runtime\n'),
+);
+expectPackagingRejected(
+  cacheBypassFixture.replace(
+    '- role: proxy',
+    '- role: api\n  repository: sardeenz-api\n- role: proxy',
+  ),
+  "unexpected publish role 'api'",
+  (src) => assertPublishCacheBypass('fixture', src + '\nno-cache-filters: ${{ matrix.noCacheFilters }}\nFROM base AS runtime\n'),
+);
 
 const workerBaseContainerfile = readFileSync(
   join(repositoryRoot, 'containers/worker-base/Containerfile'),

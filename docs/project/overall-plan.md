@@ -410,13 +410,21 @@ its on-cluster Gate 9b run recorded; M16 is complete — #242 (async wake evicti
 #286/#288 (via #292/#294). In M19 the image/supply-chain half (#266 via #316) and the ADR-016/SCC
 wording (#267 via #318) are merged, the four Gate 9b follow-ups (#286–#289) are all fixed
 (#287's published-image republish is the remaining operational step), and the docs/contracts items
-merged too (#249 via #319, #248 via #320, #268 closed — fix via #273). What remains is #315
-(cluster-only) and the deploy-only vLLM SIF republish/rollout. M18 (CI & test infrastructure)
-merged via #324, M20 (Dashboard Performance & Resilience) via #326, M21 (Failure-Mode Resilience)
-via #345, M22 (Security Posture & Supply Chain) via #344, M23 (High Availability & Operability) via
-#360 and M24 (Encrypted Internal Hops & Weights Lifecycle) via #374…#380. M25 (Backlog Hardening)
-is complete on its milestone branch and awaiting the owner's push and PR. The
-list of themes and what each delivered is maintained in [`status.md`](status.md).
+merged too (#249 via #319, #248 via #320, #268 closed — fix via #273). What remains there is the
+deploy-only vLLM SIF republish/rollout (#315 has since merged via #412). M18 (CI & test
+infrastructure) merged via #324, M20 (Dashboard Performance & Resilience) via #326, M21
+(Failure-Mode Resilience) via #345, M22 (Security Posture & Supply Chain) via #344, M23 (High
+Availability & Operability) via #360 and M24 (Encrypted Internal Hops & Weights Lifecycle) via
+#374…#380. M25 (Backlog Hardening) merged via #391, M28 (Backlog) via #407 → `033a85a`, and M29
+(Automatic GPU Rebalancing) via #431 → `e112ca1`, M30 (Base-image pin and CVE re-triage sweep)
+via #455 → `9c1c4a4`, M31 (Control-plane correctness and test hygiene) via #459 → `2d0108e`, M35
+(Base-image security refresh) via #463 → `012b085` (the base-refresh follow-up M30 surfaced is #454;
+the milestone is published, promoted to `latest` and runtime-smoked), and M32 (Rebalancing
+follow-ups and dashboard polish) via PR #469 → `5b781f5` (#444, #429,
+#447, #446, #430; ADRs 037 and 045 amended). Outside a milestone, #465 — the parked-stream wake
+callback and the Playground's session retention — merged via #466 → `7cc015a` with
+[ADR-049](../architecture/adrs/adr-049-parked-stream-callback.md). The list of themes and what each
+delivered is maintained in [`status.md`](status.md).
 
 ---
 

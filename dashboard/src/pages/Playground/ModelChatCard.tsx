@@ -27,6 +27,7 @@ import type { ModelInfo } from '../../api/client';
 import botAvatar from '../../assets/avatars/bot-avatar.svg';
 import userAvatar from '../../assets/avatars/user-avatar.svg';
 import { modelLabel } from './modelLabel';
+import { isChattableState } from './sidebarGroups';
 import type { PlaygroundMessage } from './types';
 import { useChatScroll } from './useChatScroll';
 import { useChatSession } from './useChatSession';
@@ -64,7 +65,27 @@ export function ModelChatCard({ model, onStatusChange }: ModelChatCardProps) {
   }, [isGenerating]);
 
   const name = modelLabel(model);
-  const isSleeping = model.state === ModelLifecycleState.SLEEPING;
+  const chattable = isChattableState(model.state);
+  // One hint per non-chattable state, so a pane whose model woke, drained or failed says so
+  // instead of silently disabling Send (#465). ACTIVE shows none.
+  const stateHint: string | null = (() => {
+    switch (model.state) {
+      case ModelLifecycleState.SLEEPING:
+        return 'chat.sleepingHint';
+      case ModelLifecycleState.PENDING:
+      case ModelLifecycleState.STARTING:
+        return 'chat.startingHint';
+      case ModelLifecycleState.DRAINING:
+      case ModelLifecycleState.STOPPING:
+        return 'chat.stoppingHint';
+      case ModelLifecycleState.STOPPED:
+        return 'chat.stoppedHint';
+      case ModelLifecycleState.ERROR:
+        return 'chat.errorHint';
+      default:
+        return null;
+    }
+  })();
 
   return (
     <Card style={{ height: '100%' }} className="sz-playground-card">
@@ -82,9 +103,9 @@ export function ModelChatCard({ model, onStatusChange }: ModelChatCardProps) {
                     >
                       <FlexItem>
                         <strong>{name}</strong>
-                        {isSleeping && (
+                        {stateHint && (
                           <span className="sz-chat-header-hint sz-chat-header-hint--warning">
-                            {t('chat.sleepingHint')}
+                            {t(stateHint)}
                           </span>
                         )}
                       </FlexItem>
@@ -148,7 +169,7 @@ export function ModelChatCard({ model, onStatusChange }: ModelChatCardProps) {
                   setInputValue('');
                 }}
                 placeholder={t('chat.inputPlaceholder')}
-                isSendButtonDisabled={isGenerating}
+                isSendButtonDisabled={isGenerating || !chattable}
                 hasStopButton={isGenerating}
                 handleStopButton={stopGeneration}
                 hasAttachButton={false}
@@ -192,6 +213,7 @@ function PlaygroundMessageItem({
         timestamp={timestampParts.join(' | ')}
         isLoading={message.isLoading}
       />
+      {!isUser && message.waking && <div className="sz-chat-waking">{t('chat.waking')}</div>}
       {message.error && (
         <Alert
           variant="danger"

@@ -54,6 +54,10 @@ pub struct RunnerState {
     pub last_authorization_header: Arc<Mutex<Option<String>>>,
     /// `x-request-id` of the last inference request received, if any (#342).
     pub last_request_id: Arc<Mutex<Option<String>>>,
+    /// `Accept-Encoding` of the last inference request received, if any. Lets a test assert the
+    /// parked-stream callback asks for `identity` while the ordinary path forwards the caller's
+    /// value unchanged (ADR-049 decision 6).
+    pub last_accept_encoding: Arc<Mutex<Option<String>>>,
 }
 
 impl RunnerState {
@@ -67,6 +71,7 @@ impl RunnerState {
             last_v2_infer_path: Arc::new(Mutex::new(None)),
             last_authorization_header: Arc::new(Mutex::new(None)),
             last_request_id: Arc::new(Mutex::new(None)),
+            last_accept_encoding: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -145,6 +150,11 @@ impl MockRunner {
     pub fn last_request_id(&self) -> Option<String> {
         self.state.last_request_id.lock().unwrap().clone()
     }
+
+    /// `Accept-Encoding` of the last inference request received, if any (ADR-049 decision 6).
+    pub fn last_accept_encoding(&self) -> Option<String> {
+        self.state.last_accept_encoding.lock().unwrap().clone()
+    }
 }
 
 async fn handle_inference(
@@ -159,6 +169,11 @@ async fn handle_inference(
         .map(str::to_string);
     *state.last_request_id.lock().unwrap() =
         req.headers().get("x-request-id").and_then(|v| v.to_str().ok()).map(str::to_string);
+    *state.last_accept_encoding.lock().unwrap() = req
+        .headers()
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     state.received.notify_waiters();
 
     // Held while `gate` has no permits — lets tests keep a "forwarded"
@@ -206,6 +221,11 @@ async fn handle_v2_infer(
         Some(req.uri().path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_default());
     *state.last_request_id.lock().unwrap() =
         req.headers().get("x-request-id").and_then(|v| v.to_str().ok()).map(str::to_string);
+    *state.last_accept_encoding.lock().unwrap() = req
+        .headers()
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
     let _permit = state.gate.acquire().await.unwrap();
 

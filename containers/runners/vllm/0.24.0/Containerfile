@@ -27,9 +27,10 @@ RUN test "${CUDA_MAJOR}.${CUDA_MINOR}" = "13.0" && \
 # CUDA-devel stack or NCCL packages to the runtime image.
 FROM vllm-base AS kvcached-builder
 
-# Includes the vLLM 0.24/0.25 reshape and block-pool compatibility changes. Re-run the kvcached
+# Unified pin across the three vLLM runner images (kvcached supports vLLM >=0.20, tested to 0.34);
+# it keeps the vLLM 0.24/0.25 reshape and block-pool compatibility changes. Re-run the kvcached
 # co-tenancy gate whenever this pin or the base image changes.
-ARG KVCACHED_VERSION=60cad949389af6bbf1d65c4eddf325113df5a9eb
+ARG KVCACHED_VERSION=92c512d6970b1cbe0dc858ca9c64c6711e161481
 ARG CUDA_DRIVER_DEVEL_VERSION=13.0.96-1
 
 RUN microdnf install -y \

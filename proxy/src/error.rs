@@ -75,6 +75,31 @@ impl ProxyError {
         }
     }
 
+    /// The stable machine-readable code for this error: `error.type` in a JSON rejection and the
+    /// `<code>` of a parked stream's `: sardeenz:error <code>` comment (ADR-049). One mapping —
+    /// never a second table.
+    pub fn sse_code(&self) -> &'static str {
+        match self {
+            ProxyError::ModelNotFound(_) | ProxyError::ModelNotFoundUnderProtocol(_) => {
+                "model_not_found"
+            }
+            ProxyError::ModelUnavailable(_) => "model_unavailable",
+            ProxyError::ParkingTimeout(_) => "parking_timeout",
+            ProxyError::ParkingLimitReached(_) => "parking_limit_reached",
+            ProxyError::AllEndpointsUnhealthy(_) => "all_endpoints_unhealthy",
+            ProxyError::Overloaded(_) => "overloaded",
+            // Byte-identical wire type to `Overloaded`: the budget 503 has always
+            // carried `type: "overloaded"`, and only the metric reason distinguishes it.
+            ProxyError::BufferedBodyBudgetExceeded(_) => "overloaded",
+            ProxyError::BadRequest(_) => "invalid_request_error",
+            ProxyError::Unauthorized => "authentication_error",
+            ProxyError::RequestTooLarge { .. } => "request_too_large",
+            ProxyError::Upstream(_) => "upstream_error",
+            ProxyError::Redis(_) => "internal_error",
+            ProxyError::Internal(_) => "internal_error",
+        }
+    }
+
     /// The `reason` label value for `sardeenz_proxy_request_rejections_total`
     /// (#341), or `None` when the failure is not an admission rejection.
     ///
@@ -113,33 +138,11 @@ impl IntoResponse for ProxyError {
         let body = serde_json::json!({
             "error": {
                 "message": message,
-                "type": error_type(&self),
+                "type": self.sse_code(),
             }
         });
 
         (status, axum::Json(body)).into_response()
-    }
-}
-
-fn error_type(err: &ProxyError) -> &'static str {
-    match err {
-        ProxyError::ModelNotFound(_) | ProxyError::ModelNotFoundUnderProtocol(_) => {
-            "model_not_found"
-        }
-        ProxyError::ModelUnavailable(_) => "model_unavailable",
-        ProxyError::ParkingTimeout(_) => "parking_timeout",
-        ProxyError::ParkingLimitReached(_) => "parking_limit_reached",
-        ProxyError::AllEndpointsUnhealthy(_) => "all_endpoints_unhealthy",
-        ProxyError::Overloaded(_) => "overloaded",
-        // Byte-identical wire type to `Overloaded`: the budget 503 has always
-        // carried `type: "overloaded"`, and only the metric reason distinguishes it.
-        ProxyError::BufferedBodyBudgetExceeded(_) => "overloaded",
-        ProxyError::BadRequest(_) => "invalid_request_error",
-        ProxyError::Unauthorized => "authentication_error",
-        ProxyError::RequestTooLarge { .. } => "request_too_large",
-        ProxyError::Upstream(_) => "upstream_error",
-        ProxyError::Redis(_) => "internal_error",
-        ProxyError::Internal(_) => "internal_error",
     }
 }
 
@@ -189,6 +192,34 @@ mod tests {
         ];
         for err in non_rejections {
             assert_eq!(err.rejection_reason(), None, "{err:?} must not be counted as a rejection");
+        }
+    }
+
+    /// The wire vocabulary is closed and shared: `error.type` in a JSON rejection is the same
+    /// string a parked stream writes as `: sardeenz:error <code>` (ADR-049). One mapping.
+    #[test]
+    fn sse_code_matches_the_wire_vocabulary() {
+        let cases = [
+            (ProxyError::ModelNotFound("x".to_string()), "model_not_found"),
+            (ProxyError::ModelNotFoundUnderProtocol("x".to_string()), "model_not_found"),
+            (ProxyError::ModelUnavailable("x".to_string()), "model_unavailable"),
+            (ProxyError::ParkingTimeout("x".to_string()), "parking_timeout"),
+            (ProxyError::ParkingLimitReached("x".to_string()), "parking_limit_reached"),
+            (ProxyError::AllEndpointsUnhealthy("x".to_string()), "all_endpoints_unhealthy"),
+            (ProxyError::Overloaded("x".to_string()), "overloaded"),
+            (ProxyError::BufferedBodyBudgetExceeded("x".to_string()), "overloaded"),
+            (ProxyError::BadRequest("x".to_string()), "invalid_request_error"),
+            (ProxyError::Unauthorized, "authentication_error"),
+            (ProxyError::RequestTooLarge { limit: 1 }, "request_too_large"),
+            (ProxyError::Upstream("x".to_string()), "upstream_error"),
+            (
+                ProxyError::Redis(redis::RedisError::from((redis::ErrorKind::IoError, "x"))),
+                "internal_error",
+            ),
+            (ProxyError::Internal(anyhow::anyhow!("x")), "internal_error"),
+        ];
+        for (err, code) in cases {
+            assert_eq!(err.sse_code(), code, "{err:?} must map to {code}");
         }
     }
 

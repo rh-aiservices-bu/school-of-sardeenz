@@ -167,6 +167,19 @@ runner images predate that change. `shimSource` in the catalog records the commi
 built from; the control plane writes it into the module sidecar at import and flags an imported
 module whose provenance is missing or behind (#287).
 
+The shortest path is one command, from the repository root:
+
+```bash
+scripts/publish-runner-sif.sh vllm 0.26          # submit, follow, print digest + catalog entry
+scripts/publish-runner-sif.sh vllm 0.26 --dry-run
+```
+
+It builds the current commit (it must be pushed), derives the tag (`<version>-ci-<sha7>`),
+resolves the digest-pinned `worker-base:latest`, submits the librarian Job, and ends with the
+`image`/`shimSource` pair. `vllm 0.21|0.24|0.26` and `mlserver 1.7.1` are supported; `--help`
+lists `--ref`, `--tag`, `--sign`, `--builder-image`, `--namespace` and `--no-follow`. The steps
+below are the reference for what the Job does and for the catalog/manual path.
+
 1. **Precondition: the shim change is merged**, and `GIT_REF` is the release commit (a sha, never a
    moving branch, for a release build). Then check the catalog against the tree:
 

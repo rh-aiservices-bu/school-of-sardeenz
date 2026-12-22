@@ -65,7 +65,8 @@ export interface WorkspaceActions {
   isModelOpen: (modelId: string) => boolean;
   findSessionByModelId: (modelId: string) => WorkspaceSession | undefined;
   clearAllSessions: () => void;
-  syncSessions: (deployableModels: ModelInfo[]) => void;
+  /** Reconciles open sessions against every known model; closes a session only on absence. */
+  syncSessions: (models: ModelInfo[]) => void;
   assignSessionToPane: (paneIndex: number, sessionId: string | null) => void;
   clearPaneAssignments: () => void;
 }

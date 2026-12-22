@@ -52,6 +52,14 @@ function patchMessage(
   return touched ? { ...state, messages } : state;
 }
 
+/**
+ * Marks the bot message as waiting on a parked-model wake (ADR-049). Leaves `isGenerating`
+ * alone: the turn is still in flight, it just has something to say about why.
+ */
+export function markWaking(state: ChatSessionState, botId: string): ChatSessionState {
+  return patchMessage(state, botId, (m) => (m.waking ? m : { ...m, waking: true }));
+}
+
 /** Appends a streamed delta to the bot message `botId` and clears its loading indicator. */
 export function appendDelta(
   state: ChatSessionState,
@@ -62,6 +70,7 @@ export function appendDelta(
     ...m,
     content: m.content + delta,
     isLoading: false,
+    waking: false,
   }));
 }
 
@@ -76,6 +85,7 @@ export function completeTurn(
     ...m,
     content: content ?? m.content,
     isLoading: false,
+    waking: false,
     metrics,
   }));
   return { ...next, isGenerating: false };
@@ -88,7 +98,13 @@ export function failTurn(
   error: PlaygroundMessageError,
   metrics?: PlaygroundMessageMetrics,
 ): ChatSessionState {
-  const next = patchMessage(state, botId, (m) => ({ ...m, isLoading: false, error, metrics }));
+  const next = patchMessage(state, botId, (m) => ({
+    ...m,
+    isLoading: false,
+    waking: false,
+    error,
+    metrics,
+  }));
   return { ...next, isGenerating: false };
 }
 
@@ -97,7 +113,9 @@ export function failTurn(
  * partial content had already streamed in. Idempotent when not generating.
  */
 export function abortTurn(state: ChatSessionState, botId: string | null): ChatSessionState {
-  const next = botId ? patchMessage(state, botId, (m) => ({ ...m, isLoading: false })) : state;
+  const next = botId
+    ? patchMessage(state, botId, (m) => ({ ...m, isLoading: false, waking: false }))
+    : state;
   return next.isGenerating ? { ...next, isGenerating: false } : next;
 }
 

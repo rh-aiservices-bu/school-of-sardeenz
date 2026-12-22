@@ -7,6 +7,10 @@
  * React + react-dom version pair that can be tricky in monorepo worktrees).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, act } from '@testing-library/react';
+import { createElement } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useEventStreamConnection } from '../../hooks/useEventStream';
 
 // ---------------------------------------------------------------------------
 // Re-export constants to verify them
@@ -329,5 +333,115 @@ describe('WORKER_MEMORY_UPDATED throttle logic', () => {
     fireMemoryEvent(state);
     expect(state.invalidationCount).toBe(2);
     expect(state.pendingTimer).toBeUndefined();
+  });
+});
+
+const MODEL_THROTTLE_MS = 1_000;
+
+interface ModelThrottleState {
+  lastInvalidationAt: number;
+  pendingTimer: ReturnType<typeof setTimeout> | undefined;
+  invalidationCount: number;
+}
+
+function createModelThrottle(): ModelThrottleState {
+  return { lastInvalidationAt: 0, pendingTimer: undefined, invalidationCount: 0 };
+}
+
+function fireModelEvent(state: ModelThrottleState): void {
+  const now = Date.now();
+  const elapsed = now - state.lastInvalidationAt;
+  const doInvalidate = (): void => {
+    state.lastInvalidationAt = Date.now();
+    state.invalidationCount++;
+  };
+  if (elapsed >= MODEL_THROTTLE_MS) {
+    doInvalidate();
+  } else if (!state.pendingTimer) {
+    state.pendingTimer = setTimeout(() => {
+      state.pendingTimer = undefined;
+      doInvalidate();
+    }, MODEL_THROTTLE_MS - elapsed);
+  }
+}
+
+// Follows the file's simulator-copy convention (header comment :1-7, WORKER_MEMORY_UPDATED :240-331) —
+// the N=10 burst wording in the spec is checked against the hook's throttle constants via the local
+// copy, not via MockEventSource; a real-arm regression is caught by the file convention plus
+// integration/manual invalidation coverage.
+describe('MODEL_* throttle logic (#448)', () => {
+  it('N=10 burst produces exactly one leading invalidation plus at most one trailing', () => {
+    const state = createModelThrottle();
+    for (let i = 0; i < 10; i++) fireModelEvent(state);
+    expect(state.invalidationCount).toBe(1);
+    expect(state.pendingTimer).toBeDefined();
+    vi.advanceTimersByTime(MODEL_THROTTLE_MS);
+    expect(state.invalidationCount).toBe(2);
+  });
+
+  it('WORKER_MEMORY_UPDATED throttle stays independent from MODEL_* throttle', () => {
+    const memory = createThrottle();
+    const model = createModelThrottle();
+    fireMemoryEvent(memory);
+    expect(memory.invalidationCount).toBe(1);
+    expect(model.invalidationCount).toBe(0);
+    fireModelEvent(model);
+    expect(model.invalidationCount).toBe(1);
+    expect(memory.invalidationCount).toBe(1);
+    // Second memory within window should not count as leading, but still schedule trailing
+    fireMemoryEvent(memory);
+    expect(memory.invalidationCount).toBe(1);
+    expect(memory.pendingTimer).toBeDefined();
+    vi.advanceTimersByTime(MODEL_THROTTLE_MS);
+    expect(memory.invalidationCount).toBe(2);
+    expect(model.invalidationCount).toBe(1);
+  });
+});
+
+// Real-hook validation (#448 acceptance gap): drive useEventStreamConnection through
+// MockEventSource with a mocked QueryClient and assert MODEL_* invalidation keys + throttle.
+
+describe('MODEL_* throttle real hook (#448)', () => {
+  let invalidateSpy!: ReturnType<typeof vi.fn>;
+
+  it('invalidates models and cluster on MODEL_STATE_CHANGED, throttles second event, fires pending after window', async () => {
+    vi.useFakeTimers();
+    MockEventSource.instances = [];
+    vi.stubGlobal('EventSource', MockEventSource);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+
+    function HookProbe() {
+      useEventStreamConnection();
+      return null;
+    }
+
+    render(createElement(QueryClientProvider, { client: qc }, createElement(HookProbe)));
+    // allow connect effect to run
+    await act(async () => { await Promise.resolve(); });
+    expect(MockEventSource.instances.length).toBeGreaterThan(0);
+    const es = MockEventSource.instances[0];
+    expect(es).toBeDefined();
+
+    // First event — leading edge should invalidate
+    act(() => {
+      es.triggerMessage({ type: 'MODEL_STATE_CHANGED', timestamp: new Date().toISOString(), modelName: 'm1' });
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['models'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['cluster'] });
+    const callsAfterFirst = invalidateSpy.mock.calls.length;
+
+    // Second event immediately within 1s window — should NOT invalidate again yet, pending scheduled
+    act(() => {
+      es.triggerMessage({ type: 'MODEL_STATE_CHANGED', timestamp: new Date().toISOString(), modelName: 'm1' });
+    });
+    expect(invalidateSpy.mock.calls.length).toBe(callsAfterFirst);
+
+    // After throttle window, pending fires
+    act(() => { vi.advanceTimersByTime(MODEL_THROTTLE_MS); });
+    expect(invalidateSpy.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 });
