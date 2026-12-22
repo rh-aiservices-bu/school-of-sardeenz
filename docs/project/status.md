@@ -1,7 +1,7 @@
 # Project Status
 
 Living record of what is delivered and what comes next. Update when a phase or milestone closes.
-Last update: 2026-12-16 (**M32 — Rebalancing follow-ups and dashboard polish** merged to `dev`
+Last update: 2026-12-22 (**v0.3.0 release prep** — `CHANGELOG.md` cut to `[0.3.0] - 2026-12-22`, `package.json`/`package-lock.json`, `proxy/Cargo.toml`/`Cargo.lock` and the Helm chart `appVersion` bumped to 0.3.0 (chart `0.1.2`); tag pending the `dev` → `main` release merge — see [Releases](#releases)). Before that, 2026-12-16 (**M32 — Rebalancing follow-ups and dashboard polish** merged to `dev`
 as `5b781f5` via
 [PR #469](https://github.com/rh-aiservices-bu/school-of-sardeenz/pull/469)
 — see the M32 section below: five follow-ups from M29 — the progress track that rendered full from
@@ -142,6 +142,7 @@ Milestone PR drafts: [`milestone-M3-pr-draft.md`](milestone-M3-pr-draft.md) thro
 | -------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `v0.2.0` | 2026-09-15 | First v2 release, tagged on the `dev` → `main` merge of #209 (`2088868`). Per-change detail in `CHANGELOG.md` `[0.2.0] - 2026-09-15`.                                                          |
 | `0.2.1`  | 2026-10-29 | Version bump `3c92d45` (`package.json`, an end-to-end PR → image-publish pipeline exercise). Recorded in `CHANGELOG.md` `[0.2.1] - 2026-10-29`; `proxy/Cargo.toml` aligned. **No tag exists.** |
+| `v0.3.0` | 2026-12-22 | Version bump on `chore/release-0.3.0` (`package.json`, `package-lock.json`, `proxy/Cargo.toml` + `Cargo.lock`, Helm `appVersion` 0.3.0 with chart `0.1.2`). Per-change detail in `CHANGELOG.md` `[0.3.0] - 2026-12-22` (everything since `0.2.1`: M28–M35, #465, #471, #484, #486). Tag to be placed on the `dev` → `main` release merge. |
 
 ## M19 — Phase 5 (merged) and the image/supply-chain half
 

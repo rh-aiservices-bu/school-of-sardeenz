@@ -103,8 +103,8 @@ make dev-full           # proxy, control plane, dashboard and one stub worker
 ## Project status
 
 Sardeenz v2 is under active development and is the successor to the
-[v1 prototype](https://github.com/rh-aiservices-bu/sardeenz). The latest tagged release is
-`v0.2.0`; `dev` carries everything since, listed in [`CHANGELOG.md`](CHANGELOG.md). The bundled
+[v1 prototype](https://github.com/rh-aiservices-bu/sardeenz). The latest release is
+`v0.3.0` (see [`CHANGELOG.md`](CHANGELOG.md)); `dev` carries everything since. The bundled
 PostgreSQL and Valkey are evaluation-grade — use external services for production. Delivered and
 planned work is tracked in [`docs/project/status.md`](docs/project/status.md).
 
