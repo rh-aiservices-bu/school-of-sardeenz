@@ -137,8 +137,19 @@ end state.
   straight away: that is why the rule is least recently used. An order that waits too long leaves
   as a `503`.
 - **Card:** parking, wake on request, LRU eviction, one wake for many parked requests.
-- **Simplified:** real parking waits up to two minutes by default; the game shortens it. Real
-  eviction frees as many models as needed; here it is always one.
+- **Simplified:**
+  - Real parking waits up to two minutes by default; the game shortens it to 60 seconds.
+  - Real eviction frees as many models as needed; here the player frees one for each wake.
+  - The player does the control plane's job: choosing who sleeps and sending the wake.
+  - A caller that got a `503` tries again after 6 seconds. Sardeenz does not retry for it.
+  - Only the orders written into the shift ask for a sleeping model. The steady traffic stops for a
+    model that is not awake.
+  - Lifting a model that is answering sends that order back to the waiting room. Sardeenz drains a
+    model first: requests in flight complete before it sleeps.
+  - The caller is a non-streaming one. A streaming request is answered `200` at once, and a failed
+    wake arrives as an error event in the stream instead of a `503`.
+  - The departures board's "last asked" is also painted under each model on the tray, as the control
+    plane's clocks.
 
 ### Shift 4: Rush hour
 
