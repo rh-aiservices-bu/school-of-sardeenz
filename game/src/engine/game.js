@@ -45,7 +45,7 @@ export const game = {
   data: {}, // the level's scratch pad, emptied before every shift
   settings: { ...DEFAULTS }, // may be changed while playing
   save,
-  tally: desk.tally, // { served, timedOut, parked, longestWait }
+  tally: desk.tally, // { served, timedOut (refused ones too), parked, longestWait }
   crane, // .has, .busy, and the hooks .pilot and .servo
   gauge: gaugeExtra, // .text replaces the note on the gauge board
   model, // (id) => the model: place, awake, size, gb, lastAsked, ...
@@ -188,7 +188,8 @@ const matches = (want, e) =>
 listen((e) => {
   if (!run.level || G.mode === 'title' || G.mode === 'done') return;
   if (run.watch && e.order === run.watch) {
-    if (['orderParked', 'orderServed', 'orderTimedOut'].includes(e.type)) stopWatching();
+    if (['orderParked', 'orderServed', 'orderTimedOut', 'orderRefused'].includes(e.type))
+      stopWatching();
   }
   if (e.type === 'leverPulled' && game.settings.followLever) watch(e.order);
   const step = stepNow();

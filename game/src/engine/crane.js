@@ -7,6 +7,7 @@ import { GB, TZ, TRAY_X, TRAY_L, TRAY_R, PANTRY_L, WATER, CON } from './world.js
 import { cast, lengthOf, floatY, shelfY, fallAsleep, wakeUp } from './models.js';
 import { put, take, check, landing, over, free, ghost } from './tray.js';
 import { installed, buzz } from './bay.js';
+import { inHand } from './orders.js';
 import { addSpot } from './player.js';
 
 // ---------- Gantry ----------
@@ -83,10 +84,14 @@ export const crane = {
 export const loadX = () => crane.x + Math.sin(crane.th) * crane.rope;
 const grip = (m) => 0.22 + 0.58 * m.mesh.girth; // claw to the centre of the model it holds
 let spread = 0.7; // how far apart the jaws are; small models need a narrow claw
+let held = null; // { m, lift }: the claw is closed on a model that is still answering
+let toldDrain = false; // the foreman explains draining once per shift
 
 export function resetCrane() {
   Object.assign(crane, { x: HOME, v: 0, th: 0, om: 0, rope: ROPE_IDLE, has: null, busy: false });
   Object.assign(crane, { pilot: null, servo: false, haste: 1 });
+  held = null;
+  toldDrain = false;
   ghost.visible = false;
 }
 export function enterCrane() {
@@ -127,6 +132,15 @@ export const settledAt = (x, tolerance) =>
 
 export function stepCrane(input, dt) {
   dt *= crane.haste;
+  if (held) {
+    // The model may slide in the tray while it finishes: the closed claw goes with it.
+    crane.x += (held.m.mesh.position.x - loadX()) * (1 - Math.exp(-dt * 6));
+    if (!inHand(held.m.id).length) {
+      const { lift } = held;
+      held = null;
+      lift();
+    }
+  }
   let drive = 0;
   if (crane.pilot) {
     if (G.mode === 'crane') leaveCrane();
@@ -179,7 +193,7 @@ export function stepCrane(input, dt) {
   jaws[0].position.x = -spread;
   jaws[1].position.x = spread;
   for (const j of jaws) j.scale.setScalar(clamp(spread / 0.7, 0.62, 1));
-  const open = crane.has ? 0.02 : 0.32;
+  const open = crane.has || held ? 0.02 : 0.32;
   jaws[0].rotation.z += (open - jaws[0].rotation.z) * 0.2;
   jaws[1].rotation.z = -jaws[0].rotation.z;
   levers[0].rotation.z = levers[1].rotation.z = G.mode === 'crane' ? -input.x * 0.5 : 0;
@@ -239,7 +253,7 @@ function grab() {
   }
   crane.busy = true;
   const from = m.place;
-  hoist(PIV_Y - m.mesh.position.y - grip(m), 0.9, () => {
+  const lift = () => {
     crane.has = m;
     m.place = 'crane';
     if (from === 'tray') {
@@ -261,6 +275,22 @@ function grab() {
       crane.busy = false;
       emit('grabbed', { model: m.id, from });
     });
+  };
+  hoist(PIV_Y - m.mesh.position.y - grip(m), 0.9, () => {
+    if (!m.awake || !inHand(m.id).length) {
+      lift();
+      return;
+    }
+    // Drain first: it finishes the orders it has in hand, and the desk refuses new ones.
+    m.draining = true;
+    held = { m, lift };
+    if (!toldDrain) {
+      toldDrain = true;
+      say(
+        `${m.id} finishes what it is answering first, then it sleeps. A new order for it gets a 503 meanwhile.`,
+      );
+    }
+    emit('draining', { model: m.id });
   });
 }
 

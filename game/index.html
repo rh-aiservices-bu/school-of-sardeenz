@@ -20,6 +20,7 @@
       <div id="top">
         <div id="quest">
           <h2 class="d" id="shift"></h2>
+          <b class="d" id="qn"></b>
           <ol id="ql"></ol>
         </div>
         <div id="mid">
@@ -28,14 +29,17 @@
             <b class="d">Foreman</b>
             <p id="line"></p>
           </div>
-          <div id="counters">
-            <span><b class="d" id="c-served">0</b> served</span>
-            <span><b class="d" id="c-lost">0</b> timed out</span>
-            <span><b class="d" id="c-wait">0 s</b> longest wait</span>
+          <div id="status">
+            <div id="counters">
+              <span><b class="d" id="c-served">0</b> served</span>
+              <span><b class="d" id="c-lost">0</b> timed out</span>
+              <span><b class="d" id="c-wait">0 s</b> longest wait</span>
+            </div>
+            <div id="tickets" aria-label="Parked orders"></div>
           </div>
-          <div id="tickets" aria-label="Parked orders"></div>
         </div>
       </div>
+      <button id="menu" class="d" aria-label="Leave the shift: press twice">menu</button>
       <button id="mute" class="d" aria-label="Sound on or off">snd</button>
       <div id="stick" aria-hidden="true"><div id="knob"></div></div>
       <div id="keys"></div>
@@ -57,11 +61,13 @@
     </div>
     <div id="end" class="veil">
       <div class="sheet">
-        <h1 class="d" id="end-title"></h1>
-        <p id="end-text"></p>
-        <div id="score"></div>
-        <table id="map"></table>
-        <p class="fine" id="end-note"></p>
+        <div id="end-body">
+          <h1 class="d" id="end-title"></h1>
+          <p id="end-text"></p>
+          <div id="score"></div>
+          <table id="map"></table>
+          <p class="fine" id="end-note"></p>
+        </div>
         <div class="row">
           <button class="btn d" id="next">Next shift</button
           ><button class="btn d" id="again">Play again</button

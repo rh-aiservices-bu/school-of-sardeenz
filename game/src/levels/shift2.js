@@ -1,6 +1,8 @@
 // Shift 2, "The full tray": memory is the limit, different engines share one GPU, and asleep is
 // not gone.
 
+import { plural } from '../engine/kit.js';
+
 export default {
   id: 2,
   title: 'The full tray',
@@ -91,7 +93,7 @@ export default {
       tiles: [
         [game.used() + ' / 24 GB', 'tray in use'],
         [game.clock(), 'on the clock'],
-        [game.fumbles, 'fumbles'],
+        [game.fumbles, plural(game.fumbles, 'fumble')],
       ],
       rows: [
         [

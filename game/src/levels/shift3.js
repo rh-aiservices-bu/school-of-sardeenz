@@ -1,7 +1,7 @@
 // Shift 3, "The parked order": a request for a sleeping model is held, not refused, while the least
 // recently used model makes room. The proxy parks; the control plane (here: the player) wakes.
 
-import { P, box, sign, roundRect, burst, F } from '../engine/kit.js';
+import { P, box, sign, roundRect, burst, plural, F } from '../engine/kit.js';
 import { GB, TZ, TRAY_X, TRAY_L, TRAY_GB, RN } from '../engine/world.js';
 
 const PATIENCE = 60; // seconds; the real default is 120
@@ -332,13 +332,13 @@ export default {
     const lost = game.tally.timedOut;
     return {
       text: lost
-        ? `Callers of a sleeping model were held, not refused. ${lost} waited too long and got a 503.`
+        ? `Callers of a sleeping model were held, not refused. ${plural(lost, 'Order')} that got a 503: ${lost}.`
         : 'Callers of a sleeping model were held, not refused. They saw a slow first token, not an error.',
       tiles: [
-        [game.tally.served, 'orders served'],
+        [game.tally.served, plural(game.tally.served, 'order') + ' served'],
         [Math.round(game.tally.longestWait) + ' s', 'longest wait'],
         [game.clock(), 'on the clock'],
-        [game.fumbles, 'fumbles'],
+        [game.fumbles, plural(game.fumbles, 'fumble')],
       ],
       rows: [
         [

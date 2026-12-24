@@ -4,11 +4,7 @@
 // could not do: it only never hesitates and never swings.
 
 import { craneGoal } from './bot.js';
-
-const IN_HAND = ['released', 'pipe', 'working']; // orders past the waiting room
-// Orders a model is answering, or that are on their way to it.
-const busy = (game, m) =>
-  game.orders.some((o) => o.model === m.id && IN_HAND.includes(o.state)) || m.working > 0;
+import { inHand } from './orders.js';
 
 // Who sleeps next: the awake model asked for longest ago. One that is in the middle of an answer is
 // passed over as long as another one is not.
@@ -16,7 +12,7 @@ export function leastRecentlyUsed(game, keep) {
   const asked = (m) => (m.lastAsked === null ? -1e9 : m.lastAsked);
   const awake = game.models.filter((m) => m.awake && m.id !== keep);
   awake.sort((a, b) => asked(a) - asked(b));
-  return awake.find((m) => !busy(game, m)) || awake[0] || null;
+  return awake.find((m) => !inHand(m.id).length) || awake[0] || null;
 }
 
 // The next crane job on the way to waking model `id`, as an intent of the demo bot, or null when

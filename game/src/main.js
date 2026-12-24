@@ -12,7 +12,7 @@ import { drawBoard } from './engine/board.js';
 import { aimCamera, resizeCamera, snapCamera, view } from './engine/camera.js';
 import { botInput } from './engine/bot.js';
 import { route } from './engine/paths.js';
-import { drawHud, onStart, showTitle, pickedLevel } from './engine/hud.js';
+import { drawHud, onStart, onLeave, showTitle, pickedLevel } from './engine/hud.js';
 import { keys, press, stepBack, readInput, drawStick, freeMouse } from './engine/input.js';
 import { game, begin, reset, prompt, intent, marker, stepLevel } from './engine/game.js';
 import { LEVELS } from './levels/index.js';
@@ -61,6 +61,14 @@ onStart((level, demo) => {
   audio();
   freeMouse();
   begin(level, demo);
+});
+
+// Back to the shift select. The room is cleared, so nothing of the shift goes on behind the card.
+onLeave(() => {
+  freeMouse();
+  G.auto = false;
+  reset(pickedLevel());
+  showTitle();
 });
 
 function start() {

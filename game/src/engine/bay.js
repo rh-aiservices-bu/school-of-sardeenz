@@ -109,6 +109,7 @@ export function resetBay(engines) {
     scene.attach(c);
     c.position.copy(c.home);
     c.rotation.set(0, 0, 0);
+    c.settled = true;
   }
   lamps.forEach((_, i) => lamp(i, P.coral, 0.25));
   engines.forEach((name, i) => {

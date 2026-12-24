@@ -3,6 +3,8 @@
 //
 // An order goes: belt -> desk -> pipe -> its model -> served, or, when its model is not awake:
 // desk -> waiting room -> (model wakes) -> pipe, or -> (patience runs out) -> 503.
+// A model on its way to sleep drains first: what it has in hand is finished, and an order that
+// reaches the desk for it meanwhile is refused with a 503.
 
 import {
   THREE,
@@ -290,7 +292,7 @@ export function spawn(id) {
   return o;
 }
 
-function drain(o) {
+function drop(o) {
   orders.splice(orders.indexOf(o), 1);
   retire(o);
 }
@@ -326,8 +328,9 @@ function dispatch(o) {
     (k) => (lever.rotation.x = -0.55 + 1.1 * k),
     () => anim(0.4, (k) => (lever.rotation.x = 0.55 - 1.1 * k)),
   );
-  lamp(m.awake ? P.mint : P.coral, 1.2);
-  if (m.awake) route(o);
+  lamp(m.awake && !m.draining ? P.mint : P.coral, 1.2);
+  if (m.draining) refuse(o);
+  else if (m.awake) route(o);
   else park(o);
 }
 function route(o) {
@@ -342,20 +345,9 @@ function route(o) {
       o,
       routeLen(m.mesh.position.x) / 6.2,
       (_, k) => along(k * routeLen(m.mesh.position.x), m.mesh.position.x, o.g.position),
-      () => (m.awake ? work(o, m) : goBack(o)),
+      () => work(o, m),
     );
   });
-}
-// Its model fell asleep while the order was on the way: back to the waiting room.
-function goBack(o) {
-  o.g.visible = true;
-  const from = o.g.position.x;
-  move(
-    o,
-    1,
-    (_, k) => along((1 - k) * routeLen(from), from, o.g.position),
-    () => dispatch(o),
-  );
 }
 function work(o, m) {
   o.state = 'working';
@@ -378,7 +370,7 @@ function work(o, m) {
       lamp(P.mint, 1.2);
       sfx.ding();
       const done = { order: o, model: o.model, waited: o.waited };
-      drain(o);
+      drop(o);
       emit('orderServed', done);
     },
   );
@@ -417,10 +409,13 @@ function park(o) {
 }
 export const parkedFor = (id) =>
   orders.filter((o) => o.state === 'parked' && (!id || o.model === id));
+// Orders past the desk or the barrier that a model still has to answer.
+const IN_HAND = ['released', 'pipe', 'working'];
+export const inHand = (id) => orders.filter((o) => o.model === id && IN_HAND.includes(o.state));
 
-function expire(o) {
+// Off the desk or the rack, with a 503 on it.
+function leave(o) {
   tally.timedOut++;
-  tally.longestWait = Math.max(tally.longestWait, o.waited);
   o.state = 'gone';
   o.slot = -1;
   o.ring.visible = false;
@@ -429,34 +424,35 @@ function expire(o) {
   const to = o.g.position.clone().add(V3(0, 0.9, 0.9));
   hop(o, to, 0.7, 0.5, () => {
     burst(14, to.x, to.y, to.z, P.pale, 2.5, 2, 0.8, 1);
-    drain(o);
+    drop(o);
   });
+}
+function expire(o) {
+  tally.longestWait = Math.max(tally.longestWait, o.waited);
+  leave(o);
   if (!parkedFor(o.model).length) rung.delete(o.model);
   emit('orderTimedOut', { order: o, model: o.model });
 }
+// Its model is draining: turned away at the desk, without a wait.
+function refuse(o) {
+  leave(o);
+  emit('orderRefused', { order: o, model: o.model });
+}
 
 listen((e) => {
-  if (e.type === 'awake') {
-    // Everyone who was waiting for this model goes through together.
-    const list = parkedFor(e.model);
-    rung.delete(e.model);
-    if (!list.length) return;
-    boomUp = 1.6;
-    list.forEach((o, i) => {
-      o.state = 'released';
-      tally.longestWait = Math.max(tally.longestWait, o.waited);
-      o.ring.visible = false;
-      later(0.35 + i * 0.18, () => (model(o.model).awake ? route(o) : dispatch(o)));
-    });
-    emit('ordersReleased', { model: e.model, count: list.length });
-  } else if (e.type === 'slept') {
-    for (const o of orders.slice()) {
-      if (o.model !== e.model || o.state !== 'working') continue;
-      o.g.position.set(tapX(model(o.model).mesh.position.x), WATER, MAN_Z + 0.6);
-      o.state = 'pipe';
-      goBack(o);
-    }
-  }
+  if (e.type !== 'awake') return;
+  // Everyone who was waiting for this model goes through together.
+  const list = parkedFor(e.model);
+  rung.delete(e.model);
+  if (!list.length) return;
+  boomUp = 1.6;
+  list.forEach((o, i) => {
+    o.state = 'released';
+    tally.longestWait = Math.max(tally.longestWait, o.waited);
+    o.ring.visible = false;
+    later(0.35 + i * 0.18, () => route(o));
+  });
+  emit('ordersReleased', { model: e.model, count: list.length });
 });
 
 // ---------- By hand: the player pulls the lever ----------

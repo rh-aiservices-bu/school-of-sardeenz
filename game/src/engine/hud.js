@@ -19,18 +19,25 @@ export function drawQuests(level, at, stepDone) {
   const list = $('ql');
   list.textContent = '';
   const starts = level.steps.map((s, i) => (s.quest ? i : -1)).filter((i) => i >= 0);
+  let current = 0; // the line small screens show; a finished one stays until the next opens
   starts.forEach((from, n) => {
+    if (at >= from) current = n;
     const to = n + 1 < starts.length ? starts[n + 1] : level.steps.length;
     const over = at >= to || (stepDone && at === to - 1);
     const now = !over && at >= from;
     list.append(el('li', over ? 'ok' : now ? 'now' : '', level.steps[from].quest));
   });
+  if (!starts.length) return;
+  list.children[current].classList.add('at');
+  $('qn').textContent = current + 1 + ' / ' + starts.length;
 }
 
 // ---------- Cards ----------
 let picked = LEVELS[0];
 let starter = () => {};
 export const onStart = (fn) => (starter = fn);
+let leaver = () => {};
+export const onLeave = (fn) => (leaver = fn);
 export const pickedLevel = () => picked;
 
 export function pick(level) {
@@ -70,6 +77,7 @@ export function closeCards() {
 export function openHud(level) {
   picked = level;
   $('hud').classList.add('on');
+  sureUntil = 0;
   $('shift').textContent = 'Shift ' + level.id + ' · ' + level.title;
 }
 
@@ -104,7 +112,14 @@ export function showEnd(level, end) {
   $('again').classList.toggle('alt', !!n);
   $('hud').classList.remove('on');
   $('end').classList.add('on');
-  $('end').scrollTop = 0;
+  $('end-body').scrollTop = 0;
+}
+
+// Leaving in the middle of a shift takes two presses, so that a stray thumb does not end it.
+let sureUntil = 0;
+export function askLeave() {
+  if (G.T < sureUntil) leaver();
+  else sureUntil = G.T + 3;
 }
 
 $('play').onclick = () => starter(picked, false);
@@ -112,23 +127,40 @@ $('demo').onclick = () => starter(picked, true);
 $('again').onclick = () => starter(picked, false);
 $('watch').onclick = () => starter(picked, true);
 $('next').onclick = () => next() && starter(next(), false);
-$('all').onclick = showTitle;
+$('all').onclick = () => leaver();
+$('menu').onclick = () => {
+  $('menu').blur(); // or the space bar would press it again
+  askLeave();
+};
 
 // ---------- Every frame ----------
 let tickets = '';
+let fit = 0; // how many tickets two rows hold
 function drawTickets(show) {
-  const list = show ? parkedFor() : [];
+  const all = show ? parkedFor() : []; // oldest first
   const bars = $('tickets');
-  const key = list.map((o) => o.id).join();
+  const key = all.map((o) => o.id).join() + '|' + window.innerWidth + 'x' + window.innerHeight;
   if (key !== tickets) {
     tickets = key;
     bars.textContent = '';
-    for (const o of list) {
+    const ticket = (text) => {
       const t = el('div', 'ticket');
-      t.append(el('b', 'd', o.model), el('i'));
+      t.append(el('b', 'd', text), el('i'));
       bars.append(t);
+      return t;
+    };
+    all.forEach((o) => ticket(o.model));
+    if (all.length) {
+      const gap = parseFloat(window.getComputedStyle(bars).columnGap) || 0;
+      const each = bars.firstChild.offsetWidth + gap;
+      fit = 2 * Math.max(1, Math.floor((bars.clientWidth + gap) / each));
+    }
+    if (all.length > fit) {
+      while (bars.children.length >= fit) bars.lastChild.remove();
+      ticket('+' + (all.length - fit + 1)).classList.add('more');
     }
   }
+  const list = all.length > fit ? all.slice(0, fit - 1) : all;
   list.forEach((o, i) => {
     const bar = bars.children[i].lastChild;
     const k = rules.patience ? clamp(o.left / rules.patience, 0, 1) : 1;
@@ -140,11 +172,34 @@ const setText = (id, text) => {
   if ($(id).textContent !== text) $(id).textContent = text;
 };
 
-export function drawHud(dt, settings, prompt) {
-  if (G.sayT * 46 < G.said.length + 2) {
-    G.sayT += dt;
-    $('line').textContent = G.said.slice(0, Math.floor(G.sayT * 46));
+// The foreman's line types itself out. On a small screen it has two lines of room: what does not fit
+// follows on a fresh page, after a pause for reading.
+let page = 0; // where the page starts in the text
+let reading = 0; // seconds left before the next page
+function drawLine(dt) {
+  if (G.sayT === 0) page = reading = 0;
+  if (reading > 0) {
+    reading -= dt;
+    return;
   }
+  if (G.sayT * 46 >= G.said.length + 2) return;
+  G.sayT += dt;
+  const line = $('line');
+  const end = Math.floor(G.sayT * 46);
+  line.textContent = G.said.slice(page, end);
+  if (line.scrollHeight <= line.clientHeight + 2) return;
+  const cut = G.said.lastIndexOf(' ', end - 1);
+  if (cut <= page) return;
+  line.textContent = G.said.slice(page, cut);
+  page = cut + 1;
+  reading = 2;
+}
+
+export function drawHud(dt, settings, prompt) {
+  drawLine(dt);
+  const sure = G.T < sureUntil;
+  setText('menu', sure ? 'leave?' : 'menu');
+  $('menu').classList.toggle('sure', sure);
   const b = $('act');
   const p = G.auto ? null : prompt;
   b.classList.toggle('on', !!p);

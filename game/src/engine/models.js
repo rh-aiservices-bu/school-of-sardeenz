@@ -30,6 +30,7 @@ export const all = CAST.map((c, i) => {
     place: 'shelf', // shelf | crane | tray
     mood: 'asleep', // asleep | hooked | landing | awake | working
     awake: false, // can serve
+    draining: false, // about to sleep: finishes what it is answering and takes nothing new
     isNew: true, // never been in the tray
     lastAsked: null, // game clock when it was last asked for
     working: 0, // requests it is serving
@@ -68,6 +69,7 @@ export function resetModels(list) {
       place: inTray ? 'tray' : 'shelf',
       mood: inTray ? 'awake' : 'asleep',
       awake: inTray,
+      draining: false,
       isNew: want.isNew === undefined ? !inTray : want.isNew,
       lastAsked: want.askedAgo === undefined ? null : G.T - want.askedAgo,
       working: 0,
@@ -87,7 +89,7 @@ export function resetModels(list) {
 // ---------- Falling asleep and waking ----------
 export function fallAsleep(m) {
   const e = ++m.epoch;
-  m.awake = false;
+  m.awake = m.draining = false;
   m.isNew = false;
   m.working = 0;
   m.mesh.eyes(false);

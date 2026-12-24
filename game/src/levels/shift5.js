@@ -1,7 +1,20 @@
 // Shift 5, "Hand over the keys": the rush of Shift 4 again, with the control plane at the crane. The
 // player pulls the switch, asks for one more model, and watches.
 
-import { P, box, cyl, ball, sign, plate, glow, add, THREE, roundRect, F } from '../engine/kit.js';
+import {
+  P,
+  box,
+  cyl,
+  ball,
+  sign,
+  plate,
+  glow,
+  add,
+  THREE,
+  roundRect,
+  plural,
+  F,
+} from '../engine/kit.js';
 import { RN, TZ, WINDOWS } from '../engine/world.js';
 import { makeGuy, poseGuy } from '../engine/actors.js';
 import { startOperator } from '../engine/autopilot.js';
@@ -317,7 +330,7 @@ export default {
       rows: [
         [
           'Orders waited at the barrier, and the crane woke their model',
-          `Wake on request: one wake per model, however many requests are parked. ${wakes} wakes this rush`,
+          `Wake on request: one wake per model, however many requests are parked. ${wakes} ${plural(wakes, 'wake')} this rush`,
         ],
         [
           'Whoever was asked for longest ago went to the shelf first',

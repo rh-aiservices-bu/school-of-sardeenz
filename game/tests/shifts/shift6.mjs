@@ -1,5 +1,6 @@
-// Shift 6. Mistakes: D before the valve is open, and lifting a model out in the middle of the rush
-// to "make room", so that its orders park and one of them gives up.
+// Shift 6. Mistakes: D before the valve is open, and lifting D out in the middle of the rush to
+// "make room". It finishes its orders first, but the ones still at the desk then have to park, and
+// one of them gives up.
 
 const cache = (id, part) => `game.data.cache.of('${id}').${part}`;
 const ROOM = 'game.data.cache.room()';
@@ -70,7 +71,8 @@ export default async function ({ demo, play, check, PORTRAIT }) {
   await t.until("game.orders.some((o) => o.state === 'ready')", 10);
   await t.shot('07-at-the-desk');
   // As fast as the belt brings them.
-  for (let i = 0; i < 12; i++) {
+  // All but the last two, for D and C: they come after the mistake below.
+  for (let i = 0; i < 10; i++) {
     await t.until("game.orders.some((o) => o.state === 'ready')", 12);
     await t.act();
     await t.adv(0.1);
@@ -85,22 +87,30 @@ export default async function ({ demo, play, check, PORTRAIT }) {
 
   await t.walkTo('console');
   await t.act();
-  // The last orders may be done by now: send more, so that there is something to interrupt.
-  await t.page.evaluate(() => {
-    const { game } = window.__game;
-    game.settings.handRouting = false;
-    game.schedule([0, 0.5, 1].map((s) => ({ t: s, model: 'D' })));
-  });
-  await t.until("game.model('D').working > 0", 15);
-  check(await t.grab('D'), 'lift D out in the middle of its orders');
-  check(await t.until("game.parked('D').length > 0", 10), 'its orders park');
+  await t.driveTo("game.model('D').mesh.position.x");
+  check((await t.get("game.model('D').working")) > 0, 'D is answering when the claw comes down');
+  await t.act();
+  check(await t.until("game.crane.has && game.crane.has.id === 'D'", 25), 'D is lifted out');
+  check(
+    (await t.get('game.tally.parked + game.tally.timedOut')) === 0,
+    'its orders in hand were all served',
+  );
+  await t.until('!game.crane.busy', 3);
+  await t.back();
+  await t.walkTo('desk');
+  await t.act();
+  check(await t.until("game.parked('D').length === 1", 5), 'the next order for D parks');
   await t.shot('09-d-lifted');
-  check(await t.until('game.tally.timedOut > 0', 30), 'one gives up waiting');
+  await t.until("game.orders.some((o) => o.state === 'ready')", 5);
+  await t.act();
+  check(await t.until('game.tally.timedOut === 1', 30), 'it gives up waiting');
   await t.adv(1);
   await t.shot('10-timed-out');
   check((await t.get('game.fumbles')) === 2, 'which counts as a fumble');
   await t.until('!game.parked().length', 15);
-  check((await t.get('game.mode')) === 'crane', 'the shift goes on');
+  check((await t.get('game.step')) === 3, 'the shift goes on');
+  await t.walkTo('console');
+  await t.act();
   check(await t.lower(), 'D goes back in');
   check(await t.until("game.mode === 'done'", 60), 'the end card is shown');
   await t.shot('11-end');

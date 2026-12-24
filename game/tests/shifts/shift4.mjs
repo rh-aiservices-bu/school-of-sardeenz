@@ -62,6 +62,8 @@ export default async function ({ demo, play, check, PORTRAIT }) {
     !!kept && kept.served === tally.served && kept.timedOut === tally.timedOut,
     `the tally is kept for Shift 5: ${JSON.stringify(kept)}`,
   );
+  const score = await t.page.locator('#score').textContent();
+  check(/1fumble(?!s)/.test(score), 'one fumble is written as one: ' + score);
   await t.shot('06-end');
   t.noErrors();
   await t.close();

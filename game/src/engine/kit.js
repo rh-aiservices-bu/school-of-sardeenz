@@ -35,6 +35,7 @@ export const P = {
 
 export const lin = (hex) => new THREE.Color(hex).convertSRGBToLinear();
 export const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
+export const plural = (n, word) => (n === 1 ? word : word + 's'); // plural(1, 'fumble')
 export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 // ---------- Shared state ----------

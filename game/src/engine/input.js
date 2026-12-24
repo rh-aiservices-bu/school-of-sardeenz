@@ -4,6 +4,7 @@ import { G, $, clamp, canvas, audio, toggleMute } from './kit.js';
 import { view } from './camera.js';
 import { leaveCrane, crane } from './crane.js';
 import { prompt } from './game.js';
+import { askLeave } from './hud.js';
 
 export const keys = {};
 const input = { x: 0, y: 0 };
@@ -105,6 +106,7 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     press();
   } else if (e.code === 'KeyQ') stepBack();
+  else if (e.code === 'Escape' && !locked()) askLeave();
 });
 window.addEventListener('keyup', (e) => {
   keys[e.code] = false;
@@ -125,7 +127,7 @@ $('mute').onclick = () => {
 };
 $('how').textContent = coarse
   ? 'Left thumb to walk and to drive the crane. The round button acts. Drag on the right to look around.'
-  : 'WASD to walk and to drive the crane. Click the game to look around with the mouse (Esc frees it). Left click, E or Space acts, Q steps back from the crane. Wheel zooms.';
+  : 'WASD to walk and to drive the crane. Click the game to look around with the mouse (Esc frees it). Left click, E or Space acts, Q steps back from the crane. Wheel zooms. Esc twice leaves the shift.';
 $('keys').textContent = coarse ? '' : 'WASD · mouse · click or E · Q steps back';
 
 export function readInput() {

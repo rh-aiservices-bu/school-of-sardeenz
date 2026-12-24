@@ -1,7 +1,7 @@
 // Shift 6, "Room to breathe": with co-location on, language models can be placed beyond the sum of
 // their declared sizes, because each one's cache grows and shrinks with its traffic.
 
-import { THREE, P, box, cyl, ball, add, sign, roundRect, F } from '../engine/kit.js';
+import { THREE, P, box, cyl, ball, add, sign, roundRect, plural, F } from '../engine/kit.js';
 import { TZ, TRAY_R } from '../engine/world.js';
 import { player, deskHand } from '../engine/player.js';
 import { elastic } from '../engine/elastic.js';
@@ -221,10 +221,13 @@ export default {
     return {
       text: 'Three language models that declare 28 GB, awake together on one 24 GB GPU.',
       tiles: [
-        [timedOut ? `${served} / ${served + timedOut}` : served, 'orders served'],
+        [
+          timedOut ? `${served} / ${served + timedOut}` : served,
+          plural(served + timedOut, 'order') + ' served',
+        ],
         [gb(game.data.cache.lowest) + ' GB', 'least room to grow'],
         [game.clock(), 'on the clock'],
-        [game.fumbles, 'fumbles'],
+        [game.fumbles, plural(game.fumbles, 'fumble')],
       ],
       rows: [
         [

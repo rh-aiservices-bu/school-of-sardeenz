@@ -1,6 +1,7 @@
 // Shift 4, "Rush hour": ninety seconds of orders for more models than the tray can hold. Nobody can
 // do this by hand, and that is the point.
 
+import { plural } from '../engine/kit.js';
 import { CAST, ENGINES, SETTINGS, RUSH, byHand, aside } from './rush.js';
 
 const seconds = (s) => Math.round(s) + ' s';
@@ -80,7 +81,7 @@ export default {
         [served, `served, of ${RUSH.length}`],
         [timedOut, 'timed out'],
         [seconds(longestWait), 'longest wait'],
-        [game.fumbles, 'fumbles'],
+        [game.fumbles, plural(game.fumbles, 'fumble')],
       ],
       rows: [
         [

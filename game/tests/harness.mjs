@@ -158,7 +158,8 @@ export async function launch({ shots, threeJs }) {
     const grab = async (id) => {
       await driveTo(`game.model('${id}').mesh.position.x`);
       await act();
-      return until(`game.crane.has && game.crane.has.id === '${id}' && !game.crane.busy`, 6);
+      // Longer than the hoist takes: a busy model finishes its orders first.
+      return until(`game.crane.has && game.crane.has.id === '${id}' && !game.crane.busy`, 25);
     };
     const lower = async () => {
       const id = await get('game.crane.has.id');
@@ -223,6 +224,17 @@ export async function launch({ shots, threeJs }) {
     const left = await t.page.locator('#ql li:not(.ok)').count();
     check(left === 0, 'every quest is ticked');
     check((await t.get('game.fumbles')) === 0, 'the demo makes no fumbles');
+    // The whole card can be read, with its buttons in reach.
+    const card = await t.page.evaluate(() => {
+      const body = document.getElementById('end-body');
+      const row = document.querySelector('#end .row').getBoundingClientRect();
+      body.scrollTop = 1e6;
+      const last = [...body.children].filter((e) => e.offsetHeight && e.textContent).pop();
+      const end = last.getBoundingClientRect().bottom;
+      body.scrollTop = 0;
+      return row.bottom <= window.innerHeight && end <= row.top + 1;
+    });
+    check(card, 'the end card scrolls to its last line above the buttons');
     if (after) await after(t);
     t.noErrors();
     if (every) await t.shot('end');

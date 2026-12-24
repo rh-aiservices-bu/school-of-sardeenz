@@ -1,5 +1,7 @@
 // Shift 1, "First fish": import a runner, add weights, deploy one model, serve one request.
 
+import { plural } from '../engine/kit.js';
+
 export default {
   id: 1,
   title: 'First fish',
@@ -77,7 +79,7 @@ export default {
     tiles: [
       [game.used() + ' / 24 GB', 'tray in use'],
       [game.clock(), 'on the clock'],
-      [game.fumbles, 'fumbles'],
+      [game.fumbles, plural(game.fumbles, 'fumble')],
     ],
     rows: [
       ['Carried the vLLM crate to the engine bay', 'Import a runner from the catalog'],
