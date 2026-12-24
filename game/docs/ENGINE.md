@@ -156,8 +156,8 @@ The engine saves two things when a **player** finishes (not the demo): `done:<id
 
 ### Small screens
 
-On phones the foreman's line shows two lines at a time and pages longer text, and only the current
-quest line shows. Keep both short.
+On phones the foreman's panel shows three lines at a time (four standing up) and pages longer text; on a
+desktop it holds six. Only the current quest line shows on a phone. Keep both short.
 
 ### Props, spots and obstacles
 
@@ -462,8 +462,10 @@ step, models, board, camera, draw, HUD. In `src/engine/`:
 | `player.js`    | Walking, collisions, spots, foreman and desk hand                      |
 | `paths.js`     | Walking routes                                                         |
 | `bot.js`       | Demo bot, `plan`, waypoints                                            |
-| `camera.js`    | The four camera behaviours                                             |
-| `input.js`     | Touch, keyboard, mouse                                                 |
+| `camera.js`    | The four camera behaviours, and following the worker                   |
+| `input.js`     | Touch, keyboard, mouse, the switches at the top right                  |
+| `legend.js`    | The key caps, beside the game and on the title card                    |
+| `music.js`     | The tune and its player                                                |
 | `hud.js`       | HUD and cards                                                          |
 | `save.js`      | Progress                                                               |
 | `game.js`      | Loads a level, runs its steps, the `game` object                       |

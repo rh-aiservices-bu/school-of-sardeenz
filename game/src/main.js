@@ -15,6 +15,7 @@ import { route } from './engine/paths.js';
 import { drawHud, onStart, onLeave, showTitle, pickedLevel } from './engine/hud.js';
 import { keys, press, stepBack, readInput, drawStick, freeMouse } from './engine/input.js';
 import { game, begin, reset, prompt, intent, marker, stepLevel } from './engine/game.js';
+import { music } from './engine/music.js';
 import { LEVELS } from './levels/index.js';
 
 function drawMarker(goal) {
@@ -93,6 +94,8 @@ function start() {
       prompt,
       keys,
       view,
+      cam,
+      music,
       player,
       crane,
       loadX,

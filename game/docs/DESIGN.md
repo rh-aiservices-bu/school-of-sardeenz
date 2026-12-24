@@ -47,10 +47,16 @@ The film's slicing press (fixed GPU slices) and second GPU are not in the game y
   blue `#4394e5`, coral `#ff5a6e` for inference traffic, yellow `#ffcf40` for control, mint for "ok".
   Fonts: Big Shoulders Display and Archivo.
 - **A toy diorama, not a diagram:** rounded chunky shapes, real light and shadow, signs painted on
-  walls and floor. No floating labels over the scene. The HUD is a quest list, the foreman's line,
-  counters, tickets, the action and step-back buttons, sound and menu.
+  walls and floor. No floating labels over the scene. The HUD is a quest list, the foreman's panel,
+  counters, tickets, the action and step-back buttons, a key legend, and four buttons at the top right:
+  menu, follow camera, music and FX.
+- **The foreman drives the shift**, so his panel is the most visible thing on the screen: a portrait, a
+  name tag and the largest type, at the bottom right near where he stands. On a phone lying down it sits
+  between the stick and the buttons; standing up, above them.
+- **Sound:** short synthesised effects, and quietly under them a tune written for the game in the manner
+  of a sea shanty (D Dorian, 6/8, 32 bars): concertina, bass, stomp and clap. Each has its own switch.
 - **Compact on small screens:** only the current quest line shows, with its number, and the
-  foreman's line holds two lines and pages longer text.
+  foreman's panel holds three or four lines and pages longer text.
 - **Everything reacts:** fish snore, thrash, yawn and blink; the crane has momentum and its load
   swings; water splashes; mistakes clang and spark.
 - **Slapstick, never punishment** (the Lego-games rule): a mistake costs time and is funny. Nothing
@@ -68,7 +74,15 @@ The film's slicing press (fixed GPU slices) and second GPU are not in the game y
 | Zoom        | —                           | Mouse wheel                                     |
 | Drive crane | Left thumb, left and right  | A and D                                         |
 | Leave crane | Small "Step back" button    | Q                                               |
+| Follow      | Camera button, top right    | Camera button, top right                        |
 | Leave shift | Menu button, pressed twice  | Menu button twice, or Esc twice with mouse free |
+
+On a desktop a legend at the bottom left shows the keys that work at that moment, on foot or at the
+crane. The title card has a "Controls" block with the same key caps, or three lines for a touch screen.
+
+The follow camera, off by default, turns to stay behind the worker as he walks. It holds still while he
+walks towards it, stands or pushes against something, and for a moment after the player looks around. It
+does nothing at the crane or in a camera shot.
 
 One action button, whose label says what it will do ("Pick up", "Grab", "Lower"). The crane is the
 only skill control: it accelerates, coasts, brakes and swings.
@@ -264,3 +278,4 @@ comparison.
 | 2026-12-24 | One engine and level API, one file per shift                                                                                                             |
 | 2026-12-24 | A model drains before it sleeps, as the docs describe                                                                                                    |
 | 2026-12-24 | Shift 5's operator is faster than the real control plane (a simplification): the real one keeps a model awake a minimum time and has an eviction breaker |
+| 2026-12-24 | After play-testing: foreman's panel at the bottom right, key legend and Controls block, optional follow camera, music with its own switch                |

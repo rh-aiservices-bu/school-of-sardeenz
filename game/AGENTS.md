@@ -17,7 +17,8 @@ game/
 ├── src/
 │   ├── main.js      # entry point and frame loop
 │   ├── engine/      # nothing about any one shift
-│   │                #   game, kit, world, actors, models, player, input, camera, hud, save
+│   │                #   game, kit, world, actors, models, player, input, camera, hud,
+│   │                #   legend, music, save
 │   │                #   tray, bay, crane, orders, board, paths, bot
 │   │                #   autopilot, elastic: systems a shift can bring
 │   └── levels/      # index.js (registry), shift1.js to shift6.js, rush.js (Shifts 4 and 5)
@@ -30,7 +31,8 @@ game/
 ```
 
 `tests/engine.mjs` covers parking, one bell per model, release together, `503`, draining, the clocks,
-sizes that change, the crane's hooks, the HUD and title card on small screens, the way out of a
+sizes that change, the crane's hooks, the HUD and title card at every size, the key legend,
+the follow camera, what the music books (nobody hears it), the way out of a
 shift, and that an abandoned shift leaves nothing behind for the next.
 
 To write or change a shift, work from [`docs/ENGINE.md`](docs/ENGINE.md): the level's shape, every
@@ -44,7 +46,11 @@ event and action, the demo and the test. The engine must stay free of shift-spec
 - **Vocabulary** comes from `docs/how-it-works/glossary.md`: tray, pantry shelf, crane, dispatch
   desk, departures board, waiting room, foreman, inspector. Engines are "runners".
 - **No floating labels.** Text in the scene is painted on a surface with `sign()`. The HUD is the
-  quest list, the foreman's line, counters, tickets, the action and step-back buttons, sound and menu.
+  quest list, the foreman's panel, counters, tickets, the action and step-back buttons, the key legend
+  and the buttons at the top right: menu, follow camera, music, FX.
+- **The foreman's panel is the largest text on the screen** and stands apart from the other panels, at
+  the bottom. Nothing may cover it, and it covers no button.
+- **The music is our own.** Do not replace it with an existing tune, and keep it under the effects.
 - **Colours come from `P` in `src/engine/kit.js`.** Coral is inference traffic, yellow is control,
   mint is "ok". Do not add a colour without a meaning.
 - **No dead ends.** A mistake costs time, makes noise and is counted as a fumble. It never blocks

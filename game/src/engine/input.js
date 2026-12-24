@@ -1,16 +1,18 @@
 // Input: touch (floating stick, drag to look, buttons), keyboard and captured mouse.
 
-import { G, $, clamp, canvas, audio, toggleMute } from './kit.js';
-import { view } from './camera.js';
+import { G, $, clamp, canvas, audio, sound } from './kit.js';
+import { view, looked } from './camera.js';
 import { leaveCrane, crane } from './crane.js';
 import { prompt } from './game.js';
 import { askLeave } from './hud.js';
+import { music, setMusic } from './music.js';
+import { save } from './save.js';
+import { coarse } from './legend.js';
 
 export const keys = {};
 const input = { x: 0, y: 0 };
 let stick = null; // left thumb: movement
 let look = null; // any other pointer: camera
-const coarse = !!window.matchMedia && window.matchMedia('(pointer:coarse)').matches;
 const stickEl = $('stick');
 const knob = $('knob');
 const locked = () => document.pointerLockElement === canvas;
@@ -31,6 +33,7 @@ export function stepBack() {
 }
 function turn(dx, dy, speed) {
   if (G.mode !== 'walk' || G.auto) return;
+  looked();
   G.yaw -= dx * speed;
   view.pitch = clamp(view.pitch + dy * speed * 0.7, 0.18, 1.15);
 }
@@ -122,13 +125,35 @@ $('back').addEventListener('pointerdown', (e) => {
   e.preventDefault();
   stepBack();
 });
-$('mute').onclick = () => {
-  $('mute').style.opacity = toggleMute() ? 0.45 : 1;
-};
-$('how').textContent = coarse
-  ? 'Left thumb to walk and to drive the crane. The round button acts. Drag on the right to look around.'
-  : 'WASD to walk and to drive the crane. Click the game to look around with the mouse (Esc frees it). Left click, E or Space acts, Q steps back from the crane. Wheel zooms. Esc twice leaves the shift.';
-$('keys').textContent = coarse ? '' : 'WASD · mouse · click or E · Q steps back';
+// ---------- The switches at the top right: remembered between visits ----------
+// `set` is told the new state; `get` gives the one in force.
+function toggle(id, fallback, get, set) {
+  const b = $(id);
+  const show = () => b.setAttribute('aria-pressed', String(get()));
+  set(save.get(id, fallback));
+  show();
+  b.onclick = () => {
+    b.blur(); // or the space bar would press it again
+    set(!get());
+    save.set(id, get());
+    show();
+  };
+}
+toggle(
+  'follow',
+  false,
+  () => view.follow,
+  (on) => (view.follow = on),
+);
+toggle('music', true, () => music.on, setMusic);
+toggle(
+  'fx',
+  true,
+  () => sound.fx,
+  (on) => (sound.fx = on),
+);
+// Browsers let sound start from a click or a key only. Any will do, on the cards as well.
+for (const type of ['click', 'keydown']) window.addEventListener(type, audio, true);
 
 export function readInput() {
   let x = stick ? stick.x : 0;

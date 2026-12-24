@@ -263,22 +263,25 @@ export function clearParticles() {
 
 // ---------- Sound: a tiny synth, created on the first tap ----------
 let AC = null;
-let muted = false;
+export const sound = { fx: true }; // the effects; music.js has a switch of its own
+const audioWaiters = [];
+// fn(context) runs once there is a context: at once, or at the first click or key.
+export const withAudio = (fn) => (AC ? fn(AC) : audioWaiters.push(fn));
 export function audio() {
-  if (AC || muted) return;
+  if (AC) {
+    if (AC.state === 'suspended') AC.resume().catch(() => {});
+    return;
+  }
   try {
     AC = new (window.AudioContext || window.webkitAudioContext)();
   } catch {
     AC = null;
+    return;
   }
-}
-export function toggleMute() {
-  muted = !muted;
-  if (!muted) audio();
-  return muted;
+  audioWaiters.splice(0).forEach((fn) => fn(AC));
 }
 function tone(freq, dur, type, vol, slide, delay) {
-  if (!AC || muted) return;
+  if (!AC || !sound.fx) return;
   try {
     const t = AC.currentTime + (delay || 0);
     const osc = AC.createOscillator();
@@ -297,7 +300,7 @@ function tone(freq, dur, type, vol, slide, delay) {
   }
 }
 function hiss(dur, vol, cutoff) {
-  if (!AC || muted) return;
+  if (!AC || !sound.fx) return;
   try {
     const n = Math.floor(AC.sampleRate * dur);
     const buf = AC.createBuffer(1, n, AC.sampleRate);

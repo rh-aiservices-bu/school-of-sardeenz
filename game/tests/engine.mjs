@@ -1,6 +1,6 @@
 // The parts of the engine a level can rely on, whether or not a built shift uses them yet: parking,
 // one bell per model, release together, 503, draining, the clocks, sizes that change, the crane's hooks,
-// the HUD on small screens and the way out of a shift.
+// the HUD, the key legend, the follow camera, the music and the way out of a shift.
 
 export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
   console.log('Engine: parking, clocks, sizes and the crane hooks');
@@ -48,13 +48,27 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
   const count = (t, what) =>
     t.page.evaluate((w) => window.__seen.filter((x) => x === w).length, what);
 
-  // Nothing in the HUD covers anything else, and the crowd in the waiting room stays in two rows.
+  // Nothing in the HUD covers anything else, and the foreman has the largest type and its own corner.
   const tidy = async (t, what) => {
-    const clash = await t.page.evaluate(() => {
-      const ids = ['quest', 'talk', 'counters', 'tickets', 'menu', 'mute', 'stick', 'back', 'act'];
+    const { clash, line, others, low } = await t.page.evaluate(() => {
+      const byId = (id) => document.getElementById(id);
+      const ids = 'quest talk counters tickets menu follow music fx stick keys back act'.split(' ');
       const boxes = ids
-        .map((id) => [id, document.getElementById(id).getBoundingClientRect()])
-        .filter(([, r]) => r.width && r.height);
+        .filter((id) => window.getComputedStyle(byId(id)).opacity > 0)
+        .map((id) => {
+          const all = [byId(id), ...byId(id).children].map((e) => e.getBoundingClientRect());
+          const rects = all.filter((r) => r.width && r.height);
+          return [
+            id,
+            {
+              left: Math.min(...rects.map((r) => r.left)),
+              top: Math.min(...rects.map((r) => r.top)),
+              right: Math.max(...rects.map((r) => r.right)),
+              bottom: Math.max(...rects.map((r) => r.bottom)),
+            },
+          ];
+        })
+        .filter(([, r]) => r.right > r.left);
       const out = [];
       boxes.forEach(([a, r], i) => {
         if (r.left < 0 || r.top < 0 || r.right > window.innerWidth || r.bottom > window.innerHeight)
@@ -65,9 +79,82 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
           }
         }
       });
-      return out.join();
+      const size = (e) => parseFloat(window.getComputedStyle(e).fontSize);
+      const shown = [...document.querySelectorAll('#hud *, #tools *')].filter(
+        (e) =>
+          e.id !== 'line' &&
+          e.getClientRects().length &&
+          [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim()),
+      );
+      return {
+        clash: out.join(),
+        line: size(byId('line')),
+        others: Math.max(...shown.filter((e) => e.tagName !== 'BUTTON').map(size)),
+        low: byId('talk').getBoundingClientRect().top > window.innerHeight / 2,
+      };
     });
     check(!clash, `${what}: the HUD keeps clear of itself` + (clash ? ': ' + clash : ''));
+    check(line >= others, `${what}: no panel has larger type than the foreman (${line} px)`);
+    check(low, `${what}: and he speaks from the lower half`);
+  };
+  // A long line comes in pages, and none of it is lost.
+  const pages = async (t, words) => {
+    const read = await t.page.evaluate((n) => {
+      const long = Array.from({ length: n }, (_, i) => 'word' + i).join(' ');
+      const line = document.getElementById('line');
+      const g = window.__game;
+      g.game.say(long);
+      window.__skipRender = true;
+      const seen = new Set();
+      let high = 0;
+      let fullest = 0;
+      for (let i = 0; i < 40 * n; i++) {
+        g.frame(1 / 30);
+        high = Math.max(high, line.scrollHeight - line.clientHeight);
+        const now = line.textContent.split(' ');
+        fullest = Math.max(fullest, now.length);
+        now.forEach((w) => seen.add(w));
+      }
+      window.__skipRender = false;
+      return { all: long.split(' ').every((w) => seen.has(w)), high, fullest };
+    }, words);
+    check(
+      read.all && read.high <= 2 && read.fullest < words,
+      'a long line from the foreman is shown in pages',
+    );
+  };
+  // The title card: the controls are on it, all of it fits, and the buttons can be pressed.
+  const titleCard = async (t, size, touch) => {
+    const card = await t.page.evaluate((wide) => {
+      const rect = (q) => document.querySelector(q).getBoundingClientRect();
+      const inside = (r) =>
+        r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight && r.right <= wide;
+      const onTop = (q) => {
+        const r = rect(q);
+        const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return document.querySelector(q).contains(at);
+      };
+      return {
+        fits:
+          document.getElementById('title').scrollHeight <= window.innerHeight &&
+          inside(rect('#title .sheet')),
+        controls: inside(rect('#controls h2')) && inside(rect('#caps')),
+        heading: parseFloat(
+          window.getComputedStyle(document.querySelector('#controls h2')).fontSize,
+        ),
+        rows: document.querySelectorAll('#caps .key-row').length,
+        keys: [...document.querySelectorAll('#caps kbd')].map((k) => k.textContent).join(''),
+        pressable: ['#play', '#demo', '#music', '#fx'].every((q) => inside(rect(q)) && onTop(q)),
+        clear:
+          rect('#fx').bottom <= rect('#caps').top || rect('#music').left >= rect('#caps').right,
+      };
+    }, size[0]);
+    const at = size.join('x');
+    check(card.fits && card.pressable, `${at}: the title card fits, its buttons in reach`);
+    check(card.controls && card.heading >= 24, `${at}: with a large "Controls" block on it`);
+    check(card.clear, `${at}: clear of the sound buttons`);
+    if (touch) check(card.rows === 3 && !card.keys, 'three lines for a touch screen');
+    else check(card.keys === 'WASDEADEQ', 'key caps for a keyboard');
   };
 
   for (const size of [PHONE, PORTRAIT]) {
@@ -81,6 +168,15 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
       });
       if (!fits) check(false, `the title card fits the screen with shift ${id} picked`);
     }
+    await titleCard(t, size, true);
+    // Two more shifts would still fit.
+    await t.page.evaluate(async () => {
+      const { LEVELS } = await import('/src/levels/index.js');
+      while (LEVELS.length < 8) LEVELS.push({ ...LEVELS[4], id: LEVELS.length + 1 });
+      document.querySelector('[data-shift="1"]').click();
+    });
+    await t.shot('0-title-eight');
+    await titleCard(t, size, true);
     await begin(t, 40);
     check((await t.get('game.oldest().id')) === 'E', 'E was asked for longest ago');
     await t.walkTo([-7, -5.6]);
@@ -164,24 +260,9 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
     check(tickets - 1 + more === 31, `tickets: ${tickets - 1} shown and +${more}`);
     check((await t.page.locator('#quest li:visible').count()) === 1, 'one quest on a small screen');
     check((await t.page.locator('#qn').textContent()) === '1 / 1', 'with its number');
-    // A long line comes in pages of two lines, and none of it is lost.
-    const pages = await t.page.evaluate(() => {
-      const long = Array.from({ length: 45 }, (_, i) => 'word' + i).join(' ');
-      const line = document.getElementById('line');
-      const g = window.__game;
-      g.game.say(long);
-      window.__skipRender = true;
-      const seen = new Set();
-      let high = 0;
-      for (let i = 0; i < 900; i++) {
-        g.frame(1 / 30);
-        high = Math.max(high, line.scrollHeight - line.clientHeight);
-        line.textContent.split(' ').forEach((w) => seen.add(w));
-      }
-      window.__skipRender = false;
-      return { all: long.split(' ').every((w) => seen.has(w)), high };
-    });
-    check(pages.all && pages.high <= 2, 'a long line from the foreman is shown in pages');
+    check((await t.page.locator('#keys').isVisible()) === false, 'no key legend on a touch screen');
+    await pages(t, 45);
+    await t.shot('6-long-line');
 
     // The way out: two taps.
     await t.page.tap('#menu');
@@ -276,14 +357,402 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
   await n.close();
 
   const d = await open(DESKTOP, 'engine-desktop');
+  await titleCard(d, DESKTOP, false);
+  await d.shot('0-title');
   await begin(d, 40);
   await d.adv(8);
-  await tidy(d, DESKTOP.join('x'));
+  await d.shot('1-on-foot');
+  await tidy(d, DESKTOP.join('x') + ', on foot');
+  const legend = () =>
+    d.page
+      .locator('#keys')
+      .innerText()
+      .then((s) => s.replace(/\s+/g, ' '));
+  check(
+    (await legend()) === 'W A S D Move Look E or Act',
+    'the legend shows the keys to walk with',
+  );
+  await d.walkTo('console');
+  await d.act();
+  await d.until('!game.crane.busy', 5);
+  await d.page.evaluate(() => {
+    for (let i = 0; i < 30; i++) window.__game.game.sendOrder('D');
+  });
+  await d.until('game.parked().length > 30', 30);
+  await d.page.evaluate(() =>
+    window.__game.game.fumble(
+      'This one is as long as the lines of a shift get, which is some hundred and sixty letters, so that the panel is seen as tall as it will ever be while anyone plays.',
+    ),
+  );
+  await d.adv(5);
+  await d.shot('2-at-the-crane');
+  await tidy(d, DESKTOP.join('x') + ', at the crane');
+  check((await legend()) === 'A D Drive E Act Q Step back', 'and at the crane those of the crane');
+  await pages(d, 60);
+  await d.back();
+  await d.adv(0.1);
+  check((await legend()).startsWith('W A S D'), 'and back');
   await d.page.keyboard.press('Escape');
   await d.adv(0.1);
   await d.page.keyboard.press('Escape');
   await d.adv(0.1);
   check((await d.get('game.mode')) === 'title', 'on a desktop, Esc twice leaves the shift');
+  check(!(await d.page.isVisible('#keys')), 'and takes the legend with it');
   d.noErrors();
   await d.close();
+
+  await otherSizes();
+  await followCamera();
+  await sounds();
+
+  // Between a phone and a desktop: a tablet both ways up, a small window with a keyboard.
+  async function otherSizes() {
+    for (const [size, name] of [
+      [[1024, 768], 'tablet'],
+      [[768, 1024], 'tablet-tall'],
+    ]) {
+      const t = await open(size, 'engine-' + name);
+      await titleCard(t, size, true);
+      await begin(t, 40);
+      await t.until('game.parked().length === 4', 12);
+      await t.walkTo('console');
+      await t.act();
+      await t.adv(1);
+      await t.shot('at-the-crane');
+      await tidy(t, size.join('x'));
+      await t.close();
+    }
+    const w = await open(DESKTOP, 'engine-window');
+    for (const size of [[820, 600], PHONE, PORTRAIT]) {
+      await w.page.setViewportSize({ width: size[0], height: size[1] });
+      await begin(w, 40);
+      await w.adv(6);
+      await w.shot(size.join('x'));
+      await tidy(w, `a ${size.join('x')} window, on foot`);
+      await w.walkTo('console');
+      await w.act();
+      await w.adv(1);
+      await tidy(w, `a ${size.join('x')} window, at the crane`);
+    }
+    await w.close();
+  }
+
+  async function followCamera() {
+    console.log('Engine: the follow camera');
+    const f = await open(DESKTOP, 'engine-follow');
+    const quiet = () =>
+      f.page.evaluate(() => {
+        window.__game.begin(
+          {
+            id: 99,
+            title: 'Engine test',
+            blurb: '',
+            cast: [{ id: 'B' }],
+            steps: [{ quest: 'Test', say: 'Follow me.', done: () => false }],
+            end: () => ({ text: '', tiles: [], rows: [] }),
+          },
+          false,
+        );
+      });
+    // Hold keys for a time. Gives the heading of the camera and how far it is from being behind the
+    // worker, in degrees, and the largest step between two frames, in degrees.
+    const hold = (codes, seconds) =>
+      f.page.evaluate(
+        ([held, n]) => {
+          const g = window.__game;
+          const deg = (a) => (Math.atan2(Math.sin(a), Math.cos(a)) * 180) / Math.PI;
+          held.forEach((k) => (g.keys[k] = true));
+          window.__skipRender = true;
+          let jerk = 0;
+          let last = g.G.yaw;
+          for (let i = 0; i < Math.round(n * 30); i++) {
+            g.frame(1 / 30);
+            jerk = Math.max(jerk, Math.abs(deg(g.G.yaw - last)));
+            last = g.G.yaw;
+          }
+          window.__skipRender = false;
+          held.forEach((k) => (g.keys[k] = false));
+          const p = g.player.position;
+          const seen = Math.atan2(g.cam.position.x - p.x, g.cam.position.z - p.z);
+          return {
+            yaw: deg(g.G.yaw),
+            off: Math.abs(deg(seen - g.player.rotation.y - Math.PI)),
+            jerk,
+            x: p.x,
+            z: p.z,
+          };
+        },
+        [codes, seconds],
+      );
+    // Set the worker down somewhere, at rest, the camera looking north.
+    const put = async (x, z) => {
+      await f.page.evaluate(([a, b]) => window.__game.player.position.set(a, 0, b), [x, z]);
+      await f.adv(0.5);
+      await f.page.evaluate(() => (window.__game.G.yaw = 0));
+    };
+
+    await quiet();
+    check((await f.page.getAttribute('#follow', 'aria-pressed')) === 'false', 'it is off at first');
+    const still = await hold(['KeyD'], 1);
+    check(still.yaw === 0, 'and the camera keeps its heading');
+    await quiet();
+    await f.page.click('#follow');
+    check(
+      (await f.page.getAttribute('#follow', 'aria-pressed')) === 'true',
+      'the button turns it on',
+    );
+
+    // Round a square, clockwise: along each side with W, round each corner with D.
+    await put(-9, 2.8);
+    let square = await hold(['KeyW'], 0.3);
+    for (const [side, yaw, seconds] of [
+      ['east', -90, 0.6],
+      ['south', -180, 0.3],
+      ['west', 90, 0.6],
+      ['north', 0, 0.3],
+    ]) {
+      const left = () => ((((yaw - square.yaw) % 360) + 540) % 360) - 180; // degrees still to turn
+      for (let i = 0; i < 90 && Math.abs(left()) > 24; i++) square = await hold(['KeyD'], 1 / 30);
+      square = await hold(['KeyW'], seconds);
+      await f.shot('heading-' + side);
+      square = await hold(['KeyW'], 0.03);
+      check(
+        Math.abs(left()) < 12 && square.off < 12,
+        `heading ${side}, the camera is behind him (${square.off.toFixed(0)}° off)`,
+      );
+    }
+
+    check(Math.hypot(square.x + 9, square.z - 2.8) < 2.5, 'and he is back where he started');
+
+    // Towards the camera, straight and at a slant.
+    await quiet();
+    await put(4, 4);
+    const back = await hold(['KeyS'], 0.6);
+    const slant = await hold(['KeyS', 'KeyA'], 0.6);
+    const turned = Math.max(Math.abs(back.yaw), Math.abs(slant.yaw));
+    check(turned < 0.5, 'walking towards the camera does not spin it');
+    await put(4, 4);
+    await hold(['KeyS'], 0.4);
+    const about = await hold(['KeyW'], 0.5);
+    check(Math.abs(about.yaw) < 0.5, 'nor does turning about');
+
+    // Into the south wall sideways on, then letting go.
+    await quiet();
+    await put(0, 7);
+    const run = await hold(['KeyW'], 0.3);
+    await put(15.2, 2);
+    await hold(['KeyD'], 0.6);
+    const wall = await hold(['KeyD'], 1.5);
+    check(wall.jerk < 0.1, 'pushing against a wall does not turn it');
+    const rest = await hold([], 1);
+    check(rest.jerk < 0.1 && run.jerk < 0.1, 'nor does standing still or walking straight on');
+    await quiet();
+    const curve = await hold(['KeyD'], 0.7);
+    check(curve.yaw < -30 && curve.jerk < 5, 'it turns smoothly');
+    const stop = await hold([], 1);
+    check(
+      curve.yaw - stop.yaw < 30 && stop.yaw <= curve.yaw,
+      `and settles when he stops (${(curve.yaw - stop.yaw).toFixed(0)}° on)`,
+    );
+
+    // A look around with the mouse holds for a moment, then the camera comes back.
+    await quiet();
+    await hold(['KeyW'], 0.2);
+    await f.page.mouse.move(600, 300);
+    await f.page.mouse.down();
+    await f.page.mouse.move(760, 300, { steps: 4 });
+    await f.page.mouse.up();
+    await f.page.evaluate(() => document.exitPointerLock());
+    const looked = await hold([], 0.1);
+    check(Math.abs(looked.yaw) > 15, 'the mouse still turns it');
+    const kept = await hold(['KeyD'], 1);
+    check(Math.abs(kept.yaw - looked.yaw) < 0.01, 'and is obeyed for a moment');
+    const eased = await hold(['KeyD'], 1.5);
+    check(Math.abs(eased.yaw - kept.yaw) > 30, 'before the camera follows again');
+
+    // At the crane it does nothing.
+    await quiet();
+    await f.walkTo('console');
+    await f.act();
+    await f.until("game.mode === 'crane'", 2);
+    const console0 = await f.get('g.G.yaw');
+    await hold(['KeyD'], 1.5);
+    await hold(['KeyA'], 1.5);
+    check((await f.get('g.G.yaw')) === console0, 'at the crane it is off');
+    await f.adv(3);
+    const view = await f.get('[g.cam.position.x, g.cam.position.y, g.cam.position.z]');
+    await f.page.click('#follow');
+    await f.adv(1);
+    const plain = await f.get('[g.cam.position.x, g.cam.position.y, g.cam.position.z]');
+    check(Math.hypot(...view.map((v, i) => v - plain[i])) < 0.1, 'and the crane view is the same');
+    await f.page.click('#follow');
+
+    // The demo walks by the stick, which is relative to the camera.
+    await f.page.evaluate(() => window.__game.begin(1, true));
+    check(await f.until("game.mode === 'done'", 120), 'the demo finishes a shift with it on');
+    check((await f.get('game.fumbles')) === 0, 'without a fumble');
+    await f.page.reload();
+    await f.page.waitForFunction(() => window.__game);
+    check(await f.get('g.view.follow'), 'the choice outlives a reload');
+    f.noErrors();
+    await f.close();
+  }
+
+  // Nobody can hear anything here. A stand-in for the browser's audio, with a clock the test sets,
+  // writes down what is booked and when.
+  async function sounds() {
+    console.log('Engine: music and effects (booked notes only: nothing is heard)');
+    const m = await open(DESKTOP, 'engine-sound');
+    const fake = () =>
+      m.page.evaluate(() => {
+        const log = (window.__audio = { now: 0, made: 0, sources: [] });
+        const param = () => {
+          const p = { value: 0 };
+          for (const f of [
+            'setValueAtTime',
+            'linearRampToValueAtTime',
+            'exponentialRampToValueAtTime',
+          ])
+            p[f] = (v) => (p.value = v);
+          return p;
+        };
+        const node = (more) => ({
+          connect() {},
+          gain: param(),
+          frequency: param(),
+          detune: param(),
+          Q: param(),
+          ...more,
+        });
+        const source = () => {
+          const s = node({
+            start: (at = log.now) => (s.from = at),
+            stop: (at = log.now) => (s.to = at),
+          });
+          log.sources.push(s);
+          return s;
+        };
+        window.AudioContext = function () {
+          log.made++;
+          return {
+            state: 'running',
+            sampleRate: 8000,
+            destination: {},
+            get currentTime() {
+              return log.now;
+            },
+            createGain: node,
+            createBiquadFilter: node,
+            createOscillator: source,
+            createBufferSource: source,
+            createBuffer: (c, n) => ({ getChannelData: () => new Array(n).fill(0) }),
+          };
+        };
+      });
+    await fake();
+    const state = () =>
+      m.page.evaluate(() => {
+        const { now, made, sources } = window.__audio;
+        const { on, playing, notes } = window.__game.music;
+        return {
+          made,
+          on,
+          playing,
+          notes,
+          count: sources.length,
+          late: sources.filter((s) => s.from < now).length,
+          sounding: sources.filter((s) => s.to === undefined || s.to > now + 0.06).length,
+        };
+      });
+    // The real timer books the notes; the audio clock is ours.
+    const clock = async (to) => {
+      await m.page.evaluate((t) => (window.__audio.now = t), to);
+      await m.page.waitForTimeout(260);
+    };
+
+    const tune = await m.get('g.music.bars.map((b) => [b.eighths, b.notes.length, !!b.chord])');
+    check(
+      tune.length === 32 && tune.every(([e, , chord]) => e === 6 && chord),
+      'the tune has 32 bars of six eighths, each with its chord',
+    );
+    check((await state()).made === 0, 'no sound before the first click');
+    check(
+      (await m.page.getAttribute('#music', 'aria-pressed')) === 'true',
+      'the music is on by default',
+    );
+    check((await m.page.getAttribute('#fx', 'aria-pressed')) === 'true', 'and so are the effects');
+    await m.page.click('[data-shift="2"]');
+    let s = await state();
+    check(
+      s.made === 1 && s.playing && s.notes > 0 && !s.late,
+      'the first click books notes, all ahead',
+    );
+    const first = s.notes;
+
+    // The clock runs, once with a hold-up longer than the lead.
+    for (const to of [0.5, 1, 1.5, 2, 2.5, 3]) await clock(to);
+    s = await state();
+    check(s.notes > first, 'and more as the clock runs');
+    const beats = await m.page.evaluate(() => {
+      const claps = window.__audio.sources.filter((x) => x.buffer).map((x) => x.from);
+      return claps.slice(1).map((x, i) => x - claps[i]);
+    });
+    check(
+      beats.length > 1 && beats.every((b) => Math.abs(b - beats[0]) < 1e-9),
+      `one clap every ${beats[0].toFixed(3)} s, without drift`,
+    );
+    const before = s.count;
+    await clock(30);
+    const fresh = await m.page.evaluate(
+      (n) => window.__audio.sources.slice(n).map((x) => x.from),
+      before,
+    );
+    check(
+      fresh.length > 0 && fresh.length < 120 && fresh.every((x) => x >= 30),
+      'after a hold-up it goes on from there, without a burst of late notes',
+    );
+
+    // Off: what is booked is withdrawn, and nothing more is. The effects still play.
+    await m.page.click('#music');
+    s = await state();
+    check(!s.playing && s.sounding === 0, 'music off: silent at once');
+    await clock(31);
+    await clock(32);
+    check((await state()).notes === s.notes, 'and no notes are booked');
+    const effect = async () => {
+      const n = (await state()).count;
+      await m.page.evaluate(() => window.__game.game.sfx.ding());
+      return (await state()).count - n;
+    };
+    check((await effect()) === 2, 'the effects still play');
+    await m.page.click('#fx');
+    check((await effect()) === 0, 'FX off: they do not');
+    await m.page.click('#music');
+    check((await state()).notes > s.notes, 'music on again: notes are booked');
+    await m.page.evaluate(() => {
+      window.__audio.now += 0.8; // the effect above is over
+      Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+      document.dispatchEvent(new window.Event('visibilitychange'));
+    });
+    s = await state();
+    check(!s.playing && s.sounding === 0, 'a hidden page is silent');
+    await m.page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+      document.dispatchEvent(new window.Event('visibilitychange'));
+    });
+    check((await state()).playing, 'and plays on when it is shown again');
+
+    await m.page.click('#music');
+    await m.page.reload();
+    await m.page.waitForFunction(() => window.__game);
+    await fake();
+    await m.page.click('[data-shift="1"]');
+    s = await state();
+    check(!s.on && s.notes === 0, 'after a reload the music is still off, and nothing is booked');
+    check((await effect()) === 0, 'and so are the effects');
+    await m.page.click('#fx');
+    check((await effect()) === 2, 'until they are switched on');
+    m.noErrors();
+    await m.close();
+  }
 }

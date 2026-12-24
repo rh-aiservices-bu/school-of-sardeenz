@@ -4,6 +4,7 @@ import { G, P, $, clamp } from './kit.js';
 import { crane } from './crane.js';
 import { tally, parkedFor, rules } from './orders.js';
 import { save } from './save.js';
+import { drawKeys } from './legend.js';
 import { LEVELS } from '../levels/index.js';
 
 const el = (tag, cls, text) => {
@@ -48,6 +49,7 @@ export function pick(level) {
 function drawShifts() {
   const box = $('shifts');
   box.textContent = '';
+  box.style.setProperty('--across', LEVELS.length > 6 ? 4 : 3); // phones always have three
   for (const level of LEVELS) {
     const b = el('button', 'shift d' + (level === picked ? ' on' : ''));
     b.type = 'button';
@@ -172,12 +174,23 @@ const setText = (id, text) => {
   if ($(id).textContent !== text) $(id).textContent = text;
 };
 
-// The foreman's line types itself out. On a small screen it has two lines of room: what does not fit
-// follows on a fresh page, after a pause for reading.
+// The foreman's line types itself out. The panel takes the height of the whole text at once, up to the
+// line's max-height; what does not fit follows on a fresh page, after a pause for reading.
 let page = 0; // where the page starts in the text
 let reading = 0; // seconds left before the next page
+function openLine() {
+  page = reading = 0;
+  const line = $('line');
+  line.style.minHeight = '';
+  line.textContent = G.said;
+  line.style.minHeight = line.clientHeight + 'px';
+  $('face').classList.remove('new');
+  $('face').getBoundingClientRect(); // restarts the nod
+  $('face').classList.add('new');
+}
+window.addEventListener('resize', () => ($('line').style.minHeight = ''));
 function drawLine(dt) {
-  if (G.sayT === 0) page = reading = 0;
+  if (G.sayT === 0) openLine();
   if (reading > 0) {
     reading -= dt;
     return;
@@ -208,6 +221,7 @@ export function drawHud(dt, settings, prompt) {
     setText('act', p.label);
   }
   $('back').classList.toggle('on', G.mode === 'crane' && !G.auto && !crane.busy);
+  drawKeys(G.auto ? null : G.mode);
   $('counters').classList.toggle('on', settings.counters);
   if (settings.counters) {
     setText('c-served', String(tally.served));
