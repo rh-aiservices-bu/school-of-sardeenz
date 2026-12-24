@@ -85,6 +85,7 @@ export const game = {
   sendOrder: desk.spawn, // (id) => an order arrives on the belt now
   schedule: desk.addSchedule, // ([{ t, model }]) => orders to come, in seconds from now
   watch, // (order) => the camera follows it until it is served, parked or gone
+  show, // (object, seconds, [x, y, z]) => the camera looks at it from there; the player waits
   leaveCrane,
   setSize(id, gb) {
     model(id).size = gb;
@@ -108,7 +109,7 @@ export function reset(level) {
   G.run++;
   clearClock();
   clearParticles();
-  Object.assign(G, { carry: null, bonks: 0, focusObj: null, yaw: 0, camShake: 0 });
+  Object.assign(G, { carry: null, bonks: 0, focusObj: null, focusFrom: null, yaw: 0, camShake: 0 });
   Object.assign(run, { level, i: 0, next: null, over: false, watch: null });
   game.settings = { ...DEFAULTS, ...level.settings };
   game.data = {};
@@ -216,6 +217,18 @@ function stopWatching() {
   run.watch = null;
   G.focusObj = null;
   if (G.mode === 'cine') G.mode = run.fromMode;
+}
+
+function show(object, seconds, from) {
+  if (G.mode !== 'cine') run.fromMode = G.mode;
+  G.mode = 'cine';
+  G.focusObj = object;
+  G.focusFrom = from || null;
+  later(seconds, () => {
+    if (G.focusObj !== object) return;
+    G.focusFrom = null;
+    stopWatching();
+  });
 }
 
 // ---------- The end of a shift ----------

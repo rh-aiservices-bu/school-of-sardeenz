@@ -145,23 +145,38 @@ end state.
 - **Idea:** nobody can do this by hand. The shift is designed to be lost.
 - **Scene:** all five models, 34 GB of demand on a 24 GB tray. B, C and E awake; D and P asleep.
 - **Jobs:** ninety seconds of orders for every model, with popularity that shifts. The player
-  works the crane to wake what is asked for and sleep what is not.
-- **Outcome:** there is no fail screen. When the whistle blows, the foreman reads the tally: served,
-  timed out, longest wait. A good player serves perhaps half. The tally is kept for Shift 5.
+  works the crane to wake what is asked for and sleep what is not. The rush starts when the player
+  takes the crane.
+- **Outcome:** there is no fail screen. The whistle blows when the last order has been served or has
+  given up, and the foreman reads the tally: served, timed out, longest wait. Of 46 orders, doing
+  nothing serves 19 and the demo's tidy least-recently-used play about 30. The tally is kept for
+  Shift 5.
+- **Ways to fumble:** wake a model before making room for it.
 - **Card:** what the control plane does continuously, and why it has to be software.
+- **Simplified:** a parked order waits 20 seconds instead of up to two minutes. Real orders do not
+  come from a fixed list; this one is fixed so that Shift 5 can repeat it.
 
 ### Shift 5: Hand over the keys
 
 - **Idea:** declare what you want; Sardeenz does the moving.
-- **Scene:** the same rush, with the same order schedule as Shift 4.
+- **Scene:** the same rush, with the same order schedule as Shift 4 (`src/levels/rush.js`). One
+  difference: P has not been deployed yet, because it is the model the player deploys.
 - **Jobs:**
-  1. Pull the master switch in the foreman's booth. The control plane takes the crane: it wakes on
-     a parked order and sleeps the least recently used model, with no swing and no hesitation.
+  1. Pull the master switch in the foreman's booth; that also starts the rush. The control plane
+     takes the crane: it wakes on a parked order and sleeps the least recently used model, with no
+     swing and no hesitation.
   2. Mid-rush, deploy one more model from the pantry terminal. The player only asks; the foreman
-     finds the room.
+     finds the room. Orders for P come in only after that, at their usual times or, for a player who
+     takes long, one after the other.
   3. Watch the tally: every order served. The end card sets it beside the Shift 4 tally.
   4. The inspector (Kubernetes) looks in and ticks his clipboard: one GPU, in use, same as before.
 - **Card:** wake on request, automatic eviction and packing, and that Kubernetes saw no Pod change.
+- **Simplified:** there is one GPU only; the real control plane also places by engine, hardware and
+  free memory across workers. Parking time is shortened, as in Shift 4. The operator's speed is
+  theatrical. The real control plane limits how often it evicts (a model stays awake for a minimum
+  time, and evictions per minute are capped), so it would not swap this fast. The operator passes
+  over a model that is in the middle of an answer when another one can sleep instead. A new model
+  goes straight from the shelf to the tray; a first start really loads it from disk.
 
 ### Shift 6: Room to breathe
 

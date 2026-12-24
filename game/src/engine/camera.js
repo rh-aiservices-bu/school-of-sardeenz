@@ -43,7 +43,11 @@ export function aimCamera(dt, goalX) {
     wantAt.set(mid, tall ? 3.6 : 3.1, TZ);
   } else if (G.focusObj) {
     const f = G.focusObj.position;
-    wantPos.set(f.x * 0.75 + 0.6, 8.6, 6.2);
+    if (G.focusFrom) {
+      const [x, y, z] = G.focusFrom;
+      const far = tall ? 1.7 : 1;
+      wantPos.set(f.x + x * far, f.y + y * far, f.z + z * far);
+    } else wantPos.set(f.x * 0.75 + 0.6, 8.6, 6.2);
     wantAt.copy(f);
   } else {
     const p = player.position;

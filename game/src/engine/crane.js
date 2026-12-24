@@ -77,6 +77,7 @@ export const crane = {
   // Hooks for a level that drives the crane itself:
   pilot: null, // (dt) => ({ x: target, act: bool }) or null: drives instead of the player
   servo: false, // no swing, faster trolley and hoist
+  haste: 1, // how many times faster than that the whole crane runs
 };
 // Where the load hangs right now, swing included.
 export const loadX = () => crane.x + Math.sin(crane.th) * crane.rope;
@@ -85,7 +86,7 @@ let spread = 0.7; // how far apart the jaws are; small models need a narrow claw
 
 export function resetCrane() {
   Object.assign(crane, { x: HOME, v: 0, th: 0, om: 0, rope: ROPE_IDLE, has: null, busy: false });
-  Object.assign(crane, { pilot: null, servo: false });
+  Object.assign(crane, { pilot: null, servo: false, haste: 1 });
   ghost.visible = false;
 }
 export function enterCrane() {
@@ -125,6 +126,7 @@ export const settledAt = (x, tolerance) =>
   Math.abs(crane.th) < 0.07;
 
 export function stepCrane(input, dt) {
+  dt *= crane.haste;
   let drive = 0;
   if (crane.pilot) {
     if (G.mode === 'crane') leaveCrane();
@@ -217,7 +219,11 @@ export function under() {
 function hoist(length, dur, then) {
   const from = crane.rope;
   sfx.servo();
-  anim(dur * (crane.servo ? 0.45 : 1), (k) => (crane.rope = from + (length - from) * k), then);
+  anim(
+    (dur * (crane.servo ? 0.45 : 1)) / crane.haste,
+    (k) => (crane.rope = from + (length - from) * k),
+    then,
+  );
 }
 function nope(text) {
   sfx.bad();
