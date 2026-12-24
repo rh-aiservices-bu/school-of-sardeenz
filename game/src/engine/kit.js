@@ -49,6 +49,7 @@ export const G = {
   bonks: 0, // fumbles
   t0: 0, // when this shift started
   focusObj: null, // object the camera follows while mode is 'cine'
+  focusFrom: null, // [x, y, z] from that object to the camera, or null for the usual view
   camShake: 0,
   yaw: 0,
   said: '',
@@ -352,6 +353,9 @@ export const sfx = {
   },
   yawn() {
     tone(420, 0.5, 'sine', 0.06, -200);
+  },
+  whistle() {
+    for (const f of [2100, 2230]) tone(f, 1.1, 'square', 0.03);
   },
   win() {
     [523, 659, 784, 1047, 1319].forEach((f, i) => tone(f, 0.24, 'triangle', 0.08, 0, i * 0.12));
