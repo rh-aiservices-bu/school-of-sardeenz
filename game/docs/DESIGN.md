@@ -176,20 +176,36 @@ end state.
 
 ### Shift 6: Room to breathe
 
-- **Idea:** with an elastic cache pool, language models can be placed beyond the sum of their
-  declared sizes, because their caches grow and shrink with traffic.
+- **Idea:** with elastic caches, language models can be placed beyond the sum of their declared
+  sizes, because their caches grow and shrink with traffic.
 - **Scene:** B and C awake, sized the rigid way (20 / 24). D asleep and wanted: it does not fit.
 - **Jobs:**
-  1. Open the cache-pool valve at the tray (co-location on). B and C slim down to their fixed part
-     (weights and runtime); the rest of the tray becomes a shared pool.
-  2. Lower D in. Three language models on one 24 GB tray, which the ledger alone would refuse.
-  3. Orders arrive. A busy fish swells as its cache grows and slims again afterwards. The gauge's
-     "room to grow" tightens when a model is added and when traffic rises.
-  4. Serve a burst for all three without the pool running dry.
-- **Card:** kvcached, co-location, used / preallocated / room to grow.
-- **Simplified:** fixed-part sizes and growth rates are invented for play. What happens when the
-  pool is exhausted is shown as slower service, which the docs do not specify. Co-location is opt-in
-  in Sardeenz and applies to language models on a suitable engine.
+  1. Open the co-location valve at the tray. B and C slim down to their fixed part (weights and
+     runtime) plus a small preallocated cache; the rest of the tray becomes room to grow.
+  2. Lower D in. Three language models that declare 28 GB on one 24 GB tray, which the ledger alone
+     would refuse.
+  3. Watch three orders for B. A busy fish swells as its cache grows and slims again afterwards. The
+     board's "room to grow" tightens when a model is added and when traffic rises.
+  4. Pull the desk lever for a rush of twelve orders, four for each model. Room to grow drops to
+     about zero and comes back when the orders are done. Nobody is put to sleep.
+- **Ways to fumble:** lower D before opening the valve (it bounces); lift a model out in the rush to
+  "make room", so that its orders park and time out.
+- **Card:** co-location is opt-in; placed beyond the sum of declared sizes; kvcached; used,
+  preallocated, room to grow.
+- **Each model has its own cache.** The models share the GPU's free memory, not one common pool
+  ([ADR-047](../../docs/architecture/adrs/adr-047-per-runner-kvcached-pools-physical-device-figures.md)).
+- **Simplified:**
+  - The fixed sizes (6, 4 and 4 GB), cache per order (1.4 GB), idle preallocation (0.5 GB) and all
+    speeds are invented for play.
+  - At zero room, growth stalls and newly started orders take 8 seconds instead of 5. ADR-047 says
+    kvcached refuses the page and the engine waits or preempts, from reading its source and not from
+    a GPU run; the game does not show preemption.
+  - One valve switches co-location for the whole tray and slims the models at once. In Sardeenz it
+    is an option of each model, and an elastic cache is elastic from the start.
+  - Not shown: the cap on how far placement may go beyond the measured free memory, the 5% of the
+    GPU that kvcached keeps free, and the pool-pressure evaluator (off by default, and it stops
+    models).
+  - Lifting a model out frees its place in the tray, as in every shift.
 
 ### Later, not built
 

@@ -8,7 +8,9 @@ import { crane, loadX, CRANE_MAX } from './crane.js';
 import { lengthOf } from './models.js';
 
 export const view = { pitch: 0.5, dist: 12 }; // third person: G.yaw turns it, these tilt and zoom
-export const camOpts = { wide: false }; // wide: the crane view always shows the whole crane line
+// wide: the crane view always shows the whole crane line.
+// span: [x0, x1] or null: on foot, stand back and show this stretch of it, desk included.
+export const camOpts = { wide: false, span: null };
 const pos = V3(0, 10, 16);
 const at = V3(0, 2, -3);
 const wantPos = V3();
@@ -45,6 +47,13 @@ export function aimCamera(dt, goalX) {
     const f = G.focusObj.position;
     wantPos.set(f.x * 0.75 + 0.6, 8.6, 6.2);
     wantAt.copy(f);
+  } else if (camOpts.span) {
+    const [lo, hi] = camOpts.span;
+    const slope = Math.tan((cam.fov * Math.PI) / 360) * cam.aspect;
+    const d = clamp((hi - lo + 2) / 2 / slope, tall ? 20 : 14.5, 40);
+    G.yaw *= Math.exp(-dt * 4); // the stick is relative to the yaw: turn it to match the picture
+    wantPos.set((lo + hi) / 2, 3.1 + d * 0.45, TZ + d);
+    wantAt.set((lo + hi) / 2, tall ? 3.6 : 3.1, TZ);
   } else {
     const p = player.position;
     const dist = view.dist * (tall ? 1.5 : 1);
