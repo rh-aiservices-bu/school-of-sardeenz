@@ -19,6 +19,7 @@ import * as hud from './hud.js';
 const DEFAULTS = {
   handRouting: false, // the player pulls the desk lever for every order
   patience: 0, // seconds a parked order waits before it leaves as a 503; 0 means for ever
+  followLever: true, // with handRouting: the camera follows each order the player sends
   serveTime: 2.1, // seconds a model works on one order; may be (model) => seconds
   clocks: false, // the board marks the awake model asked for longest ago
   counters: false, // HUD: served, timed out, longest wait
@@ -78,6 +79,13 @@ export const game = {
   parked: desk.parkedFor, // (id?) => orders in the waiting room
   orders: desk.orders,
   ordersLeft: () => desk.pending() + desk.orders.length, // still to come or not finished
+  // On foot, hold the camera on this stretch of the crane line, [x0, x1]; null follows the player.
+  get framing() {
+    return camOpts.span;
+  },
+  set framing(span) {
+    camOpts.span = span;
+  },
   // Actions
   say,
   sfx,
@@ -113,6 +121,7 @@ export function reset(level) {
   game.settings = { ...DEFAULTS, ...level.settings };
   game.data = {};
   gaugeExtra.text = '';
+  camOpts.span = null;
   ledger.fits = null;
   bayRules.reject = level.rejectEngine ? (name) => level.rejectEngine(name, game) : null;
   solids.length = fixedSolids;
@@ -180,7 +189,7 @@ listen((e) => {
   if (run.watch && e.order === run.watch) {
     if (['orderParked', 'orderServed', 'orderTimedOut'].includes(e.type)) stopWatching();
   }
-  if (e.type === 'leverPulled') watch(e.order);
+  if (e.type === 'leverPulled' && game.settings.followLever) watch(e.order);
   const step = stepNow();
   if (run.level.on && run.level.on[e.type]) run.level.on[e.type](e, game);
   if (!step || run.over) return;
