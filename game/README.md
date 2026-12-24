@@ -10,7 +10,7 @@ It is an experiment for explaining the concept. It simulates Sardeenz and talks 
 - **How a shift is written:** [`docs/ENGINE.md`](docs/ENGINE.md)
 - **For agents and contributors:** [`AGENTS.md`](AGENTS.md)
 
-## The six shifts
+## The eight shifts
 
 1. **First fish:** import a runner, add weights, deploy a model and send a request.
 2. **The full tray:** GPU memory is the limit, two engines share it, and asleep is not gone.
@@ -19,6 +19,8 @@ It is an experiment for explaining the concept. It simulates Sardeenz and talks 
 4. **Rush hour:** nobody can do this by hand, and the shift is designed to be lost.
 5. **Hand over the keys:** the same rush, with Sardeenz doing the moving.
 6. **Room to breathe:** elastic caches place models beyond the sum of their declared sizes.
+7. **Next tray over:** a GPU runs short, and you move a model to another one without dropping a request.
+8. **It moves itself:** the same move, made by automatic rebalancing.
 
 ## Run it
 

@@ -163,7 +163,7 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
   for (const size of [PHONE, PORTRAIT]) {
     const t = await open(size, size === PHONE ? 'engine-phone' : 'engine-portrait');
     await t.shot('0-title');
-    for (const id of [1, 2, 3, 4, 5, 6]) {
+    for (const id of [1, 2, 3, 4, 5, 6, 7, 8]) {
       await t.page.click(`[data-shift="${id}"]`);
       const fits = await t.page.evaluate(() => {
         const card = document.getElementById('title');
@@ -171,14 +171,6 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
       });
       if (!fits) check(false, `the title card fits the screen with shift ${id} picked`);
     }
-    await titleCard(t, size, true);
-    // Two more shifts would still fit.
-    await t.page.evaluate(async () => {
-      const { LEVELS } = await import('/src/levels/index.js');
-      while (LEVELS.length < 8) LEVELS.push({ ...LEVELS[4], id: LEVELS.length + 1 });
-      document.querySelector('[data-shift="1"]').click();
-    });
-    await t.shot('0-title-eight');
     await titleCard(t, size, true);
     await begin(t, 40);
     check((await t.get('game.oldest().id')) === 'E', 'E was asked for longest ago');
@@ -490,6 +482,8 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
     })()`);
   const clean = await first();
   for (const [id, seconds] of [
+    [7, 30],
+    [8, 25],
     [6, 45],
     [5, 30],
     [3, 25],
@@ -547,9 +541,161 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
   d.noErrors();
   await d.close();
 
+  await secondTray();
   await otherSizes();
   await followCamera();
   await sounds();
+
+  // Two trays, a second instance, the way out of a tray, and the rules of the rebalancer (ADR-045).
+  async function secondTray() {
+    console.log('Engine: a second tray and the rebalancer');
+    const t = await open(DESKTOP, 'engine-trays');
+    // Puts models of given sizes on the trays, with a rebalancer over them that is asked, not run.
+    const scene = (cast, options = {}) =>
+      t.page.evaluate(
+        async ([list, opts]) => {
+          const { rebalancer } = await import('/src/engine/rebalancer.js');
+          const seen = (window.__seen = []);
+          const note = (e) => seen.push(e.type);
+          const names = 'episodeOpened episodeClosed recommended recommendationExpired cutOver';
+          const more = ' moveApplied modeChanged slept removed bonk';
+          window.__game.begin(
+            {
+              id: 99,
+              title: 'Two trays',
+              blurb: '',
+              trays: 2,
+              cast: list,
+              engines: ['vLLM', 'MLServer'],
+              settings: { copies: 2 },
+              setup: (game) => {
+                game.data.reb = rebalancer(game, {
+                  mode: 'advisory',
+                  debounce: 1,
+                  minActive: 0,
+                  ...opts,
+                });
+              },
+              tick: (dt, game) => game.data.reb.step(dt),
+              on: Object.fromEntries((names + more).split(' ').map((n) => [n, note])),
+              steps: [{ quest: 'Test', say: 'Two trays.', done: () => false }],
+              end: () => ({ text: '', tiles: [], rows: [] }),
+            },
+            false,
+          );
+        },
+        [cast, options],
+      );
+    const at = (id, size, tray, askedAgo) => ({ id, at: 'tray', size, tray, askedAgo });
+    const pick = (n) =>
+      t.get(`(() => {
+        const p = game.data.reb.choose(${n});
+        return p && p.m.id + p.to;
+      })()`);
+
+    // Which model moves. 24 GB, release mark 16.8.
+    await scene([at('B', 12, 0), at('C', 6, 0), at('D', 5, 0)]);
+    check((await pick(0)) === 'B1', 'excess 6.2: only B (12) is enough');
+    await scene([at('B', 9, 0), at('C', 5, 0), at('D', 6, 0)]);
+    check((await pick(0)) === 'C1', 'excess 3.2: the smallest that is enough goes, C (5)');
+    await scene([at('B', 9, 0), at('C', 5.2, 0, 3), at('D', 5.5, 0, 60)]);
+    check((await pick(0)) === 'D1', 'within 10% of each other: the one asked for longest ago');
+    await scene([at('B', 12, 0), at('C', 6, 0), at('D', 5, 0), at('E', 8, 1)]);
+    check((await pick(0)) === 'C1', 'B would lift GPU 1 over 70%: the largest that can be placed');
+    await scene([at('B', 12, 0), at('C', 6, 0), at('D', 4, 0), at('E', 17, 1)]);
+    check((await pick(0)) === null, 'no tray can take the full declared size: nothing is chosen');
+    await t.adv(5);
+    check(
+      (await t.get('window.__seen.join()')) === 'episodeOpened' &&
+        (await t.get('game.models.every((m) => m.awake)')),
+      'the episode opens, and nobody is moved, stopped or put to sleep for want of a target',
+    );
+    await scene([at('B', 22, 0), at('E', 2, 1)]);
+    await t.adv(5);
+    check((await t.get('window.__seen.length')) === 0, 'a tray with one tenant is left alone');
+
+    // The modes.
+    const full = [at('B', 10, 0), at('D', 5, 0), at('C', 6, 0), at('P', 2, 1)];
+    await scene(full, { mode: 'off' });
+    await t.adv(5);
+    check((await t.get('window.__seen.length')) === 0, 'off: nothing is tracked');
+    await t.page.evaluate(() => window.__game.game.data.reb.setMode('advisory'));
+    await t.adv(0.6);
+    check((await t.get('game.data.reb.episodes[0]')) === null, 'advisory: not before the debounce');
+    await t.adv(3);
+    check(
+      (await t.get('window.__seen.join()')) === 'modeChanged,episodeOpened,recommended',
+      'then one episode and one recommendation',
+    );
+    await t.adv(5);
+    check((await t.get('window.__seen.length')) === 3, 'which waits for someone to apply it');
+    await t.page.evaluate(() => window.__game.game.setSize('B', 5));
+    await t.adv(1);
+    check(
+      (await t.get('window.__seen.slice(3).join()')) === 'episodeClosed,recommendationExpired',
+      'it lapses when the pressure goes away',
+    );
+    await t.page.evaluate(() => window.__game.game.setSize('B', 10));
+    await t.adv(3);
+    check((await t.get('game.data.reb.rec.model')) === 'D', 'and comes back with it');
+
+    // The same proposal, carried out by itself.
+    await t.page.evaluate(() => {
+      window.__seen.length = 0;
+      window.__game.game.data.reb.setMode('automatic');
+    });
+    check(await t.until('game.data.reb.done.length === 1', 40), 'automatic: it is carried out');
+    await t.adv(1);
+    check(
+      (await t.get('window.__seen.join()')) ===
+        'modeChanged,cutOver,episodeClosed,removed,moveApplied',
+      'replacement, cut-over, removal: nobody sleeps and nothing bumps',
+    );
+    check(
+      (await t.get(
+        'game.packedOn(0).map((m) => m.id).join() + game.packedOn(1).map((m) => m.id).join()',
+      )) === 'B,CP,D',
+      'and D has changed trays',
+    );
+    await t.page.evaluate(() => window.__game.game.setSize('B', 15));
+    await t.until('!!game.data.reb.rec', 5);
+    check((await t.get('game.data.reb.rec.model')) === 'C', 'a new episode: another model');
+    await t.page.evaluate(() => {
+      window.__game.game.data.reb.setMode('advisory');
+      window.__game.game.data.reb.setMode('off');
+    });
+    check((await t.get('game.data.reb.rec')) === null, 'off again: the open proposal lapses');
+
+    // Orders find the instance that serves, across both trays; per-tray room; walking round it all.
+    await scene([
+      at('B', 12, 0),
+      { id: 'D' },
+      at('E', 4, 1),
+      { id: 'C', at: 'tray', tray: 1, asleep: true },
+    ]);
+    check(
+      (await t.get('[game.used(0), game.used(1), game.free(1)].join()')) === '12,7.2,16.8',
+      'each tray has its own ledger',
+    );
+    await t.page.evaluate(() => window.__game.game.sendOrder('E'));
+    check(await t.until('game.tally.served === 1', 15), 'an order reaches GPU 1');
+    check(await t.walkTo([-9, 5]), 'walk past both trays');
+    check(await t.walkTo([24, 1]), 'to the far end of the wide room');
+    check(await t.walkTo([0.6, -6]), 'and between the trays to the back');
+    await t.shot('wide-room');
+    await t.walkTo('console');
+    await t.act();
+    check(await t.wake('C'), 'the crane wakes a model on GPU 1');
+    check((await t.get('g.prompt().label')) === 'Sleep', 'and offers no Remove for it');
+    check((await t.grab('D')) && (await t.lower(1)), 'and lowers one there');
+    check((await t.get("game.model('D').tray")) === 1, 'which is then on GPU 1');
+    t.noErrors();
+
+    // Back to one tray: the small room.
+    await t.page.evaluate(() => window.__game.begin(1, false));
+    check(!(await t.walkTo([20, 3])), 'the next shift has the small room again');
+    await t.close();
+  }
 
   // Between a phone and a desktop: a tablet both ways up, a small window with a keyboard.
   async function otherSizes() {

@@ -4,7 +4,7 @@ A third-person browser game that teaches Sardeenz by letting you do its job with
 descends from the cannery film ("Every Gigabyte", `docs/assets/films/cannery/`) and uses the same
 metaphor, vocabulary and colours.
 
-**Status:** all six shifts are playable. It is an experiment, built for fun and for explaining the
+**Status:** all eight shifts are playable. It is an experiment, built for fun and for explaining the
 concept. It simulates Sardeenz; it is not connected to a cluster. Where the game simplifies real
 behaviour, it says so under "Simplified in every shift" or in the level's own "Simplified" list.
 
@@ -14,7 +14,7 @@ Reading that "idle models sleep and wake on request" is not the same as trying t
 on one GPU by hand while requests pile up. The game makes the player feel the problem first, then
 hands the job to Sardeenz. Two ways to consume it:
 
-- **Play it.** About twenty minutes for all shifts, at home, in a browser, on a phone or a desktop.
+- **Play it.** About twenty-five minutes for all shifts, at home, in a browser, on a phone or a desktop.
 - **Watch it.** Every shift has a demo mode in which a bot plays by the same rules as a player. A
   screen recording of the demo is the "guided gameplay video".
 
@@ -26,29 +26,33 @@ The translation table of `docs/how-it-works/glossary.md` holds, with the additio
 two corrections by the product owner (see [Decisions so far](#decisions-so-far)): what the pantry
 shelf is, and what a sleeping model keeps.
 
-| In the cannery            | Real component           | In the game                                                                                                                                                                                        |
-| ------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tray with a ruler         | One GPU's memory         | A 24 GB tray of brine; fish lie in it, packed from the left                                                                                                                                        |
-| Pantry shelf              | Model weights on disk    | A catalogue of blueprints: see-through fish, one berth per model. Sardeenz has no such shelf; it is the game's picture of the shared volume the weights are stored on. A blueprint never leaves it |
-| Fish in the tray          | An instance of a model   | Made from a copy of a blueprint. Length is its memory. In the colours of its kind when awake; grey, small and snoring when asleep                                                                  |
-| Crane, from shelf to tray | Deploy                   | The haul is the load from disk: it takes a trip. The copy fills in once it is in the tray                                                                                                          |
-| Crane, a pat in the tray  | Sleep and wake commands  | A wake is just a pat, because the model never left its GPU                                                                                                                                         |
-| A small grey fish         | A sleeping model         | It stays on its GPU. Part of it is moved to the worker's ordinary memory; the rest, 40% of its size here, stays in GPU memory                                                                      |
-| Runner catalog (game)     | The runner catalog       | A rack of engine crates: vLLM, MLServer                                                                                                                                                            |
-| Engine bay (game)         | An imported runner image | Crates plug in here; a model needs its engine before it can run                                                                                                                                    |
-| Dispatch desk             | Routing proxy            | Orders arrive on a belt and leave through the glass tube                                                                                                                                           |
-| Departures board          | Routing map              | One row per model: model, engine, status (ON SHELF, LOADING, AWAKE, ASLEEP), last asked                                                                                                            |
-| Waiting room barrier      | Connection parking       | Orders for a sleeping model wait here; a bell rings once                                                                                                                                           |
-| Foreman                   | Control plane            | Gives the orders in early shifts, takes the crane in Shift 5                                                                                                                                       |
-| Gauge board               | Measured GPU memory      | Used / total, one cell per gigabyte: blue for awake, grey for asleep                                                                                                                               |
-| Inspector                 | Kubernetes               | Looks in through a window and sees one busy GPU, whatever happens                                                                                                                                  |
+| In the cannery                             | Real component                 | In the game                                                                                                                                                                                        |
+| ------------------------------------------ | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tray with a ruler                          | One GPU's memory               | A 24 GB tray of brine; fish lie in it, packed from the left                                                                                                                                        |
+| Pantry shelf                               | Model weights on disk          | A catalogue of blueprints: see-through fish, one berth per model. Sardeenz has no such shelf; it is the game's picture of the shared volume the weights are stored on. A blueprint never leaves it |
+| Second tray (GPU 1)                        | Another GPU of the same worker | Only in Shifts 7 and 8. Its own 24 GB, ruler, gauge and ledger; the order tube goes on to it                                                                                                       |
+| Fish in the tray                           | An instance of a model         | Made from a copy of a blueprint. Length is its memory. In the colours of its kind when awake; grey, small and snoring when asleep                                                                  |
+| Crane, from shelf to tray                  | Deploy                         | The haul is the load from disk: it takes a trip. The copy fills in once it is in the tray                                                                                                          |
+| Crane, a pat in the tray                   | Sleep and wake commands        | A wake is just a pat, because the model never left its GPU                                                                                                                                         |
+| A small grey fish                          | A sleeping model               | It stays on its GPU. Part of it is moved to the worker's ordinary memory; the rest, 40% of its size here, stays in GPU memory                                                                      |
+| Runner catalog (game)                      | The runner catalog             | A rack of engine crates: vLLM, MLServer                                                                                                                                                            |
+| Engine bay (game)                          | An imported runner image       | Crates plug in here; a model needs its engine before it can run                                                                                                                                    |
+| Dispatch desk                              | Routing proxy                  | Orders arrive on a belt and leave through the glass tube                                                                                                                                           |
+| Departures board                           | Routing map                    | One row per model: model, engine, status (ON SHELF, LOADING, AWAKE, ASLEEP), last asked                                                                                                            |
+| Waiting room barrier                       | Connection parking             | Orders for a sleeping model wait here; a bell rings once                                                                                                                                           |
+| Foreman                                    | Control plane                  | Gives the orders in early shifts, takes the crane in Shift 5                                                                                                                                       |
+| Rebalancing board (game)                   | The Rebalancing page           | On the wall between the trays: the mode, each tray's memory in use against the 80 and 70 marks, and the current recommendation in words                                                            |
+| Mode switch (game)                         | The rebalancing mode           | A lever beside the foreman: off, advisory, automatic. Automatic takes a second pull                                                                                                                |
+| A second fish, then the old one lifted out | A move                         | A replacement instance starts on the other GPU, traffic cuts over to it, then the source is drained and removed                                                                                    |
+| Gauge board                                | Measured GPU memory            | Used / total, one cell per gigabyte: blue for awake, grey for asleep                                                                                                                               |
+| Inspector                                  | Kubernetes                     | Looks in through a window and sees one busy GPU, whatever happens                                                                                                                                  |
 
 Shutting an instance down unloads it: it is gone from the GPU, and nothing goes back to the shelf,
-because the blueprint never left it. In Shifts 1 to 6 nobody does this, and a model has one instance
-at most: the crane offers no "Grab" over the blueprint of a model that is in the tray, and that
+because the blueprint never left it. Only a move does this (Shifts 7 and 8), and only for the length
+of a move does a model have two instances. In Shifts 1 to 6 it has one at most: the crane offers no "Grab" over the blueprint of a model that is in the tray, and that
 blueprint is drawn fainter.
 
-The film's slicing press (fixed GPU slices) and second GPU are not in the game yet.
+The film's slicing press (fixed GPU slices) is not in the game yet.
 
 ## Look and feel
 
@@ -93,7 +97,8 @@ The follow camera, off by default, turns to stay behind the worker as he walks. 
 walks towards it, stands or pushes against something, and for a moment after the player looks around. It
 does nothing at the crane or in a camera shot.
 
-One action button, whose label says what it will do ("Pick up", "Grab", "Lower", "Sleep", "Wake"). The crane is the
+One action button, whose label says what it will do ("Pick up", "Grab", "Lower", "Sleep",
+"Wake", "Remove"). The crane is the
 only skill control: it accelerates, coasts, brakes and swings.
 
 ## Scale and cast
@@ -121,7 +126,7 @@ bumps into its neighbours and shrinks back: a fumble, and the foreman says how m
 
 ## Simplified in every shift
 
-- There is one GPU and one worker.
+- There is one worker, with one GPU in Shifts 1 to 6 and two in Shifts 7 and 8.
 - The player, or a crane you can see, stands in for commands that in Sardeenz nobody sees being
   carried out.
 - Waiting times are shortened. Where a parked order can give up, it does so sooner than the default
@@ -280,10 +285,71 @@ end state.
   - A co-located model that sleeps keeps 40% of its fixed part (2.4 GB for B, 1.6 for C and D) and no
     cache.
 
+### Shift 7: Next tray over
+
+- **Idea:** when a shared GPU runs short, the answer can be to move a model to a GPU that has room, and
+  a move starts the replacement before it removes the original.
+- **Scene:** co-location is on. GPU 0 holds B, C and D, GPU 1 holds E and P. The mode is advisory.
+- **The numbers** (caches as in Shift 6: fixed 6, 4 and 4 GB, 0.5 preallocated each, 1.4 GB for an
+  order in hand, 5 seconds for an order):
+  - At rest GPU 0 holds 15.5 of 24 GB (65%), GPU 1 holds 6 (25%).
+  - Then come 0.6 orders a second for B and 0.48 for D: about three and two and a half in hand, and 94 to
+    100% on GPU 0. C stays idle at 4.5 GB.
+  - GPU 0 is then 6 to 7 GB over the release mark of 16.8. C is too small to be enough. D, at 7.4 to
+    8.7 GB, is the smallest that is, and GPU 1 with D stays under 16.8. So the rule of ADR-045 names D.
+  - Without D, GPU 0 falls to about 60% with the orders for B still coming.
+- **Jobs:**
+  1. Watch GPU 0 pass 80% and stay there. The board posts "Move D: GPU 0 to GPU 1".
+  2. Lift a second copy of D off its blueprint and lower it into GPU 1. When it serves, its traffic cuts
+     over: on the departures board the coral dot changes column and the old D reads DRAINING.
+  3. Remove the old D from GPU 0. The claw waits until it has finished its orders.
+  4. See GPU 0 fall to 70% or less: the episode is closed. Only then do the orders ease off.
+- **Ways to fumble:** remove the old D first (the claw refuses: it still carries the model's traffic);
+  lower the second D into GPU 0 (it bounces); leave the recommendation standing. After 30 seconds more
+  orders come, GPU 0 is full, answers take longer and longer, and callers hang up. That counts as one
+  fumble, however many do. Putting B or D to sleep only makes their orders wait.
+- **Card:** advisory mode, the choice of model and target, make-before-break, drain. Peak and final
+  pressure of GPU 0.
+- **Simplified:**
+  - Pressure has to last 6 seconds before the recommendation. In Sardeenz it is three checks in a row of
+    30 seconds each, about 90 seconds.
+  - A model may be moved 8 seconds after it woke, instead of 300, and a moved one again after 60, instead
+    of 900. The longer cooldown after a failed move (1800 seconds) and the breaker are not in the game,
+    because no move fails.
+  - The administrator applies a recommendation with one click, and Sardeenz carries out all three steps.
+    Here the player does. Dismissing one is not in the game.
+  - Only the device-memory signal is shown, not the cache pool's own ratio, and what the ledger counts
+    stands for what NVML would measure.
+  - The target is the other GPU or none. Real target selection also weighs worker health, engine and
+    hardware across all workers.
+  - When GPU 0 is full, orders in it take 8 seconds and up to twice that the more cache they lack
+    together. The figures are invented; ADR-047 only says that the engine waits or preempts.
+  - A caller hangs up after 16 seconds. How long a real one waits is its own choice, not Sardeenz's.
+
+### Shift 8: It moves itself
+
+- **Idea:** in automatic mode Sardeenz makes the same move by itself when pressure stays high, and nothing
+  is stopped or put to sleep for it.
+- **Scene:** the trays of Shift 7. The mode is off, the default. The crane is the foreman's.
+- **Jobs:**
+  1. Turn the mode switch: off, advisory, automatic, and once more to confirm. That starts the crowd.
+  2. Keep watch. 0.66 orders a second for B and 0.54 for D fill GPU 0, and the crane moves D to GPU 1.
+  3. Keep watching. Once that is settled the crowd turns to D: 1.32 orders a second, six to seven in hand,
+     and D grows to 13 or 14 GB. GPU 1 stands at 80 to 85%. D has only just moved, so it is left alone;
+     P (2 GB) would not be enough; E (4 GB) goes to GPU 0, and GPU 1 is at 65 to 68%.
+  4. The inspector (Kubernetes) looks in again: two GPUs, in use, the same Pods.
+- **Ways to fumble:** none. The crane does not answer to the player, and without the switch nothing
+  starts.
+- **Card:** the three modes; the same move as in Shift 7, by itself; no model stopped, put to sleep or
+  evicted, and no caller saw an error; the cooldown; no Pod change.
+- **Simplified:** as in Shift 7, with a debounce of 4 seconds. Turning the switch to automatic takes a
+  second pull where the dashboard asks for confirmation. The crowd asks for one model after the other so
+  that the episodes come one at a time. Not shown: what happens when no GPU can take a model (Sardeenz
+  tells the administrator and stops nothing), and moves between workers.
+
 ### Later, not built
 
-Free play (a sandbox with every tool unlocked), a second tray with rebalancing between GPUs, the
-slicing press as a "before" level, and more Lego-games extras: studs to collect and props that build
+Free play (a sandbox with every tool unlocked), the slicing press as a "before" level, and more Lego-games extras: studs to collect and props that build
 themselves.
 
 ## Scores
@@ -308,4 +374,6 @@ comparison.
 | 2026-12-24 | The crane sleeps and wakes a model with a pat. The trip from the shelf stands for the time a load from disk takes                                                                                         |
 | 2026-12-24 | A model drains before it sleeps, as the docs describe                                                                                                                                                     |
 | 2026-12-24 | Shift 5's operator is faster than the real control plane (a simplification): the real one keeps a model awake a minimum time and has an eviction breaker                                                  |
+| 2026-12-24 | The second GPU is built after all: Shift 7 (advisory) and Shift 8 (automatic). The one-tray room of Shifts 1 to 6 stays as it was                                                                         |
+| 2026-12-24 | The rebalancing board hangs between the two trays and not at the foreman's side: there it can be read from the crane, and it lies the way the move goes                                                   |
 | 2026-12-24 | After play-testing: foreman's panel at the bottom right, key legend and Controls block, optional follow camera, music with its own switch                                                                 |

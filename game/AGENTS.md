@@ -20,18 +20,19 @@ game/
 │   │                #   game, kit, world, actors, models, player, input, camera, hud,
 │   │                #   legend, music, save
 │   │                #   tray, bay, crane, orders, board, paths, bot
-│   │                #   autopilot, elastic: systems a shift can bring
-│   └── levels/      # index.js (registry), shift1.js to shift6.js, rush.js (Shifts 4 and 5)
+│   │                #   autopilot, elastic, rebalancer, rebalancing: systems a shift can bring
+│   └── levels/      # index.js (registry), shift1.js to shift8.js, rush.js (Shifts 4 and 5),
+│                    #   pressure.js (7 and 8), inspector.js (5 and 8)
 ├── tests/
 │   ├── playthrough.mjs  # the runner
 │   ├── harness.mjs      # browser, demo run, keyboard player
 │   ├── engine.mjs       # the engine, checked apart from any shift (see below)
-│   └── shifts/          # shift1.mjs to shift6.mjs, one test per shift
+│   └── shifts/          # shift1.mjs to shift8.mjs, one test per shift
 └── docs/DESIGN.md, docs/ENGINE.md
 ```
 
 `tests/engine.mjs` covers parking, one bell per model, release together, `503`, draining, the clocks,
-sizes that change, the crane's hooks, the HUD and title card at every size, the key legend,
+sizes that change, the crane's hooks, the second tray, the rebalancer's rules, the HUD and title card at every size, the key legend,
 the follow camera, what the music books (nobody hears it), the way out of a
 shift, and that an abandoned shift leaves nothing behind for the next.
 
