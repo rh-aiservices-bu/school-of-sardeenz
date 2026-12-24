@@ -95,7 +95,7 @@ export default async function ({ demo, play, check, PORTRAIT }) {
   check((await t.get('game.tally.served')) === 1, 'one order served');
   check((await t.get('game.used()')) === 18, 'C, P and D share the tray');
   await t.shot('09-end');
-  check(!(await t.page.isVisible('#next')), 'no "Next" button: Shift 3 is not built');
+  check(await t.page.isVisible('#next'), 'the end card offers the next shift');
   await t.page.click('#all');
   await t.adv(0.2);
   check((await t.page.locator('.shift .tick').count()) === 1, 'the shift select shows the tick');
