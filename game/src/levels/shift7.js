@@ -110,7 +110,7 @@ export default {
   steps: [
     {
       quest: 'Watch GPU 0 fill up',
-      say: 'Two trays today. B, C and D share GPU 0, and the orders pick up. Watch the board between the trays: 80% is the mark.',
+      say: 'Two trays today. B, C and D share GPU 0. Each belly swells with its orders, as in the last shift, so a busy tray fills up. Watch the board between the trays: 80% is the mark.',
       enter(game) {
         const { data } = game;
         data.orders.set(CALM);

@@ -172,7 +172,7 @@ export default {
     {
       quest: 'Watch B swell and slim',
       say: (game) =>
-        `Three in the tray. D took some of the room to grow: ${gb(game.data.cache.room())} GB now. Here come orders for B. Watch its belly.`,
+        `Three in the tray, ${gb(game.data.cache.room())} GB of room to grow. Now orders for B. Watch its belly: that is its KV cache, the memory it needs for the answers it is writing. It grows with the work.`,
       enter(game) {
         game.sendOrder('B');
         game.schedule([{ t: 0.5, model: 'B' }]);
@@ -182,7 +182,10 @@ export default {
       },
       on: {
         orderServed(e, game) {
-          if (!game.ordersLeft()) game.say('Orders done, and B gives its cache back.');
+          if (!game.ordersLeft())
+            game.say(
+              'Orders done. B gives its cache back and slims down, so the room to grow returns for everyone.',
+            );
         },
       },
       done: (game) =>
@@ -238,7 +241,7 @@ export default {
         ],
         [
           'A busy fish swelled, then slimmed',
-          'Each model has its own KV cache. A library called kvcached grows it with traffic and gives it back',
+          'A model’s KV cache is the memory it needs for the requests it is answering. A library called kvcached grows it with traffic and gives it back afterwards, instead of reserving the most it could ever need',
         ],
         [
           'Read the board above the tray',

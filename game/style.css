@@ -1002,3 +1002,47 @@ kbd {
     font-size: 15px;
   }
 }
+
+/* Link to the project, bottom left of the main menu. */
+#repo {
+  position: fixed;
+  left: 12px;
+  bottom: 10px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px 5px 10px;
+  background: var(--paper);
+  border: 3px solid var(--ink);
+  border-radius: 8px;
+  box-shadow: 3px 3px 0 var(--ink);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 800;
+  text-decoration: none;
+}
+#repo b {
+  font-size: 16px;
+  font-weight: 900;
+  color: var(--blue);
+}
+#repo small {
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.75;
+}
+#repo:hover,
+#repo:focus-visible {
+  background: var(--sun);
+}
+@media (max-width: 640px), (max-height: 480px) {
+  #repo {
+    left: 8px;
+    bottom: 6px;
+    padding: 4px 9px 3px 8px;
+    font-size: 12px;
+  }
+  #repo small {
+    display: none;
+  }
+}
