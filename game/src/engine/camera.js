@@ -1,0 +1,78 @@
+// The camera: behind the player on foot, side-on along the crane line at the console, over the
+// shoulder of whatever is being watched in a 'cine' moment, and a slow drift on the title card.
+
+import { G, V3, clamp, cam } from './kit.js';
+import { RX, RN, RS, TZ, TRAY_L, southWall } from './world.js';
+import { player } from './player.js';
+import { crane, loadX, CRANE_MAX } from './crane.js';
+import { lengthOf } from './models.js';
+
+export const view = { pitch: 0.5, dist: 12 }; // third person: G.yaw turns it, these tilt and zoom
+export const camOpts = { wide: false }; // wide: the crane view always shows the whole crane line
+const pos = V3(0, 10, 16);
+const at = V3(0, 2, -3);
+const wantPos = V3();
+const wantAt = V3();
+let snap = true;
+export const snapCamera = () => (snap = true);
+
+// `goalX` is where the crane has to go next, or null.
+export function aimCamera(dt, goalX) {
+  const tall = window.innerHeight > window.innerWidth;
+  if (G.mode === 'title') {
+    const a = G.T * 0.13;
+    wantPos.set(-1 + Math.sin(a) * 8, 9.5, 17 + Math.cos(a) * 2);
+    wantAt.set(-0.5, 1.8, -2.5);
+  } else if (G.mode === 'crane') {
+    // Keep the load and where it is going in the picture, however far apart they are.
+    const x = loadX();
+    const half = crane.has ? lengthOf(crane.has) / 2 : 1;
+    let lo = x - half;
+    let hi = x + half;
+    if (camOpts.wide) {
+      lo = TRAY_L;
+      hi = CRANE_MAX;
+    } else if (goalX !== null) {
+      lo = Math.min(lo, goalX - half);
+      hi = Math.max(hi, goalX + half);
+    }
+    const slope = Math.tan((cam.fov * Math.PI) / 360) * cam.aspect;
+    const d = clamp((hi - lo + 3.4) / 2 / slope, tall ? 20 : 14.5, 40);
+    const mid = (lo + hi) / 2;
+    wantPos.set(mid, 3.1 + d * (tall ? 0.24 : 0.19), TZ + d);
+    wantAt.set(mid, tall ? 3.6 : 3.1, TZ);
+  } else if (G.focusObj) {
+    const f = G.focusObj.position;
+    wantPos.set(f.x * 0.75 + 0.6, 8.6, 6.2);
+    wantAt.copy(f);
+  } else {
+    const p = player.position;
+    const dist = view.dist * (tall ? 1.5 : 1);
+    const flat = Math.cos(view.pitch) * dist;
+    wantAt.set(p.x - Math.sin(G.yaw), 1.3, p.z - Math.cos(G.yaw));
+    wantPos.set(
+      clamp(wantAt.x + Math.sin(G.yaw) * flat, -RX + 0.6, RX - 0.6),
+      1.3 + Math.sin(view.pitch) * dist,
+      Math.max(RN + 0.6, wantAt.z + Math.cos(G.yaw) * flat),
+    );
+  }
+  const following = G.mode === 'walk' && !G.focusObj;
+  const k = snap ? 1 : 1 - Math.exp(-dt * (following ? 7 : 2.6));
+  snap = false;
+  pos.lerp(wantPos, k);
+  at.lerp(wantAt, k);
+  G.camShake = Math.max(0, G.camShake - dt);
+  cam.position.copy(pos);
+  if (G.camShake > 0) {
+    cam.position.x += (Math.random() - 0.5) * G.camShake * 0.5;
+    cam.position.y += (Math.random() - 0.5) * G.camShake * 0.5;
+  }
+  cam.lookAt(at);
+  southWall.visible = pos.z < RS - 0.2;
+}
+
+export function resizeCamera() {
+  cam.aspect = window.innerWidth / window.innerHeight;
+  cam.fov = window.innerWidth < window.innerHeight ? 52 : 46;
+  cam.updateProjectionMatrix();
+}

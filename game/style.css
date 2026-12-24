@@ -58,10 +58,22 @@ button {
 #hud.on {
   display: block;
 }
-#quest {
+#top {
   position: absolute;
   left: 10px;
+  right: 60px;
   top: 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+#mid {
+  flex: 1;
+  min-width: 0;
+  max-width: 520px;
+}
+#quest {
+  flex: none;
   width: 210px;
   background: rgba(255, 254, 218, 0.94);
   border: 3px solid var(--ink);
@@ -113,11 +125,7 @@ button {
   background: var(--mint);
 }
 #talk {
-  position: absolute;
-  left: 232px;
-  right: 58px;
-  top: 10px;
-  max-width: 520px;
+  position: relative;
   background: var(--white);
   border: 3px solid var(--ink);
   border-radius: 8px;
@@ -235,18 +243,93 @@ button {
   color: #fff;
   opacity: 0.8;
 }
-@media (max-width: 640px) {
+/* Step back from the crane: smaller, beside the action button. */
+#back {
+  position: absolute;
+  right: 140px;
+  bottom: 24px;
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  background: var(--white);
+  border: 3px solid var(--ink);
+  box-shadow: 4px 4px 0 var(--ink);
+  font-weight: 900;
+  font-size: 14px;
+  line-height: 1;
+  padding: 4px;
+  pointer-events: auto;
+  touch-action: none;
+  display: none;
+}
+#back.on {
+  display: block;
+}
+#back:active {
+  transform: translate(3px, 3px);
+  box-shadow: 1px 1px 0 var(--ink);
+}
+#counters {
+  display: none;
+  gap: 6px;
+  margin-top: 10px;
+}
+#counters.on {
+  display: flex;
+}
+#counters span {
+  background: rgba(255, 254, 218, 0.94);
+  border: 2.5px solid var(--ink);
+  border-radius: 6px;
+  padding: 3px 8px 2px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+#counters b {
+  text-transform: none;
+  font-size: 16px;
+  font-weight: 900;
+}
+/* Orders in the waiting room: the player at the crane cannot see the desk. */
+#tickets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 7px;
+}
+.ticket {
+  width: 44px;
+  background: var(--white);
+  border: 2.5px solid var(--ink);
+  border-top: 6px solid var(--coral);
+  border-radius: 5px;
+  padding: 1px 2.5px 3px;
+}
+.ticket b {
+  display: block;
+  text-align: center;
+  font-size: 16px;
+  font-weight: 900;
+  line-height: 1.1;
+}
+.ticket i {
+  display: block;
+  height: 5px;
+  border-radius: 2px;
+  background: var(--mint);
+}
+@media (orientation: portrait) and (max-width: 640px) {
+  #top {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    gap: 10px;
+  }
   #quest {
-    width: 168px;
+    width: 200px;
   }
-  #quest ol {
-    font-size: 10.5px;
-  }
-  #talk {
-    left: 186px;
-  }
-  #line {
-    font-size: 12px;
+  #counters span {
+    padding: 3px 6px 2px;
   }
 }
 .veil {
@@ -262,7 +345,7 @@ button {
   display: grid;
 }
 .sheet {
-  width: min(520px, 100%);
+  width: min(560px, 100%);
   background: var(--paper);
   border: 3px solid var(--ink);
   border-radius: 12px;
@@ -285,6 +368,69 @@ button {
   margin: 8px 0 10px;
   font-size: 13.5px;
   line-height: 1.4;
+}
+#shifts {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 7px;
+  margin: 10px 0 0;
+}
+.shift {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 46px;
+  padding: 4px 8px 3px;
+  text-align: left;
+  background: var(--white);
+  border: 2.5px solid var(--ink);
+  border-radius: 7px;
+  letter-spacing: 0.02em;
+}
+.shift.on {
+  background: var(--sun);
+  box-shadow: 3px 3px 0 var(--ink);
+}
+.shift b {
+  font-size: 25px;
+  font-weight: 900;
+  line-height: 1;
+}
+.shift span {
+  font-size: 14px;
+  font-weight: 800;
+  line-height: 1.05;
+}
+.shift .tick {
+  position: absolute;
+  right: -6px;
+  top: -8px;
+  width: 21px;
+  height: 21px;
+  border: 2.5px solid var(--ink);
+  border-radius: 50%;
+  background: var(--mint);
+  font:
+    900 12px/16px Archivo,
+    system-ui,
+    sans-serif;
+  text-align: center;
+}
+.shift:disabled {
+  cursor: default;
+  background: transparent;
+  border-style: dashed;
+  opacity: 0.6;
+}
+.shift small {
+  display: block;
+  font:
+    700 10px/1.2 Archivo,
+    system-ui,
+    sans-serif;
+  text-transform: none;
+  letter-spacing: 0;
 }
 .row {
   display: flex;
@@ -357,4 +503,23 @@ button {
   font-size: 22px;
   font-weight: 900;
   line-height: 1;
+}
+/* The end card's buttons stay in reach while its table scrolls. */
+#end .row {
+  position: sticky;
+  bottom: -12px;
+  background: var(--paper);
+  padding: 8px 0 12px;
+  margin-bottom: -12px;
+}
+@media (max-height: 480px) {
+  #end .row {
+    flex-wrap: nowrap;
+    gap: 7px;
+  }
+  #end .btn {
+    padding: 8px 9px 6px;
+    font-size: 14px;
+    white-space: nowrap;
+  }
 }

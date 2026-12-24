@@ -7,6 +7,7 @@ engines, drive the crane and serve orders.
 It is an experiment for explaining the concept. It simulates Sardeenz and talks to no cluster.
 
 - **Design, level plan and the translation table:** [`docs/DESIGN.md`](docs/DESIGN.md)
+- **How a shift is written:** [`docs/ENGINE.md`](docs/ENGINE.md)
 - **For agents and contributors:** [`AGENTS.md`](AGENTS.md)
 
 ## Run it
@@ -28,13 +29,14 @@ Opening `index.html` straight from disk does not work, because browsers refuse E
 | Look        | Drag on the right          | Mouse (click to capture, Esc to free) |
 | Act         | Round button               | Left click, E, Space                  |
 | Drive crane | Left thumb, left and right | A and D                               |
+| Leave crane | "Step back" button         | Q                                     |
 
 "Watch the demo" plays a shift by itself, by the same rules as a player.
 
 ## Test it
 
 ```bash
-node game/tests/playthrough.mjs            # add --shots <dir> for screenshots
+node game/tests/playthrough.mjs            # add --shots <dir>, or --shift N for one shift
 ```
 
 The test plays every shift headlessly, once with the demo bot and once by keyboard with the

@@ -9,20 +9,25 @@ shift. This folder is independent of the platform components and shares no code 
 - Plain browser ES modules, **no build step and no dependencies to install**. three.js r128 is a
   global loaded by a `<script>` tag from cdnjs; the modules read it as `window.THREE`.
 - `index.html`, `style.css`: the page, the HUD and the cards. `src/`: the game. `tests/`: the
-  headless playthrough. `docs/`: design.
+  headless playthrough. `docs/`: design and engine guide.
 
 ```
 game/
 ├── index.html, style.css
 ├── src/
-│   ├── kit.js       # palette, renderer, shape/sign helpers, particles, sound, clock, state G
-│   ├── world.js     # the room and every fixed station
-│   ├── actors.js    # fish and people
-│   ├── shift1.js    # Shift 1: objectives, actions, demo bot
-│   └── main.js      # input, frame loop, camera, HUD
-├── tests/playthrough.mjs
-└── docs/DESIGN.md
+│   ├── main.js      # entry point and frame loop
+│   ├── engine/      # room, crane, tray, orders, bot, camera, HUD: nothing about any one shift
+│   └── levels/      # index.js (registry) and one file per shift
+├── tests/
+│   ├── playthrough.mjs  # the runner
+│   ├── harness.mjs      # browser, demo run, keyboard player
+│   ├── engine.mjs       # parking, 503s, sizes, crane hooks: checked apart from any shift
+│   └── shifts/          # one test per built shift
+└── docs/DESIGN.md, docs/ENGINE.md
 ```
+
+To write or change a shift, work from [`docs/ENGINE.md`](docs/ENGINE.md): the level's shape, every
+event and action, the demo and the test. The engine must stay free of shift-specific code.
 
 ## Rules
 
@@ -32,9 +37,10 @@ game/
 - **Vocabulary** comes from `docs/how-it-works/glossary.md`: tray, pantry shelf, crane, dispatch
   desk, departures board, waiting room, foreman, inspector. Engines are "runners".
 - **No floating labels.** Text in the scene is painted on a surface with `sign()`. The HUD is the
-  quest list, the foreman's line, counters and one action button.
-- **Colours come from `P` in `src/kit.js`.** Coral is inference traffic, yellow is control, mint is
-  "ok". Do not add a colour without a meaning.
+  quest list, the foreman's line, counters, tickets for parked orders, one action button and the
+  small "Step back" button at the crane.
+- **Colours come from `P` in `src/engine/kit.js`.** Coral is inference traffic, yellow is control,
+  mint is "ok". Do not add a colour without a meaning.
 - **No dead ends.** A mistake costs time, makes noise and is counted as a fumble. It never blocks
   progress or loses state.
 - **The demo is a player.** `botInput()` may only do what a player can: move the stick and press
@@ -49,7 +55,8 @@ game/
 ## Verify before you say it works
 
 ```bash
-node game/tests/playthrough.mjs --shots /tmp/shots
+node game/tests/playthrough.mjs --shots /tmp/shots             # everything
+node game/tests/playthrough.mjs --shift 2 --shots /tmp/shots   # one shift
 ```
 
 - Every shift needs both runs in the test: the demo bot, and a keyboard run that makes the shift's

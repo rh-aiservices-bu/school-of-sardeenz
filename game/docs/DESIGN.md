@@ -43,7 +43,7 @@ The film's slicing press (fixed GPU slices) and second GPU are not in the game y
 
 ## Look and feel
 
-- **Brand anchor:** the film's palette (`src/kit.js`, `P`): navy `#113f6f`, cream `#fffeda`, sardine
+- **Brand anchor:** the film's palette (`src/engine/kit.js`, `P`): navy `#113f6f`, cream `#fffeda`, sardine
   blue `#4394e5`, coral `#ff5a6e` for inference traffic, yellow `#ffcf40` for control, mint for "ok".
   Fonts: Big Shoulders Display and Archivo.
 - **A toy diorama, not a diagram:** rounded chunky shapes, real light and shadow, signs painted on
@@ -65,6 +65,7 @@ The film's slicing press (fixed GPU slices) and second GPU are not in the game y
 | Act         | Round button, bottom right  | Left click, E, Space or Enter                   |
 | Zoom        | —                           | Mouse wheel                                     |
 | Drive crane | Left thumb, left and right  | A and D                                         |
+| Leave crane | Small "Step back" button    | Q                                               |
 
 One action button, whose label says what it will do ("Pick up", "Grab", "Lower"). The crane is the
 only skill control: it accelerates, coasts, brakes and swings.

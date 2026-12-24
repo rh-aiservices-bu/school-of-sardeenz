@@ -20,6 +20,7 @@ export const P = {
   sun: '#ffcf40',
   sunD: '#e3a800',
   mint: '#3cc7a6',
+  mintD: '#23967c', // the film's darker embedding green: fins and stripes of an embedding model
   orange: '#ff9a4d',
   orangeD: '#d9722a',
   pale: '#c4d6ea',
@@ -36,34 +37,34 @@ export const lin = (hex) => new THREE.Color(hex).convertSRGBToLinear();
 export const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
 export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
-// ---------- Game state ----------
-// One object, so modules can share live values without import cycles.
+// ---------- Shared state ----------
+// One object, so modules can share live values without import cycles. Anything a single module owns
+// (the tray, the crane, the orders) lives in that module instead.
 export const G = {
   T: 0, // game clock, seconds
   run: 0, // bumped on every reset; pending timers of an older run are dropped
-  stage: 'title', // title | getEngine | installEngine | toConsole | grab | lower | waking | toDesk | done
   mode: 'title', // title | walk | crane | cine | done
   auto: false, // the demo is playing
-  carry: null, // crate in the player's arms
-  installed: false,
-  fishState: 'asleep', // asleep | hooked | landing | awake | working
-  orderReady: false,
-  quest: 0, // objectives completed
+  carry: null, // engine crate in the player's arms
   bonks: 0, // fumbles
-  t0: 0,
-  focusObj: null, // object the camera follows instead of the player
+  t0: 0, // when this shift started
+  focusObj: null, // object the camera follows while mode is 'cine'
   camShake: 0,
   yaw: 0,
-  botWait: 0,
-  botPath: [],
-  usedGB: 0,
-  boardAwake: false,
   said: '',
   sayT: 0,
 };
 export function say(text) {
   G.said = text;
   G.sayT = 0;
+}
+
+// Engine events. The engine's own modules listen first, then engine/game.js hands them to the level.
+const listeners = [];
+export const listen = (fn) => listeners.push(fn);
+export function emit(type, data) {
+  const e = Object.assign({ type }, data);
+  for (const fn of listeners) fn(e);
 }
 
 // ---------- Renderer ----------
@@ -73,7 +74,7 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.outputEncoding = THREE.sRGBEncoding;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-renderer.setClearColor(lin(P.navyD));
+renderer.setClearColor(P.navyD); // the clear colour skips the sRGB encoding: no lin()
 export const scene = new THREE.Scene();
 export const cam = new THREE.PerspectiveCamera(46, 1, 0.5, 200);
 
@@ -339,6 +340,12 @@ export const sfx = {
   },
   whoosh() {
     hiss(0.7, 0.07, 2200);
+  },
+  bell() {
+    for (const d of [0, 0.22]) {
+      tone(990, 0.5, 'triangle', 0.09, 0, d);
+      tone(2480, 0.35, 'sine', 0.03, 0, d);
+    }
   },
   servo() {
     tone(140, 0.5, 'sawtooth', 0.025, 60);
