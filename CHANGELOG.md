@@ -9,9 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - **The Cannery, a browser game that explains Sardeenz (`game/`).** A third-person 3D game set in
-  the cannery of the "Every Gigabyte" film: a GPU is a tray of brine and models are sardines. All six
+  the cannery of the "Every Gigabyte" film: a GPU is a tray of brine and models are sardines. Eight
   shifts are playable: "First fish", "The full tray", "The parked order", "Rush hour", "Hand over the
-  keys" and "Room to breathe". It is an experiment that simulates Sardeenz and talks to no cluster; it
+  keys", "Room to breathe", "Next tray over" and "It moves itself". It is an experiment that simulates Sardeenz and talks to no cluster; it
   ships no platform code and changes no component. Plain ES modules with no build step and a headless
   playthrough test (`node game/tests/playthrough.mjs`). The design is in `game/docs/DESIGN.md`, and
   `game/docs/ENGINE.md` is the guide to writing a shift.

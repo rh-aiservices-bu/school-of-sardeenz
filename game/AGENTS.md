@@ -45,7 +45,10 @@ event and action, the demo and the test. The engine must stay free of shift-spec
   (`docs/how-it-works/`, `docs/usage/`, `docs/architecture/components/`). If you simplify, say so in the level's "Simplified" list in
   `docs/DESIGN.md`. Never invent a Sardeenz feature for the sake of gameplay.
 - **Vocabulary** comes from `docs/how-it-works/glossary.md`: tray, pantry shelf, crane, dispatch
-  desk, departures board, waiting room, foreman, inspector. Engines are "runners".
+  desk, departures board, waiting room, foreman, inspector. Engines are "runners". Two meanings
+  differ from that glossary by the product owner's ruling (issue #490): the pantry shelf is model
+  weights on disk, never host RAM, and a sleeping model stays in its tray and keeps part of its
+  memory. `docs/DESIGN.md` is the authority for the game.
 - **No floating labels.** Text in the scene is painted on a surface with `sign()`. The HUD is the
   quest list, the foreman's panel, counters, tickets, the action and step-back buttons, the key legend
   and the buttons at the top right: menu, follow camera, music, FX.

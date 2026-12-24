@@ -13,7 +13,7 @@ It is an experiment for explaining the concept. It simulates Sardeenz and talks 
 ## The eight shifts
 
 1. **First fish:** import a runner, add weights, deploy a model and send a request.
-2. **The full tray:** GPU memory is the limit, two engines share it, and asleep is not gone.
+2. **The full tray:** GPU memory is the limit, two engines share it, and sleep gives back most of a model's memory, not all.
 3. **The parked order:** a request for a sleeping model is held while the least recently used model
    makes room.
 4. **Rush hour:** nobody can do this by hand, and the shift is designed to be lost.
