@@ -3,7 +3,7 @@
 import { G, renderer, scene, cam, signs, tick, updateParticles, audio } from './engine/kit.js';
 import { marker as cone, markerRing } from './engine/world.js';
 import { player, stepPeople, spot } from './engine/player.js';
-import { animateModels } from './engine/models.js';
+import { animateModels, blueprint } from './engine/models.js';
 import { packTray, ripple, landing, check } from './engine/tray.js';
 import { hum } from './engine/bay.js';
 import { crane, loadX, stepCrane } from './engine/crane.js';
@@ -96,6 +96,8 @@ function start() {
       player,
       crane,
       loadX,
+      scene,
+      blueprint,
       landing,
       check,
       spot,

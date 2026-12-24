@@ -8,10 +8,18 @@ import { lengthOf } from './models.js';
 
 // ---------- The ledger ----------
 export const packed = []; // models in the tray, left to right
-export const used = () => packed.reduce((sum, m) => sum + m.size, 0);
-export const free = () => TRAY_GB - used();
+const round = (v) => Math.round(v * 1e6) / 1e6; // sizes are tenths: keep the sums clean
+export const gb = (v) => String(Math.round(v * 10) / 10); // how a size is written: 4.8, 12
+const total = (list) => round(list.reduce((sum, m) => sum + m.size, 0));
+export const used = () => total(packed);
+export const free = () => round(TRAY_GB - used());
+// What the ledger has to find for a model to be awake in the tray. A sleeping one is part paid for.
+export function need(m) {
+  if (m.place === 'tray') return round(m.full - m.size);
+  return m.deployed ? m.size : m.full;
+}
 export const ledger = { fits: null }; // a level may replace the fitting rule: (model, free) => bool
-export const hasRoom = (m) => (ledger.fits ? ledger.fits(m, free()) : m.size <= free() + 1e-6);
+export const hasRoom = (m) => (ledger.fits ? ledger.fits(m, free()) : need(m) <= free() + 1e-6);
 // Where the free stretch starts, as drawn.
 export const freeFrom = () => TRAY_L + packed.reduce((sum, m) => sum + lengthOf(m), 0);
 
@@ -34,9 +42,11 @@ export function check(m, x) {
 export const over = (x, len) => x > TRAY_L - len / 2 - 0.2 && x < TRAY_R + len / 2 + 0.2;
 
 export function put(m) {
+  m.tray = 0;
   packed.push(m);
 }
 export function take(m) {
+  m.tray = null;
   const i = packed.indexOf(m);
   if (i >= 0) packed.splice(i, 1);
 }
@@ -125,49 +135,63 @@ ghost.rotation.x = -Math.PI / 2;
 ghost.castShadow = ghost.receiveShadow = false;
 ghost.visible = false;
 
-// ---------- Gauge board: memory in use, one cell per gigabyte ----------
+// ---------- Gauge board: memory in use, a cell per gigabyte, awake in blue and asleep in grey ----------
 const GX = -2.6;
 const GZ = TZ - 1.7;
-const KIND = { generative: P.blue, embedding: P.mint, predictive: P.orange };
 for (const x of [-1.2, 1.2]) cyl(0.07, 3.8, P.navy, GX + x, 2.85, GZ);
-box(3.3, 1.4, 0.14, P.navy, GX, 4.95, GZ, null, 0.06);
+box(3.5, 1.75, 0.14, P.navy, GX, 4.83, GZ, null, 0.06);
 export const gaugeExtra = { text: '' }; // a level may add a short note to the board
 const gauge = sign(
-  3.05,
-  1.15,
+  3.25,
+  1.5,
   (g, W, H) => {
-    const total = Math.round(used());
+    const awake = total(packed.filter((m) => !m.asleep));
+    const asleep = total(packed.filter((m) => m.asleep));
     g.fillStyle = P.white;
     roundRect(g, 0, 0, W, H, 10);
     g.fill();
     g.fillStyle = P.navy;
     g.textBaseline = 'middle';
     g.textAlign = 'left';
-    g.font = F(H * 0.26);
-    g.fillText('GPU 0', 14, H * 0.24);
+    g.font = F(H * 0.18);
+    g.fillText('GPU 0', 14, H * 0.16);
     g.textAlign = 'right';
-    g.fillStyle = total ? P.blue : P.navy;
-    g.font = F(H * 0.31);
-    g.fillText(total + ' / ' + TRAY_GB + ' GB', W - 14, H * 0.24);
+    g.font = F(H * 0.23);
+    g.fillText(gb(used()) + ' / ' + TRAY_GB + ' GB', W - 14, H * 0.16, W * 0.58);
     const cell = (W - 28) / TRAY_GB;
     for (let i = 0; i < TRAY_GB; i++) {
-      let edge = 0;
-      const owner = packed.find((m) => i < (edge += m.size) - 0.5);
-      g.fillStyle = owner ? KIND[owner.kind] : '#dfe7ef';
-      g.fillRect(14 + i * cell + 1.5, H * 0.46, cell - 3, H * 0.28);
+      const x = 14 + i * cell + 1.5;
+      const w = cell - 3;
+      const part = (upTo) => w * clamp(upTo - i, 0, 1);
+      g.fillStyle = P.tin;
+      g.fillRect(x, H * 0.31, w, H * 0.21);
+      g.fillStyle = P.greyD;
+      g.fillRect(x, H * 0.31, part(awake + asleep), H * 0.21);
+      g.fillStyle = P.blue;
+      g.fillRect(x, H * 0.31, part(awake), H * 0.21);
     }
-    g.fillStyle = P.navy;
-    g.textAlign = 'left';
-    g.font = F(H * 0.16, 700);
-    g.fillText((gaugeExtra.text || TRAY_GB - total + ' GB free').toUpperCase(), 14, H * 0.88);
+    [
+      ['Awake', awake, P.blue],
+      ['Asleep', asleep, P.greyD],
+    ].forEach(([word, v, colour], i) => {
+      const x = i ? W * 0.52 : 14;
+      g.fillStyle = colour;
+      g.fillRect(x, H * 0.61, H * 0.11, H * 0.11);
+      g.fillStyle = P.navy;
+      g.textAlign = 'left';
+      g.font = F(H * 0.15, 800);
+      g.fillText(`${word} ${gb(v)}`.toUpperCase(), x + H * 0.16, H * 0.675);
+    });
+    g.font = F(H * 0.16, 800);
+    g.fillText((gaugeExtra.text || gb(free()) + ' GB free').toUpperCase(), 14, H * 0.88, W - 28);
   },
   GX,
-  4.95,
+  4.83,
   GZ + 0.08,
 );
 let drawn = '';
 function drawGauge() {
-  const key = packed.map((m) => m.id + Math.round(m.size * 2)).join() + '|' + gaugeExtra.text;
+  const key = packed.map((m) => m.key + m.asleep + m.size.toFixed(1)).join() + gaugeExtra.text;
   if (key === drawn) return;
   drawn = key;
   gauge.redraw();

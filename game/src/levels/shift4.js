@@ -20,7 +20,7 @@ export default {
       aside(
         game,
         'parked',
-        `${e.model} is asleep, so its order waits. Someone has to make room: the board marks who was asked for longest ago.`,
+        `${e.model} is asleep, so its order waits. Make room with a pat on whoever was asked for longest ago, then pat ${e.model} awake.`,
       );
     },
     orderTimedOut(e, game) {
@@ -31,13 +31,13 @@ export default {
   steps: [
     {
       quest: 'Take the crane',
-      say: 'Rush hour. Five models need 34 GB and the tray has 24. Whoever is asked for has to be awake. Take the crane, and it starts.',
+      say: 'Rush hour. All five are deployed, and awake they need 34 GB. The tray has 24. Take the crane, and it starts.',
       done: (game) => game.mode === 'crane',
       demo: () => ({ do: 'walk', to: 'console' }),
     },
     {
       quest: 'Keep up with the orders',
-      say: 'Here they come. Tickets at the top are orders waiting for a sleeping model. Wake it before they run out.',
+      say: 'Here they come. Tickets at the top are orders waiting for a sleeping model. Pat it awake before they run out.',
       enter(game) {
         game.schedule(RUSH);
         game.data.quietUntil = game.time + 6;
@@ -89,8 +89,8 @@ export default {
           'A request for a sleeping model rings the control plane, which wakes that model',
         ],
         [
-          'Checked the board and lifted out whoever was asked for longest ago',
-          'The control plane puts the least recently used model to sleep, and as many as it takes to make room',
+          'Checked the board and patted whoever was asked for longest ago to sleep',
+          'The control plane puts the least recently used model to sleep, and as many as it takes. Each stays on its GPU and keeps part of its memory',
         ],
         [
           'Some callers gave up at the barrier',
@@ -101,7 +101,7 @@ export default {
           'The control plane keeps doing this for as long as requests arrive',
         ],
       ],
-      note: 'Waiting time is shortened for play.',
+      note: 'Waiting time is shortened for play. A sleeping model keeps 40% of its size here.',
     };
   },
 };

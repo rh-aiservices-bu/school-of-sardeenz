@@ -155,12 +155,21 @@ export async function launch({ shots, threeJs }) {
     const act = () => page.keyboard.press('Space');
     const back = () => page.keyboard.press('KeyQ');
     // Whole crane jobs, for the parts of a run that are not under test.
+    // Lift a copy off a blueprint.
     const grab = async (id) => {
+      await driveTo(`game.model('${id}').berth`);
+      await act();
+      return until(`game.crane.has && game.crane.has.id === '${id}' && !game.crane.busy`, 5);
+    };
+    // Pat a model in the tray: asleep, or awake. A busy one finishes its orders first.
+    const pat = async (id, state) => {
+      await adv(1); // the tray may still be closing up
       await driveTo(`game.model('${id}').mesh.position.x`);
       await act();
-      // Longer than the hoist takes: a busy model finishes its orders first.
-      return until(`game.crane.has && game.crane.has.id === '${id}' && !game.crane.busy`, 25);
+      return until(`game.model('${id}').${state} && !game.crane.busy`, state === 'awake' ? 5 : 25);
     };
+    const sleep = (id) => pat(id, 'asleep');
+    const wake = (id) => pat(id, 'awake');
     const lower = async () => {
       const id = await get('game.crane.has.id');
       await driveTo(
@@ -190,6 +199,8 @@ export async function launch({ shots, threeJs }) {
       act,
       back,
       grab,
+      sleep,
+      wake,
       lower,
       shelve,
       check,

@@ -1,4 +1,4 @@
-// Shift 6. Mistakes: D before the valve is open, and lifting D out in the middle of the rush to
+// Shift 6. Mistakes: D before the valve is open, and putting D to sleep in the middle of the rush to
 // "make room". It finishes its orders first, but the ones still at the desk then have to park, and
 // one of them gives up.
 
@@ -90,7 +90,8 @@ export default async function ({ demo, play, check, PORTRAIT }) {
   await t.driveTo("game.model('D').mesh.position.x");
   check((await t.get("game.model('D').working")) > 0, 'D is answering when the claw comes down');
   await t.act();
-  check(await t.until("game.crane.has && game.crane.has.id === 'D'", 25), 'D is lifted out');
+  check(await t.until("game.model('D').asleep", 25), 'D goes to sleep');
+  check((await t.get("game.model('D').size")) === 1.6, 'it keeps 40% of its fixed 4 GB');
   check(
     (await t.get('game.tally.parked + game.tally.timedOut')) === 0,
     'its orders in hand were all served',
@@ -100,7 +101,7 @@ export default async function ({ demo, play, check, PORTRAIT }) {
   await t.walkTo('desk');
   await t.act();
   check(await t.until("game.parked('D').length === 1", 5), 'the next order for D parks');
-  await t.shot('09-d-lifted');
+  await t.shot('09-d-asleep');
   await t.until("game.orders.some((o) => o.state === 'ready')", 5);
   await t.act();
   check(await t.until('game.tally.timedOut === 1', 30), 'it gives up waiting');
@@ -111,7 +112,7 @@ export default async function ({ demo, play, check, PORTRAIT }) {
   check((await t.get('game.step')) === 3, 'the shift goes on');
   await t.walkTo('console');
   await t.act();
-  check(await t.lower(), 'D goes back in');
+  check(await t.wake('D'), 'D wakes again');
   check(await t.until("game.mode === 'done'", 60), 'the end card is shown');
   await t.shot('11-end');
   t.noErrors();

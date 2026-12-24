@@ -2,12 +2,17 @@
 
 import { G, P, box, sign, roundRect, F } from './kit.js';
 import { RN } from './world.js';
-import { cast, status, oldest } from './models.js';
+import { models, status, oldest } from './models.js';
 import { engineOf } from './bay.js';
 
 export const boardOpts = { clocks: false }; // clocks: mark the awake model asked for longest ago
 const X = 3.9;
-const LOOK = { AWAKE: [P.blue, P.white], ASLEEP: [P.pale, P.navy], NEW: [P.cream, P.navy] };
+const LOOK = {
+  'ON SHELF': [P.blueL, P.navy],
+  LOADING: [P.sun, P.navy],
+  AWAKE: [P.blue, P.white],
+  ASLEEP: [P.grey, P.navy],
+};
 
 export function age(m) {
   if (m.lastAsked === null) return 'never';
@@ -32,6 +37,7 @@ const board = sign(
     g.fillStyle = P.blueL;
     ['MODEL', 'ENGINE', 'STATUS', 'LAST ASKED'].forEach((t, i) => g.fillText(t, cols[i], H * 0.24));
     const rowH = H * 0.138;
+    const cast = models();
     const old = boardOpts.clocks ? oldest() : null;
     for (let i = 0; i < 5; i++) {
       const y = H * 0.3 + i * rowH;
@@ -52,7 +58,7 @@ const board = sign(
       g.fill();
       g.fillStyle = LOOK[st][1];
       g.textAlign = 'center';
-      g.fillText(st, cols[2] + W * 0.11, mid);
+      g.fillText(st, cols[2] + W * 0.11, mid, W * 0.2);
       if (m === old) {
         g.fillStyle = P.sun;
         roundRect(g, cols[3] - 8, y + 4, W * 0.28, rowH - 13, 7);
@@ -71,7 +77,11 @@ let drawn = '';
 export function drawBoard() {
   const old = boardOpts.clocks ? oldest() : null;
   const key =
-    cast.map((m) => m.id + engineOf(m) + status(m) + age(m)).join() + '|' + (old ? old.id : '');
+    models()
+      .map((m) => m.id + engineOf(m) + status(m) + age(m))
+      .join() +
+    '|' +
+    (old ? old.id : '');
   if (key === drawn) return;
   drawn = key;
   board.redraw();

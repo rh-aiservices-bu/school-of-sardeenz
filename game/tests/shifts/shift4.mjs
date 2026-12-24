@@ -15,32 +15,28 @@ export default async function ({ demo, play, check, PORTRAIT }) {
   await demo(4, { limit: 200, after: lost });
 
   const t = await play(4);
-  check((await t.get('game.used()')) === 24, 'B, C and E fill the tray');
+  check((await t.get('game.used()')) === 23.2, 'C and D awake, B, E and P asleep: 23.2 GB');
   await t.adv(3);
   check((await t.get('game.orders.length')) === 0, 'the rush waits for the player');
   await t.walkTo('console');
   await t.act();
   check(await t.until('game.step === 1', 2), 'taking the crane starts it');
-  check(await t.until("game.parked('D').length === 1", 12), 'an order for D parks');
-  await t.shot('01-d-parked');
+  check(await t.until("game.parked('E').length === 1", 12), 'an order for E parks');
+  await t.shot('01-e-parked');
 
-  // On purpose: D before there is room.
-  await t.grab('D');
-  await t.driveTo(-4.4);
+  // On purpose: E before there is room.
+  await t.driveTo("game.model('E').mesh.position.x");
   await t.act();
-  await t.adv(0.4);
-  await t.shot('02-bonk');
-  check(await t.until('game.fumbles === 1 && !game.crane.busy', 4), 'D bounces: the tray is full');
-  await t.shelve();
+  check(await t.until('game.fumbles === 1', 4), 'E bumps: it needs 2.4 GB and 0.8 are free');
+  await t.shot('02-bump');
+  await t.until('!game.crane.busy', 3);
   // One proper swap.
-  check((await t.get('game.oldest().id')) === 'C', 'the board marks C');
-  await t.grab('C');
-  await t.shelve();
-  check((await t.get('game.free()')) === 8, 'C sleeps, 8 GB free');
-  await t.grab('D');
-  check(await t.lower(), 'D wakes');
+  const old = await t.get('game.oldest().id');
+  check(await t.sleep(old), `${old}, marked on the board, goes to sleep`);
+  check((await t.get('game.free()')) === 5.6, '5.6 GB free');
+  check(await t.wake('E'), 'E wakes');
   await t.adv(1);
-  await t.shot('03-d-awake');
+  await t.shot('03-e-awake');
   // Then do nothing: whoever is asleep is not served.
   check(await t.until('game.tally.timedOut >= 3', 60), 'orders time out while nobody works');
   await t.shot('04-behind');

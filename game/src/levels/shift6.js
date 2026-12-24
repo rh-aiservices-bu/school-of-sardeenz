@@ -3,6 +3,7 @@
 
 import { THREE, P, box, cyl, ball, add, sign, roundRect, plural, F } from '../engine/kit.js';
 import { TZ, TRAY_R } from '../engine/world.js';
+import { gb } from '../engine/tray.js';
 import { player, deskHand } from '../engine/player.js';
 import { elastic } from '../engine/elastic.js';
 
@@ -10,9 +11,8 @@ const VX = 0.35; // the valve stands between the tray and the pantry
 const VZ = TZ + 0.55;
 const RUSH = ['B', 'C', 'D', 'B', 'D', 'C', 'B', 'C', 'D', 'B', 'D', 'C'];
 
-const gb = (v) => String(Math.round(v * 10) / 10);
 const allAwake = (game) => game.models.every((m) => m.awake);
-// The next thing to do to get every model into the tray.
+// The next thing to do to get every model awake in the tray.
 const packAll = (game) =>
   game.plan.deploy('B') || game.plan.deploy('C') || game.plan.deploy('D') || { do: 'wait' };
 
@@ -78,11 +78,7 @@ export default {
   title: 'Room to breathe',
   blurb:
     'Three language models that ask for 28 GB, one 24 GB tray, and nobody goes to sleep. Let their caches grow and shrink with the work.',
-  cast: [
-    { id: 'B', at: 'tray' },
-    { id: 'C', at: 'tray' },
-    { id: 'D', isNew: false },
-  ],
+  cast: [{ id: 'B', at: 'tray' }, { id: 'C', at: 'tray' }, { id: 'D' }],
   engines: ['vLLM'],
   settings: { patience: 20, counters: true, tickets: true },
 
@@ -124,10 +120,10 @@ export default {
 
   on: {
     bonk(e, game) {
-      if (e.reason !== 'full') return;
+      if (e.reason !== 'full' && e.reason !== 'wake') return;
       if (!game.data.cache.on) {
         game.say(
-          `${e.model} asks for ${game.model(e.model).gb} GB and ${gb(game.free())} are free. Leave the others awake: step back and open the valve.`,
+          `${e.model} needs ${gb(game.need(game.model(e.model)))} GB and ${gb(game.free())} GB is free. Leave the others awake: step back and open the valve.`,
         );
       } else {
         game.say(
@@ -139,7 +135,9 @@ export default {
       if (!game.data.cache.on) {
         game.say('That makes room, but nobody has to sleep today. Try the valve by the tray.');
       } else if (game.data.rush) {
-        game.say(`${e.model} is asleep, so its orders wait. Lower it back in, quickly.`);
+        game.say(
+          `${e.model} is asleep, so its orders wait. Nobody had to sleep: the caches shrink by themselves. Pat ${e.model} awake.`,
+        );
       }
     },
     orderTimedOut(e, game) {
@@ -150,7 +148,7 @@ export default {
         `An order for ${e.model} gave up waiting. No need to make room: caches shrink by themselves.`,
       );
     },
-    awake(e, game) {
+    woke(e, game) {
       game.data.lost[e.model] = false;
     },
   },
@@ -158,15 +156,15 @@ export default {
   steps: [
     {
       quest: 'Open the co-location valve',
-      say: 'We need D too, and nobody goes to sleep. D asks for 8 GB, 4 are free. Open the valve by the tray.',
+      say: 'We need D too, and nobody goes to sleep. D needs 8 GB, 4 GB is free. Open the valve by the tray.',
       done: (game) => game.data.cache.on,
       demo: () => ({ do: 'walk', to: 'valve' }),
       pause: 2,
     },
     {
-      quest: 'Lower Model D in',
+      quest: 'Deploy Model D',
       say: (game) =>
-        `They slimmed down. Before the belt: weights, a fixed size. Behind it: cache, almost empty. ${gb(game.free())} GB of room to grow. Lower D in.`,
+        `They slimmed down. Before the belt: weights, a fixed size. Behind it: cache, almost empty. ${gb(game.free())} GB of room to grow. Load D.`,
       done: allAwake,
       demo: packAll,
       pause: 0.5,

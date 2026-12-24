@@ -3,9 +3,11 @@
 //
 // Intents (docs/ENGINE.md has the full description):
 //   { do: 'walk', to: 'crate:vLLM' }   walk to a spot (or [x, z]) and press the action button there
-//   { do: 'grab', model: 'B' }         with the crane, wherever the model is
+//   { do: 'grab', model: 'B' }         with the crane: lift a copy off its blueprint
+//   { do: 'sleep', model: 'B' }        pat a model that is awake in the tray
+//   { do: 'wake', model: 'B' }         pat one that is asleep there
 //   { do: 'place', on: 'tray' }        lower what the crane holds into the tray
-//   { do: 'place', on: 'shelf' }       set it down on its own berth
+//   { do: 'place', on: 'shelf' }       put it back into its blueprint
 //   { do: 'leaveCrane' }               step back from the console
 //   { do: 'wait' }                     do nothing
 
@@ -13,10 +15,12 @@ import { G } from './kit.js';
 import { PANTRY_L, TRAY_R } from './world.js';
 import { player, spot, spotPrompt } from './player.js';
 import { crane, cranePrompt, leaveCrane, steer, settledAt, under, trayGoal } from './crane.js';
-import { packed, hasRoom } from './tray.js';
-import { model } from './models.js';
+import { packed } from './tray.js';
+import { model, blueprint } from './models.js';
 import { installed, crates } from './bay.js';
 import { route } from './paths.js';
+
+const AIMED = ['grab', 'sleep', 'wake']; // jobs of the empty claw, over one fish
 
 const bot = { wait: 0, key: '', path: [] };
 export function resetBot(pause) {
@@ -28,16 +32,22 @@ export function resetBot(pause) {
 // Crane jobs imply standing at the console, and walking implies having left it.
 function concrete(intent) {
   if (!intent) return { do: 'wait' };
-  const craneJob = intent.do === 'grab' || intent.do === 'place';
+  const craneJob = AIMED.includes(intent.do) || intent.do === 'place';
   if (craneJob && G.mode === 'walk') return { do: 'walk', to: 'console' };
   if (intent.do === 'walk' && G.mode === 'crane') return { do: 'leaveCrane' };
   if (intent.do === 'leaveCrane' && G.mode !== 'crane') return { do: 'wait' };
   return intent;
 }
 
+// What the empty claw has to be over for an intent: a blueprint, an instance, or null.
+export function aim(intent) {
+  if (!AIMED.includes(intent.do)) return null;
+  return intent.do === 'grab' ? blueprint(intent.model) : model(intent.model);
+}
 // Where the trolley should stop for a crane intent.
 export function craneGoal(intent) {
-  if (intent.do === 'grab') return model(intent.model).mesh.position.x;
+  const over = aim(intent);
+  if (over) return over.mesh.position.x;
   if (!crane.has) return null;
   return intent.on === 'shelf' ? crane.has.berth : trayGoal(crane.has);
 }
@@ -95,13 +105,13 @@ export function botInput(intentNow, dt) {
   const x = craneGoal(it);
   if (x === null) return out;
   out.x = steer(x);
-  const tolerance = it.do === 'grab' ? 0.25 : 0.3;
-  const ready = settledAt(x, tolerance) && (it.do !== 'grab' || under() === model(it.model));
+  const over = aim(it);
+  const ready = settledAt(x, over ? 0.25 : 0.3) && (!over || under() === over);
   if (!ready) bot.wait = Math.max(bot.wait, 0.35);
   else if (bot.wait < 0) {
     bot.wait = 0.5;
     const p = cranePrompt();
-    if (!p.wait) p.act();
+    if (p && !p.wait) p.act();
   }
   return out;
 }
@@ -115,23 +125,30 @@ export const plan = {
     if (G.carry === crates[name]) return { do: 'walk', to: 'bay' };
     return { do: 'walk', to: 'crate:' + name };
   },
-  // Get a model into the tray, engine first.
+  // Make an instance: carry a copy from the shelf to the tray, engine first. A model that sleeps in
+  // the tray is woken.
   deploy(id) {
     const m = model(id);
-    if (m.place === 'tray') return m.awake ? null : { do: 'wait' };
-    if (crane.has && crane.has !== m) return { do: 'place', on: 'shelf' };
+    if (m.place === 'tray') return plan.wake(id);
+    if (crane.has && crane.has.id !== id) return { do: 'place', on: 'shelf' };
     const engine = plan.install(m.engine);
     if (engine) return engine;
-    return crane.has === m ? { do: 'place', on: 'tray' } : { do: 'grab', model: id };
+    return crane.has ? { do: 'place', on: 'tray' } : { do: 'grab', model: id };
   },
-  // Lift a model out of the tray and set it on its berth.
+  // Pat a model in the tray to sleep.
   sleep(id) {
     const m = model(id);
-    if (m.place === 'shelf') return null;
-    if (crane.has && crane.has !== m) {
-      return { do: 'place', on: hasRoom(crane.has) ? 'tray' : 'shelf' };
-    }
-    return crane.has === m ? { do: 'place', on: 'shelf' } : { do: 'grab', model: id };
+    if (m.rising) return { do: 'wait' };
+    if (!m.awake) return null;
+    return crane.has ? { do: 'place', on: 'shelf' } : { do: 'sleep', model: id };
+  },
+  // Pat it awake.
+  wake(id) {
+    const m = model(id);
+    if (m.awake) return null;
+    if (m.rising) return { do: 'wait' };
+    if (m.place !== 'tray') return plan.deploy(id);
+    return crane.has ? { do: 'place', on: 'shelf' } : { do: 'wake', model: id };
   },
   // Step back from the console, if standing at it.
   walkAway: () => (G.mode === 'crane' ? { do: 'leaveCrane' } : null),
@@ -145,7 +162,7 @@ export function waypoint(goal) {
     if (!goal.do) return goal;
     const it = concrete(goal);
     if (it.do === 'walk') return Array.isArray(it.to) ? null : waypoint(it.to);
-    if (it.do === 'grab') return waypoint('model:' + it.model);
+    if (AIMED.includes(it.do)) return waypoint('model:' + it.model);
     if (it.do === 'place' && crane.has) return waypoint(it.on === 'shelf' ? 'berth' : 'tray');
     return null;
   }

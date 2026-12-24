@@ -5,10 +5,19 @@ import { THREE, G, P, V3, scene, signs, sfx, say, burst, later, listen, emit } f
 import { clearClock, clearParticles } from './kit.js';
 import { solids } from './world.js';
 import { player, addSpot, dropLevelSpots, spotPrompt, resetPlayer } from './player.js';
-import { cast, model, oldest, resetModels, status } from './models.js';
-import { packed, used, free, hasRoom, ledger, resetTray, gaugeExtra } from './tray.js';
+import {
+  instances,
+  models,
+  model,
+  modelRules,
+  oldest,
+  resetModels,
+  setSize,
+  status,
+} from './models.js';
+import { packed, used, free, need, hasRoom, ledger, resetTray, gaugeExtra } from './tray.js';
 import { installed, resetBay, bayRules } from './bay.js';
-import { crane, resetCrane, leaveCrane, cranePrompt } from './crane.js';
+import { crane, craneRules, resetCrane, leaveCrane, cranePrompt } from './crane.js';
 import * as desk from './orders.js';
 import { boardOpts } from './board.js';
 import { camOpts } from './camera.js';
@@ -24,7 +33,9 @@ const DEFAULTS = {
   clocks: false, // the board marks the awake model asked for longest ago
   counters: false, // HUD: served, timed out, longest wait
   tickets: false, // HUD: one ticket per parked order
-  wideCrane: false, // the crane view always shows the whole crane line
+  lift: false, // the crane may lift a deployed model out of the tray; bool or (model) => bool
+  copies: 1, // how many instances one model may have
+  wideCrane: false, // the crane view always shows the whole crane line; 'tray': the whole tray
 };
 
 const run = { level: null, i: 0, next: null, over: false, time: 0, watch: null, fromMode: 'walk' };
@@ -48,10 +59,13 @@ export const game = {
   tally: desk.tally, // { served, timedOut (refused ones too), parked, longestWait }
   crane, // .has, .busy, and the hooks .pilot and .servo
   gauge: gaugeExtra, // .text replaces the note on the gauge board
-  model, // (id) => the model: place, awake, size, gb, lastAsked, ...
+  // (id) => the instance that stands for that model: place, awake, size, gb, lastAsked, ...
+  // While there is none it is an idle record with place 'shelf'.
+  model,
   get models() {
-    return cast;
+    return models(); // one per model, in cast order
   },
+  instances, // all of them, told apart by `key`
   get auto() {
     return G.auto;
   },
@@ -68,12 +82,13 @@ export const game = {
   get time() {
     return run.over ? run.time : G.T - G.t0;
   },
-  status, // (model) => 'NEW' | 'ASLEEP' | 'AWAKE'
+  status, // (model) => 'ON SHELF' | 'LOADING' | 'AWAKE' | 'ASLEEP'
   oldest, // () => the awake model asked for longest ago, or null
   packed, // the models in the tray, left to right
   used,
   free,
-  hasRoom, // (model) => whether the ledger would take it
+  need, // (model) => GB the ledger must find for it to be awake in the tray
+  hasRoom, // (model) => whether it has them
   installed, // (engine name) => bool
   carrying: () => (G.carry ? G.carry.name : null), // the crate in the player's arms
   parked: desk.parkedFor, // (id?) => orders in the waiting room
@@ -95,9 +110,7 @@ export const game = {
   watch, // (order) => the camera follows it until it is served, parked or gone
   show, // (object, seconds, [x, y, z]) => the camera looks at it from there; the player waits
   leaveCrane,
-  setSize(id, gb) {
-    model(id).size = gb;
-  },
+  setSize: (id, full, kept) => setSize(model(id), full, kept),
   setFits: (fn) => (ledger.fits = fn), // replace the fitting rule: (model, freeGB) => bool
   fumble(text) {
     G.bonks++;
@@ -137,7 +150,7 @@ export function reset(level) {
   resetBay(level.engines || []);
   resetCrane(); // before the models: it may still hold one
   resetModels(level.cast);
-  resetTray(cast.filter((m) => m.place === 'tray'));
+  resetTray(instances.filter((m) => m.place === 'tray'));
   desk.resetOrders();
   hud.closeCards();
 }
@@ -148,6 +161,8 @@ function applySettings() {
   desk.rules.serveTime = s.serveTime;
   boardOpts.clocks = s.clocks;
   camOpts.wide = s.wideCrane;
+  craneRules.lift = s.lift;
+  modelRules.copies = s.copies;
 }
 
 export function begin(level, demo) {
@@ -188,8 +203,8 @@ const matches = (want, e) =>
 listen((e) => {
   if (!run.level || G.mode === 'title' || G.mode === 'done') return;
   if (run.watch && e.order === run.watch) {
-    if (['orderParked', 'orderServed', 'orderTimedOut', 'orderRefused'].includes(e.type))
-      stopWatching();
+    const over = ['orderParked', 'orderServed', 'orderTimedOut', 'orderRefused', 'orderNotFound'];
+    if (over.includes(e.type)) stopWatching();
   }
   if (e.type === 'leverPulled' && game.settings.followLever) watch(e.order);
   const step = stepNow();
@@ -204,7 +219,7 @@ export function stepLevel(dt) {
   applySettings();
   if (run.watch) {
     const o = run.watch;
-    G.focusObj = o.state === 'working' ? model(o.model).mesh : o.g;
+    G.focusObj = o.state === 'working' ? o.to.mesh : o.g;
   }
   if (run.over) return;
   if (run.level.tick) run.level.tick(dt, game);

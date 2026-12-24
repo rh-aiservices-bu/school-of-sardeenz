@@ -22,22 +22,31 @@ The first audience is someone curious at home, not a visitor at a conference boo
 
 ## The cannery and the real thing
 
-The translation table of `docs/how-it-works/glossary.md` holds, with the additions marked "game".
+The translation table of `docs/how-it-works/glossary.md` holds, with the additions marked "game" and
+two corrections by the product owner (see [Decisions so far](#decisions-so-far)): what the pantry
+shelf is, and what a sleeping model keeps.
 
-| In the cannery        | Real component           | In the game                                                         |
-| --------------------- | ------------------------ | ------------------------------------------------------------------- |
-| Tray with a ruler     | One GPU's memory         | A 24 GB tray of brine; fish float in it, packed from the left       |
-| Fish                  | A model                  | Length is its memory. Pale and snoring when asleep, blue when awake |
-| Pantry shelf          | Host RAM                 | A long rack beside the tray, one berth per model                    |
-| Crane                 | Sleep and wake commands  | You drive it: lift a fish out to sleep it, lower one in to wake it  |
-| Runner catalog (game) | The runner catalog       | A rack of engine crates: vLLM, MLServer                             |
-| Engine bay (game)     | An imported runner image | Crates plug in here; a model needs its engine before it can run     |
-| Dispatch desk         | Routing proxy            | Orders arrive on a belt and leave through the glass tube            |
-| Departures board      | Routing map              | One row per model: model, engine, status, last asked                |
-| Waiting room barrier  | Connection parking       | Orders for a sleeping model wait here; a bell rings once            |
-| Foreman               | Control plane            | Gives the orders in early shifts, takes the crane in Shift 5        |
-| Gauge board           | Measured GPU memory      | Used / total, one cell per gigabyte                                 |
-| Inspector             | Kubernetes               | Looks in through a window and sees one busy GPU, whatever happens   |
+| In the cannery            | Real component           | In the game                                                                                                                                                                                        |
+| ------------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tray with a ruler         | One GPU's memory         | A 24 GB tray of brine; fish lie in it, packed from the left                                                                                                                                        |
+| Pantry shelf              | Model weights on disk    | A catalogue of blueprints: see-through fish, one berth per model. Sardeenz has no such shelf; it is the game's picture of the shared volume the weights are stored on. A blueprint never leaves it |
+| Fish in the tray          | An instance of a model   | Made from a copy of a blueprint. Length is its memory. In the colours of its kind when awake; grey, small and snoring when asleep                                                                  |
+| Crane, from shelf to tray | Deploy                   | The haul is the load from disk: it takes a trip. The copy fills in once it is in the tray                                                                                                          |
+| Crane, a pat in the tray  | Sleep and wake commands  | A wake is just a pat, because the model never left its GPU                                                                                                                                         |
+| A small grey fish         | A sleeping model         | It stays on its GPU. Part of it is moved to the worker's ordinary memory; the rest, 40% of its size here, stays in GPU memory                                                                      |
+| Runner catalog (game)     | The runner catalog       | A rack of engine crates: vLLM, MLServer                                                                                                                                                            |
+| Engine bay (game)         | An imported runner image | Crates plug in here; a model needs its engine before it can run                                                                                                                                    |
+| Dispatch desk             | Routing proxy            | Orders arrive on a belt and leave through the glass tube                                                                                                                                           |
+| Departures board          | Routing map              | One row per model: model, engine, status (ON SHELF, LOADING, AWAKE, ASLEEP), last asked                                                                                                            |
+| Waiting room barrier      | Connection parking       | Orders for a sleeping model wait here; a bell rings once                                                                                                                                           |
+| Foreman                   | Control plane            | Gives the orders in early shifts, takes the crane in Shift 5                                                                                                                                       |
+| Gauge board               | Measured GPU memory      | Used / total, one cell per gigabyte: blue for awake, grey for asleep                                                                                                                               |
+| Inspector                 | Kubernetes               | Looks in through a window and sees one busy GPU, whatever happens                                                                                                                                  |
+
+Shutting an instance down unloads it: it is gone from the GPU, and nothing goes back to the shelf,
+because the blueprint never left it. In Shifts 1 to 6 nobody does this, and a model has one instance
+at most: the crane offers no "Grab" over the blueprint of a model that is in the tray, and that
+blueprint is drawn fainter.
 
 The film's slicing press (fixed GPU slices) and second GPU are not in the game yet.
 
@@ -51,7 +60,7 @@ The film's slicing press (fixed GPU slices) and second GPU are not in the game y
   counters, tickets, the action and step-back buttons, sound and menu.
 - **Compact on small screens:** only the current quest line shows, with its number, and the
   foreman's line holds two lines and pages longer text.
-- **Everything reacts:** fish snore, thrash, yawn and blink; the crane has momentum and its load
+- **Everything reacts:** fish snore, yawn and blink; the crane has momentum and its load
   swings; water splashes; mistakes clang and spark.
 - **Slapstick, never punishment** (the Lego-games rule): a mistake costs time and is funny. Nothing
   is lost and no level can be failed into a dead end. Fumbles are counted and shown at the end.
@@ -70,27 +79,31 @@ The film's slicing press (fixed GPU slices) and second GPU are not in the game y
 | Leave crane | Small "Step back" button    | Q                                               |
 | Leave shift | Menu button, pressed twice  | Menu button twice, or Esc twice with mouse free |
 
-One action button, whose label says what it will do ("Pick up", "Grab", "Lower"). The crane is the
+One action button, whose label says what it will do ("Pick up", "Grab", "Lower", "Sleep", "Wake"). The crane is the
 only skill control: it accelerates, coasts, brakes and swings.
 
 ## Scale and cast
 
 1 GB is 0.3 world units. The tray is 24 GB. The cast follows the film:
 
-| Model | Kind       | Engine   | Size  | Look               |
-| ----- | ---------- | -------- | ----- | ------------------ |
-| B     | Generative | vLLM     | 12 GB | Blue sardine       |
-| C     | Generative | vLLM     | 8 GB  | Blue sardine       |
-| D     | Generative | vLLM     | 8 GB  | Blue sardine       |
-| E     | Embedding  | vLLM     | 4 GB  | Green striped fish |
-| P     | Predictive | MLServer | 2 GB  | Orange prawn       |
+| Model | Kind       | Engine   | Awake | Asleep | Look               |
+| ----- | ---------- | -------- | ----- | ------ | ------------------ |
+| B     | Generative | vLLM     | 12 GB | 4.8 GB | Blue sardine       |
+| C     | Generative | vLLM     | 8 GB  | 3.2 GB | Blue sardine       |
+| D     | Generative | vLLM     | 8 GB  | 3.2 GB | Blue sardine       |
+| E     | Embedding  | vLLM     | 4 GB  | 1.6 GB | Green striped fish |
+| P     | Predictive | MLServer | 2 GB  | 0.8 GB | Orange prawn       |
 
-Together they need 34 GB. The tray has 24. That gap is the whole game.
+Awake together they need 34 GB. The tray has 24. That gap is the whole game.
 
-**The tray is a ledger, not a jigsaw.** Fish in the tray always sit packed from the left edge with
-no gaps: when one leaves, the rest slide up. Free memory is therefore one stretch at the right end,
-and a fish fits exactly when its size is no more than the free gigabytes. This matches the control
-plane's ledger, which adds sizes and has no notion of position.
+**The tray is a ledger, not a jigsaw.** Fish in the tray always lie packed from the left edge with
+no gaps: when one shrinks or grows, the rest slide. Free memory is therefore one stretch at the
+right end, and a fish fits exactly when what it needs is no more than the free gigabytes. This
+matches the control plane's ledger, which adds sizes and has no notion of position.
+
+**Sleep happens in place.** A model that falls asleep keeps 40% of its size, which still counts on
+the ruler, the ledger and the gauge. To wake it needs the other 60%. Without that room it swells,
+bumps into its neighbours and shrinks back: a fumble, and the foreman says how much is missing.
 
 ## Simplified in every shift
 
@@ -102,8 +115,11 @@ plane's ledger, which adds sizes and has no notion of position.
 - A model that is being put to sleep first finishes the requests it has in hand and refuses new ones
   with a `503`, as the docs say, but the game shows no time limit on that wait.
 - Sizes are declared sizes, and the gauge shows them as if they were measured.
-- A model that never ran starts from the pantry shelf and is up in seconds. In Sardeenz a first start
-  loads it from disk.
+- Loading takes seconds here: the crane's trip from the shelf, and a short moment to fill in. A real
+  load from disk takes much longer.
+- Every sleeping model keeps exactly 40% of its size on the GPU, whatever its kind and engine.
+- One copy of a model's weights is on the shelf, ready. Getting them onto the shared volume is not
+  shown.
 - Every model can sleep. In Sardeenz, a model whose engine has no sleep support is stopped and
   started again instead.
 
@@ -114,46 +130,52 @@ end state.
 
 ### Shift 1: First fish
 
-- **Idea:** the deploy flow. Import a runner, add weights, deploy, send a request.
-- **Scene:** empty tray; Model B asleep on the pantry shelf; both engine crates in the catalog.
-- **Jobs:** carry the vLLM crate to the engine bay; take the crane; grab B; lower it into the tray;
-  pull the lever at the dispatch desk to send the first order.
+- **Idea:** the deploy flow. Import a runner, load a model from its weights, send a request.
+- **Scene:** empty tray; Model B's blueprint on the pantry shelf; both engine crates in the catalog.
+- **Jobs:** carry the vLLM crate to the engine bay; take the crane; grab a copy of B; lower it into
+  the tray, where it fills in; pull the lever at the dispatch desk to send the first order.
 - **Ways to fumble:** bring the MLServer crate (the bay spits it out); lower the fish on the rim.
-- **Card:** runner import, weights, deploy with 12 GB on GPU 0, one request to `/openai/v1`.
+- **Card:** runner import, weights on disk, deploy with 12 GB on GPU 0, one request to `/openai/v1`.
 
 ### Shift 2: The full tray
 
-- **Idea:** GPU memory is the limit, different engines share a GPU, and asleep is not gone.
-- **Scene:** B awake in the tray (12 / 24); vLLM installed; C, P and D asleep on the shelf, new.
+- **Idea:** GPU memory is the limit, different engines share a GPU, and sleep gives back most of a
+  model's memory, not all of it.
+- **Scene:** B awake in the tray (12 / 24); vLLM installed; C, P and D only on the shelf.
 - **Jobs:**
-  1. Deploy C (8 GB). 20 / 24.
+  1. Deploy C (8 GB). 20 / 24. While the first copy is on the crane the foreman says it once: the
+     haul is the load; a wake is just a pat, because a sleeping model never left its GPU.
   2. Deploy P (2 GB), the prawn. It is a predictive model, so first fetch the MLServer crate into
      the bay's second slot. 22 / 24, two engines on one GPU.
-  3. Deploy D (8 GB). It does not fit: 2 GB free. The foreman: someone has to sleep. Lift B or C out
-     with the crane and set it on its pantry berth, then lower D in.
-  4. An order for D is served (the desk hand routes it; the player watches).
-- **Ways to fumble:** lower D before making room (it bounces: no room); try P without
-  MLServer.
-- **Card:** required memory and the ledger; runners side by side; sleep moves a model to host RAM,
-  and waking is a copy back, quicker than loading from disk.
+  3. Make room for D (8 GB). 2 GB are free. Sleeping B gives back 7.2 GB, which is enough (9.2
+     free). Sleeping C gives back 4.8, which is not (6.8 free): the foreman counts, and B or P has
+     to sleep as well.
+  4. Deploy D.
+  5. An order for D is served (the desk hand routes it; the player watches).
+- **Ways to fumble:** lower D before making room; try P without MLServer; pat a sleeper awake when
+  there is no room for it.
+- **Card:** required memory and the ledger; runners side by side; deploy, sleep and wake, and why a
+  deploy is a trip and a wake is a pat.
 
 ### Shift 3: The parked order
 
 - **Idea:** a request for a sleeping model is held, not refused, while the least recently used
   model makes room.
-- **Scene:** B, D and P awake (22 / 24); C asleep. Orders for awake models flow on their own. The
-  board shows when each model was last asked for.
+- **Scene:** B and D awake, C and P asleep: 12 + 8 + 3.2 + 0.8, exactly 24 of 24. Orders for B flow
+  on their own. The board shows when each model was last asked for.
 - **Jobs:**
   1. An order for C arrives and stops at the waiting-room barrier. The bell rings once. A ring on
      the order shows its patience.
-  2. Make room: C needs 8 GB and 2 are free. The board shows D was asked for longest ago. Sleep D.
+  2. Make room: C needs 4.8 GB more and nothing is free. The board shows D was asked for longest
+     ago. Sleeping D gives back exactly 4.8.
   3. Wake C. The barrier lifts by itself and the order goes through: the caller just saw a slow
      first token.
   4. Three orders for D arrive together. They all park and the bell rings once. Make room again (C
-     is now the one asked for longest ago), and all three are released together when D is back.
-- **Ways to fumble:** sleep B instead of D. It works, but B is popular, so an order for B parks
-  within seconds: that is why the rule is least recently used. B then has to be brought back before
-  lunch. An order that waits too long leaves as a `503`.
+     is now the one asked for longest ago), and all three are released together when D is awake.
+- **Ways to fumble:** pat C before there is room; sleep B instead of D. That works, but B is popular,
+  so an order for B parks within seconds: that is why the rule is least recently used. B then has to
+  be woken before lunch (it needs 7.2 GB, exactly what is left once D sleeps). An order that waits
+  too long leaves as a `503`.
 - **Card:** parking, wake on request, LRU eviction, one wake for many parked requests.
 - **Simplified:**
   - Real parking waits up to two minutes by default; the game shortens it to 60 seconds.
@@ -170,15 +192,17 @@ end state.
 ### Shift 4: Rush hour
 
 - **Idea:** nobody can do this by hand. The shift is designed to be lost.
-- **Scene:** all five models, 34 GB of demand on a 24 GB tray. B, C and E awake; D and P asleep.
+- **Scene:** all five models are deployed. C and D awake, B, E and P asleep: 23.2 of 24 GB. Awake
+  they would need 34. B awake excludes both C and D, so every change of favourite costs one or two
+  sleeps and a wake.
 - **Jobs:** ninety seconds of orders for every model, with popularity that shifts. The player
   works the crane to wake what is asked for and sleep what is not. The rush starts when the player
   takes the crane.
 - **Outcome:** there is no fail screen. The whistle blows when the last order has been served or has
   given up, and the foreman reads the tally: served, timed out, longest wait. Of 46 orders, doing
-  nothing serves 19. The demo, which plays tidy least-recently-used by hand, serves some and loses
-  some by design. A player's tally is kept for Shift 5.
-- **Ways to fumble:** wake a model before making room for it.
+  nothing serves 14. The demo, which plays tidy least-recently-used by hand without a fumble, loses
+  eight or nine, by design. A player's tally is kept for Shift 5.
+- **Ways to fumble:** pat a model awake before making room for it.
 - **Card:** what the control plane does continuously, and why it has to be software.
 - **Simplified:** a parked order waits 20 seconds instead of up to two minutes. Real orders do not
   come from a fixed list; this one is fixed so that Shift 5 can repeat it.
@@ -187,13 +211,14 @@ end state.
 
 - **Idea:** declare what you want; Sardeenz does the moving.
 - **Scene:** the same rush, with the same order schedule as Shift 4 (`src/levels/rush.js`). One
-  difference: P has not been deployed yet, because it is the model the player deploys.
+  difference: P has not been deployed yet, because it is the model the player deploys. So the tray
+  starts at 22.4 GB.
 - **Jobs:**
   1. Pull the master switch in the foreman's booth; that also starts the rush. The control plane
-     takes the crane: it wakes on a parked order and sleeps the least recently used model, with no
+     takes the crane: it wakes on a parked order and sleeps the least recently used models, with no
      swing and no hesitation.
   2. Mid-rush, deploy one more model from the pantry terminal. The player only asks; the foreman
-     finds the room. Orders for P come in only after that, at their usual times or, for a player who
+     finds the room and carries it over. Orders for P come in only once it is in the tray, at their usual times or, for a player who
      takes long, one after the other.
   3. Watch the tally: every order served. The end card sets it beside the Shift 4 tally.
   4. The inspector (Kubernetes) looks in and ticks his clipboard: one GPU, in use, same as before.
@@ -202,26 +227,26 @@ end state.
   free memory across workers. Parking time is shortened, as in Shift 4. The operator's speed is
   theatrical. The real control plane limits how often it evicts (a model stays awake for a minimum
   time, and evictions per minute are capped), so it would not swap this fast. The operator passes
-  over a model that is in the middle of an answer when another one can sleep instead. A new model
-  goes straight from the shelf to the tray; a first start really loads it from disk.
+  over a model that is in the middle of an answer when another one can sleep instead, and when all of
+  them are busy it holds back for up to 8 seconds before it sleeps one all the same.
 
 ### Shift 6: Room to breathe
 
 - **Idea:** with elastic caches, language models can be placed beyond the sum of their declared
   sizes, because their caches grow and shrink with traffic.
-- **Scene:** B and C awake, sized the rigid way (20 / 24). D asleep and wanted: it does not fit.
+- **Scene:** B and C awake, sized the rigid way (20 / 24). D is on the shelf and wanted: it does not fit.
 - **Jobs:**
   1. Open the co-location valve at the tray. B and C slim down to their fixed part (weights and
      runtime) plus a small preallocated cache; the rest of the tray becomes room to grow.
-  2. Lower D in. Three language models that declare 28 GB on one 24 GB tray, which the ledger alone
+  2. Deploy D. Three language models that declare 28 GB on one 24 GB tray, which the ledger alone
      would refuse.
   3. Watch three orders for B. A busy fish swells as its cache grows and slims again afterwards.
      "Room to grow", on the board above the tray, tightens when a model is added and when traffic
      rises.
   4. A rush of twelve orders, four for each model: pull the desk lever for every one. Room to grow drops to
      about zero and comes back when the orders are done. Nobody is put to sleep.
-- **Ways to fumble:** lower D before opening the valve (it bounces); lift a model out in the rush to
-  "make room". It finishes its orders in hand; later orders for it park and can time out.
+- **Ways to fumble:** lower D before opening the valve (it bounces); put a model to sleep in the rush
+  to "make room". It finishes its orders in hand; later orders for it park and can time out.
 - **Card:** co-location is opt-in; placed beyond the sum of declared sizes; kvcached; used,
   preallocated, room to grow.
 - **Each model has its own cache.** The models share the GPU's free memory, not one common pool
@@ -238,7 +263,8 @@ end state.
   - Not shown: the cap on how far placement may go beyond the measured free memory, the 5% of the
     GPU that kvcached keeps free, and the pool-pressure evaluator (off by default, and it stops
     models).
-  - Lifting a model out frees its place in the tray, as in every shift.
+  - A co-located model that sleeps keeps 40% of its fixed part (2.4 GB for B, 1.6 for C and D) and no
+    cache.
 
 ### Later, not built
 
@@ -254,13 +280,17 @@ comparison.
 
 ## Decisions so far
 
-| Date       | Decision                                                                                                                                                 |
-| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 2026-12-23 | Cannery theme from the existing film, not a new metaphor                                                                                                 |
-| 2026-12-23 | First audience is a player at home; the game is a pitch for a concept, not product training                                                              |
-| 2026-12-23 | Third-person character over a top-down "hand"; Lego-games feel                                                                                           |
-| 2026-12-23 | One 24 GB tray for all six shifts; second GPU deferred                                                                                                   |
-| 2026-12-23 | Lives in `game/` of this repo; plain ES modules, no build step                                                                                           |
-| 2026-12-24 | One engine and level API, one file per shift                                                                                                             |
-| 2026-12-24 | A model drains before it sleeps, as the docs describe                                                                                                    |
-| 2026-12-24 | Shift 5's operator is faster than the real control plane (a simplification): the real one keeps a model awake a minimum time and has an eviction breaker |
+| Date       | Decision                                                                                                                                                                                                  |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-12-23 | Cannery theme from the existing film, not a new metaphor                                                                                                                                                  |
+| 2026-12-23 | First audience is a player at home; the game is a pitch for a concept, not product training                                                                                                               |
+| 2026-12-23 | Third-person character over a top-down "hand"; Lego-games feel                                                                                                                                            |
+| 2026-12-23 | One 24 GB tray for all six shifts; second GPU deferred                                                                                                                                                    |
+| 2026-12-23 | Lives in `game/` of this repo; plain ES modules, no build step                                                                                                                                            |
+| 2026-12-24 | One engine and level API, one file per shift                                                                                                                                                              |
+| 2026-12-24 | The pantry shelf means model weights on disk, not loaded. This departs from the film and from `docs/how-it-works/`, where it means host RAM. The product owner says those are wrong and will be corrected |
+| 2026-12-24 | A sleeping model stays on its GPU and keeps 40% of its size there, the product owner's figure. This departs from the current docs, which say that sleep frees device memory. Same ruling                  |
+| 2026-12-24 | A blueprint is not used up: the crane lifts a copy, and the tray holds instances. One instance per model in Shifts 1 to 6                                                                                 |
+| 2026-12-24 | The crane sleeps and wakes a model with a pat. The trip from the shelf stands for the time a load from disk takes                                                                                         |
+| 2026-12-24 | A model drains before it sleeps, as the docs describe                                                                                                                                                     |
+| 2026-12-24 | Shift 5's operator is faster than the real control plane (a simplification): the real one keeps a model awake a minimum time and has an eviction breaker                                                  |

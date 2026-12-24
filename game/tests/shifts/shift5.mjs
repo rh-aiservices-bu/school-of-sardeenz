@@ -36,21 +36,17 @@ export default async function ({ open, demo, play, check, PORTRAIT }) {
   await t.shot('02-pulled');
   check(await t.get('!!game.data.op && game.crane.servo'), 'the operator has the crane');
 
-  check(await t.until("game.parked('D').length === 1", 12), 'an order for D parks');
-  check(
-    await t.until("game.crane.has && game.crane.has.id === 'C'", 6),
-    'C, asked for longest ago, goes first',
-  );
+  check(await t.until("game.parked('E').length === 1", 12), 'an order for E parks');
+  check(await t.until("game.model('C').asleep", 6), 'C, asked for longest ago, goes to sleep');
   check((await t.get('g.crane.th')) === 0, 'no swing');
   await t.shot('03-lru');
-  check(await t.until("game.model('D').awake", 12), 'D wakes');
+  check(await t.until("game.model('E').awake", 12), 'E wakes');
   check((await t.get('game.data.op.wakes')) === 1, 'one wake');
-  check((await t.get('game.tally.parked')) >= 3, 'for several parked orders');
 
   // Take a long time to get to the terminal: orders for P only start once it is deployed.
   check(await t.until('game.step === 2', 30), 'the foreman asks for one more model');
   await t.adv(25);
-  check((await t.get("game.status(game.model('P'))")) === 'NEW', 'P waits for the player');
+  check((await t.get("game.status(game.model('P'))")) === 'ON SHELF', 'P waits for the player');
   check(
     (await t.get("game.orders.some((o) => o.model === 'P')")) === false,
     'nobody asks for P yet',

@@ -2,18 +2,20 @@
 // recently used model makes room. The proxy parks; the control plane (here: the player) wakes.
 
 import { P, box, sign, roundRect, burst, plural, F } from '../engine/kit.js';
+import { gb } from '../engine/tray.js';
+import { nextMove } from '../engine/autopilot.js';
 import { GB, TZ, TRAY_X, TRAY_L, TRAY_GB, RN } from '../engine/world.js';
 
 const PATIENCE = 60; // seconds; the real default is 120
-const AMBIENT = { B: 5, P: 14 }; // seconds between orders for the models that stay busy
-const FIRST = { B: 3, P: 9 };
+const AMBIENT = 5; // seconds between orders for B, the popular one
+const FIRST = 3;
 const RETRY = 6; // seconds before a caller that got a 503 tries again
 const D_ORDERS = 3;
-// A marker below the floor: never seen, but the crane view keeps the tray and its clocks in frame.
-const CLOCKS_IN_VIEW = [TRAY_L + 1, -6, TZ];
 
 const live = (game, id) => game.orders.some((o) => o.model === id && o.state !== 'gone');
-const gb = (game) => Math.round(game.free());
+const room = (game) => gb(game.free());
+const more = (game, id) => gb(game.need(game.model(id))); // what it still needs to be awake
+const up = (m) => m.awake || m.rising;
 
 function lunchRush(game) {
   for (let i = 0; i < D_ORDERS; i++) game.data.sent = game.sendOrder('D');
@@ -23,19 +25,24 @@ function lunchRush(game) {
 // Where the marker points while the player has to choose who sleeps: at no fish.
 function chooseWhoSleeps(game) {
   if (game.crane.has) return { do: 'place', on: 'shelf' };
-  return game.mode === 'walk' ? 'console' : { at: CLOCKS_IN_VIEW, ring: null };
+  return game.mode === 'walk' ? 'console' : null;
+}
+// Towards a model being awake: the choice is the player's, the pat is pointed out.
+function guide(game, id) {
+  const m = game.model(id);
+  if (up(m)) return null;
+  return game.hasRoom(m) ? game.plan.wake(id) : chooseWhoSleeps(game);
 }
 
 // Whoever put B to sleep has to bring it back, and D is the one to make room for it.
 function bringBackB(game) {
-  const b = game.model('B');
-  if (b.awake) return game.plan.sleep('D');
-  const room = b.place !== 'shelf' || game.hasRoom(b);
-  return room ? game.plan.deploy('B') : game.plan.sleep('D');
+  if (up(game.model('B'))) return game.plan.sleep('D');
+  return nextMove(game, 'B');
 }
 
 // ---------- Painted things of this shift ----------
 const age = (game, m) => {
+  if (m.asleep) return 'asleep';
   if (!m.awake) return 'waking';
   if (m.lastAsked === null) return 'never';
   const s = Math.max(0, Math.floor(game.data.now - m.lastAsked));
@@ -52,14 +59,15 @@ function drawClocks(game) {
     for (const m of game.packed) {
       const len = m.size * GB * scale;
       const x = (m.mesh.position.x - TRAY_L) * scale - len / 2;
-      g.fillStyle = m === oldest ? P.sun : P.navy;
+      g.fillStyle = m === oldest ? P.sun : m.asleep ? P.grey : P.navy;
       roundRect(g, x + 2, 2, len - 4, H - 4, 9);
       g.fill();
-      g.fillStyle = m === oldest ? P.navy : P.cream;
+      g.fillStyle = m === oldest || m.asleep ? P.navy : P.cream;
       g.font = F(H * 0.72);
       const t = age(game, m);
-      const long = m.gb > 2 && m.awake && t !== 'never';
-      const text = long ? m.id + ' · asked ' + (t === 'now' ? t : t + ' ago') : t;
+      const asked = t === 'now' || t === 'never' ? t : t + ' ago';
+      let text = m.awake ? `${m.id} · asked ${asked}` : `${m.id} · ${t}`;
+      if (m.gb <= 2) text = m.id; // the prawn has no room for more
       g.fillText(text, x + len / 2, H * 0.56, len - 10);
     }
   };
@@ -91,7 +99,14 @@ function paint(game) {
   d.now += game.time - d.seen; // `lastAsked` is on the engine's clock: follow it
   d.seen = game.time;
   const clocks = game.packed
-    .map((m) => [m.id, m.mesh.position.x.toFixed(1), m.size, age(game, m), m === game.oldest()])
+    .map((m) => [
+      m.id,
+      m.mesh.position.x.toFixed(1),
+      m.size,
+      age(game, m),
+      m === game.oldest(),
+      m.asleep,
+    ])
     .join();
   if (clocks !== d.clockKey) {
     d.clockKey = clocks;
@@ -107,7 +122,7 @@ function paint(game) {
   let note = '';
   for (const id of ['B', 'C', 'D']) {
     if (game.parked(id).length && !game.hasRoom(game.model(id))) {
-      note = `${id} needs ${game.model(id).gb} GB · ${gb(game)} free`;
+      note = `${id} needs ${more(game, id)} more · ${room(game)} free`;
       break;
     }
   }
@@ -121,19 +136,19 @@ export default {
     'Someone calls a sleeping model. The order waits at the barrier while you make room. Wake the model before the caller gives up.',
   cast: [
     { id: 'B', at: 'tray', askedAgo: 1 },
-    { id: 'C', isNew: false },
+    { id: 'C', at: 'tray', asleep: true },
     { id: 'D', at: 'tray', askedAgo: 45 },
-    { id: 'P', at: 'tray', askedAgo: 12 },
+    { id: 'P', at: 'tray', asleep: true },
   ],
   engines: ['vLLM', 'MLServer'],
-  settings: { patience: PATIENCE, clocks: true, counters: true, tickets: true },
+  settings: { patience: PATIENCE, clocks: true, counters: true, tickets: true, wideCrane: 'tray' },
 
   setup(game) {
     const d = game.data;
     Object.assign(d, {
       now: 0,
       seen: 0,
-      next: { ...FIRST },
+      next: FIRST,
       retryAt: null,
       served: { C: 0, D: 0 },
       rings: [], // the model of every ring of the bell
@@ -151,11 +166,10 @@ export default {
 
   tick(dt, game) {
     const d = game.data;
-    // Orders for the models that are awake flow on their own.
-    for (const id of Object.keys(AMBIENT)) {
-      if (game.time < d.next[id]) continue;
-      d.next[id] = game.time + AMBIENT[id];
-      if (game.model(id).awake && !game.parked(id).length) game.sendOrder(id);
+    // Orders for B flow on their own while it is awake.
+    if (game.time >= d.next) {
+      d.next = game.time + AMBIENT;
+      if (game.model('B').awake && !game.parked('B').length) game.sendOrder('B');
     }
     // A caller that gave up tries again, so the job in hand can always be finished.
     let want = null;
@@ -178,7 +192,7 @@ export default {
       // B is popular: whoever puts it to sleep hears from a caller almost at once.
       if (e.model !== 'B') return;
       game.later(5, () => {
-        if (game.model('B').place !== 'tray' && !live(game, 'B')) game.sendOrder('B');
+        if (!up(game.model('B')) && !live(game, 'B')) game.sendOrder('B');
       });
     },
     orderParked(e, game) {
@@ -210,7 +224,7 @@ export default {
     },
     orderTimedOut(e, game) {
       game.fumble(
-        `503. That order for ${e.model} waited ${PATIENCE} seconds and gave up. The caller can try again, and ${e.model} is still asleep.`,
+        `503. That order for ${e.model} waited ${PATIENCE} seconds and gave up. The caller can try again. ${e.model} still has to wake.`,
       );
     },
   },
@@ -218,7 +232,7 @@ export default {
   steps: [
     {
       quest: 'Watch the order for C',
-      say: 'Quiet morning. Here comes an order for Model C, and C is asleep. Watch the waiting room.',
+      say: 'Quiet morning, full tray: B and D awake, C and P asleep. Here comes an order for C. Watch the waiting room.',
       enter: (game) => game.watch(game.sendOrder('C')),
       on: {
         orderParked(e, game) {
@@ -234,24 +248,19 @@ export default {
       pause: 4.5,
     },
     {
-      quest: 'Make room for Model C',
+      quest: 'Make room for C',
       say: (game) =>
-        `C needs 8 GB and ${gb(game)} are free. My job, yours today: sleep whoever was asked for longest ago.`,
+        `Asleep, C keeps 3.2 GB in the tray. To wake it needs ${more(game, 'C')} more, and ${room(game)} GB is free. Pat whoever was asked for longest ago to sleep.`,
       on: {
         bonk(e, game) {
-          if (e.model === 'C' && e.reason === 'full') {
+          if (e.model === 'C' && e.reason === 'wake') {
             game.say(
-              `Only ${gb(game)} GB free. Put C back, then sleep the one asked for longest ago.`,
+              `C needs ${more(game, 'C')} GB more, ${room(game)} GB is free. Put someone to sleep first: the one asked for longest ago.`,
             );
           }
         },
-        placedOnShelf(e, game) {
-          if (e.model !== 'C' && game.free() < 8) {
-            game.say(`${gb(game)} GB free, and C needs 8. Who has waited longest since a call?`);
-          }
-        },
       },
-      done: (game) => (game.free() >= 8 && !game.crane.has) || game.model('C').place === 'tray',
+      done: (game) => up(game.model('C')) || (game.hasRoom(game.model('C')) && !game.crane.has),
       target: chooseWhoSleeps,
       demo: (game) => game.plan.sleep('D'),
     },
@@ -259,10 +268,11 @@ export default {
       quest: 'Wake Model C',
       say: (game) =>
         game.model('B').awake
-          ? `${gb(game)} GB free. Lower C in. The barrier lifts by itself as soon as C is awake.`
+          ? `${room(game)} GB free. Now pat C awake. The barrier lifts by itself as soon as it is up.`
           : 'Room for C. But B was asked for seconds ago, so its orders now wait: hence, least recently used. C first.',
       done: (game) => game.data.served.C > 0,
-      demo: (game) => game.plan.deploy('C'),
+      demo: (game) => nextMove(game, 'C'),
+      target: (game) => guide(game, 'C'),
       exit: (game) =>
         game.say('No error and no retry. To that caller, the first token just took longer.'),
       pause: 4,
@@ -272,26 +282,22 @@ export default {
       enter(game) {
         if (!game.model('B').awake) {
           game.say(
-            `Now B has to wake, and it needs 12 GB. ${gb(game)} are free. Who was asked for longest ago?`,
+            `Now B has to wake, and it needs ${more(game, 'B')} GB more. ${room(game)} GB is free. Who was asked for longest ago?`,
           );
-        } else if (game.model('D').place !== 'shelf') {
+        } else if (game.model('D').awake) {
           game.say('Nobody has asked for D all morning. Put D to sleep before lunch.');
         }
       },
-      done: (game) => game.model('B').awake && game.model('D').place === 'shelf' && !game.crane.has,
-      target: (game) => {
-        const b = game.model('B');
-        if (!b.awake && b.place === 'shelf' && !game.hasRoom(b)) return chooseWhoSleeps(game);
-        return bringBackB(game);
-      },
+      done: (game) => game.model('B').awake && game.model('D').asleep && !game.crane.has,
+      target: (game) => (up(game.model('B')) ? game.plan.sleep('D') : guide(game, 'B')),
       demo: bringBackB,
     },
     {
       quest: 'Serve three orders for D',
       say: 'Lunch rush: three orders for Model D at once, and D is asleep.',
       enter(game) {
-        // B and P were just asked for, so the model nobody wants is the one to move.
-        for (const id of ['P', 'B']) if (game.model(id).awake) game.sendOrder(id);
+        // B was just asked for, so the model nobody wants is the one to sleep.
+        if (game.model('B').awake) game.sendOrder('B');
         game.later(0.8, () => lunchRush(game));
       },
       on: {
@@ -300,28 +306,24 @@ export default {
           game.say(
             game.hasRoom(game.model('D'))
               ? 'Three orders waiting, one bell. There is room: wake D.'
-              : `Three orders waiting, one bell. D needs 8 GB, ${gb(game)} are free. Board first, then crane.`,
+              : `Three orders waiting, one bell. D needs ${more(game, 'D')} GB more, ${room(game)} GB is free. Board first, then crane.`,
           );
         },
-        placedOnShelf(e, game) {
-          if (e.model !== 'D' && !game.hasRoom(game.model('D'))) {
-            game.say(`${gb(game)} GB free, and D needs 8. Check the board again.`);
-          }
+        slept(e, game) {
+          if (e.model === 'D') return;
+          game.say(
+            game.hasRoom(game.model('D'))
+              ? `${room(game)} GB free, enough for D. Pat it awake.`
+              : `${room(game)} GB free, and D needs ${more(game, 'D')} more. Check the board again.`,
+          );
         },
       },
       done: (game) => game.data.served.D > 0 && !live(game, 'D') && !game.parked().length,
-      target: (game) => {
+      target(game) {
         const d = game.model('D');
-        if (d.awake && !game.model('B').awake) return bringBackB(game);
-        return d.place === 'shelf' && !game.hasRoom(d) && game.crane.has !== d
-          ? chooseWhoSleeps(game)
-          : game.plan.deploy('D');
+        return up(d) && !up(game.model('B')) ? guide(game, 'B') : guide(game, 'D');
       },
-      demo: (game) => {
-        const d = game.model('D');
-        const room = d.place !== 'shelf' || game.free() >= d.gb;
-        return room ? game.plan.deploy('D') : game.plan.sleep('C');
-      },
+      demo: (game) => nextMove(game, 'D'),
       exit: (game) =>
         game.say('One bell, one wake, and they all left together. Nobody got an error from you.'),
       pause: 3,
@@ -350,12 +352,12 @@ export default {
           'One wake is asked of the control plane, not one per request',
         ],
         [
-          'Put away the model asked for longest ago',
-          'To make room, the control plane sleeps the least recently used model',
+          'Patted the model asked for longest ago to sleep',
+          'To make room, the control plane sleeps the least recently used model. It stays on its GPU and gives back most of its memory',
         ],
         [
-          'The barrier lifted and every waiting order left',
-          'Once the model is awake, the proxy releases all the requests parked for it',
+          'A pat woke the model, and every waiting order left',
+          'A wake is quick: nothing is loaded from disk. Once the model is awake, the proxy releases all the requests parked for it',
         ],
         [
           'An order that waits too long leaves as a 503',

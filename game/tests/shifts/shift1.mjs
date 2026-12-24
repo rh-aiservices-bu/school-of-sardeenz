@@ -12,7 +12,11 @@ export default async function ({ demo, play, check, PORTRAIT }) {
   check(await t.walkTo('console'), 'walk to the crane console');
   await t.act();
   await t.adv(1);
-  check(await t.grab('B'), 'the crane works before the engine is in');
+  check(await t.grab('B'), 'the crane lifts a copy before the engine is in');
+  check(
+    await t.get("game.model('B').place === 'crane' && !game.model('B').deployed"),
+    'which is not deployed: the board still says ON SHELF',
+  );
   await t.driveTo(-4.4);
   await t.act();
   await t.until('!game.crane.busy', 3);
@@ -49,7 +53,7 @@ export default async function ({ demo, play, check, PORTRAIT }) {
 
   await t.walkTo('console');
   await t.act();
-  await t.driveTo(-1.2);
+  await t.driveTo(-0.3);
   check(
     (await t.get('g.check(game.crane.has, g.loadX())')) === 'rim',
     'short of the tray: the rim',
@@ -66,8 +70,9 @@ export default async function ({ demo, play, check, PORTRAIT }) {
   await t.shot('05-over-tray');
   await t.act();
   await t.adv(1.5);
-  await t.shot('06-splash');
-  check(await t.until("game.model('B').awake", 6), 'over the tray it lands and wakes');
+  check((await t.get("game.status(game.model('B'))")) === 'LOADING', 'in the tray it loads');
+  await t.shot('06-loading');
+  check(await t.until("game.model('B').awake", 6), 'and is awake once it has loaded');
   await t.adv(3.2);
   await t.back();
   check(await t.walkTo('desk'), 'walk to the dispatch desk');

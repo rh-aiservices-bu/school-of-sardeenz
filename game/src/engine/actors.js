@@ -40,19 +40,21 @@ function bands(light, dark, n) {
   return new THREE.CanvasTexture(c);
 }
 
-function makeEyes(parent, lidM) {
+function makeEyes(parent, lidM, own) {
   // Two looks per eye: open (white, pupil, glint) and shut (a lid with a little arc).
   const eyes = [];
   const open = [];
   const shut = [];
+  const white = own(P.white, 0.2);
+  const dark = own(P.dark, 0.2);
   for (const s of [-1, 1]) {
     const eye = new THREE.Group();
     parent.add(eye);
     eyes.push(eye);
     open.push(
-      ball(0.16, mat(P.white, 0.2), 0, 0, 0, eye),
-      ball(0.085, mat(P.dark, 0.2), -0.03, 0, s * 0.095, eye),
-      ball(0.03, mat(P.white, 0.2), -0.06, 0.05, s * 0.16, eye),
+      ball(0.16, white, 0, 0, 0, eye),
+      ball(0.085, dark, -0.03, 0, s * 0.095, eye),
+      ball(0.03, white, -0.06, 0.05, s * 0.16, eye),
     );
     shut.push(add(new THREE.SphereGeometry(0.17, 16, 12), lidM, 0, 0, 0, eye));
     const arc = add(
@@ -95,15 +97,24 @@ function makeBadge(letter, parent) {
 
 // A model: its length is its memory, its shape and colour are its kind. The head points to -x and
 // the whole creature stays within length/2 of its centre, so neighbours never overlap.
+// It has three looks: a see-through blueprint, awake in the colours of its kind, and grey when asleep.
+export const GHOST = 0.52; // opacity of a blueprint
 export function makeCreature(kind, letter, length) {
   const g = new THREE.Group();
   const look = LOOKS[kind];
-  const bodyM = new THREE.MeshStandardMaterial({ color: lin(P.pale), roughness: 0.32 });
-  const finM = new THREE.MeshStandardMaterial({ color: lin(P.paleD), roughness: 0.4 });
+  const bodyM = new THREE.MeshStandardMaterial({ color: lin(P.blueL), roughness: 0.32 });
+  const finM = new THREE.MeshStandardMaterial({ color: lin(P.blueL), roughness: 0.4 });
+  // Its own copy of every other material, so that one fish can fade without the others.
+  const rest = [];
+  const own = (hex, rough) => {
+    const m = mat(hex, rough).clone();
+    rest.push(m);
+    return m;
+  };
   if (kind === 'embedding') bodyM.map = bands('#ffffff', '#8fa8a0', 5);
-  const parts = kind === 'predictive' ? prawn(g, bodyM, finM) : sardine(g, bodyM, finM);
-  const { eyes, open, shut } = makeEyes(parts.eyeHost, bodyM);
-  const mouth = ball(0.07, mat(P.dark), 0, 0, 0, parts.eyeHost);
+  const parts = kind === 'predictive' ? prawn(g, bodyM, finM) : sardine(g, bodyM, finM, own);
+  const { eyes, open, shut } = makeEyes(parts.eyeHost, bodyM, own);
+  const mouth = ball(0.07, own(P.dark), 0, 0, 0, parts.eyeHost);
   const badge = makeBadge(letter, g);
   Object.assign(g, {
     tail: parts.tail,
@@ -117,10 +128,22 @@ export function makeCreature(kind, letter, length) {
     },
     // Opens the mouth by k (0 shut, 1 a full yawn).
     gape: (k) => mouth.scale.set(0.6 + k * 1.6, 1 + k * 2.2, 1.6 + k * 1.2).multiplyScalar(g.girth),
-    // 0 = asleep (pale), 1 = awake (the colour of its kind)
-    tint(k) {
-      bodyM.color.copy(lin(P.pale)).lerp(lin(look[0]), k);
-      finM.color.copy(lin(P.paleD)).lerp(lin(look[1]), k);
+    // solid: 0 is a blueprint (`ghost` is its opacity), 1 is there in full.
+    // life: 0 is asleep (grey), 1 is awake.
+    paint(solid, life, ghost = GHOST) {
+      bodyM.color.copy(lin(P.grey)).lerp(lin(look[0]), life);
+      finM.color.copy(lin(P.greyD)).lerp(lin(look[1]), life);
+      for (const m of [bodyM, finM]) {
+        m.color.lerp(lin(P.tin), 1 - solid);
+        m.emissive.copy(lin(P.tin));
+        m.emissiveIntensity = 0.45 * (1 - solid);
+      }
+      for (const m of [bodyM, finM, ...rest]) {
+        m.opacity = ghost + (1 - ghost) * solid;
+        m.transparent = solid < 1;
+      }
+      if (parts.belly) parts.belly.visible = solid > 0; // a blueprint is an empty shell
+      g.traverse((o) => o.isMesh && (o.castShadow = solid > 0.5));
     },
     eyes(on) {
       open.forEach((o) => (o.visible = on));
@@ -132,11 +155,11 @@ export function makeCreature(kind, letter, length) {
   return g;
 }
 
-function sardine(g, bodyM, finM) {
+function sardine(g, bodyM, finM, own) {
   const round = new THREE.SphereGeometry(1, 32, 20);
   round.rotateZ(Math.PI / 2);
   const body = add(round, bodyM, 0, 0, 0, g);
-  const belly = add(round, mat(P.belly, 0.35), 0, 0, 0, g);
+  const belly = add(round, own(P.belly, 0.35), 0, 0, 0, g);
   const tail = new THREE.Group();
   g.add(tail);
   add(
@@ -181,6 +204,7 @@ function sardine(g, bodyM, finM) {
   return {
     tail,
     fins,
+    belly,
     eyeHost: g,
     fit(L, s, eyes, mouth, badge) {
       const tailLen = clamp(0.21 * L, 0.24, 0.75);
@@ -252,14 +276,15 @@ function prawn(g, bodyM, finM) {
     fins,
     eyeHost: inner,
     fit(L, s, eyes, mouth, badge) {
-      inner.scale.set(L / 0.6, 1, 1);
+      const k = clamp(L / 0.6, 0.62, 1); // asleep it shrinks in height as well
+      inner.scale.set(L / 0.6, k, k);
       eyes.forEach((e, i) => {
         e.position.set(-0.2, 0.13, (i ? 1 : -1) * 0.13);
         e.scale.setScalar(0.5);
       });
       mouth.position.set(-0.29, -0.02, 0);
-      badge.position.set(0.02, 0.06, 0.2);
-      badge.scale.setScalar(0.72);
+      badge.position.set(0.02 * k, 0.06 * k, 0.2 * k + 0.02);
+      badge.scale.setScalar(0.72 * k);
     },
   };
 }

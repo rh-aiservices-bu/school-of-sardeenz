@@ -2,13 +2,13 @@
 // shoulder of whatever is being watched in a 'cine' moment, and a slow drift on the title card.
 
 import { G, V3, clamp, cam } from './kit.js';
-import { RX, RN, RS, TZ, TRAY_L, southWall } from './world.js';
+import { RX, RN, RS, TZ, TRAY_L, TRAY_R, southWall } from './world.js';
 import { player } from './player.js';
 import { crane, loadX, CRANE_MAX } from './crane.js';
 import { lengthOf } from './models.js';
 
 export const view = { pitch: 0.5, dist: 12 }; // third person: G.yaw turns it, these tilt and zoom
-// wide: the crane view always shows the whole crane line.
+// wide: the crane view always shows the whole crane line, or, with 'tray', the whole tray.
 // span: [x0, x1] or null: on foot, stand back and show this stretch of it, desk included.
 export const camOpts = { wide: false, span: null };
 const pos = V3(0, 10, 16);
@@ -31,7 +31,10 @@ export function aimCamera(dt, goalX) {
     const half = crane.has ? lengthOf(crane.has) / 2 : 1;
     let lo = x - half;
     let hi = x + half;
-    if (camOpts.wide) {
+    if (camOpts.wide === 'tray') {
+      lo = Math.min(lo, TRAY_L);
+      hi = Math.max(hi, TRAY_R);
+    } else if (camOpts.wide) {
       lo = TRAY_L;
       hi = CRANE_MAX;
     } else if (goalX !== null) {

@@ -20,7 +20,7 @@ export const BAY_X = [-9.4, -10.95]; // the two engine slots
 export const PANTRY_L = 1.2; // west end of the shelf
 export const BERTH_GAP = 0.45;
 export const SHELF_TOP = 0.92; // top of the cradles
-export const CON = V3(0.4, 0, 0.6); // crane console
+export const CON = V3(1.65, 0, 0.6); // crane console: clear of the gap between tray and pantry
 export const DESK = V3(-10.4, 0, -7.6); // dispatch desk
 export const FOREMAN = V3(3.3, 0, 2.6);
 export const START = V3(-3, 0, 4.2); // where the player begins a shift
@@ -173,7 +173,7 @@ for (const y of [5.6, 6.1]) {
   cyl(0.11, WD - 0.6, y > 6 ? P.coral : P.tinD, -RX + 0.25, y, MZ).rotation.x = Math.PI / 2;
 }
 
-// ---------- Pantry shelf: host RAM, where sleeping models are kept ----------
+// ---------- Pantry shelf: model weights on disk, a catalogue of blueprints ----------
 // One berth per cast model, always in the same place: {id, gb} in, {id, x, len} out.
 export function layBerths(cast) {
   let x = PANTRY_L;
@@ -219,7 +219,7 @@ export function buildPantry(cast) {
   });
   return berths;
 }
-sign(3.6, 0.95, plate('Pantry shelf', 'Host RAM'), RX - 0.02, 4.4, TZ, -Math.PI / 2);
+sign(3.6, 0.95, plate('Pantry shelf', 'Model weights on disk'), RX - 0.02, 4.4, TZ, -Math.PI / 2);
 
 // ---------- Props ----------
 for (const [x, z, c] of [

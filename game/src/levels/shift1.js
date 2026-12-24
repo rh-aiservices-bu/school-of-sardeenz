@@ -1,4 +1,4 @@
-// Shift 1, "First fish": import a runner, add weights, deploy one model, serve one request.
+// Shift 1, "First fish": import a runner, deploy one model from its weights, serve one request.
 
 import { plural } from '../engine/kit.js';
 
@@ -6,7 +6,7 @@ export default {
   id: 1,
   title: 'First fish',
   blurb:
-    'You are the new hand. One tray, 24 GB of room. Fit an engine, pack your first model with the crane, and serve an order.',
+    'You are the new hand. One GPU, 24 GB of memory. Fit an engine, load your first model with the crane, and serve an order.',
   cast: [{ id: 'B' }],
   engines: [],
   settings: { handRouting: true },
@@ -19,7 +19,7 @@ export default {
 
   steps: [
     {
-      quest: 'Fit the vLLM engine in the engine bay',
+      quest: 'Fit the vLLM engine',
       say: 'Welcome aboard. Model B is a language model, so it needs the vLLM engine. Fetch that crate from the runner catalog.',
       on: {
         cratePicked(e, game) {
@@ -34,12 +34,12 @@ export default {
       demo: (game) => game.plan.install('vLLM'),
     },
     {
-      quest: 'Hook Model B with the crane',
+      quest: 'Hook a copy of B',
       say: 'Engine in. It arrives once, then every model of its kind can use it. Now take the crane controls.',
       on: {
         craneEntered(e, game) {
           game.say(
-            "Model B's weights are asleep on the pantry shelf. Line the claw up over the fish and grab it.",
+            "That see-through fish on the shelf is Model B's blueprint: its weights, on disk. Line the claw up over it and grab a copy.",
           );
         },
       },
@@ -48,13 +48,18 @@ export default {
     },
     {
       quest: 'Lower it into GPU 0',
-      say: 'Got it. Now swing it over the tray and lower it. It needs 12 GB, and it has to fit inside.',
+      say: 'A copy: the blueprint stays put. Now lower it into the tray to load it. It needs 12 GB of GPU memory.',
+      on: {
+        placedInTray(e, game) {
+          game.say('In it goes. The copy fills in, and then B can serve.');
+        },
+      },
       done: (game) => game.model('B').awake,
       demo: (game) => game.plan.deploy('B'),
     },
     {
       quest: 'Send the first order',
-      say: 'Packed against the edge and awake. 12 of 24 GB in use, 12 still free. An order is on its way: step back from the crane.',
+      say: 'Loaded and awake. 12 of 24 GB in use, 12 still free. An order is on its way: step back from the crane.',
       enter: (game) => game.sendOrder('B'),
       on: {
         craneLeft(e, game) {
@@ -64,7 +69,7 @@ export default {
           game.say('The desk reads the name, checks the board, and sends it down the pipe.');
         },
         orderParked(e, game) {
-          game.say('B is not awake, so the order waits. Lower B back into the tray.');
+          game.say('B is asleep, so the order waits. Pat B with the crane to wake it.');
         },
       },
       doneOn: 'orderServed',
@@ -75,7 +80,7 @@ export default {
   ],
 
   end: (game) => ({
-    text: 'One model packed, one order served. Here is what each job stands for.',
+    text: 'One model deployed, one order served. Here is what each job stands for.',
     tiles: [
       [game.used() + ' / 24 GB', 'tray in use'],
       [game.clock(), 'on the clock'],
@@ -83,8 +88,11 @@ export default {
     ],
     rows: [
       ['Carried the vLLM crate to the engine bay', 'Import a runner from the catalog'],
-      ['Hooked the fish on the pantry shelf', "Add the model's weights"],
-      ['Lowered it into the tray', 'Deploy the model: 12 GB placed on GPU 0'],
+      ['Found the blueprint on the pantry shelf', "The model's weights, stored on disk"],
+      [
+        'Lowered a copy into the tray',
+        'Deploy: load the weights from disk onto a GPU. 12 GB placed on GPU 0',
+      ],
       ['Pulled the lever at the dispatch desk', 'One request to the proxy, at /openai/v1'],
     ],
   }),

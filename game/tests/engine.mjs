@@ -17,9 +17,9 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
           cast: [
             { id: 'B', at: 'tray', askedAgo: 30 },
             { id: 'E', at: 'tray', askedAgo: 75 },
-            { id: 'C', isNew: false },
-            { id: 'D', isNew: false },
-            { id: 'P', isNew: false },
+            { id: 'C', at: 'tray', asleep: true },
+            { id: 'D' },
+            { id: 'P', at: 'tray', asleep: true },
           ],
           engines: ['vLLM', 'MLServer'],
           settings: { patience: seconds, clocks: true, counters: true, tickets: true },
@@ -29,8 +29,11 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
             orderServed: note,
             orderTimedOut: note,
             orderRefused: note,
+            orderNotFound: note,
             draining: note,
             slept: note,
+            woke: note,
+            deployed: note,
           },
           steps: [{ quest: 'Test', say: 'Testing the waiting room.', done: () => false }],
           end: () => ({ text: '', tiles: [], rows: [] }),
@@ -91,34 +94,127 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
     check(await t.until('game.tally.served === 1', 12), 'an order for B flows past them');
     await t.walkTo('console');
     await t.act();
-    await t.grab('C');
     await t.shot('2-tickets');
-    check(await t.lower(), 'C wakes');
+    // Sleep gives back 60%, waking needs it again, and the tray closes up.
+    const x = (id) => `game.model('${id}').mesh.position.x`;
+    check((await t.get('game.used()')) === 20, 'B 12, E 4, C asleep 3.2, P asleep 0.8: 20 GB');
+    await t.driveTo(x('C'));
+    await t.act();
+    check(await t.until('game.fumbles === 1', 4), 'C needs 4.8 GB more and 4 are free: a fumble');
+    check(
+      await t.get("game.model('C').asleep && game.used() === 20 && game.parked('C').length === 3"),
+      'it stays asleep, and so does its queue',
+    );
+    check((await t.get('g.G.said')).includes('0.8 short'), 'the foreman says what is missing');
+    await t.until('!game.crane.busy', 3);
+    check(await t.sleep('E'), 'pat E to sleep');
+    check(
+      await t.get(
+        "game.model('E').size === 1.6 && game.used() === 17.6 && game.model('E').place === 'tray'",
+      ),
+      'it stays in the tray and gives back 2.4 of its 4 GB',
+    );
+    await t.adv(2);
+    const gaps = () =>
+      t.get(`(() => {
+        let edge = -8;
+        return game.packed.every((m) => {
+          const ok = Math.abs(m.mesh.position.x - edge - m.size * 0.15) < 0.03;
+          edge += m.size * 0.3;
+          return ok;
+        });
+      })()`);
+    check(await gaps(), 'the others slide up: no gaps');
+    check((await t.get("game.status(game.model('E'))")) === 'ASLEEP', 'the board says ASLEEP');
+    check(await t.wake('C'), 'C wakes');
+    check((await t.get('game.used()')) === 22.4, 'and counts in full again');
     check((await count(t, 'ordersReleased:C')) === 1, 'its orders are released together');
     await t.adv(1);
     await t.shot('3-released');
     check(await t.until('game.tally.served === 4', 15), 'all three are served');
     check((await t.get("game.parked('P').length")) === 1, 'the order for P still waits');
-    check(await t.until('game.tally.timedOut === 1', 45), 'until its patience runs out');
+    check(await gaps(), 'still no gaps');
+
+    // An order for a model nobody deployed has nothing to wait for.
+    await t.page.evaluate(() => window.__game.game.sendOrder('D'));
+    check(await t.until('game.tally.timedOut === 1', 6), 'an order for D is turned away at once');
+    await t.adv(0.2);
+    await t.shot('3-404');
+    check(
+      (await count(t, 'orderNotFound:D')) === 1 && (await count(t, 'orderParked:D')) === 0,
+      'with a 404: it never parks',
+    );
+    check(await t.until('game.tally.timedOut === 2', 45), 'P waits until its patience runs out');
     await t.adv(0.4);
     await t.shot('4-503');
     await t.adv(2);
     check((await t.get('game.orders.length')) === 0, 'and it leaves as a 503');
     check((await t.get('Math.round(game.tally.longestWait)')) === 40, 'longest wait: 40 s');
+    // The blueprint on the shelf against the instances in the tray.
+    const looks = `(() => {
+      const see = (mesh) => {
+        const m = mesh.children.find((c) => c.isMesh).material;
+        return [m.transparent, m.opacity];
+      };
+      const print = (id) =>
+        g.scene.children.filter((o) => o.setLength && o.visible && Math.abs(o.position.x - game.model(id).berth) < 0.01)[0];
+      return { D: see(print('D')), B: see(print('B')), asleep: see(game.model('E').mesh) };
+    })()`;
+    await t.adv(1);
+    const look = await t.get(looks);
+    check(look.D[0] && look.D[1] < 0.6, 'a blueprint is see-through');
+    check(look.B[0] && look.B[1] < look.D[1] - 0.2, 'one in use is fainter');
+    check(!look.asleep[0] && look.asleep[1] === 1, 'a sleeper in the tray is solid');
+    await t.driveTo("game.model('D').berth");
     await t.page.tap('#act');
     await t.adv(0.1);
     check(await t.get('game.crane.busy'), 'the round button acts');
     await t.until('!game.crane.busy', 5);
+    check(
+      await t.get("game.crane.has.id === 'D' && game.status(game.model('D')) === 'ON SHELF'"),
+      'a copy of D is on the crane, and D is still not deployed',
+    );
+    check(
+      await t.get(
+        "g.blueprint('D').mesh.visible && g.blueprint('D').mesh !== game.model('D').mesh",
+      ),
+      'its blueprint has not left the shelf',
+    );
     await t.page.tap('#back');
     await t.adv(0.1);
     check((await t.get('game.mode')) === 'walk', 'the small button steps back');
     await t.walkTo('console');
     await t.act();
-    check(await t.lower(), 'a load left hanging is still there on return');
+    check((await t.get('game.crane.has.id')) === 'D', 'a load left hanging is still there');
+    check(await t.shelve(), 'set down on its berth, it goes back into the blueprint');
+    await t.adv(1);
+    check(await t.get("!game.model('D').mesh.visible"), 'and there is no copy left');
+    // Loading from disk against waking.
+    await t.sleep('B');
+    await t.grab('D');
+    await t.driveTo('g.landing(game.crane.has)[0]');
+    await t.act();
+    await t.until("game.model('D').place === 'tray'", 5);
+    const landed = await t.get('game.time');
+    check((await t.get("game.status(game.model('D'))")) === 'LOADING', 'D loads');
+    await t.until("game.model('D').awake", 8);
+    const loading = (await t.get('game.time')) - landed;
+    check(loading > 1.8, `loading takes ${loading.toFixed(1)} s`);
+    await t.until('!game.crane.busy', 3);
+    await t.sleep('D');
+    await t.sleep('C');
+    await t.driveTo("game.model('B').mesh.position.x");
+    await t.act();
+    await t.until("game.model('B').rising", 3);
+    const patted = await t.get('game.time');
+    await t.until("game.model('B').awake", 5);
+    const waking = (await t.get('game.time')) - patted;
+    check(waking < loading * 0.7, `waking takes ${waking.toFixed(1)} s`);
+    await t.until('!game.crane.busy', 3);
     t.noErrors();
 
-    // A model lifted out while it answers drains first: the order in hand is served, one that comes
-    // meanwhile gets a 503, and only then does the model leave the tray.
+    // A model patted to sleep while it answers drains first: the order in hand is served, one that comes
+    // meanwhile gets a 503, and only then does the model fall asleep.
     await t.page.evaluate(() => {
       window.__seen.length = 0;
       window.__game.game.settings.serveTime = 6;
@@ -129,30 +225,30 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
     const { served, timedOut } = await t.get('({ ...game.tally })');
     await t.page.evaluate(() => window.__game.game.sendOrder('B'));
     await t.act();
-    check(await t.until("game.model('B').draining", 3), 'the claw closes on a busy model');
+    check(await t.until("game.model('B').draining", 3), 'the claw rests on a busy model');
     await t.adv(0.3);
     check((await t.get('g.G.said')).startsWith('B finishes'), 'and the foreman says why it waits');
     check(await t.until('game.tally.timedOut === ' + (timedOut + 1), 4), 'a new order: 503');
     await t.adv(0.3);
     await t.shot('5-draining');
     check(
-      await t.get("game.model('B').awake && game.model('B').working === 1 && !game.crane.has"),
-      'while B, still in the tray, goes on answering',
+      await t.get("game.model('B').awake && game.model('B').working === 1"),
+      'while B goes on answering',
     );
-    check(await t.until("game.crane.has && game.crane.has.id === 'B'", 10), 'then it is lifted');
+    check(await t.until("game.model('B').asleep", 10), 'then it falls asleep');
     check((await t.get('game.tally.served')) === served + 1, 'with its order served');
     check(
       (await t.get('window.__seen.join()')) === 'draining:B,orderRefused:B,orderServed:B,slept:B',
       'in that order: drain, refuse, serve, sleep',
     );
-    check((await t.get('game.fumbles')) === 0, 'and it is no fumble');
+    check((await t.get('game.fumbles')) === 1, 'and it is no fumble');
     await t.until('!game.crane.busy', 3);
     await t.page.evaluate(() => window.__game.game.sendOrder('B'));
     check(await t.until("game.parked('B').length === 1", 5), 'asleep: the next order parks');
 
     // The busiest HUD there can be.
     await t.page.evaluate(() => {
-      for (let i = 0; i < 30; i++) window.__game.game.sendOrder('D');
+      for (let i = 0; i < 30; i++) window.__game.game.sendOrder('P');
     });
     await t.until('game.parked().length === 31', 30);
     await t.shot('6-crowd');
@@ -212,37 +308,87 @@ export default async function ({ open, check, PHONE, PORTRAIT, DESKTOP }) {
     await t.page.evaluate(() => window.__game.game.schedule([]));
     await t.walkTo('console');
     await t.act();
-    await t.grab('C');
-    await t.lower();
-    check(await t.grab('B'), 'a new start, B on the crane');
+    await t.sleep('B');
+    await t.wake('C');
 
     // Sizes: the mesh and the ledger follow, and neighbours slide up.
-    await t.shelve();
-    const before = await t.get("game.model('C').mesh.position.x");
+    await t.adv(2);
+    const before = await t.get("game.model('P').mesh.position.x");
     await t.page.evaluate(() => window.__game.game.setSize('E', 2));
     await t.adv(3);
-    check((await t.get('game.used()')) === 10, 'a smaller size counts in the ledger');
+    check((await t.get('game.used()')) === 15.6, 'a smaller size counts in the ledger');
     check(
-      Math.abs(before - 0.6 - (await t.get("game.model('C').mesh.position.x"))) < 0.02,
+      Math.abs(before - 0.6 - (await t.get("game.model('P').mesh.position.x"))) < 0.02,
       'and the neighbour slides up',
     );
 
-    // Someone else at the crane: a pilot that wakes D, with the servo on.
+    // Someone else at the crane: a pilot that deploys D, with the servo on.
     await t.page.evaluate(() => {
       const g = window.__game;
       const { crane, model } = g.game;
       crane.servo = true;
       crane.pilot = () => {
         const d = model('D');
-        if (d.place === 'shelf') return { x: d.mesh.position.x, act: true };
+        if (d.place === 'shelf') return { x: d.berth, act: true, over: g.blueprint('D') };
         if (crane.has === d) return { x: g.landing(d)[0], act: true };
         return null;
       };
     });
     await t.adv(0.1);
     check((await t.get('game.mode')) === 'walk', 'a pilot takes the console from the player');
-    check(await t.until("game.model('D').awake", 9), 'and wakes D by itself');
+    check(await t.until("game.model('D').awake", 9), 'and deploys D by itself');
     check((await t.get('g.crane.th')) === 0, 'without any swing');
+
+    // What only a level that asks for it gets: a second instance, and lifting one out of the tray.
+    await t.page.evaluate(() => {
+      const { game, crane } = window.__game;
+      crane.pilot = null;
+      game.sfx.ok();
+    });
+    await t.adv(0.1);
+    await t.walkTo('console');
+    await t.act();
+    await t.sleep('D');
+    await t.driveTo("game.model('P').berth");
+    check((await t.get('g.prompt()')) === null, 'one instance per model by default');
+    await t.page.evaluate(() => {
+      Object.assign(window.__game.game.settings, { copies: 2, lift: (m) => m.id === 'P' });
+    });
+    await t.adv(0.1);
+    check(await t.get("g.prompt().label === 'Grab'"), 'copies: 2 allows another');
+    await t.act();
+    await t.until('game.crane.has && !game.crane.busy', 5);
+    await t.driveTo('g.landing(game.crane.has)[0] + 0.1');
+    await t.act();
+    check(
+      await t.until("game.instances.filter((m) => m.id === 'P' && m.deployed).length === 2", 5),
+      'two instances of P in the tray',
+    );
+    check(
+      (await t.get("game.instances.filter((m) => m.id === 'P').map((m) => m.key).join()")) ===
+        'P,P#2',
+      'each with its own key',
+    );
+    check(await t.until("game.model('P').key === 'P#2'", 8), 'the one that is awake answers');
+    await t.until('!game.crane.busy', 3);
+    await t.driveTo("game.instances.find((m) => m.key === 'P').mesh.position.x");
+    check((await t.get('g.prompt().label')) === 'Lift', 'lift: the sleeper may leave the tray');
+    await t.act();
+    await t.until('game.crane.has && !game.crane.busy', 5);
+    check(
+      await t.get(
+        "game.crane.has.key === 'P' && game.crane.has.deployed && game.packed.length === 5",
+      ),
+      'it is on the crane, still an instance',
+    );
+    await t.shot('8-lifted');
+    await t.driveTo("game.model('P').berth");
+    await t.act();
+    await t.until('!game.crane.has && !game.crane.busy', 5);
+    check(
+      (await t.get("game.instances.filter((m) => m.id === 'P' && m.deployed).length")) === 1,
+      'set down on its berth it is unloaded, and the other stays',
+    );
     t.noErrors();
     await t.close();
   }

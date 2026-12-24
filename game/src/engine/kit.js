@@ -25,6 +25,8 @@ export const P = {
   orangeD: '#d9722a',
   pale: '#c4d6ea',
   paleD: '#9db6d1',
+  grey: '#a4a8ae', // asleep: the fish, its cells on the gauge, its word on the board
+  greyD: '#80858d',
   skin: '#ffd9b8',
   tin: '#dfe7ef',
   tinD: '#b9c9da',

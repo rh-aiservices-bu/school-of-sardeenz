@@ -9,7 +9,7 @@
 import { THREE, P, lin, clamp, add, box, sign, roundRect, F } from './kit.js';
 import { GB, TZ, TRAY_GB } from './world.js';
 import { girth } from './actors.js';
-import { lengthOf } from './models.js';
+import { lengthOf, KEEP as KEPT } from './models.js';
 
 const IDLE = 0.5; // GB a model keeps preallocated when it has nothing to do
 const KEEP = 1.5; // most it keeps preallocated right after a busy spell
@@ -31,7 +31,11 @@ export function elastic(game, { fixed, perOrder, serve, slow }) {
       const coming = game.crane.busy && game.crane.has && !settingDown() ? game.crane.has.size : 0;
       return Math.max(0, game.free() - coming);
     },
-    total: (part) => caches.reduce((sum, c) => sum + (c.m.place === 'tray' ? c[part] : 0), 0),
+    // A sleeping model keeps part of its fixed memory and no cache.
+    total(part) {
+      const held = (c) => (c.m.asleep ? (part === 'fixed' ? c.fixed * KEPT : 0) : c[part]);
+      return caches.reduce((sum, c) => sum + (c.m.place === 'tray' ? held(c) : 0), 0);
+    },
     calm: () => caches.every((c) => c.used < 0.05 && c.pre < IDLE + 0.05),
     // For settings.serveTime: an order that finds no room for its cache takes longer.
     serveTime: () => (state.on && state.room() < DRY ? slow : serve),
@@ -46,12 +50,12 @@ export function elastic(game, { fixed, perOrder, serve, slow }) {
     step,
   };
   const settingDown = () => game.crane.x > 0.5;
-  const resize = (c) => game.setSize(c.m.id, c.fixed + c.used + c.pre);
+  const resize = (c) => game.setSize(c.m.id, c.fixed + c.used + c.pre, c.fixed * KEPT);
 
   function step(dt) {
     if (state.on) {
       for (const c of caches) {
-        if (c.m.place !== 'tray') {
+        if (!c.m.awake) {
           c.used = 0;
           c.pre = IDLE;
         } else flow(c, dt);
@@ -96,8 +100,8 @@ export function elastic(game, { fixed, perOrder, serve, slow }) {
     c.belt.rotation.y = Math.PI / 2;
   }
   function dress(c) {
-    c.extra.visible = state.on;
-    if (!state.on) return;
+    c.extra.visible = state.on && c.m.awake;
+    if (!c.extra.visible) return;
     const L = lengthOf(c.m);
     const s = girth(L);
     const cache = Math.max(0, L - c.fixed * GB);
@@ -170,10 +174,10 @@ export function elastic(game, { fixed, perOrder, serve, slow }) {
         g.fillStyle = P.navy;
         g.textAlign = 'left';
         g.font = F(H * 0.11, 800);
-        g.fillText(name.toUpperCase(), cx + H * 0.13, cy, W * 0.25);
+        g.fillText(name.toUpperCase(), cx + H * 0.13, cy, W * (i % 2 ? 0.25 : 0.22));
         g.textAlign = 'right';
-        g.font = F(H * 0.14);
-        g.fillText(v[i].toFixed(i ? 1 : 0), i % 2 ? W - 14 : W * 0.465, cy);
+        g.font = F(H * 0.13);
+        g.fillText(v[i].toFixed(i || v[i] % 1 ? 1 : 0), i % 2 ? W - 14 : W * 0.465, cy);
       });
     },
     0,

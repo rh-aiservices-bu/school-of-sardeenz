@@ -15,7 +15,7 @@ import {
   plural,
   F,
 } from '../engine/kit.js';
-import { RN, TZ, WINDOWS } from '../engine/world.js';
+import { RN, TZ, TRAY_X, WINDOWS } from '../engine/world.js';
 import { makeGuy, poseGuy } from '../engine/actors.js';
 import { startOperator } from '../engine/autopilot.js';
 import { CAST, ENGINES, SETTINGS, RUSH, aside } from './rush.js';
@@ -196,20 +196,22 @@ function handOver(game) {
   game.schedule(RUSH.filter((o) => o.model !== NEWCOMER));
   data.rushAt = game.time;
 }
-// Nobody can ask for a model that is not deployed yet: its orders are let in from here on. A player
-// who takes long gets the late ones one after the other.
 function deploy(game) {
   const { data } = game;
   data.asked = true;
   data.op.ask(NEWCOMER);
-  const gone = game.time - data.rushAt;
-  const list = RUSH.filter((o) => o.model === NEWCOMER);
-  game.schedule(list.map((o, i) => ({ ...o, t: Math.max(o.t - gone, 4 + i * 1.9) })));
   game.sfx.pick();
   data.screen.redraw();
   tickClipboard(game);
-  game.say(`Model ${NEWCOMER}, 2 GB. Asking is enough. I find the room.`);
+  game.say(`Model ${NEWCOMER}, 2 GB. Asking is enough. I find the room and load it.`);
   data.quietUntil = game.time + 5;
+}
+// Nobody can ask for a model that is not deployed yet: its orders are let in once it is in the tray.
+// A player who takes long gets the late ones one after the other.
+function openTheDoor(game) {
+  const gone = game.time - game.data.rushAt;
+  const list = RUSH.filter((o) => o.model === NEWCOMER);
+  game.schedule(list.map((o, i) => ({ ...o, t: Math.max(o.t - gone, 2 + i * 1.9) })));
 }
 
 export default {
@@ -217,8 +219,8 @@ export default {
   title: 'Hand over the keys',
   blurb:
     'The same rush, order for order, with Sardeenz at the crane. Pull the switch, ask for one more model, and watch.',
-  // One difference from Shift 4: the prawn has not been deployed yet.
-  cast: CAST.map((m) => (m.id === NEWCOMER ? { ...m, isNew: true } : m)),
+  // One difference from Shift 4: the prawn has not been deployed yet, only its blueprint is there.
+  cast: CAST.map((m) => (m.id === NEWCOMER ? { id: m.id } : m)),
   engines: ENGINES,
   settings: { ...SETTINGS, wideCrane: false },
 
@@ -239,10 +241,14 @@ export default {
   },
 
   on: {
-    awake(e, game) {
+    deployed(e, game) {
       if (e.model === NEWCOMER) game.data.screen.redraw();
     },
     placedInTray(e, game) {
+      game.data.out = 0;
+      if (e.model === NEWCOMER) openTheDoor(game);
+    },
+    woke(e, game) {
       game.data.out = 0;
     },
     slept(e, game) {
@@ -268,14 +274,14 @@ export default {
     },
     {
       quest: 'Watch the crane work',
-      say: 'An order parks, I wake its model. No room? Whoever was asked for longest ago sleeps first.',
+      say: 'An order parks, I wake its model. No room to grow? Whoever was asked for longest ago sleeps first.',
       enter(game) {
         game.data.quietUntil = game.time + 7;
-        // The first swap, seen whole: the oldest one out, the wanted one in.
+        // The first swap, seen whole: the oldest one to sleep, the wanted one awake.
         const middle = new THREE.Group();
-        middle.position.set(2.4, 4.2, TZ);
+        middle.position.set(TRAY_X, 3.4, TZ);
         game.stage.add(middle);
-        game.show(middle, 12.5, [0, 5, 15]);
+        game.show(middle, 9, [1.5, 3.4, 11]);
       },
       done: (game) => game.time > game.data.rushAt + 24,
       demo: () => ({ do: 'walk', to: LOOKOUT }),
@@ -283,7 +289,7 @@ export default {
     },
     {
       quest: 'Deploy Model P',
-      say: 'One more model for the books: P, 2 GB. Ask for it at the pantry terminal. Where it goes is my problem.',
+      say: 'One more model for the books: P, 2 GB. Ask for it at the pantry terminal. Finding the room is my problem.',
       enter(game) {
         game.data.open = true;
         game.data.quietUntil = game.time + 7;
@@ -333,12 +339,12 @@ export default {
           `Wake on request: one wake per model, however many requests are parked. ${wakes} ${plural(wakes, 'wake')} this rush`,
         ],
         [
-          'Whoever was asked for longest ago went to the shelf first',
-          'Automatic eviction: the least recently used models sleep, as many as it takes to make room',
+          'Whoever was asked for longest ago went to sleep first',
+          'Automatic eviction: the least recently used models sleep, as many as it takes. They stay on their GPU and give back most of their memory',
         ],
         [
           'Asked for Model P at the terminal, and it found a place',
-          'You deploy a model with its required memory; the control plane places it',
+          'You deploy a model with its required memory; the control plane makes room and has its weights loaded from disk',
         ],
         [
           'The inspector’s clipboard never changed',

@@ -5,6 +5,7 @@
 // desk -> waiting room -> (model wakes) -> pipe, or -> (patience runs out) -> 503.
 // A model on its way to sleep drains first: what it has in hand is finished, and an order that
 // reaches the desk for it meanwhile is refused with a 503.
+// An order for a model that is not deployed has nothing to wait for: it leaves at once with a 404.
 
 import {
   THREE,
@@ -276,6 +277,7 @@ export function spawn(id) {
     model: id,
     state: 'belt', // belt | ready | pipe | working | parked | gone
     slot: -1,
+    to: null, // the instance that answers it, once it is known
     left: rules.patience, // patience remaining, seconds (0 means no limit)
     waited: 0,
     tok: (o.tok || 0) + 1,
@@ -321,26 +323,28 @@ function hop(o, to, dur, height, done) {
 // The desk reads the name, looks at the board, and sends the order on or parks it.
 function dispatch(o) {
   const m = model(o.model);
-  m.lastAsked = G.T;
+  const known = !!m && m.deployed;
+  if (known) m.lastAsked = G.T;
   deskHand.pull = 1;
   anim(
     0.3,
     (k) => (lever.rotation.x = -0.55 + 1.1 * k),
     () => anim(0.4, (k) => (lever.rotation.x = 0.55 - 1.1 * k)),
   );
-  lamp(m.awake && !m.draining ? P.mint : P.coral, 1.2);
-  if (m.draining) refuse(o);
-  else if (m.awake) route(o);
+  lamp(known && m.awake && !m.draining ? P.mint : P.coral, 1.2);
+  if (!known) turnAway(o);
+  else if (m.draining) refuse(o);
+  else if (m.awake) route(o, m);
   else park(o);
 }
-function route(o) {
+function route(o, m) {
   o.state = 'pipe';
+  o.to = m;
   o.slot = -1;
   o.ring.visible = false;
   hop(o, pipe.getPointAt(0), 0.4, 0.6, () => {
     sfx.whoosh();
     emit('orderSent', { order: o, model: o.model });
-    const m = model(o.model);
     move(
       o,
       routeLen(m.mesh.position.x) / 6.2,
@@ -409,17 +413,17 @@ function park(o) {
 }
 export const parkedFor = (id) =>
   orders.filter((o) => o.state === 'parked' && (!id || o.model === id));
-// Orders past the desk or the barrier that a model still has to answer.
+// Orders past the desk or the barrier that this instance still has to answer.
 const IN_HAND = ['released', 'pipe', 'working'];
-export const inHand = (id) => orders.filter((o) => o.model === id && IN_HAND.includes(o.state));
+export const inHand = (m) => orders.filter((o) => o.to === m && IN_HAND.includes(o.state));
 
-// Off the desk or the rack, with a 503 on it.
-function leave(o) {
+// Off the desk or the rack, with an error code on it.
+function leave(o, code) {
   tally.timedOut++;
   o.state = 'gone';
   o.slot = -1;
   o.ring.visible = false;
-  label(o, '503');
+  label(o, code);
   sfx.bad();
   const to = o.g.position.clone().add(V3(0, 0.9, 0.9));
   hop(o, to, 0.7, 0.5, () => {
@@ -429,18 +433,23 @@ function leave(o) {
 }
 function expire(o) {
   tally.longestWait = Math.max(tally.longestWait, o.waited);
-  leave(o);
+  leave(o, '503');
   if (!parkedFor(o.model).length) rung.delete(o.model);
   emit('orderTimedOut', { order: o, model: o.model });
 }
 // Its model is draining: turned away at the desk, without a wait.
 function refuse(o) {
-  leave(o);
+  leave(o, '503');
   emit('orderRefused', { order: o, model: o.model });
+}
+// Nobody deployed that model: the desk does not know the name.
+function turnAway(o) {
+  leave(o, '404');
+  emit('orderNotFound', { order: o, model: o.model });
 }
 
 listen((e) => {
-  if (e.type !== 'awake') return;
+  if (e.type !== 'woke' && e.type !== 'deployed') return;
   // Everyone who was waiting for this model goes through together.
   const list = parkedFor(e.model);
   rung.delete(e.model);
@@ -448,9 +457,10 @@ listen((e) => {
   boomUp = 1.6;
   list.forEach((o, i) => {
     o.state = 'released';
+    o.to = e.instance;
     tally.longestWait = Math.max(tally.longestWait, o.waited);
     o.ring.visible = false;
-    later(0.35 + i * 0.18, () => route(o));
+    later(0.35 + i * 0.18, () => route(o, e.instance));
   });
   emit('ordersReleased', { model: e.model, count: list.length });
 });
