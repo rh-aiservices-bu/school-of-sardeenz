@@ -7,7 +7,8 @@ import { player } from './player.js';
 import { crane, loadX, CRANE_MAX } from './crane.js';
 import { lengthOf } from './models.js';
 
-export const view = { pitch: 0.5, dist: 12 }; // third person: G.yaw turns it, these tilt and zoom
+// Third person: G.yaw turns it, these tilt and zoom. follow: stay behind the player as he walks.
+export const view = { pitch: 0.5, dist: 12, follow: false };
 // wide: the crane view always shows the whole crane line, or, with 'tray', the whole tray.
 // span: [x0, x1] or null: on foot, stand back and show this stretch of it, desk included.
 export const camOpts = { wide: false, span: null };
@@ -18,9 +19,52 @@ const wantAt = V3();
 let snap = true;
 export const snapCamera = () => (snap = true);
 
+// ---------- Follow ----------
+const TURN = 2.6; // radians per second, at most
+const LOOK = 1.6; // seconds a look around with the mouse or a finger holds the camera still
+const chase = { hold: 0, rate: 0, x: 0, z: 0, pace: 0, walking: false };
+export const looked = () => (chase.hold = LOOK);
+const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+
+// Turns G.yaw towards the way the player goes. The stick is relative to the yaw, so holding it sideways
+// walks a curve. How fast it turns depends on the ground really covered, so that a player who stands
+// still, or walks against a wall, does not move the picture.
+function followPlayer(dt) {
+  const p = player.position;
+  const dx = p.x - chase.x;
+  const dz = p.z - chase.z;
+  if (!chase.walking) {
+    // Back from the crane or a camera shot: start behind him.
+    if (view.follow) G.yaw = wrap(player.rotation.y - Math.PI);
+    chase.pace = chase.rate = 0;
+  } else if (dt > 0) {
+    const pace = Math.min(1, Math.hypot(dx, dz) / dt / 5);
+    chase.pace += (pace - chase.pace) * (1 - Math.exp(-dt * 14));
+  }
+  chase.walking = true;
+  chase.x = p.x;
+  chase.z = p.z;
+  chase.hold = Math.max(0, chase.hold - dt);
+  let want = 0;
+  if (view.follow && !chase.hold && Math.hypot(dx, dz) > 1e-4) {
+    // From the picture's heading to the way he goes, and to the way he faces: along a wall they differ.
+    const goes = wrap(Math.atan2(-dx, -dz) - G.yaw);
+    const faces = wrap(player.rotation.y - Math.PI - G.yaw);
+    // Fades out from square to the picture to well towards it: walking back must not spin the camera.
+    const least = Math.min(Math.cos(goes), Math.cos(faces));
+    want = Math.sin(goes) * clamp((least + 0.6) / 0.5, 0, 1) * chase.pace * TURN;
+  }
+  chase.rate = view.follow ? chase.rate + (want - chase.rate) * (1 - Math.exp(-dt * 13)) : 0;
+  if (chase.hold) chase.rate = 0;
+  G.yaw += chase.rate * dt;
+}
+
 // `goalX` is where the crane has to go next, or null.
 export function aimCamera(dt, goalX) {
   const tall = window.innerHeight > window.innerWidth;
+  const onFoot = G.mode === 'walk' && !G.focusObj && !camOpts.span;
+  if (onFoot) followPlayer(dt);
+  else chase.walking = false;
   if (G.mode === 'title') {
     const a = G.T * 0.13;
     wantPos.set(-1 + Math.sin(a) * 8, 9.5, 17 + Math.cos(a) * 2);

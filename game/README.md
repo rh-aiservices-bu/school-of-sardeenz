@@ -33,16 +33,18 @@ Opening `index.html` straight from disk does not work, because browsers refuse E
 
 ## Controls
 
-|             | Phone                      | Desktop                               |
-| ----------- | -------------------------- | ------------------------------------- |
-| Walk        | Left thumb                 | WASD or arrows                        |
-| Look        | Drag on the right          | Mouse (click to capture, Esc to free) |
-| Act         | Round button               | Left click, E, Space, Enter           |
-| Drive crane | Left thumb, left and right | A and D                               |
-| Leave crane | "Step back" button         | Q                                     |
-| Leave shift | Menu button twice          | Menu button twice, or Esc twice       |
+|                           | Phone                      | Desktop                               |
+| ------------------------- | -------------------------- | ------------------------------------- |
+| Walk                      | Left thumb                 | WASD or arrows                        |
+| Look                      | Drag on the right          | Mouse (click to capture, Esc to free) |
+| Act                       | Round button               | Left click, E, Space, Enter           |
+| Drive crane               | Left thumb, left and right | A and D                               |
+| Leave crane               | "Step back" button         | Q                                     |
+| Camera follows the worker | Camera button, top right   | The same                              |
+| Music, effects            | Quavers and "FX" buttons   | The same                              |
+| Leave shift               | Menu button twice          | Menu button twice, or Esc twice       |
 
-Esc leaves the shift only while the mouse is free. "Watch the demo" plays a shift by itself, by the same rules as a player.
+The follow camera is off until you turn it on. Your choices for the camera, the music and the effects are remembered. Esc leaves the shift only while the mouse is free. "Watch the demo" plays a shift by itself, by the same rules as a player.
 
 ## Test it
 

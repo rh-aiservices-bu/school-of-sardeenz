@@ -23,28 +23,31 @@
           <b class="d" id="qn"></b>
           <ol id="ql"></ol>
         </div>
-        <div id="mid">
-          <div id="talk" role="status" aria-live="polite">
-            <div id="face" aria-hidden="true"></div>
-            <b class="d">Foreman</b>
-            <p id="line"></p>
+        <div id="status">
+          <div id="counters">
+            <span><b id="c-served">0</b> served</span>
+            <span><b id="c-lost">0</b> timed out</span>
+            <span><b id="c-wait">0 s</b> longest wait</span>
           </div>
-          <div id="status">
-            <div id="counters">
-              <span><b class="d" id="c-served">0</b> served</span>
-              <span><b class="d" id="c-lost">0</b> timed out</span>
-              <span><b class="d" id="c-wait">0 s</b> longest wait</span>
-            </div>
-            <div id="tickets" aria-label="Parked orders"></div>
-          </div>
+          <div id="tickets" aria-label="Parked orders"></div>
         </div>
       </div>
-      <button id="menu" class="d" aria-label="Leave the shift: press twice">menu</button>
-      <button id="mute" class="d" aria-label="Sound on or off">snd</button>
       <div id="stick" aria-hidden="true"><div id="knob"></div></div>
       <div id="keys"></div>
       <button id="back" class="d">Step back</button>
       <button id="act" class="d"></button>
+      <div id="talk">
+        <svg id="face" viewBox="0 0 64 64" aria-hidden="true">
+          <circle class="skin" cx="32" cy="34" r="24" />
+          <path class="hat" d="M9 28a23 23 0 0 1 46 0z" />
+          <path class="hat" d="M4 28h56" />
+          <circle class="eye" cx="24" cy="38" r="3" />
+          <circle class="eye" cx="40" cy="38" r="3" />
+          <path class="mouth" d="M23 47q9 6 18 0" />
+        </svg>
+        <b id="tag" class="d">Foreman</b>
+        <p id="line" role="status" aria-live="polite"></p>
+      </div>
     </div>
 
     <div id="title" class="veil on">
@@ -52,11 +55,15 @@
         <h1 class="d">Sardeenz<small>The cannery</small></h1>
         <div id="shifts" role="group" aria-label="Choose a shift"></div>
         <p id="blurb"></p>
+        <div id="controls">
+          <h2 class="d">Controls</h2>
+          <div id="caps"></div>
+          <p class="fine" id="how"></p>
+        </div>
         <div class="row">
           <button class="btn d" id="play">Start shift</button
           ><button class="btn alt d" id="demo">Watch the demo</button>
         </div>
-        <p class="fine" id="how"></p>
       </div>
     </div>
     <div id="end" class="veil">
@@ -75,6 +82,26 @@
           ><button class="btn alt d" id="all">All shifts</button>
         </div>
       </div>
+    </div>
+    <!-- Above the cards too, so that the music can be stopped from there. -->
+    <div id="tools">
+      <button id="menu" class="d" aria-label="Leave the shift: press twice">menu</button>
+      <button id="follow" class="tool" aria-label="Follow camera" title="Camera follows the worker">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="9" width="13" height="10" rx="2" />
+          <path d="M16 12.5 22 9v10l-6-3.5z" />
+          <circle cx="5.5" cy="5.5" r="2.5" />
+          <circle cx="11.5" cy="5.5" r="2.5" />
+        </svg>
+      </button>
+      <button id="music" class="tool" aria-label="Music" title="Music">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M8 4 21 2v14.500h-2.200V7.700L10.2 9v9.500H8z" />
+          <ellipse cx="6.8" cy="18.5" rx="3.6" ry="2.8" />
+          <ellipse cx="17.6" cy="16.5" rx="3.6" ry="2.8" />
+        </svg>
+      </button>
+      <button id="fx" class="tool d" aria-label="Sound effects" title="Sound effects">FX</button>
     </div>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
     <script>

@@ -3,10 +3,14 @@
   --paper: #fffeda;
   --ink: #113f6f;
   --blue: #4394e5;
+  --blueD: #357abd;
   --coral: #ff5a6e;
   --sun: #ffcf40;
   --mint: #3cc7a6;
   --white: #fff;
+  /* The foreman's panel, and the corner the action buttons need. */
+  --talk: min(470px, calc(100vw - 480px));
+  --corner: 14px;
 }
 * {
   box-sizing: border-box;
@@ -62,16 +66,16 @@ button {
 #top {
   position: absolute;
   left: 10px;
-  right: 121px;
+  right: 246px;
   top: 10px;
   display: flex;
   align-items: flex-start;
   gap: 12px;
 }
-#mid {
+#status {
   flex: 1;
   min-width: 0;
-  max-width: 520px;
+  max-width: 620px;
 }
 #quest {
   flex: none;
@@ -129,78 +133,151 @@ button {
 #quest li.ok::before {
   background: var(--mint);
 }
+/* The foreman drives the shift: his is the one panel with a portrait, a name tag and large type. */
 #talk {
-  position: relative;
+  position: absolute;
+  right: var(--corner);
+  bottom: 18px;
+  width: var(--talk);
   background: var(--white);
-  border: 3px solid var(--ink);
-  border-radius: 8px;
-  box-shadow: 4px 4px 0 var(--ink);
-  padding: 6px 10px 6px 50px;
-  min-height: 46px;
+  border: 4px solid var(--ink);
+  border-radius: 18px;
+  box-shadow:
+    0 0 0 4px var(--sun),
+    7px 8px 0 4px var(--ink);
+  padding: 22px 18px 14px 100px;
 }
 #face {
   position: absolute;
   left: 8px;
-  top: 7px;
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  background: #ffd9b8;
-  border: 3px solid var(--ink);
-  overflow: hidden;
+  top: -14px;
+  width: 84px;
+  height: 84px;
+  overflow: visible;
+  stroke: var(--ink);
+  stroke-width: 4;
+  stroke-linecap: round;
 }
-#face::before {
-  content: '';
+#face.new {
+  animation: nod 0.5s ease-out;
+}
+@keyframes nod {
+  30% {
+    transform: translateY(-7px) rotate(-7deg);
+  }
+  65% {
+    transform: translateY(2px) rotate(4deg);
+  }
+}
+#face .skin {
+  fill: #ffd9b8;
+}
+#face .hat {
+  fill: var(--sun);
+}
+#face .eye {
+  fill: var(--ink);
+  stroke: none;
+}
+#face .mouth {
+  fill: none;
+  stroke-width: 3;
+}
+#tag {
   position: absolute;
-  left: -3px;
-  right: -3px;
-  top: -3px;
-  height: 15px;
+  left: 100px;
+  top: -17px;
+  padding: 5px 12px 3px;
   background: var(--sun);
-  border-bottom: 3px solid var(--ink);
-}
-#talk b {
-  display: block;
-  font-size: 12px;
-  font-weight: 800;
-  color: var(--blue);
+  border: 3px solid var(--ink);
+  border-radius: 8px;
+  font-size: 18px;
+  font-weight: 900;
   line-height: 1;
 }
+/* As tall as its text, up to this many lines; hud.js pages what does not fit. */
 #line {
-  margin: 2px 0 0;
-  font-size: 13px;
-  line-height: 1.3;
-  font-weight: 500;
+  margin: 0;
+  max-height: 156px;
+  overflow: hidden;
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 700;
 }
-#mute,
-#menu {
-  position: absolute;
-  right: 10px;
+#tools {
+  position: fixed;
+  z-index: 2;
+  right: 12px;
   top: 10px;
-  width: 40px;
-  height: 40px;
+  display: flex;
+  gap: 8px;
+}
+#tools button {
+  width: 46px;
+  height: 46px;
+  padding: 0;
   border-radius: 50%;
   background: var(--white);
   border: 3px solid var(--ink);
   box-shadow: 3px 3px 0 var(--ink);
   font-weight: 900;
-  font-size: 13px;
-  pointer-events: auto;
-  padding: 0;
-}
-#menu {
-  right: 57px;
-  width: 52px;
-  border-radius: 20px;
-  font-size: 12px;
+  font-size: 18px;
+  line-height: 1;
   letter-spacing: 0;
 }
-#menu.sure {
+#tools #menu {
+  width: 62px;
+  border-radius: 23px;
+  font-size: 15px;
+}
+#tools #menu.sure {
   background: var(--sun);
 }
+/* On the cards there is no shift to leave and nobody to follow. */
+#menu,
+#follow {
+  display: none;
+}
+#hud.on ~ #tools #menu,
+#hud.on ~ #tools #follow {
+  display: block;
+}
+.tool {
+  position: relative;
+}
+.tool svg {
+  display: block;
+  width: 25px;
+  height: 25px;
+  margin: auto;
+  fill: var(--ink);
+}
+#tools .tool[aria-pressed='true'] {
+  background: var(--mint);
+}
+#tools .tool[aria-pressed='false'] {
+  background: #dfe7ef;
+  color: rgba(17, 63, 111, 0.6);
+}
+.tool[aria-pressed='false'] svg {
+  opacity: 0.6;
+}
+/* Off: struck through. */
+.tool[aria-pressed='false']::after {
+  content: '';
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: calc(50% - 2px);
+  height: 4px;
+  border-radius: 2px;
+  background: var(--ink);
+  transform: rotate(-45deg);
+}
+/* On a large screen the buttons stand at the left of the foreman's panel. */
 #act {
   position: absolute;
-  right: 22px;
+  right: calc(var(--corner) + var(--talk) + 26px);
   bottom: 22px;
   width: 104px;
   height: 104px;
@@ -250,19 +327,86 @@ button {
   background: rgba(255, 255, 255, 0.85);
   border: 3px solid var(--ink);
 }
+/* The key legend: what works now, as key caps with a word each. */
 #keys {
   position: absolute;
   left: 12px;
-  bottom: 10px;
-  font-size: 11px;
+  bottom: 14px;
+  display: none;
+  padding: 10px 14px;
+  background: rgba(255, 254, 218, 0.94);
+  border: 3px solid var(--ink);
+  border-radius: 10px;
+  box-shadow: 4px 4px 0 var(--ink);
+}
+#keys.on {
+  display: block;
+}
+.key-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+  font-size: 17px;
+  font-weight: 800;
+  line-height: 1.1;
+}
+.key-row:first-child {
+  margin-top: 0;
+}
+.combo {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 4px;
+  width: 104px;
+  font-size: 13px;
   font-weight: 700;
-  color: #fff;
-  opacity: 0.8;
+}
+.combo.wasd {
+  display: grid;
+  grid-template-columns: repeat(3, 30px);
+}
+.combo.wasd kbd:first-child {
+  grid-column: 2;
+}
+.combo.wasd kbd:nth-child(2) {
+  grid-column: 1;
+}
+kbd {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  background: var(--white);
+  border: 2.5px solid var(--ink);
+  border-bottom-width: 5px;
+  border-radius: 6px;
+  font:
+    800 15px/1 Archivo,
+    system-ui,
+    sans-serif;
+}
+.glyph {
+  display: block;
+  height: 34px;
+  fill: var(--white);
+  stroke: var(--ink);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.glyph .hot {
+  fill: var(--sun);
+}
+.glyph .bare {
+  fill: none;
 }
 /* Step back from the crane: smaller, beside the action button. */
 #back {
   position: absolute;
-  right: 140px;
+  right: calc(var(--corner) + var(--talk) + 144px);
   bottom: 24px;
   width: 68px;
   height: 68px;
@@ -287,32 +431,33 @@ button {
 }
 #counters {
   display: none;
-  gap: 6px;
-  margin-top: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 #counters.on {
   display: flex;
 }
 #counters span {
   background: rgba(255, 254, 218, 0.94);
-  border: 2.5px solid var(--ink);
-  border-radius: 6px;
-  padding: 3px 8px 2px;
-  font-size: 11px;
+  border: 3px solid var(--ink);
+  border-radius: 8px;
+  padding: 4px 12px;
+  font-size: 15px;
   font-weight: 700;
+  line-height: 26px;
   white-space: nowrap;
 }
 #counters b {
-  text-transform: none;
-  font-size: 16px;
-  font-weight: 900;
+  font-size: 20px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
 }
 /* Orders in the waiting room: the player at the crane cannot see the desk. */
 #tickets {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
-  margin-top: 7px;
+  margin-top: 8px;
 }
 .ticket {
   width: 44px;
@@ -335,12 +480,63 @@ button {
   border-radius: 2px;
   background: var(--mint);
 }
-/* Phones: one quest, two lines from the foreman, and small counters and tickets. */
+/* A touch screen too large for a phone: the buttons keep the corner, where the thumb is. */
+@media (min-width: 901px) and (min-height: 481px) {
+  .touch {
+    --corner: 238px;
+    --talk: min(470px, calc(100vw - 400px));
+  }
+  .touch #act {
+    right: 22px;
+  }
+  .touch #back {
+    right: 140px;
+  }
+}
+/* Not wide enough for both side by side: the panel goes above the buttons, from edge to edge. */
+@media (max-width: 900px) and (min-height: 481px) {
+  #talk {
+    left: 14px;
+    right: 16px;
+    bottom: 152px;
+    width: auto;
+  }
+  #act {
+    right: 22px;
+  }
+  #back {
+    right: 140px;
+  }
+}
+/* Phones: one quest, and smaller counters, tickets and buttons. */
 @media (max-height: 480px), (orientation: portrait) and (max-width: 640px) {
+  #top {
+    right: 215px;
+    gap: 10px;
+  }
+  #tools {
+    right: 10px;
+    gap: 6px;
+  }
+  #tools button {
+    width: 40px;
+    height: 40px;
+    font-size: 15px;
+  }
+  #tools #menu {
+    width: 52px;
+    font-size: 12px;
+  }
+  .tool svg {
+    width: 21px;
+    height: 21px;
+  }
   #quest {
     display: flex;
     align-items: center;
     gap: 7px;
+    width: 178px;
+    min-height: 42px;
     padding: 3px 8px 2px;
     border-width: 2.5px;
     box-shadow: 3px 3px 0 var(--ink);
@@ -352,7 +548,7 @@ button {
   #qn {
     display: block;
     flex: none;
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 900;
   }
   #quest li {
@@ -364,37 +560,43 @@ button {
     display: none;
   }
   #talk {
-    min-height: 0;
-    padding: 4px 8px 4px 42px;
-    border-width: 2.5px;
-    box-shadow: 3px 3px 0 var(--ink);
-  }
-  #talk b {
-    display: none;
+    border-width: 3px;
+    border-radius: 14px;
+    box-shadow:
+      0 0 0 3px var(--sun),
+      5px 5px 0 3px var(--ink);
+    padding: 15px 12px 8px 68px;
   }
   #face {
-    left: 6px;
-    top: 5px;
-    width: 29px;
-    height: 29px;
+    left: 5px;
+    top: -10px;
+    width: 58px;
+    height: 58px;
+  }
+  #tag {
+    left: 66px;
+    top: -14px;
+    padding: 3px 9px 2px;
+    border-width: 2.5px;
+    font-size: 14px;
   }
   #line {
-    margin: 0;
-    height: 2.6em;
-    font-size: 12px;
-    overflow: hidden;
+    max-height: 60px;
+    font-size: 16px;
+    line-height: 20px;
   }
   #counters {
-    margin: 0;
     gap: 5px;
   }
   #counters span {
-    padding: 1px 6px 0;
-    border-width: 2px;
-    font-size: 10px;
+    padding: 0 7px;
+    border-width: 2.5px;
+    border-radius: 6px;
+    font-size: 12px;
+    line-height: 25px;
   }
   #counters b {
-    font-size: 13px;
+    font-size: 16px;
   }
   #tickets {
     margin-top: 5px;
@@ -413,48 +615,84 @@ button {
     height: 4px;
   }
 }
-/* Lying down: counters and tickets go to the floor, between the stick and the buttons. */
-@media (max-height: 480px) and (orientation: landscape) {
-  #quest {
-    width: 190px;
-    min-height: 44px;
-  }
-  #status {
-    position: fixed;
-    left: 150px;
-    right: 220px;
+/* A small window with a keyboard: smaller key caps. */
+@media (max-height: 480px), (max-width: 900px) {
+  #keys {
+    left: 8px;
     bottom: 8px;
+    padding: 6px 8px;
+  }
+  #keys .key-row {
+    gap: 6px;
+    margin-top: 4px;
+    font-size: 13px;
+  }
+  #keys .combo {
+    width: 70px;
+    gap: 2px;
+    font-size: 0;
+  }
+  #keys .combo.wasd {
+    grid-template-columns: repeat(3, 22px);
+  }
+  #keys kbd {
+    width: 22px;
+    height: 22px;
+    border-width: 2px;
+    border-bottom-width: 4px;
+    font-size: 12px;
+  }
+  #keys .glyph {
+    height: 24px;
   }
 }
-/* Standing up: one row each, with the small buttons beside the quest. */
+/* Lying down: the panel sits on the floor, between the stick and the buttons. */
+@media (max-height: 480px) {
+  #talk {
+    left: 154px;
+    right: 226px;
+    bottom: 13px;
+    width: auto;
+  }
+  :root:not(.touch) #talk {
+    left: 184px;
+  }
+  #act {
+    right: 22px;
+  }
+  #back {
+    right: 140px;
+  }
+}
+/* Standing up: the quest beside the small buttons, then counters and tickets in rows of their own. */
 @media (orientation: portrait) and (max-width: 640px) {
   #top {
     right: 13px;
     flex-direction: column;
     align-items: stretch;
-    gap: 8px;
-  }
-  #mid {
-    display: contents;
-  }
-  #talk {
-    order: -1;
+    gap: 9px;
   }
   #quest {
     width: auto;
-    max-width: calc(100% - 106px);
-    min-height: 40px;
+    max-width: calc(100% - 207px);
     align-self: flex-start;
   }
-  #mute,
-  #menu {
-    top: 63px;
+  #talk {
+    left: 13px;
+    right: 16px;
+    bottom: 146px;
+  }
+  #line {
+    max-height: 84px;
+    font-size: 17px;
+    line-height: 21px;
   }
 }
 .veil {
   position: fixed;
   inset: 0;
   display: none;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   background: rgba(11, 47, 85, 0.62);
   padding: 12px;
@@ -465,6 +703,7 @@ button {
 }
 .sheet {
   width: min(560px, 100%);
+  margin: auto; /* centred, and still in reach of the scroll when it is taller than the screen */
   background: var(--paper);
   border: 3px solid var(--ink);
   border-radius: 12px;
@@ -488,9 +727,46 @@ button {
   font-size: 13.5px;
   line-height: 1.4;
 }
+#title .sheet {
+  width: min(720px, 100%);
+}
+#controls h2 {
+  margin: 0 0 8px;
+  font-size: 30px;
+  font-weight: 900;
+  line-height: 1;
+}
+#controls {
+  margin-top: 14px;
+  padding: 12px 16px;
+  background: var(--white);
+  border: 3px solid var(--ink);
+  border-radius: 10px;
+}
+#caps {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 20px;
+}
+#caps h3 {
+  margin: 0 0 6px;
+  font-size: 17px;
+  font-weight: 800;
+  line-height: 1;
+  color: var(--blueD);
+}
+#controls .fine {
+  margin-top: 10px !important;
+}
+.touch #caps {
+  display: block;
+}
+.touch #caps .combo {
+  width: 44px;
+}
 #shifts {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(var(--across, 3), 1fr);
   gap: 7px;
   margin: 10px 0 0;
 }
@@ -639,8 +915,39 @@ button {
   flex: none;
 }
 @media (max-height: 480px) {
+  /* Lying down: the controls beside the shifts. */
   #title .sheet {
-    padding: 10px 16px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 262px;
+    grid-template-rows: auto auto 1fr auto;
+    column-gap: 16px;
+    width: min(800px, 100%);
+    padding: 10px 14px;
+  }
+  #title .sheet > * {
+    grid-column: 1;
+  }
+  #title #controls {
+    grid-column: 2;
+    grid-row: 1 / 5;
+    margin: 42px 0 0;
+    padding: 10px 12px;
+  }
+  #title .row {
+    margin-top: 4px;
+    flex-wrap: nowrap;
+  }
+  #title .btn {
+    padding: 8px 12px 6px;
+    font-size: 17px;
+    white-space: nowrap;
+  }
+  #title #shifts {
+    grid-template-columns: repeat(3, 1fr);
+    margin-top: 8px;
+  }
+  #caps {
+    display: block;
   }
   .sheet h1 {
     font-size: 30px;
@@ -664,6 +971,29 @@ button {
   }
 }
 @media (orientation: portrait) and (max-width: 640px) {
+  /* Room for the music and effects buttons above the card. */
+  .veil {
+    padding-top: 60px;
+  }
+  #end .sheet {
+    max-height: calc(100vh - 80px);
+    max-height: calc(100dvh - 80px);
+  }
+  #title #shifts {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  #title .row {
+    flex-wrap: nowrap;
+  }
+  #title .btn {
+    flex: 1 1 auto;
+    padding: 9px 6px 7px;
+    font-size: 16px;
+    white-space: nowrap;
+  }
+  #caps {
+    gap: 4px 8px;
+  }
   #end .row {
     gap: 8px;
   }
