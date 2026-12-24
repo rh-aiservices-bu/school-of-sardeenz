@@ -18,6 +18,7 @@ read the one for the directory you are working in. `CLAUDE.md` files are symlink
 | Engine Runners  | `runners/`                   | TypeScript dev worker, Python shims            | [`runners/AGENTS.md`](runners/AGENTS.md)                       |
 | Contracts       | `packages/contracts/`        | OpenAPI 3.1 (source of truth)                  | [`packages/contracts/AGENTS.md`](packages/contracts/AGENTS.md) |
 | Images & Deploy | `containers/`, `deployment/` | Containerfiles, SIF pipeline, Kustomize + Helm | [`deployment/AGENTS.md`](deployment/AGENTS.md)                 |
+| Cannery game    | `game/`                      | Browser ES modules + three.js (no build step)  | [`game/AGENTS.md`](game/AGENTS.md)                             |
 
 **Architecture:** [`docs/architecture/overview.md`](docs/architecture/overview.md) (system
 description, request flows, data architecture). **Decisions:**

@@ -1,0 +1,201 @@
+# The Cannery: game design
+
+A third-person browser game that teaches Sardeenz by letting you do its job with your hands. It
+descends from the cannery film ("Every Gigabyte", `docs/assets/films/cannery/`) and uses the same
+metaphor, vocabulary and colours.
+
+**Status:** an experiment, built for fun and for explaining the concept. It simulates Sardeenz; it
+is not connected to a cluster. Where a level simplifies real behaviour, the level's section says so
+under "Simplified".
+
+## Why a game
+
+Reading that "idle models sleep and wake on request" is not the same as trying to keep five models
+on one GPU by hand while requests pile up. The game makes the player feel the problem first, then
+hands the job to Sardeenz. Two ways to consume it:
+
+- **Play it.** About twenty minutes for all shifts, at home, in a browser, on a phone or a desktop.
+- **Watch it.** Every shift has a demo mode in which a bot plays by the same rules as a player. A
+  screen recording of the demo is the "guided gameplay video".
+
+The first audience is someone curious at home, not a visitor at a conference booth.
+
+## The cannery and the real thing
+
+The translation table of `docs/how-it-works/glossary.md` holds, with the additions marked "game".
+
+| In the cannery        | Real component           | In the game                                                         |
+| --------------------- | ------------------------ | ------------------------------------------------------------------- |
+| Tray with a ruler     | One GPU's memory         | A 24 GB tray of brine; fish float in it, packed from the left       |
+| Fish                  | A model                  | Length is its memory. Pale and snoring when asleep, blue when awake |
+| Pantry shelf          | Host RAM                 | A long rack beside the tray, one berth per model                    |
+| Crane                 | Sleep and wake commands  | You drive it: lift a fish out to sleep it, lower one in to wake it  |
+| Runner catalog (game) | The runner catalog       | A rack of engine crates: vLLM, MLServer                             |
+| Engine bay (game)     | An imported runner image | Crates plug in here; a model needs its engine before it can run     |
+| Dispatch desk         | Routing proxy            | Orders arrive on a belt and leave through the glass tube            |
+| Departures board      | Routing map              | One row per model: engine, tray, status, last asked                 |
+| Waiting room barrier  | Connection parking       | Orders for a sleeping model wait here; a bell rings once            |
+| Foreman               | Control plane            | Gives the orders in early shifts, takes the crane in Shift 5        |
+| Gauge board           | Measured GPU memory      | Used / total, one cell per gigabyte                                 |
+| Inspector             | Kubernetes               | Looks in through a window and sees one busy GPU, whatever happens   |
+
+The film's slicing press (fixed GPU slices) and second GPU are not in the game yet.
+
+## Look and feel
+
+- **Brand anchor:** the film's palette (`src/kit.js`, `P`): navy `#113f6f`, cream `#fffeda`, sardine
+  blue `#4394e5`, coral `#ff5a6e` for inference traffic, yellow `#ffcf40` for control, mint for "ok".
+  Fonts: Big Shoulders Display and Archivo.
+- **A toy diorama, not a diagram:** rounded chunky shapes, real light and shadow, signs painted on
+  walls and floor. No floating labels over the scene. The HUD is a quest list, the foreman's line,
+  counters and one action button.
+- **Everything reacts:** fish snore, thrash, yawn and blink; the crane has momentum and its load
+  swings; water splashes; mistakes clang and spark.
+- **Slapstick, never punishment** (the Lego-games rule): a mistake costs time and is funny. Nothing
+  is lost and no level can be failed into a dead end. Fumbles are counted and shown at the end.
+- **Every gesture maps to a real action.** Each shift ends with a card that lists what the player
+  did and what it stands for in Sardeenz.
+
+## Controls
+
+| Action      | Phone                       | Desktop                                         |
+| ----------- | --------------------------- | ----------------------------------------------- |
+| Walk        | Left thumb (floating stick) | WASD or arrow keys                              |
+| Look        | Drag on the right           | Mouse, after a click captures it (Esc frees it) |
+| Act         | Round button, bottom right  | Left click, E, Space or Enter                   |
+| Zoom        | —                           | Mouse wheel                                     |
+| Drive crane | Left thumb, left and right  | A and D                                         |
+
+One action button, whose label says what it will do ("Pick up", "Grab", "Lower"). The crane is the
+only skill control: it accelerates, coasts, brakes and swings.
+
+## Scale and cast
+
+1 GB is 0.3 world units. The tray is 24 GB. The cast follows the film:
+
+| Model | Kind       | Engine   | Size  | Look               |
+| ----- | ---------- | -------- | ----- | ------------------ |
+| B     | Generative | vLLM     | 12 GB | Blue sardine       |
+| C     | Generative | vLLM     | 8 GB  | Blue sardine       |
+| D     | Generative | vLLM     | 8 GB  | Blue sardine       |
+| E     | Embedding  | vLLM     | 4 GB  | Green striped fish |
+| P     | Predictive | MLServer | 2 GB  | Orange prawn       |
+
+Together they need 34 GB. The tray has 24. That gap is the whole game.
+
+**The tray is a ledger, not a jigsaw.** Fish in the tray always sit packed from the left edge with
+no gaps: when one leaves, the rest slide up. Free memory is therefore one stretch at the right end,
+and a fish fits exactly when its size is no more than the free gigabytes. This matches the control
+plane's ledger, which adds sizes and has no notion of position.
+
+## The shifts
+
+Each shift teaches one idea. Later shifts start from a set scene, not from the previous shift's
+end state.
+
+### Shift 1: First fish
+
+- **Idea:** the deploy flow. Import a runner, add weights, deploy, send a request.
+- **Scene:** empty tray; Model B asleep on the pantry shelf; both engine crates in the catalog.
+- **Jobs:** carry the vLLM crate to the engine bay; take the crane; grab B; lower it into the tray;
+  pull the lever at the dispatch desk to send the first order.
+- **Ways to fumble:** bring the MLServer crate (the bay spits it out); lower the fish on the rim.
+- **Card:** runner import, weights, deploy with 12 GB on GPU 0, one request to `/openai/v1`.
+
+### Shift 2: The full tray
+
+- **Idea:** GPU memory is the limit, different engines share a GPU, and asleep is not gone.
+- **Scene:** B awake in the tray (12 / 24); vLLM installed; C, P and D asleep on the shelf, new.
+- **Jobs:**
+  1. Deploy C (8 GB). 20 / 24.
+  2. Deploy P (2 GB), the prawn. It is a predictive model, so first fetch the MLServer crate into
+     the bay's second slot. 22 / 24, two engines on one GPU.
+  3. Deploy D (8 GB). It does not fit: 2 GB free. The foreman: someone has to sleep. Lift B or C out
+     with the crane and set it on its pantry berth, then lower D in.
+  4. An order for D is served (the desk hand routes it; the player watches).
+- **Ways to fumble:** lower D before making room (it bounces off a neighbour); try P without
+  MLServer.
+- **Card:** required memory and the ledger; runners side by side; sleep moves a model to host RAM,
+  and waking is a copy back, quicker than loading from disk.
+
+### Shift 3: The parked order
+
+- **Idea:** a request for a sleeping model is held, not refused, while the least recently used
+  model makes room.
+- **Scene:** B, D and P awake (22 / 24); C asleep. Orders for awake models flow on their own. The
+  board shows when each model was last asked for.
+- **Jobs:**
+  1. An order for C arrives and stops at the waiting-room barrier. The bell rings once. A ring on
+     the order shows its patience.
+  2. Make room: C needs 8 GB and 2 are free. The board shows D was asked for longest ago. Sleep D.
+  3. Wake C. The barrier lifts by itself and the order goes through: the caller just saw a slow
+     first token.
+  4. Three orders for D arrive together. They all park, the bell rings once, and all three are
+     released together when D is back.
+- **Ways to fumble:** sleep B instead of D. It works, but B is popular, so an order for B parks
+  straight away: that is why the rule is least recently used. An order that waits too long leaves
+  as a `503`.
+- **Card:** parking, wake on request, LRU eviction, one wake for many parked requests.
+- **Simplified:** real parking waits up to two minutes by default; the game shortens it. Real
+  eviction frees as many models as needed; here it is always one.
+
+### Shift 4: Rush hour
+
+- **Idea:** nobody can do this by hand. The shift is designed to be lost.
+- **Scene:** all five models, 34 GB of demand on a 24 GB tray. B, C and E awake; D and P asleep.
+- **Jobs:** ninety seconds of orders for every model, with popularity that shifts. The player
+  works the crane to wake what is asked for and sleep what is not.
+- **Outcome:** there is no fail screen. When the whistle blows, the foreman reads the tally: served,
+  timed out, longest wait. A good player serves perhaps half. The tally is kept for Shift 5.
+- **Card:** what the control plane does continuously, and why it has to be software.
+
+### Shift 5: Hand over the keys
+
+- **Idea:** declare what you want; Sardeenz does the moving.
+- **Scene:** the same rush, with the same order schedule as Shift 4.
+- **Jobs:**
+  1. Pull the master switch in the foreman's booth. The control plane takes the crane: it wakes on
+     a parked order and sleeps the least recently used model, with no swing and no hesitation.
+  2. Mid-rush, deploy one more model from the pantry terminal. The player only asks; the foreman
+     finds the room.
+  3. Watch the tally: every order served. The end card sets it beside the Shift 4 tally.
+  4. The inspector (Kubernetes) looks in and ticks his clipboard: one GPU, in use, same as before.
+- **Card:** wake on request, automatic eviction and packing, and that Kubernetes saw no Pod change.
+
+### Shift 6: Room to breathe
+
+- **Idea:** with an elastic cache pool, language models can be placed beyond the sum of their
+  declared sizes, because their caches grow and shrink with traffic.
+- **Scene:** B and C awake, sized the rigid way (20 / 24). D asleep and wanted: it does not fit.
+- **Jobs:**
+  1. Open the cache-pool valve at the tray (co-location on). B and C slim down to their fixed part
+     (weights and runtime); the rest of the tray becomes a shared pool.
+  2. Lower D in. Three language models on one 24 GB tray, which the ledger alone would refuse.
+  3. Orders arrive. A busy fish swells as its cache grows and slims again afterwards. The gauge's
+     "room to grow" tightens when a model is added and when traffic rises.
+  4. Serve a burst for all three without the pool running dry.
+- **Card:** kvcached, co-location, used / preallocated / room to grow.
+- **Simplified:** fixed-part sizes and growth rates are invented for play. What happens when the
+  pool is exhausted is shown as slower service, which the docs do not specify. Co-location is opt-in
+  in Sardeenz and applies to language models on a suitable engine.
+
+### Later, not built
+
+Free play (a sandbox with every tool unlocked), a second tray with rebalancing between GPUs, and
+the slicing press as a "before" level.
+
+## Scores
+
+Time on the clock, fumbles, orders served and timed out, longest wait. No stars and no fail states.
+Shift 4's tally is kept (in memory, and in `localStorage` when available) so Shift 5 can show the
+comparison.
+
+## Decisions so far
+
+| Date       | Decision                                                                                    |
+| ---------- | ------------------------------------------------------------------------------------------- |
+| 2026-12-23 | Cannery theme from the existing film, not a new metaphor                                    |
+| 2026-12-23 | First audience is a player at home; the game is a pitch for a concept, not product training |
+| 2026-12-23 | Third-person character over a top-down "hand"; Lego-games feel                              |
+| 2026-12-23 | One 24 GB tray for all six shifts; second GPU deferred                                      |
+| 2026-12-23 | Lives in `game/` of this repo; plain ES modules, no build step                              |

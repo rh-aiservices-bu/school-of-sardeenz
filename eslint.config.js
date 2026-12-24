@@ -63,6 +63,20 @@ export default tseslint.config(
     },
   },
   {
+    // The cannery game (game/): plain browser ES modules with no build step, and a Node
+    // playthrough test whose page callbacks run in the browser.
+    files: ['game/src/**/*.js', 'game/tests/**/*.mjs'],
+    languageOptions: {
+      globals: {
+        window: 'readonly',
+        document: 'readonly',
+        process: 'readonly',
+        console: 'readonly',
+        URL: 'readonly',
+      },
+    },
+  },
+  {
     // Maintainer CLI outside every tsconfig project: lint it without type information.
     files: ['control-plane/scripts/**/*.mts'],
     ...tseslint.configs.disableTypeChecked,

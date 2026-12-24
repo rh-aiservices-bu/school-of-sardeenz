@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sardeenz: The Cannery, Shift 1</title>
+    <meta
+      name="claude:search"
+      content="A third-person 3D browser game set in the Sardeenz cannery, where a GPU is a tray of brine and AI models are giant sardines. You walk the floor as the new hand, carry an engine crate to the engine bay, drive a swinging overhead crane to lower a sleeping model into the tray, then send an order through a glass tube. Chunky toy look in navy, cream, blue and coral, with a quest list and a foreman; it can also play itself as a demo. Prototype of level 1, First fish."
+    />
+    <link rel="stylesheet" href="style.css" />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;800&family=Big+Shoulders+Display:wght@700;800;900&display=swap"
+    />
+  </head>
+  <body>
+    <canvas id="c" aria-label="The cannery floor, drawn in 3D"></canvas>
+    <div id="hud">
+      <div id="quest">
+        <h2 class="d">Shift 1 · First fish</h2>
+        <ol id="ql"></ol>
+      </div>
+      <div id="talk" role="status" aria-live="polite">
+        <div id="face" aria-hidden="true"></div>
+        <b class="d">Foreman</b>
+        <p id="line"></p>
+      </div>
+      <button id="mute" class="d" aria-label="Sound on or off">snd</button>
+      <div id="stick" aria-hidden="true"><div id="knob"></div></div>
+      <div id="keys"></div>
+      <button id="act" class="d"></button>
+    </div>
+
+    <div id="title" class="veil on">
+      <div class="sheet">
+        <h1 class="d">Sardeenz<small>The cannery · Shift 1 · First fish</small></h1>
+        <p>
+          You are the new hand. One tray, 24 GB of room. Fit an engine, pack your first model with
+          the crane, and serve an order.
+        </p>
+        <div class="row">
+          <button class="btn d" id="play">Start shift</button
+          ><button class="btn alt d" id="demo">Watch the demo</button>
+        </div>
+        <p class="fine" id="how"></p>
+      </div>
+    </div>
+    <div id="end" class="veil">
+      <div class="sheet">
+        <h1 class="d">Shift complete</h1>
+        <p>One model packed, one order served. Here is what each job stands for.</p>
+        <div id="score">
+          <div><b class="d">12 / 24 GB</b>tray in use</div>
+          <div><b class="d" id="s-time">0:00</b>on the clock</div>
+          <div><b class="d" id="s-bonk">0</b>fumbles</div>
+        </div>
+        <table id="map">
+          <tr>
+            <th class="d">In the cannery</th>
+            <th class="d">In Sardeenz</th>
+          </tr>
+          <tr>
+            <td>Carried the vLLM crate to the engine bay</td>
+            <td>Import a runner from the catalog</td>
+          </tr>
+          <tr>
+            <td>Hooked the fish on the pantry shelf</td>
+            <td>Add the model's weights</td>
+          </tr>
+          <tr>
+            <td>Lowered it into the tray</td>
+            <td>Deploy the model: 12 GB placed on GPU 0</td>
+          </tr>
+          <tr>
+            <td>Pulled the lever at the dispatch desk</td>
+            <td>One request to the proxy, at <code>/openai/v1</code></td>
+          </tr>
+        </table>
+        <div class="row">
+          <button class="btn d" id="again">Play again</button
+          ><button class="btn alt d" id="watch">Watch the demo</button>
+        </div>
+        <p class="fine">Shift 2, The full tray, is not built yet.</p>
+      </div>
+    </div>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script>
+      if (!window.THREE) {
+        document.getElementById('how').textContent =
+          'The 3D library did not load, so the cannery cannot be drawn. Check the connection and reload.';
+      }
+    </script>
+    <script type="module" src="src/main.js"></script>
+  </body>
+</html>
