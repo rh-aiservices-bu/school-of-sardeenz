@@ -1,11 +1,11 @@
 // Walking routes around the furniture, for the demo bot and the test. A* on a coarse grid of the
 // floor, then straightened wherever the walker can see the next corner.
 
-import { RX, RN, RS, solids } from './world.js';
+import { RX, RN, RS, WING, solids, eastX } from './world.js';
 import { PLAYER_R } from './player.js';
 
 const S = 0.4; // cell size
-const NX = Math.floor((2 * RX) / S);
+const NX = Math.floor((2 * RX + WING) / S); // the wide room; what lies outside a small one is blocked
 const NZ = Math.floor((RS - RN) / S);
 const cx = (i) => -RX + (i + 0.5) * S;
 const cz = (j) => RN + (j + 0.5) * S;
@@ -13,7 +13,7 @@ const PAD = PLAYER_R + 0.08;
 
 const blocked = (x, z) =>
   x < -RX + PAD + 0.3 ||
-  x > RX - PAD - 0.3 ||
+  x > eastX() - PAD - 0.3 ||
   z < RN + PAD + 0.3 ||
   z > RS - PAD - 0.2 ||
   solids.some((b) => x > b[0] - PAD && x < b[1] + PAD && z > b[2] - PAD && z < b[3] + PAD);

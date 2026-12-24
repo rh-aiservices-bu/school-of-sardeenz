@@ -1,14 +1,14 @@
 // The player on foot: moving, bumping into things, and the spots where the action button works.
 
 import { G, P, V3, clamp, scene } from './kit.js';
-import { RX, RN, RS, CON, DESK, FOREMAN, START, solids } from './world.js';
+import { RX, RN, RS, CON, DESK, FOREMAN, START, solids, eastX, onLayout } from './world.js';
 import { makeGuy, poseGuy } from './actors.js';
 
 export const player = makeGuy(P.coral, false);
 scene.add(player);
 export const foreman = makeGuy(P.sun, true);
 foreman.scale.setScalar(1.14);
-foreman.position.copy(FOREMAN);
+onLayout(() => foreman.position.copy(FOREMAN));
 scene.add(foreman);
 export const deskHand = makeGuy(P.navy, false); // pulls the lever when orders are routed for you
 deskHand.position.set(DESK.x - 0.35, 0, DESK.z - 0.95);
@@ -44,7 +44,7 @@ function walk(input, dt) {
   vel.x += (wantX - vel.x) * k;
   vel.z += (wantZ - vel.z) * k;
   const p = player.position;
-  p.x = clamp(p.x + vel.x * dt, -RX + PLAYER_R + 0.3, RX - PLAYER_R - 0.3);
+  p.x = clamp(p.x + vel.x * dt, -RX + PLAYER_R + 0.3, eastX() - PLAYER_R - 0.3);
   p.z = clamp(p.z + vel.z * dt, RN + PLAYER_R + 0.3, RS - PLAYER_R - 0.2);
   for (const b of solids) {
     const cx = clamp(p.x, b[0], b[1]);

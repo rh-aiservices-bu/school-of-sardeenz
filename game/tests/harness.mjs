@@ -170,13 +170,22 @@ export async function launch({ shots, threeJs }) {
     };
     const sleep = (id) => pat(id, 'asleep');
     const wake = (id) => pat(id, 'awake');
-    const lower = async () => {
+    // `tray`: which GPU.
+    const lower = async (tray = 0) => {
       const id = await get('game.crane.has.id');
       await driveTo(
-        '(() => { const s = g.landing(game.crane.has); return s ? (s[0] + s[1]) / 2 : -4.4; })()',
+        `(() => { const s = g.landing(game.crane.has, ${tray}); return s ? (s[0] + s[1]) / 2 : -4.4; })()`,
       );
       await act();
-      return until(`game.model('${id}').awake && !game.crane.busy`, 8);
+      const there = `game.instances.some((m) => m.id === '${id}' && m.tray === ${tray} && m.awake)`;
+      return until(`${there} && !game.crane.busy`, 8);
+    };
+    // Take out the instance on that tray; a busy one finishes its orders first.
+    const remove = async (id, tray) => {
+      const it = `game.instances.find((m) => m.id === '${id}' && m.tray === ${tray})`;
+      await driveTo(it + '.mesh.position.x');
+      await act();
+      return until(`!${it} && !game.crane.busy`, 30);
     };
     const shelve = async () => {
       const id = await get('game.crane.has.id');
@@ -202,6 +211,7 @@ export async function launch({ shots, threeJs }) {
       sleep,
       wake,
       lower,
+      remove,
       shelve,
       check,
       close: () => page.close(),

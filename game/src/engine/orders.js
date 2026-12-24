@@ -30,7 +30,7 @@ import {
   plate,
   F,
 } from './kit.js';
-import { RX, RN, TZ, TRAY_L, TRAY_R, WATER, DESK } from './world.js';
+import { RX, RN, TZ, TRAYS, TRAY_L, TRAY_R, WATER, DESK, wing, trayAt } from './world.js';
 import { model } from './models.js';
 import { addSpot, deskHand } from './player.js';
 
@@ -165,15 +165,27 @@ for (const k of [0.03, 0.28, 0.5, 0.72, 0.97]) {
   const ring = add(new THREE.TorusGeometry(0.27, 0.055, 8, 18), P.navy, p.x, p.y, p.z);
   ring.quaternion.setFromUnitVectors(V3(0, 0, 1), pipe.getTangentAt(k));
 }
-for (let i = 0; i < 12; i++) {
-  cyl(0.12, 0.3, P.navy, TRAY_L + 0.3 + i * 0.6, MAN_Y - 0.3, MAN_Z, null, 0.15);
+for (const { n, L, R } of TRAYS) {
+  const parent = n ? wing : null;
+  for (let i = 0; i < 12; i++) {
+    cyl(0.12, 0.3, P.navy, L + 0.3 + i * 0.6, MAN_Y - 0.3, MAN_Z, parent, 0.15);
+  }
+  for (const x of [L + 1.8, R - 1.8]) cyl(0.05, 1.3, P.navy, x, 2.0, MAN_Z - 0.02, parent);
+  if (!n) continue;
+  // The manifold goes on to the second tray.
+  const more = cyl(0.24, R - TRAY_R, glass, (R + TRAY_R) / 2, MAN_Y, MAN_Z, wing);
+  more.rotation.z = Math.PI / 2;
+  more.castShadow = false;
+  ball(0.27, P.navy, R, MAN_Y, MAN_Z, wing);
 }
-for (const x of [TRAY_L + 1.8, TRAY_R - 1.8]) cyl(0.05, 1.3, P.navy, x, 2.0, MAN_Z - 0.02);
 cyl(0.4, 0.3, P.navy, DESK.x + 0.1, 1.33, Z, null, 0.26);
 
 // A point `d` units down the pipe towards the tap above x.
 const pipeLen = pipe.getLength();
-const tapX = (x) => TRAY_L + 0.3 + Math.round((x - TRAY_L - 0.3) / 0.6) * 0.6;
+function tapX(x) {
+  const from = TRAYS[trayAt(x)].L + 0.3;
+  return from + Math.round((x - from) / 0.6) * 0.6;
+}
 const DROP = 1.4;
 const routeLen = (x) => pipeLen + Math.max(0, tapX(x) - manL) + DROP;
 function along(d, x, out) {
@@ -238,7 +250,7 @@ for (let i = 0; i < 36; i++) {
 // ---------- State ----------
 export const orders = []; // live orders, oldest first
 export const tally = { served: 0, timedOut: 0, parked: 0, longestWait: 0 };
-export const rules = { byHand: false, patience: 0, serveTime: 2.1 };
+export const rules = { byHand: false, patience: 0, serveTime: 2.1, hangUp: 0 };
 const rung = new Set(); // models the bell has rung for and that are not awake yet
 let schedule = [];
 let deskFree = 0; // when the desk hand can take the next order
@@ -282,6 +294,7 @@ export function spawn(id) {
     waited: 0,
     tok: (o.tok || 0) + 1,
     arrived: G.T,
+    begun: 0, // when its model started on it
   });
   o.g.visible = true;
   o.tube.visible = true;
@@ -355,6 +368,7 @@ function route(o, m) {
 }
 function work(o, m) {
   o.state = 'working';
+  o.begun = G.T;
   o.g.visible = false;
   m.working++;
   m.mood = 'working';
@@ -367,8 +381,7 @@ function work(o, m) {
     typeof rules.serveTime === 'function' ? rules.serveTime(m) : rules.serveTime,
     () => {},
     () => {
-      m.working = Math.max(0, m.working - 1);
-      if (!m.working && m.awake) m.mood = 'awake';
+      letGo(m);
       m.lastAsked = G.T;
       tally.served++;
       lamp(P.mint, 1.2);
@@ -378,6 +391,20 @@ function work(o, m) {
       emit('orderServed', done);
     },
   );
+}
+// An instance has one order less in hand.
+function letGo(m) {
+  m.working = Math.max(0, m.working - 1);
+  if (!m.working && m.awake) m.mood = 'awake';
+}
+// The answer takes too long and the caller hangs up.
+function hangUp(o) {
+  const m = o.to;
+  letGo(m);
+  o.g.position.set(tapX(m.mesh.position.x), WATER + 0.9, MAN_Z + 0.65);
+  o.g.visible = true;
+  leave(o, 'late');
+  emit('orderTimedOut', { order: o, model: o.model });
 }
 // One token of an answer goes back up the pipe.
 function stream(m) {
@@ -511,6 +538,7 @@ export function stepOrders(dt) {
   }
   if (rules.byHand && readyOrder()) lamp(P.sun, 0.7 + Math.sin(G.T * 8) * 0.5);
   for (const o of orders.slice()) {
+    if (o.state === 'working' && rules.hangUp && G.T - o.begun > rules.hangUp) hangUp(o);
     if (o.state !== 'parked') continue;
     o.waited += dt;
     if (o.left > 0) {

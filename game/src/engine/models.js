@@ -9,7 +9,7 @@
 // default a model has one instance at most (`modelRules.copies`).
 
 import { G, P, clamp, scene, sfx, burst, anim, emit } from './kit.js';
-import { GB, TZ, WATER, SHELF_TOP, buildPantry } from './world.js';
+import { GB, TZ, WATER, SHELF_TOP, room, buildPantry } from './world.js';
 import { makeCreature, makeSnores, girth, GHOST } from './actors.js';
 
 export const CAST = [
@@ -23,7 +23,8 @@ const berths = buildPantry(CAST);
 export const KEEP = 0.4; // the part of its size a sleeping model still holds on the GPU
 const keptOf = (gb) => Math.round(gb * KEEP * 100) / 100;
 const GHOST_USED = 0.2; // a blueprint whose model is already deployed
-export const modelRules = { copies: 1 }; // how many instances one model may have
+export const modelRules = { copies: 1 }; // how many instances one model may have: number or (id) => number
+const berthOf = (i) => berths[i].x + room.shift; // the shelf stands further east in a wide room
 
 export const lengthOf = (m) => (m.shown + m.swell) * GB;
 export const floatY = (m) => WATER + 0.11 * girth(lengthOf(m));
@@ -34,8 +35,8 @@ export const shelfY = (m) =>
 const prints = CAST.map((c, i) => {
   const mesh = makeCreature(c.kind, c.id, c.gb * GB);
   scene.add(mesh);
-  const berth = berths[i].x;
-  return { ...c, mesh, berth, place: 'shelf', blueprint: true, shown: c.gb, swell: 0, faint: 0 };
+  const look = { shown: c.gb, swell: 0, faint: 0, slim: null };
+  return { ...c, index: i, mesh, berth: berthOf(i), place: 'shelf', blueprint: true, ...look };
 });
 export const blueprints = []; // the ones this level shows
 export const blueprint = (id) => blueprints.find((b) => b.id === id);
@@ -54,7 +55,7 @@ function makeRecord(c, n) {
     index: CAST.indexOf(c),
     mesh,
     snores: makeSnores(),
-    berth: berths[CAST.indexOf(c)].x,
+    berth: berthOf(CAST.indexOf(c)),
     full: c.gb, // GB it needs awake; a level may change it
     kept: keptOf(c.gb), // GB it keeps while asleep
     size: c.gb, // what the ledger counts now
@@ -67,7 +68,9 @@ function makeRecord(c, n) {
     awake: false, // can serve
     asleep: false, // in the tray, shrunk
     rising: false, // loading or waking: will be awake in a moment
-    draining: false, // about to sleep: finishes what it is answering and takes nothing new
+    draining: false, // about to sleep or go: finishes what it is answering and takes nothing new
+    replaced: false, // the model's orders go to another instance now: this one may be removed
+    awakeSince: 0, // game clock when it could last begin to serve
     lastAsked: null, // game clock when it was last asked for
     working: 0, // requests it is serving
     epoch: 0, // bumped when its story changes, so older animations let go
@@ -82,6 +85,7 @@ export const instances = []; // every record of this level's models, idle ones i
 const copiesOf = (id) => instances.filter((m) => m.id === id);
 // The instance that stands for a model: the one that can serve, else the one closest to it.
 const RANK = [
+  (m) => m.awake && !m.draining && !m.replaced,
   (m) => m.awake && !m.draining,
   (m) => m.awake,
   (m) => m.rising,
@@ -99,11 +103,15 @@ export function model(id) {
 }
 export const models = () => blueprints.map((b) => model(b.id)); // one per model, in cast order
 // Whether the crane may lift a copy off this blueprint.
-export const available = (id) =>
-  copiesOf(id).filter((m) => m.place !== 'shelf').length < modelRules.copies;
+export function available(id) {
+  const { copies } = modelRules;
+  const most = typeof copies === 'function' ? copies(id) : copies;
+  return copiesOf(id).filter((m) => m.place !== 'shelf').length < most;
+}
 
 // The routing map's word for it. A model on its way up reads ASLEEP or LOADING until it can serve.
 export function status(m) {
+  if (m.replaced && m.deployed) return 'DRAINING';
   if (m.awake) return 'AWAKE';
   if (!m.deployed) return 'ON SHELF';
   return m.asleep || m.mood === 'waking' ? 'ASLEEP' : 'LOADING';
@@ -126,8 +134,10 @@ export function resetModels(list) {
   for (const b of prints) {
     b.mesh.visible = list.some((c) => c.id === b.id);
     if (!b.mesh.visible) continue;
+    b.berth = berthOf(b.index);
     b.shown = b.gb;
     b.faint = 0;
+    b.slim = null;
     b.mesh.setLength(lengthOf(b));
     b.mesh.position.set(b.berth, shelfY(b), TZ);
     b.mesh.eyes(true);
@@ -140,13 +150,15 @@ export function resetModels(list) {
     scene.attach(m.mesh);
     m.mesh.visible = false;
     m.snores.forEach((z) => (z.visible = false));
+    m.berth = berthOf(m.index);
     if (!want) continue;
     const inTray = want.at === 'tray';
     const asleep = inTray && !!want.asleep;
     clear(m);
     Object.assign(m, {
       place: inTray ? 'tray' : 'shelf',
-      tray: inTray ? 0 : null,
+      tray: inTray ? want.tray || 0 : null,
+      awakeSince: G.T,
       mood: asleep ? 'asleep' : inTray ? 'awake' : 'blueprint',
       deployed: inTray,
       awake: inTray && !asleep,
@@ -168,6 +180,7 @@ function clear(m) {
   m.epoch++;
   Object.assign(m, { place: 'shelf', tray: null, mood: 'blueprint', working: 0, thrash: 0 });
   Object.assign(m, { deployed: false, awake: false, asleep: false, rising: false });
+  Object.assign(m, { replaced: false });
   Object.assign(m, { draining: false, swell: 0, size: m.full, shown: m.full });
   m.mesh.setLength(lengthOf(m));
   m.mesh.position.set(m.berth, shelfY(m), TZ);
@@ -197,7 +210,7 @@ export function lift(id) {
 export function dissolve(m) {
   const e = ++m.epoch;
   m.place = 'shelf';
-  m.deployed = m.awake = m.asleep = m.rising = false;
+  m.deployed = m.awake = m.asleep = m.rising = m.draining = m.replaced = false;
   m.mood = 'blueprint';
   anim(
     0.5,
@@ -237,6 +250,7 @@ function yawn(m, e, dur, type) {
       if (e !== m.epoch) return;
       m.mood = 'awake';
       m.awake = true;
+      m.awakeSince = G.T;
       m.rising = false;
       sfx.ok();
       burst(10, m.mesh.position.x - lengthOf(m) * 0.38, WATER, TZ, P.white, 1, 2, 0.9, -2);
@@ -304,8 +318,8 @@ function resize(m, size, dt, rate) {
 function animateBlueprints(dt) {
   for (const b of blueprints) {
     const m = model(b.id);
-    if (!m.deployed) {
-      resize(b, m.full, dt, 3);
+    if (!m.deployed || b.slim) {
+      resize(b, b.slim || m.full, dt, 3);
       b.mesh.position.y = shelfY(b);
     }
     // One in use is fainter than one that is still to be had.

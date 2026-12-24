@@ -6,21 +6,22 @@
 //   { do: 'grab', model: 'B' }         with the crane: lift a copy off its blueprint
 //   { do: 'sleep', model: 'B' }        pat a model that is awake in the tray
 //   { do: 'wake', model: 'B' }         pat one that is asleep there
-//   { do: 'place', on: 'tray' }        lower what the crane holds into the tray
+//   { do: 'remove', model: 'B' }       take out the instance that another one has replaced
+//   { do: 'place', on: 'tray' }        lower what the crane holds into the tray; `tray`: which GPU
 //   { do: 'place', on: 'shelf' }       put it back into its blueprint
 //   { do: 'leaveCrane' }               step back from the console
 //   { do: 'wait' }                     do nothing
 
 import { G } from './kit.js';
-import { PANTRY_L, TRAY_R } from './world.js';
+import { TRAYS, pantryL } from './world.js';
 import { player, spot, spotPrompt } from './player.js';
 import { crane, cranePrompt, leaveCrane, steer, settledAt, under, trayGoal } from './crane.js';
-import { packed } from './tray.js';
-import { model, blueprint } from './models.js';
+import { packedOn } from './tray.js';
+import { model, blueprint, instances } from './models.js';
 import { installed, crates } from './bay.js';
 import { route } from './paths.js';
 
-const AIMED = ['grab', 'sleep', 'wake']; // jobs of the empty claw, over one fish
+const AIMED = ['grab', 'sleep', 'wake', 'remove']; // jobs of the empty claw, over one fish
 
 const bot = { wait: 0, key: '', path: [] };
 export function resetBot(pause) {
@@ -39,17 +40,19 @@ function concrete(intent) {
   return intent;
 }
 
+const replaced = (id) => instances.find((m) => m.id === id && m.replaced);
 // What the empty claw has to be over for an intent: a blueprint, an instance, or null.
 export function aim(intent) {
   if (!AIMED.includes(intent.do)) return null;
-  return intent.do === 'grab' ? blueprint(intent.model) : model(intent.model);
+  if (intent.do === 'grab') return blueprint(intent.model);
+  return (intent.do === 'remove' && replaced(intent.model)) || model(intent.model);
 }
 // Where the trolley should stop for a crane intent.
 export function craneGoal(intent) {
   const over = aim(intent);
   if (over) return over.mesh.position.x;
   if (!crane.has) return null;
-  return intent.on === 'shelf' ? crane.has.berth : trayGoal(crane.has);
+  return intent.on === 'shelf' ? crane.has.berth : trayGoal(crane.has, intent.tray);
 }
 
 export function botInput(intentNow, dt) {
@@ -150,6 +153,18 @@ export const plan = {
     if (m.place !== 'tray') return plan.deploy(id);
     return crane.has ? { do: 'place', on: 'shelf' } : { do: 'wake', model: id };
   },
+  // Move a model to another tray the way Sardeenz does: a second instance there first, and only when
+  // that one serves, the old one out.
+  move(id, to) {
+    const there = instances.find((m) => m.id === id && m.tray === to);
+    if (crane.has) {
+      const fits = crane.has.id === id && !there;
+      return fits ? { do: 'place', on: 'tray', tray: to } : { do: 'place', on: 'shelf' };
+    }
+    if (!there) return { do: 'grab', model: id };
+    if (!there.awake) return { do: 'wait' };
+    return replaced(id) ? { do: 'remove', model: id } : null;
+  },
   // Step back from the console, if standing at it.
   walkAway: () => (G.mode === 'crane' ? { do: 'leaveCrane' } : null),
 };
@@ -162,8 +177,14 @@ export function waypoint(goal) {
     if (!goal.do) return goal;
     const it = concrete(goal);
     if (it.do === 'walk') return Array.isArray(it.to) ? null : waypoint(it.to);
+    if (it.do === 'grab' || it.do === 'remove') {
+      const p = aim(it).mesh.position;
+      return crane.has ? null : { at: [p.x, p.y + 1.7, p.z], ring: null };
+    }
     if (AIMED.includes(it.do)) return waypoint('model:' + it.model);
-    if (it.do === 'place' && crane.has) return waypoint(it.on === 'shelf' ? 'berth' : 'tray');
+    if (it.do === 'place' && crane.has) {
+      return waypoint(it.on === 'shelf' ? 'berth' : it.tray ? 'tray1' : 'tray');
+    }
     return null;
   }
   if (Array.isArray(goal)) return { at: goal, ring: null };
@@ -174,11 +195,13 @@ export function waypoint(goal) {
     return m.place === 'crane' ? null : { at: [p.x, p.y + 1.7, p.z], ring: null };
   }
   if (goal === 'berth') {
-    return crane.has ? { at: [Math.max(crane.has.berth, PANTRY_L), 2, -3], ring: null } : null;
+    return crane.has ? { at: [Math.max(crane.has.berth, pantryL()), 2, -3], ring: null } : null;
   }
-  if (goal === 'tray') {
+  if (goal === 'tray' || goal === 'tray1') {
+    const n = goal === 'tray' ? 0 : 1;
     const m = crane.has;
-    const x = m ? trayGoal(m) : packed.length ? packed[packed.length - 1].mesh.position.x : TRAY_R;
+    const last = packedOn(n)[packedOn(n).length - 1];
+    const x = m ? trayGoal(m, n) : last ? last.mesh.position.x : TRAYS[n].R;
     return { at: [x, 2.3, -3], ring: null };
   }
   const s = spot(goal);

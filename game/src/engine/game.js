@@ -3,7 +3,7 @@
 
 import { THREE, G, P, V3, scene, signs, sfx, say, burst, later, listen, emit } from './kit.js';
 import { clearClock, clearParticles } from './kit.js';
-import { solids } from './world.js';
+import { solids, layRoom, TRAYS } from './world.js';
 import { player, addSpot, dropLevelSpots, spotPrompt, resetPlayer } from './player.js';
 import {
   instances,
@@ -15,7 +15,8 @@ import {
   setSize,
   status,
 } from './models.js';
-import { packed, used, free, need, hasRoom, ledger, resetTray, gaugeExtra } from './tray.js';
+import { packed, packedOn, used, free, need, hasRoom, ledger } from './tray.js';
+import { resetTrays, gaugeExtra } from './tray.js';
 import { installed, resetBay, bayRules } from './bay.js';
 import { crane, craneRules, resetCrane, leaveCrane, cranePrompt } from './crane.js';
 import * as desk from './orders.js';
@@ -34,12 +35,13 @@ const DEFAULTS = {
   counters: false, // HUD: served, timed out, longest wait
   tickets: false, // HUD: one ticket per parked order
   lift: false, // the crane may lift a deployed model out of the tray; bool or (model) => bool
-  copies: 1, // how many instances one model may have
+  copies: 1, // how many instances one model may have; number or (id) => number
+  remove: null, // (instance) => bool: "Remove" is offered over it, though it is refused until replaced
+  hangUp: 0, // seconds a caller waits for its answer before it hangs up; 0 means for ever
   wideCrane: false, // the crane view always shows the whole crane line; 'tray': the whole tray
 };
 
 const run = { level: null, i: 0, next: null, over: false, time: 0, watch: null, fromMode: 'walk' };
-const fixedSolids = solids.length;
 const stage = new THREE.Group();
 scene.add(stage);
 
@@ -84,11 +86,13 @@ export const game = {
   },
   status, // (model) => 'ON SHELF' | 'LOADING' | 'AWAKE' | 'ASLEEP'
   oldest, // () => the awake model asked for longest ago, or null
-  packed, // the models in the tray, left to right
-  used,
-  free,
+  packed, // the models on GPU 0, left to right
+  packedOn, // (tray) => the models on that one
+  trays: TRAYS, // { n, X, L, R } of each: number, centre, west and east end
+  used, // (tray = 0) => GB in use there
+  free, // (tray = 0)
   need, // (model) => GB the ledger must find for it to be awake in the tray
-  hasRoom, // (model) => whether it has them
+  hasRoom, // (model, tray) => whether it has them
   installed, // (engine name) => bool
   carrying: () => (G.carry ? G.carry.name : null), // the crate in the player's arms
   parked: desk.parkedFor, // (id?) => orders in the waiting room
@@ -110,8 +114,9 @@ export const game = {
   watch, // (order) => the camera follows it until it is served, parked or gone
   show, // (object, seconds, [x, y, z]) => the camera looks at it from there; the player waits
   leaveCrane,
-  setSize: (id, full, kept) => setSize(model(id), full, kept),
-  setFits: (fn) => (ledger.fits = fn), // replace the fitting rule: (model, freeGB) => bool
+  // The first argument is a model's letter or one instance.
+  setSize: (m, full, kept) => setSize(typeof m === 'string' ? model(m) : m, full, kept),
+  setFits: (fn) => (ledger.fits = fn), // replace the fitting rule: (model, freeGB, tray) => bool
   fumble(text) {
     G.bonks++;
     sfx.bad();
@@ -128,6 +133,7 @@ export const clock = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)
 // ---------- Loading a shift ----------
 export function reset(level) {
   G.run++;
+  layRoom(level.trays || 1);
   clearClock();
   clearParticles();
   Object.assign(G, { carry: null, bonks: 0, focusObj: null, focusFrom: null, yaw: 0, camShake: 0 });
@@ -138,7 +144,6 @@ export function reset(level) {
   camOpts.span = null;
   ledger.fits = null;
   bayRules.reject = level.rejectEngine ? (name) => level.rejectEngine(name, game) : null;
-  solids.length = fixedSolids;
   dropLevelSpots();
   stage.traverse((o) => {
     const i = signs.indexOf(o);
@@ -150,7 +155,7 @@ export function reset(level) {
   resetBay(level.engines || []);
   resetCrane(); // before the models: it may still hold one
   resetModels(level.cast);
-  resetTray(instances.filter((m) => m.place === 'tray'));
+  resetTrays(instances.filter((m) => m.place === 'tray'));
   desk.resetOrders();
   hud.closeCards();
 }
@@ -159,9 +164,11 @@ function applySettings() {
   desk.rules.byHand = s.handRouting;
   desk.rules.patience = s.patience;
   desk.rules.serveTime = s.serveTime;
+  desk.rules.hangUp = s.hangUp;
   boardOpts.clocks = s.clocks;
   camOpts.wide = s.wideCrane;
   craneRules.lift = s.lift;
+  craneRules.remove = s.remove;
   modelRules.copies = s.copies;
 }
 

@@ -1,10 +1,11 @@
 // Overhead crane: the deploy, sleep and wake commands. A trolley with momentum, a load that swings,
 // and two kinds of job: carry a copy of a blueprint into the tray (deploy), and pat a model that is in
-// the tray (sleep, or wake). Lifting a model out of the tray is off unless a level allows it.
+// the tray (sleep, or wake). An instance that another one has replaced is taken out (remove). Lifting a model out of the tray is off unless a level allows it.
 
 import { THREE, G, P, lin, clamp, scene, glow, add, box, cyl, ball, sign, plate } from './kit.js';
 import { say, sfx, burst, anim, emit } from './kit.js';
-import { GB, TZ, TRAY_X, TRAY_L, TRAY_R, PANTRY_L, WATER, CON } from './world.js';
+import { RX, GB, TZ, TRAYS, TRAY_L, WATER, WING, CON } from './world.js';
+import { room, wing, trayAt, pantryL, onLayout } from './world.js';
 import { instances, blueprints, available, lift, dissolve } from './models.js';
 import { lengthOf, floatY, shelfY, fallAsleep, wakeUp, load, bumpAwake } from './models.js';
 import { put, take, check, landing, over, free, need, hasRoom, gb, ghost } from './tray.js';
@@ -17,13 +18,17 @@ const PIV_Y = 6.38; // where the rope leaves the trolley
 const ROPE_IDLE = 1.3;
 const ROPE_CARRY = 2.5;
 export const CRANE_MIN = TRAY_L - 0.2;
-export const CRANE_MAX = 13.8;
-const HOME = 0.2;
+export const craneMax = () => 13.8 + room.shift;
+export const home = () => (room.trays > 1 ? pantryL() - 1 : 0.2); // out of the way of the gauge boards
 box(27.4, 0.36, 0.5, P.sun, 1.4, 6.9, TZ, null, 0.1);
 box(27.4, 0.1, 0.56, P.navy, 1.4, 6.7, TZ, null, 0.04);
-for (const x of [-11.6, -2.5, 6, 14.4]) {
-  cyl(0.09, 4, P.navy, x, 9, TZ);
-  box(0.6, 0.5, 0.7, P.navy, x, 7.05, TZ, null, 0.1);
+// Longer than the gap by a little, so that no joint shows.
+box(WING + 1, 0.36, 0.5, P.sun, 14.6 + WING / 2, 6.9, TZ, wing, 0.1);
+box(WING + 1, 0.1, 0.56, P.navy, 14.6 + WING / 2, 6.7, TZ, wing, 0.04);
+for (const x of [-11.6, -2.5, 6, 14.4, 14.4 + WING]) {
+  const parent = x > RX ? wing : null;
+  cyl(0.09, 4, P.navy, x, 9, TZ, parent);
+  box(0.6, 0.5, 0.7, P.navy, x, 7.05, TZ, parent, 0.1);
 }
 const trolley = new THREE.Group();
 scene.add(trolley);
@@ -52,25 +57,28 @@ for (const s of [-1, 1]) {
 }
 
 // ---------- Console ----------
-box(1.55, 1, 0.95, P.navy, CON.x, 0.5, CON.z, null, 0.12);
-box(1.45, 0.14, 0.9, P.tin, CON.x, 1.06, CON.z, null, 0.05).rotation.x = 0.3;
+const stand = new THREE.Group();
+scene.add(stand);
+onLayout(() => stand.position.copy(CON));
+box(1.55, 1, 0.95, P.navy, 0, 0.5, 0, stand, 0.12);
+box(1.45, 0.14, 0.9, P.tin, 0, 1.06, 0, stand, 0.05).rotation.x = 0.3;
 const levers = [];
 for (const dx of [-0.4, 0.4]) {
   const lever = new THREE.Group();
-  lever.position.set(CON.x + dx, 1.1, CON.z + 0.05);
-  scene.add(lever);
+  lever.position.set(dx, 1.1, 0.05);
+  stand.add(lever);
   cyl(0.04, 0.42, P.steel, 0, 0.2, 0, lever);
   ball(0.11, P.coral, 0, 0.44, 0, lever);
   levers.push(lever);
 }
-add(new THREE.SphereGeometry(0.09, 12, 8), glow(P.mint, 0.9), CON.x, 1.2, CON.z - 0.25).castShadow =
+add(new THREE.SphereGeometry(0.09, 12, 8), glow(P.mint, 0.9), 0, 1.2, -0.25, stand).castShadow =
   false;
-sign(1.2, 0.42, plate('Crane'), CON.x, 0.5, CON.z + 0.485);
+sign(1.2, 0.42, plate('Crane'), 0, 0.5, 0.485, 0, stand);
 
 // ---------- State ----------
 // x: trolley position, v: its speed, th/om: swing angle and rate, rope: hoist length.
 export const crane = {
-  x: HOME,
+  x: home(),
   v: 0,
   th: 0,
   om: 0,
@@ -92,10 +100,13 @@ let held = null; // { m, then }: the claw stays with this model; `then` runs onc
 let patting = false; // claw shut
 let toldDrain = false; // the foreman explains draining once per shift
 
-export const craneRules = { lift: false }; // bool or (model) => bool: may it leave the tray?
+export const craneRules = {
+  lift: false, // bool or (model) => bool: may it leave the tray, to be put down elsewhere?
+  remove: null, // (instance) => bool: which ones the button offers to remove before they are replaced
+};
 
 export function resetCrane() {
-  Object.assign(crane, { x: HOME, v: 0, th: 0, om: 0, rope: ROPE_IDLE, has: null, busy: false });
+  Object.assign(crane, { x: home(), v: 0, th: 0, om: 0, rope: ROPE_IDLE, has: null, busy: false });
   Object.assign(crane, { pilot: null, servo: false, haste: 1 });
   held = null;
   patting = false;
@@ -112,10 +123,8 @@ export function leaveCrane() {
   G.mode = 'walk';
   emit('craneLeft');
 }
-addSpot({
+const consoleSpot = {
   name: 'console',
-  x: CON.x,
-  z: CON.z + 1.45,
   r: 1.4,
   label: () => 'Use crane',
   can: () => !crane.pilot,
@@ -125,8 +134,11 @@ addSpot({
       say('Your hands are full. That crate goes in the engine bay first.');
     } else enterCrane();
   },
-  mark: [CON.x, 2.3, CON.z],
-});
+};
+addSpot(consoleSpot);
+onLayout(() =>
+  Object.assign(consoleSpot, { x: CON.x, z: CON.z + 1.45, mark: [CON.x, 2.3, CON.z] }),
+);
 
 // Steers the trolley to x without overshooting. Returns the stick value, -1 to 1.
 export function steer(x) {
@@ -169,8 +181,8 @@ export function stepCrane(input, dt) {
   const v0 = crane.v;
   crane.v += a * dt;
   crane.x += crane.v * dt;
-  if (crane.x < CRANE_MIN || crane.x > CRANE_MAX) {
-    crane.x = clamp(crane.x, CRANE_MIN, CRANE_MAX);
+  if (crane.x < CRANE_MIN || crane.x > craneMax()) {
+    crane.x = clamp(crane.x, CRANE_MIN, craneMax());
     if (Math.abs(v0) > 1.5) {
       sfx.clang();
       G.camShake = 0.25;
@@ -227,7 +239,7 @@ function drawGhost() {
   const inTray = over(x, len);
   const good = inTray ? installed(m.engine) && check(m, x) === 'ok' : overBerth(m, x);
   ghost.scale.x = len;
-  ghost.position.set(x, inTray ? WATER + 0.03 : x > PANTRY_L ? 0.95 : 0.04, TZ);
+  ghost.position.set(x, inTray ? WATER + 0.03 : x > pantryL() ? 0.95 : 0.04, TZ);
   ghost.material.color.copy(lin(good ? P.mint : P.coral));
 }
 
@@ -263,7 +275,7 @@ function nope(text) {
 }
 
 // Before a model stops serving it finishes the orders it has in hand, and the desk refuses new ones.
-function drain(m, then) {
+function drain(m, then, why) {
   if (!m.awake || !inHand(m).length) {
     then();
     return;
@@ -273,7 +285,8 @@ function drain(m, then) {
   if (!toldDrain) {
     toldDrain = true;
     say(
-      `${m.id} finishes what it is answering first, then it sleeps. A new order for it gets a 503 meanwhile.`,
+      why ||
+        `${m.id} finishes what it is answering first, then it sleeps. A new order for it gets a 503 meanwhile.`,
     );
   }
   emit('draining', { model: m.id, instance: m });
@@ -341,7 +354,7 @@ function pat() {
       wakeUp(m, crane.servo);
       up();
     } else {
-      bumpAwake(m, free(), () => noRoomToWake(m), up);
+      bumpAwake(m, free(m.tray), () => noRoomToWake(m), up);
     }
   });
 }
@@ -350,9 +363,10 @@ function noRoomToWake(m) {
   sfx.clang();
   G.camShake = 0.45;
   burst(14, m.mesh.position.x + lengthOf(m) / 2, 1.8, TZ, P.sun, 4, 3, 0.6);
-  const short = gb(need(m) - free());
+  const left = free(m.tray);
+  const short = gb(need(m) - left);
   say(
-    `No room to wake. ${m.id} needs ${gb(need(m))} GB more, ${gb(free())} GB free: ${short} short.`,
+    `No room to wake. ${m.id} needs ${gb(need(m))} GB more, ${gb(left)} GB free: ${short} short.`,
   );
   emit('bonk', { model: m.id, instance: m, reason: 'wake' });
 }
@@ -366,7 +380,7 @@ function bounce(m, reason, text) {
   hoist(ROPE_CARRY + drop, 0.3, () => {
     sfx.clang();
     G.camShake = 0.45;
-    const side = reason === 'rim' && x > TRAY_X ? 1 : -1;
+    const side = reason === 'rim' && x > TRAYS[trayAt(x)].X ? 1 : -1;
     crane.om -= side * 1.2;
     burst(14, x + (side * lengthOf(m)) / 2, 2, TZ, P.sun, 4, 3, 0.6);
     if (reason === 'engine') buzz();
@@ -394,7 +408,7 @@ function lower() {
     bounce(
       m,
       'full',
-      `No room. Model ${m.id} needs ${gb(need(m))} GB, and ${gb(free())} GB is free.`,
+      `No room. Model ${m.id} needs ${gb(need(m))} GB, and ${gb(free(trayAt(x)))} GB is free.`,
     );
     return;
   }
@@ -403,13 +417,14 @@ function lower() {
     bounce(m, verdict, `Clang. ${hit}. Move over the free stretch until the outline turns green.`);
     return;
   }
+  const n = trayAt(x);
   crane.busy = true;
   hoist(PIV_Y - floatY(m) - grip(m), 1.1, () => {
-    const span = landing(m) || [x, x];
+    const span = landing(m, n) || [x, x];
     const at = clamp(loadX(), span[0], span[1]);
     release(m, at, floatY(m));
     m.place = 'tray';
-    put(m);
+    put(m, n);
     sfx.splash();
     burst(34, at, WATER + 0.1, TZ, '#d7ecff', 5, 5, 0.9);
     burst(14, at, WATER + 0.1, TZ, P.white, 3, 6, 0.9);
@@ -450,6 +465,57 @@ function release(m, x, y) {
   crane.has = null;
 }
 
+// Out of the tray and gone: only for an instance whose model is served by another one now. It finishes
+// what it has in hand first. It is not put to sleep, and nothing goes back to the shelf.
+function remove() {
+  const m = under();
+  crane.busy = patting = true;
+  held = { m, then: null };
+  hoist(PIV_Y - m.mesh.position.y - grip(m), 0.9, () => {
+    if (!m.replaced) {
+      keep(m);
+      return;
+    }
+    const why = `The old ${m.id} finishes what it has in hand, then it goes. New orders already go to the other one.`;
+    drain(m, () => unload(m), why);
+  });
+}
+function unload(m) {
+  held = null;
+  patting = false;
+  take(m);
+  crane.has = m;
+  m.place = 'crane';
+  m.epoch++;
+  m.awake = m.draining = false;
+  m.mood = 'hooked';
+  m.thrash = 0.3;
+  sfx.splash();
+  burst(18, m.mesh.position.x, WATER + 0.1, TZ, '#d7ecff', 4, 4, 0.8);
+  claw.attach(m.mesh);
+  hoist(ROPE_CARRY, 0.9, () => {
+    scene.attach(m.mesh);
+    crane.has = null;
+    dissolve(m);
+    sfx.pick();
+    burst(20, m.mesh.position.x, m.mesh.position.y, TZ, P.white, 3, 1.5, 0.7);
+    hoist(ROPE_IDLE, 0.5, () => (crane.busy = false));
+    emit('removed', { model: m.id, instance: m });
+  });
+}
+// It still carries its model's traffic: the claw lets go.
+function keep(m) {
+  G.bonks++;
+  sfx.clang();
+  G.camShake = 0.3;
+  burst(14, m.mesh.position.x, WATER + 0.7 * m.mesh.girth, TZ, P.sun, 4, 3, 0.6);
+  say(`Not that one: ${m.id}'s orders still go to it. No request may be dropped.`);
+  held = null;
+  patting = false;
+  hoist(ROPE_IDLE, 0.6, () => (crane.busy = false));
+  emit('bonk', { model: m.id, instance: m, reason: 'traffic' });
+}
+
 const mayLift = (m) =>
   typeof craneRules.lift === 'function' ? !!craneRules.lift(m) : craneRules.lift;
 // What the action button does while driving: { label, act, wait }, or null when it does nothing.
@@ -461,12 +527,14 @@ export function cranePrompt() {
     if (!u) return { label: 'Grab', act: grab, wait };
     if (u.blueprint) return available(u.id) ? { label: 'Grab', act: grab, wait } : null;
     if (u.rising) return null;
+    const going = u.replaced || (craneRules.remove && craneRules.remove(u));
+    if (going) return { label: 'Remove', act: remove, wait };
     if (mayLift(u)) return { label: 'Lift', act: grab, wait };
     return { label: u.awake ? 'Sleep' : 'Wake', act: pat, wait };
   }
   const x = loadX();
-  if (over(x, lengthOf(m)) && x < PANTRY_L) return { label: 'Lower', act: lower, wait };
-  if (x > PANTRY_L - 0.5) return { label: 'Set down', act: setDown, wait };
+  if (over(x, lengthOf(m))) return { label: 'Lower', act: lower, wait };
+  if (x > pantryL() - 0.5) return { label: 'Set down', act: setDown, wait };
   return { label: 'Lower', act: () => nope('That is the floor. Bring it over the tray.'), wait };
 }
 // The same act, for whoever holds the levers (the player, the demo or a pilot).
@@ -476,7 +544,7 @@ export function craneAct() {
 }
 // Where to hang a model to lower it into the tray: the middle of the span that fits, or the middle
 // of the free stretch when it does not fit.
-export function trayGoal(m) {
-  const span = landing(m);
-  return span ? (span[0] + span[1]) / 2 : TRAY_R - (free() * GB) / 2;
+export function trayGoal(m, n = 0) {
+  const span = landing(m, n);
+  return span ? (span[0] + span[1]) / 2 : TRAYS[n].R - (free(n) * GB) / 2;
 }

@@ -2,14 +2,14 @@
 // shoulder of whatever is being watched in a 'cine' moment, and a slow drift on the title card.
 
 import { G, V3, clamp, cam } from './kit.js';
-import { RX, RN, RS, TZ, TRAY_L, TRAY_R, southWall } from './world.js';
+import { RX, RN, RS, TZ, TRAYS, room, eastX, southWall } from './world.js';
 import { player } from './player.js';
-import { crane, loadX, CRANE_MAX } from './crane.js';
+import { crane, loadX, craneMax } from './crane.js';
 import { lengthOf } from './models.js';
 
 // Third person: G.yaw turns it, these tilt and zoom. follow: stay behind the player as he walks.
 export const view = { pitch: 0.5, dist: 12, follow: false };
-// wide: the crane view always shows the whole crane line, or, with 'tray', the whole tray.
+// wide: the crane view always shows the whole crane line, or, with 'tray', every tray.
 // span: [x0, x1] or null: on foot, stand back and show this stretch of it, desk included.
 export const camOpts = { wide: false, span: null };
 const pos = V3(0, 10, 16);
@@ -67,8 +67,9 @@ export function aimCamera(dt, goalX) {
   else chase.walking = false;
   if (G.mode === 'title') {
     const a = G.T * 0.13;
-    wantPos.set(-1 + Math.sin(a) * 8, 9.5, 17 + Math.cos(a) * 2);
-    wantAt.set(-0.5, 1.8, -2.5);
+    const mid = room.shift / 2;
+    wantPos.set(mid - 1 + Math.sin(a) * 8, 9.5, 17 + Math.cos(a) * 2);
+    wantAt.set(mid - 0.5, 1.8, -2.5);
   } else if (G.mode === 'crane') {
     // Keep the load and where it is going in the picture, however far apart they are.
     const x = loadX();
@@ -76,11 +77,11 @@ export function aimCamera(dt, goalX) {
     let lo = x - half;
     let hi = x + half;
     if (camOpts.wide === 'tray') {
-      lo = Math.min(lo, TRAY_L);
-      hi = Math.max(hi, TRAY_R);
+      lo = Math.min(lo, TRAYS[0].L);
+      hi = Math.max(hi, TRAYS[room.trays - 1].R);
     } else if (camOpts.wide) {
-      lo = TRAY_L;
-      hi = CRANE_MAX;
+      lo = TRAYS[0].L;
+      hi = craneMax();
     } else if (goalX !== null) {
       lo = Math.min(lo, goalX - half);
       hi = Math.max(hi, goalX + half);
@@ -111,7 +112,7 @@ export function aimCamera(dt, goalX) {
     const flat = Math.cos(view.pitch) * dist;
     wantAt.set(p.x - Math.sin(G.yaw), 1.3, p.z - Math.cos(G.yaw));
     wantPos.set(
-      clamp(wantAt.x + Math.sin(G.yaw) * flat, -RX + 0.6, RX - 0.6),
+      clamp(wantAt.x + Math.sin(G.yaw) * flat, -RX + 0.6, eastX() - 0.6),
       1.3 + Math.sin(view.pitch) * dist,
       Math.max(RN + 0.6, wantAt.z + Math.cos(G.yaw) * flat),
     );
