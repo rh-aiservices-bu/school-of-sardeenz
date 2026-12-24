@@ -16,15 +16,22 @@ game/
 ├── index.html, style.css
 ├── src/
 │   ├── main.js      # entry point and frame loop
-│   ├── engine/      # room, crane, tray, orders, bot, camera, HUD: nothing about any one shift
-│   └── levels/      # index.js (registry) and one file per shift
+│   ├── engine/      # nothing about any one shift
+│   │                #   game, kit, world, actors, models, player, input, camera, hud, save
+│   │                #   tray, bay, crane, orders, board, paths, bot
+│   │                #   autopilot, elastic: systems a shift can bring
+│   └── levels/      # index.js (registry), shift1.js to shift6.js, rush.js (Shifts 4 and 5)
 ├── tests/
 │   ├── playthrough.mjs  # the runner
 │   ├── harness.mjs      # browser, demo run, keyboard player
-│   ├── engine.mjs       # parking, 503s, sizes, crane hooks: checked apart from any shift
-│   └── shifts/          # one test per built shift
+│   ├── engine.mjs       # the engine, checked apart from any shift (see below)
+│   └── shifts/          # shift1.mjs to shift6.mjs, one test per shift
 └── docs/DESIGN.md, docs/ENGINE.md
 ```
+
+`tests/engine.mjs` covers parking, one bell per model, release together, `503`, draining, the clocks,
+sizes that change, the crane's hooks, the HUD and title card on small screens, the way out of a
+shift, and that an abandoned shift leaves nothing behind for the next.
 
 To write or change a shift, work from [`docs/ENGINE.md`](docs/ENGINE.md): the level's shape, every
 event and action, the demo and the test. The engine must stay free of shift-specific code.
@@ -32,13 +39,12 @@ event and action, the demo and the test. The engine must stay free of shift-spec
 ## Rules
 
 - **Accuracy first.** A level may only show behaviour the repo's docs describe
-  (`docs/how-it-works/`, `docs/usage/`). If you simplify, say so in the level's "Simplified" list in
+  (`docs/how-it-works/`, `docs/usage/`, `docs/architecture/components/`). If you simplify, say so in the level's "Simplified" list in
   `docs/DESIGN.md`. Never invent a Sardeenz feature for the sake of gameplay.
 - **Vocabulary** comes from `docs/how-it-works/glossary.md`: tray, pantry shelf, crane, dispatch
   desk, departures board, waiting room, foreman, inspector. Engines are "runners".
 - **No floating labels.** Text in the scene is painted on a surface with `sign()`. The HUD is the
-  quest list, the foreman's line, counters, tickets for parked orders, one action button and the
-  small "Step back" button at the crane.
+  quest list, the foreman's line, counters, tickets, the action and step-back buttons, sound and menu.
 - **Colours come from `P` in `src/engine/kit.js`.** Coral is inference traffic, yellow is control,
   mint is "ok". Do not add a colour without a meaning.
 - **No dead ends.** A mistake costs time, makes noise and is counted as a fumble. It never blocks
@@ -57,6 +63,7 @@ event and action, the demo and the test. The engine must stay free of shift-spec
 ```bash
 node game/tests/playthrough.mjs --shots /tmp/shots             # everything
 node game/tests/playthrough.mjs --shift 2 --shots /tmp/shots   # one shift
+node game/tests/playthrough.mjs --engine                       # only the engine's checks
 ```
 
 - Every shift needs both runs in the test: the demo bot, and a keyboard run that makes the shift's

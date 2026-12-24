@@ -8,14 +8,19 @@ general hook to it, never a special case for one shift.
 Read [`DESIGN.md`](DESIGN.md) for what each shift must teach, and [`../AGENTS.md`](../AGENTS.md)
 for the rules.
 
-## Adding a shift
+## Adding or changing a shift
 
-1. Replace the stub `src/levels/shiftN.js`. A level without `steps` is shown as "Not built yet";
-   adding `steps` is what makes it playable. `src/levels/index.js` already imports all six, so you
-   do not need to touch it.
-2. Write `tests/shifts/shiftN.mjs`. The runner finds it by its name.
-3. One existing check changes when Shift 3 is built: `tests/shifts/shift2.mjs` expects no "Next"
-   button. Update that line.
+All six shifts are built. To change one, edit `src/levels/shiftN.js` and `tests/shifts/shiftN.mjs`.
+Shifts 4 and 5 share `src/levels/rush.js`, so a change there changes both, and both tests count its
+46 orders.
+
+To add a seventh:
+
+1. Write `src/levels/shift7.js`. A level without `steps` is shown as "Not built yet".
+2. In `src/levels/index.js`, import it and add it to `LEVELS`.
+3. Write `tests/shifts/shift7.mjs`. The runner finds it by its name.
+4. In `tests/engine.mjs`, add 7 to the shifts whose title card must fit the screen.
+5. Add its section, with its "Simplified" list, to [`DESIGN.md`](DESIGN.md).
 
 ## The shape of a level
 
@@ -60,6 +65,7 @@ declared size come from `CAST` in `src/engine/models.js` (B 12, C 8, D 8, E 4, P
 | Setting       | Default | Meaning                                                                       |
 | ------------- | ------- | ----------------------------------------------------------------------------- |
 | `handRouting` | `false` | The player pulls the desk lever for every order; no desk hand                 |
+| `followLever` | `true`  | With `handRouting`: the camera follows each order the player sends            |
 | `patience`    | `0`     | Seconds a parked order waits before it leaves as a `503`. 0 means for ever    |
 | `serveTime`   | `2.1`   | Seconds a model works on one order, or `(model) => seconds`                   |
 | `clocks`      | `false` | The board marks the awake model that was asked for longest ago                |
@@ -68,7 +74,9 @@ declared size come from `CAST` in `src/engine/models.js` (B 12, C 8, D 8, E 4, P
 | `wideCrane`   | `false` | The crane view always shows the whole crane line. Use it when there is no one |
 |               |         | place to go next                                                              |
 
-`patience` is read when an order arrives, so changing it affects later orders only.
+`patience` is read when an order arrives, so changing it affects later orders only. Changing
+`handRouting` during a shift does not hide or show the desk hand: set `deskHand.visible` (from
+`src/engine/player.js`) as Shift 6 does.
 
 ## Steps
 
@@ -98,45 +106,58 @@ as an order being served. A step whose `done` already holds is skipped at once, 
 
 Read:
 
-| Name                                                 | Gives                                                                                                                                                                              |
-| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `model(id)`                                          | A model: `id`, `kind`, `engine`, `gb` (declared), `size` (now), `place` (`shelf`, `crane`, `tray`), `awake`, `isNew`, `lastAsked`, `working` (orders in hand), `berth` (x), `mesh` |
-| `models`                                             | The cast, B to P                                                                                                                                                                   |
-| `status(model)`                                      | `'NEW'`, `'ASLEEP'` or `'AWAKE'`                                                                                                                                                   |
-| `oldest()`                                           | The awake model asked for longest ago (never asked counts as oldest), or `null`                                                                                                    |
-| `packed`, `used()`, `free()`, `hasRoom(model)`       | The tray, left to right, and its ledger in GB                                                                                                                                      |
-| `installed(name)`                                    | Whether an engine is in the bay                                                                                                                                                    |
-| `carrying()`                                         | Name of the crate in the player's arms, or `null`                                                                                                                                  |
-| `crane.has`, `crane.busy`                            | The model on the crane or `null`; whether it is hoisting                                                                                                                           |
-| `tally`                                              | `{ served, timedOut, parked, longestWait }`                                                                                                                                        |
-| `parked(id?)`, `orders`, `ordersLeft()`              | Orders in the waiting room; all live orders; live plus still to come                                                                                                               |
-| `time`, `clock()`, `fumbles`, `step`, `mode`, `auto` | Seconds since the start, the same as `m:ss`, the count, the step's index, `walk`/`crane`/`cine`/`done`, whether the demo is playing                                                |
+| Name                                                 | Gives                                                                                                                                                                                          |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `model(id)`                                          | A model: `id`, `kind`, `engine`, `gb` (declared), `size` (now), `place` (`shelf`, `crane`, `tray`), `awake`, `isNew`, `lastAsked`, `working` (orders in hand), `draining`, `berth` (x), `mesh` |
+| `models`                                             | The cast, B to P                                                                                                                                                                               |
+| `status(model)`                                      | `'NEW'`, `'ASLEEP'` or `'AWAKE'`                                                                                                                                                               |
+| `oldest()`                                           | The awake model asked for longest ago (never asked counts as oldest), or `null`                                                                                                                |
+| `packed`, `used()`, `free()`, `hasRoom(model)`       | The tray, left to right, and its ledger in GB                                                                                                                                                  |
+| `installed(name)`                                    | Whether an engine is in the bay                                                                                                                                                                |
+| `carrying()`                                         | Name of the crate in the player's arms, or `null`                                                                                                                                              |
+| `crane.has`, `crane.busy`, `crane.x`                 | The model on the crane or `null`; whether it is hoisting or waiting for a drain; the trolley                                                                                                   |
+| `tally`                                              | `{ served, timedOut, parked, longestWait }`; `timedOut` counts every `503`, refused orders too                                                                                                 |
+| `parked(id?)`, `orders`, `ordersLeft()`              | Orders in the waiting room; all live orders, including one leaving as a `503`; live plus still to come                                                                                         |
+| `time`, `clock()`, `fumbles`, `step`, `mode`, `auto` | Seconds since the start, the same as `m:ss`, the count, the step's index, `walk`/`crane`/`cine`/`done`, whether the demo is playing                                                            |
+| `settings`                                           | The shift's settings, as above                                                                                                                                                                 |
+| `framing`                                            | `[x0, x1]` or `null`. Set it, and while the player is on foot the camera stands back to show that stretch of the crane line                                                                    |
+| `stage`, `THREE`, `P`, `V3`                          | The group for the level's own props; three.js; the palette; a `Vector3` maker                                                                                                                  |
 
 `tally.longestWait` is the longest time an order spent parked, including those that gave up.
 
 Do:
 
-| Name                                          | Does                                                                                              |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `say(text)`                                   | The foreman speaks. The last line wins, so a handler replaces the engine's own line               |
-| `sendOrder(id)`                               | An order comes in on the belt now. Returns the order                                              |
-| `schedule([{ t, model }])`                    | Orders to come, `t` seconds from now                                                              |
-| `watch(order)`                                | The camera follows an order until it is served, parked or gone; the player waits meanwhile        |
-| `leaveCrane()`                                | Takes the player off the console                                                                  |
-| `setSize(id, gb)`                             | Changes a model's size: the ledger at once, the fish smoothly. Declared `gb` stays                |
-| `setFits((model, free) => bool)`              | Replaces the fitting rule (default: size is at most free)                                         |
-| `gauge.text = '…'`                            | Replaces the "N GB free" note on the gauge board; `''` restores it                                |
-| `fumble(text)`                                | Counts a fumble with a buzz and a line. For a level's own mistakes; the engine counts its own     |
-| `later(seconds, fn)`                          | A timer on the game clock, dropped if the shift restarts. Never use `setTimeout`                  |
-| `emit(type, data)`                            | Your own event: it reaches `on` handlers and `doneOn` like the engine's                           |
-| `finish()`                                    | Ends the shift                                                                                    |
-| `sfx.ok()`, `.bad()`, `.ding()`, …            | Sounds; the list is in `src/engine/kit.js`                                                        |
-| `data`                                        | An empty object for the level's own state. Reset on every start: keep nothing in module variables |
-| `save.get(key, fallback)`, `.set(key, value)` | Survives between shifts, and between visits when the browser allows storage                       |
+| Name                                          | Does                                                                                                                              |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `say(text)`                                   | The foreman speaks. The last line wins, so a handler replaces the engine's own line                                               |
+| `sendOrder(id)`                               | An order comes in on the belt now. Returns the order                                                                              |
+| `schedule([{ t, model }])`                    | Orders to come, `t` seconds from now                                                                                              |
+| `watch(order)`                                | The camera follows an order until it is served, parked, refused or timed out; the player waits                                    |
+| `show(object, seconds, from)`                 | The camera looks at a scene object for that long; the player waits. `from` is optional: `[x, y, z]` from the object to the camera |
+| `leaveCrane()`                                | Takes the player off the console                                                                                                  |
+| `setSize(id, gb)`                             | Changes a model's size: the ledger at once, the fish smoothly. Declared `gb` stays                                                |
+| `setFits((model, free) => bool)`              | Replaces the fitting rule (default: size is at most free)                                                                         |
+| `gauge.text = '…'`                            | Replaces the "N GB free" note on the gauge board; `''` restores it                                                                |
+| `fumble(text)`                                | Counts a fumble with a buzz and a line. For a level's own mistakes; the engine counts its own                                     |
+| `later(seconds, fn)`                          | A timer on the game clock, dropped if the shift restarts. Never use `setTimeout`                                                  |
+| `emit(type, data)`                            | Your own event: it reaches `on` handlers and `doneOn` like the engine's                                                           |
+| `finish()`                                    | Ends the shift                                                                                                                    |
+| `sfx.ok()`, `.bad()`, `.ding()`, `.whistle()` | Sounds; the full list is in `src/engine/kit.js`                                                                                   |
+| `data`                                        | An empty object for the level's own state. Reset on every start: keep nothing in module variables                                 |
+| `save.get(key, fallback)`, `.set(key, value)` | Survives between shifts, and between visits when the browser allows storage                                                       |
+| `addSolid(…)`, `addSpot(…)`                   | An obstacle; a place with a button. See "Props, spots and obstacles"                                                              |
 
 The engine saves two things when a **player** finishes (not the demo): `done:<id>` = `true` and
 `tally:<id>` = `{ served, timedOut, parked, longestWait, time, fumbles }`. Shift 5 reads
 `game.save.get('tally:4', null)` and must cope with `null`.
+
+`src/engine/kit.js` also exports `plural(n, word)`, which returns `word`, or `word` with an `s` when
+`n` is not 1: `plural(game.fumbles, 'fumble')`.
+
+### Small screens
+
+On phones the foreman's line shows two lines at a time and pages longer text, and only the current
+quest line shows. Keep both short.
 
 ### Props, spots and obstacles
 
@@ -183,34 +204,40 @@ The room (`src/engine/world.js` has the constants; x grows east, z grows south t
 
 Every event is `{ type, …fields }`.
 
-| Event             | Fields                     | When                                                              |
-| ----------------- | -------------------------- | ----------------------------------------------------------------- |
-| `cratePicked`     | `engine`                   | The player takes a crate                                          |
-| `engineInstalled` | `engine`                   | A crate has landed in a slot                                      |
-| `engineRejected`  | `engine`                   | `rejectEngine` refused it (a fumble)                              |
-| `craneEntered`    |                            | At the console                                                    |
-| `craneLeft`       |                            | Stepped back                                                      |
-| `grabbed`         | `model`, `from`            | Lifted; `from` is `'shelf'` or `'tray'`                           |
-| `slept`           | `model`                    | Lifted out of the tray: its memory is free from this moment       |
-| `placedInTray`    | `model`                    | Landed in the brine. It counts in the ledger; it is not awake yet |
-| `awake`           | `model`                    | It can serve, about 3 seconds after landing (1.5 with the servo)  |
-| `placedOnShelf`   | `model`                    | Back on its berth                                                 |
-| `bonk`            | `model`, `reason`          | Bounced (a fumble): `'engine'`, `'full'`, `'neighbour'`, `'rim'`  |
-| `orderArrived`    | `order`, `model`           | Came through the wall                                             |
-| `orderReady`      | `order`, `model`           | At the desk, waiting for the player's lever (`handRouting` only)  |
-| `leverPulled`     | `order`, `model`           | The player routed it (`handRouting` only); the camera follows it  |
-| `orderSent`       | `order`, `model`           | Entered the pipe                                                  |
-| `orderParked`     | `order`, `model`, `first`  | Its model is not awake; `first` is true when the bell rings       |
-| `ordersReleased`  | `model`, `count`           | The model woke and all its parked orders go through               |
-| `orderServed`     | `order`, `model`, `waited` | Answered; `waited` is the time it was parked                      |
-| `orderTimedOut`   | `order`, `model`           | Left as a `503`                                                   |
+| Event             | Fields                     | When                                                               |
+| ----------------- | -------------------------- | ------------------------------------------------------------------ |
+| `cratePicked`     | `engine`                   | The player takes a crate                                           |
+| `engineInstalled` | `engine`                   | A crate has landed in a slot                                       |
+| `engineRejected`  | `engine`                   | `rejectEngine` refused it (a fumble)                               |
+| `craneEntered`    |                            | At the console                                                     |
+| `craneLeft`       |                            | Stepped back                                                       |
+| `grabbed`         | `model`, `from`            | Lifted; `from` is `'shelf'` or `'tray'`                            |
+| `draining`        | `model`                    | The claw closed on a model that is still answering; the lift waits |
+| `slept`           | `model`                    | Lifted out of the tray: its memory is free from this moment        |
+| `placedInTray`    | `model`                    | Landed in the brine. It counts in the ledger; it is not awake yet  |
+| `awake`           | `model`                    | It can serve, about 3 seconds after landing (1.5 with the servo)   |
+| `placedOnShelf`   | `model`                    | Back on its berth                                                  |
+| `bonk`            | `model`, `reason`          | Bounced (a fumble): `'engine'`, `'full'`, `'neighbour'`, `'rim'`   |
+| `orderArrived`    | `order`, `model`           | Came through the wall                                              |
+| `orderReady`      | `order`, `model`           | At the desk, waiting for the player's lever (`handRouting` only)   |
+| `leverPulled`     | `order`, `model`           | The player routed it (`handRouting` only); the camera follows it   |
+| `orderSent`       | `order`, `model`           | Entered the pipe                                                   |
+| `orderParked`     | `order`, `model`, `first`  | Its model is not awake; `first` is true when the bell rings        |
+| `ordersReleased`  | `model`, `count`           | The model woke and all its parked orders go through                |
+| `orderServed`     | `order`, `model`, `waited` | Answered; `waited` is the time it was parked                       |
+| `orderTimedOut`   | `order`, `model`           | Patience ran out: left as a `503`                                  |
+| `orderRefused`    | `order`, `model`           | Its model is draining: left as a `503` at once                     |
 
-`model` in an event is the letter, not the model object.
+`model` in an event is the letter, not the model object. `tally.timedOut` counts both kinds of `503`.
 
 What the engine does by itself: an order for a model that is not awake parks; the bell rings once
-per model until it wakes or nobody waits for it any more; lifting a model out while it is answering
-sends its orders back to the waiting room; a model whose engine is missing, or that does not fit,
-bounces, with a line from the foreman that says why.
+per model until it wakes or nobody waits for it any more; a model whose engine is missing, or that
+does not fit, bounces, with a line from the foreman that says why.
+
+Lifting a model that is answering drains it first. The claw closes and waits until the orders it has
+in hand are answered, then lifts; an order that reaches the desk for it meanwhile leaves as a `503`.
+While it drains, the model has `draining` set and still reads AWAKE, and `slept` and `grabbed` come
+only after the drain.
 
 ## The demo
 
@@ -246,9 +273,10 @@ or set `wideCrane`.
 
 ## Driving the crane from a level
 
-Two hooks for a control plane that takes over (Shift 5). Both reset at every start.
+Three hooks for a control plane that takes over (Shift 5). All reset at every start.
 
 - `game.crane.servo = true`: no swing, and a faster trolley, hoist and wake.
+- `game.crane.haste = 1.8`: how many times faster the whole crane runs. Default 1.
 - `game.crane.pilot = (dt) => ({ x, act }) | null`: replaces the player at the crane, who is put
   back on foot and can no longer use the console. It is called every frame while the crane is not
   hoisting. The trolley goes to `x`; when `act` is true, the button is pressed once the load hangs
@@ -257,6 +285,35 @@ Two hooks for a control plane that takes over (Shift 5). Both reset at every sta
 Useful positions: `game.model(id).mesh.position.x` to grab, `.berth` to set down, and
 `trayGoal(model)` from `src/engine/crane.js` to lower. Check `game.hasRoom(model)` first: a pilot
 that lowers where there is no room bounces, and that counts as a fumble.
+
+## Systems a shift can bring
+
+Two files in `src/engine/` do nothing until a level uses them.
+
+**`autopilot.js`**, the automatic operator. Shift 5 hands it the crane; Shift 4's demo uses its
+`nextMove` through `rush.js`.
+
+- `leastRecentlyUsed(game, keep)`: the awake model asked for longest ago, other than `keep`, or
+  `null`. One that is answering is passed over while another is not.
+- `nextMove(game, id)`: the next demo intent on the way to waking model `id`, or `null`. It puts
+  models to sleep until `id` fits.
+- `startOperator(game)`: sets `crane.servo`, `crane.haste` and `crane.pilot`, queues the models of
+  parked orders, and returns `{ queue, wakes, ask(id) }`. The level calls `ask` for later wants,
+  for example from `orderParked`.
+
+**`elastic.js`**, the elastic cache of Shift 6.
+
+- `elastic(game, { fixed, perOrder, serve, slow })`: call it in `setup`. `fixed` is GB per model id
+  (weights and runtime), one for each model in the cast; `perOrder` is GB of cache per order;
+  `serve` and `slow` are seconds per order, with and without room to grow.
+- It returns `{ on, lowest, caches, of(id), room(), total(part), calm(), serveTime(), open(), step(dt) }`.
+  Call `step(dt)` from `tick`, `open()` to switch co-location on, and set
+  `game.settings.serveTime = cache.serveTime`.
+- Its board and the models' cache shapes go away when the stage is emptied.
+
+**`src/levels/rush.js`** is the shared scenario of Shifts 4 and 5: `CAST`, `ENGINES`, `SETTINGS`,
+the order list `RUSH`, `byHand(game)` (how Shift 4's demo plays) and `aside(game, key, text)` (a
+foreman's remark, said once).
 
 ## The end card
 
@@ -274,7 +331,8 @@ All plain text, no HTML. Rows must be true to `docs/how-it-works/`.
 
 ## A worked example
 
-An order for a sleeping model, in full:
+An order for a sleeping model, in full. It is a cut-down version; the real Shift 3 is
+`src/levels/shift3.js`.
 
 ```js
 export default {
@@ -356,7 +414,8 @@ export default async function ({ demo, play, check, PORTRAIT }) {
 ```
 
 `demo` checks by itself that the end card is reached, every quest is ticked, there are no fumbles
-and no page errors. A test's tools (`t`):
+and no page errors, and that the end card scrolls to its last line above the buttons. A test's tools
+(`t`):
 
 | Tool                              | Does                                                                                     |
 | --------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -366,9 +425,10 @@ and no page errors. A test's tools (`t`):
 | `walkTo(place)`                   | Walks with WASD to a spot's name or `[x, z]`, around the furniture                       |
 | `driveTo(x)`                      | Drives the crane with A and D until the load hangs still over `x` (number or expression) |
 | `act()`, `back()`                 | Space, and Q                                                                             |
-| `grab(id)`, `lower()`, `shelve()` | Whole crane jobs; each resolves to whether it worked                                     |
+| `grab(id)`, `lower()`, `shelve()` | Whole crane jobs; each resolves to whether it worked. `grab` waits while a model drains  |
 | `shot(name)`                      | Draws one frame and saves it when `--shots` is given                                     |
 | `check(ok, what)`, `noErrors()`   | Assertions                                                                               |
+| `page`, `close()`                 | The Playwright page; closes it                                                           |
 
 `get('g.check(game.crane.has, g.loadX())')` tells what lowering now would do (`ok`, `full`,
 `neighbour`, `rim`), and `g.landing(model)` the span of x where it fits.
@@ -386,25 +446,27 @@ Then look at the pictures.
 `src/main.js` runs one frame: clock, input (player or bot), people, crane, tray, orders, level
 step, models, board, camera, draw, HUD. In `src/engine/`:
 
-| File        | Owns                                                                   |
-| ----------- | ---------------------------------------------------------------------- |
-| `kit.js`    | Palette, renderer, shapes, signs, particles, sound, clock, `G`, `emit` |
-| `world.js`  | Layout constants, room, floor, pantry shelf, props, `solids`           |
-| `actors.js` | Meshes of the models and people                                        |
-| `models.js` | The cast and its state; falling asleep, waking, idle life              |
-| `tray.js`   | The tray, the ledger, the fitting rule, the landing outline, the gauge |
-| `bay.js`    | Crates, the catalog rack, the two engine slots                         |
-| `crane.js`  | Gantry, console, trolley physics, grab, lower, set down, the hooks     |
-| `orders.js` | Belt, desk, waiting room, pipe, orders, tally                          |
-| `board.js`  | Departures board                                                       |
-| `player.js` | Walking, collisions, spots, foreman and desk hand                      |
-| `paths.js`  | Walking routes                                                         |
-| `bot.js`    | Demo bot, `plan`, waypoints                                            |
-| `camera.js` | The four camera behaviours                                             |
-| `input.js`  | Touch, keyboard, mouse                                                 |
-| `hud.js`    | HUD and cards                                                          |
-| `save.js`   | Progress                                                               |
-| `game.js`   | Loads a level, runs its steps, the `game` object                       |
+| File           | Owns                                                                   |
+| -------------- | ---------------------------------------------------------------------- |
+| `kit.js`       | Palette, renderer, shapes, signs, particles, sound, clock, `G`, `emit` |
+| `world.js`     | Layout constants, room, floor, pantry shelf, props, `solids`           |
+| `actors.js`    | Meshes of the models and people                                        |
+| `autopilot.js` | The automatic operator                                                 |
+| `models.js`    | The cast and its state; falling asleep, waking, idle life              |
+| `tray.js`      | The tray, the ledger, the fitting rule, the landing outline, the gauge |
+| `bay.js`       | Crates, the catalog rack, the two engine slots                         |
+| `crane.js`     | Gantry, console, trolley physics, grab, lower, set down, the hooks     |
+| `orders.js`    | Belt, desk, waiting room, pipe, orders, tally                          |
+| `elastic.js`   | Elastic caches, their board and the fish that swell                    |
+| `board.js`     | Departures board                                                       |
+| `player.js`    | Walking, collisions, spots, foreman and desk hand                      |
+| `paths.js`     | Walking routes                                                         |
+| `bot.js`       | Demo bot, `plan`, waypoints                                            |
+| `camera.js`    | The four camera behaviours                                             |
+| `input.js`     | Touch, keyboard, mouse                                                 |
+| `hud.js`       | HUD and cards                                                          |
+| `save.js`      | Progress                                                               |
+| `game.js`      | Loads a level, runs its steps, the `game` object                       |
 
 An animation that may be overtaken (a model lifted while it wakes) checks that it still applies:
 `model.epoch` for models, the order's `tok` for orders. Follow that when you add one.

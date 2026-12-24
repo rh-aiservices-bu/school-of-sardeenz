@@ -10,6 +10,16 @@ It is an experiment for explaining the concept. It simulates Sardeenz and talks 
 - **How a shift is written:** [`docs/ENGINE.md`](docs/ENGINE.md)
 - **For agents and contributors:** [`AGENTS.md`](AGENTS.md)
 
+## The six shifts
+
+1. **First fish:** import a runner, add weights, deploy a model and send a request.
+2. **The full tray:** GPU memory is the limit, two engines share it, and asleep is not gone.
+3. **The parked order:** a request for a sleeping model is held while the least recently used model
+   makes room.
+4. **Rush hour:** nobody can do this by hand, and the shift is designed to be lost.
+5. **Hand over the keys:** the same rush, with Sardeenz doing the moving.
+6. **Room to breathe:** elastic caches place models beyond the sum of their declared sizes.
+
 ## Run it
 
 No build step. Serve this folder as static files and open it:
@@ -27,18 +37,22 @@ Opening `index.html` straight from disk does not work, because browsers refuse E
 | ----------- | -------------------------- | ------------------------------------- |
 | Walk        | Left thumb                 | WASD or arrows                        |
 | Look        | Drag on the right          | Mouse (click to capture, Esc to free) |
-| Act         | Round button               | Left click, E, Space                  |
+| Act         | Round button               | Left click, E, Space, Enter           |
 | Drive crane | Left thumb, left and right | A and D                               |
 | Leave crane | "Step back" button         | Q                                     |
+| Leave shift | Menu button twice          | Menu button twice, or Esc twice       |
 
-"Watch the demo" plays a shift by itself, by the same rules as a player.
+Esc leaves the shift only while the mouse is free. "Watch the demo" plays a shift by itself, by the same rules as a player.
 
 ## Test it
 
 ```bash
-node game/tests/playthrough.mjs            # add --shots <dir>, or --shift N for one shift
+node game/tests/playthrough.mjs              # everything
+node game/tests/playthrough.mjs --shift N    # one shift
+node game/tests/playthrough.mjs --engine     # only the engine's checks
+node game/tests/playthrough.mjs --shots <dir>  # also save screenshots; works with the others
 ```
 
-The test plays every shift headlessly, once with the demo bot and once by keyboard with the
+The test checks the engine, then plays every shift headlessly, with the demo bot and by keyboard,
 classic mistakes included. It needs `playwright` and a local `three.min.js` (r128); see the header
 of [`tests/playthrough.mjs`](tests/playthrough.mjs) for `CHROME_PATH` and `THREE_MIN_JS`.

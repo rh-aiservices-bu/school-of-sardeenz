@@ -4,9 +4,9 @@ A third-person browser game that teaches Sardeenz by letting you do its job with
 descends from the cannery film ("Every Gigabyte", `docs/assets/films/cannery/`) and uses the same
 metaphor, vocabulary and colours.
 
-**Status:** an experiment, built for fun and for explaining the concept. It simulates Sardeenz; it
-is not connected to a cluster. Where a level simplifies real behaviour, the level's section says so
-under "Simplified".
+**Status:** all six shifts are playable. It is an experiment, built for fun and for explaining the
+concept. It simulates Sardeenz; it is not connected to a cluster. Where the game simplifies real
+behaviour, it says so under "Simplified in every shift" or in the level's own "Simplified" list.
 
 ## Why a game
 
@@ -33,7 +33,7 @@ The translation table of `docs/how-it-works/glossary.md` holds, with the additio
 | Runner catalog (game) | The runner catalog       | A rack of engine crates: vLLM, MLServer                             |
 | Engine bay (game)     | An imported runner image | Crates plug in here; a model needs its engine before it can run     |
 | Dispatch desk         | Routing proxy            | Orders arrive on a belt and leave through the glass tube            |
-| Departures board      | Routing map              | One row per model: engine, tray, status, last asked                 |
+| Departures board      | Routing map              | One row per model: model, engine, status, last asked                |
 | Waiting room barrier  | Connection parking       | Orders for a sleeping model wait here; a bell rings once            |
 | Foreman               | Control plane            | Gives the orders in early shifts, takes the crane in Shift 5        |
 | Gauge board           | Measured GPU memory      | Used / total, one cell per gigabyte                                 |
@@ -48,7 +48,9 @@ The film's slicing press (fixed GPU slices) and second GPU are not in the game y
   Fonts: Big Shoulders Display and Archivo.
 - **A toy diorama, not a diagram:** rounded chunky shapes, real light and shadow, signs painted on
   walls and floor. No floating labels over the scene. The HUD is a quest list, the foreman's line,
-  counters and one action button.
+  counters, tickets, the action and step-back buttons, sound and menu.
+- **Compact on small screens:** only the current quest line shows, with its number, and the
+  foreman's line holds two lines and pages longer text.
 - **Everything reacts:** fish snore, thrash, yawn and blink; the crane has momentum and its load
   swings; water splashes; mistakes clang and spark.
 - **Slapstick, never punishment** (the Lego-games rule): a mistake costs time and is funny. Nothing
@@ -66,6 +68,7 @@ The film's slicing press (fixed GPU slices) and second GPU are not in the game y
 | Zoom        | —                           | Mouse wheel                                     |
 | Drive crane | Left thumb, left and right  | A and D                                         |
 | Leave crane | Small "Step back" button    | Q                                               |
+| Leave shift | Menu button, pressed twice  | Menu button twice, or Esc twice with mouse free |
 
 One action button, whose label says what it will do ("Pick up", "Grab", "Lower"). The crane is the
 only skill control: it accelerates, coasts, brakes and swings.
@@ -88,6 +91,21 @@ Together they need 34 GB. The tray has 24. That gap is the whole game.
 no gaps: when one leaves, the rest slide up. Free memory is therefore one stretch at the right end,
 and a fish fits exactly when its size is no more than the free gigabytes. This matches the control
 plane's ledger, which adds sizes and has no notion of position.
+
+## Simplified in every shift
+
+- There is one GPU and one worker.
+- The player, or a crane you can see, stands in for commands that in Sardeenz nobody sees being
+  carried out.
+- Waiting times are shortened. Where a parked order can give up, it does so sooner than the default
+  two minutes. In Shifts 1 and 2 it never gives up.
+- A model that is being put to sleep first finishes the requests it has in hand and refuses new ones
+  with a `503`, as the docs say, but the game shows no time limit on that wait.
+- Sizes are declared sizes, and the gauge shows them as if they were measured.
+- A model that never ran starts from the pantry shelf and is up in seconds. In Sardeenz a first start
+  loads it from disk.
+- Every model can sleep. In Sardeenz, a model whose engine has no sleep support is stopped and
+  started again instead.
 
 ## The shifts
 
@@ -114,7 +132,7 @@ end state.
   3. Deploy D (8 GB). It does not fit: 2 GB free. The foreman: someone has to sleep. Lift B or C out
      with the crane and set it on its pantry berth, then lower D in.
   4. An order for D is served (the desk hand routes it; the player watches).
-- **Ways to fumble:** lower D before making room (it bounces off a neighbour); try P without
+- **Ways to fumble:** lower D before making room (it bounces: no room); try P without
   MLServer.
 - **Card:** required memory and the ledger; runners side by side; sleep moves a model to host RAM,
   and waking is a copy back, quicker than loading from disk.
@@ -131,11 +149,11 @@ end state.
   2. Make room: C needs 8 GB and 2 are free. The board shows D was asked for longest ago. Sleep D.
   3. Wake C. The barrier lifts by itself and the order goes through: the caller just saw a slow
      first token.
-  4. Three orders for D arrive together. They all park, the bell rings once, and all three are
-     released together when D is back.
+  4. Three orders for D arrive together. They all park and the bell rings once. Make room again (C
+     is now the one asked for longest ago), and all three are released together when D is back.
 - **Ways to fumble:** sleep B instead of D. It works, but B is popular, so an order for B parks
-  straight away: that is why the rule is least recently used. An order that waits too long leaves
-  as a `503`.
+  within seconds: that is why the rule is least recently used. B then has to be brought back before
+  lunch. An order that waits too long leaves as a `503`.
 - **Card:** parking, wake on request, LRU eviction, one wake for many parked requests.
 - **Simplified:**
   - Real parking waits up to two minutes by default; the game shortens it to 60 seconds.
@@ -144,8 +162,6 @@ end state.
   - A caller that got a `503` tries again after 6 seconds. Sardeenz does not retry for it.
   - Only the orders written into the shift ask for a sleeping model. The steady traffic stops for a
     model that is not awake.
-  - Lifting a model that is answering sends that order back to the waiting room. Sardeenz drains a
-    model first: requests in flight complete before it sleeps.
   - The caller is a non-streaming one. A streaming request is answered `200` at once, and a failed
     wake arrives as an error event in the stream instead of a `503`.
   - The departures board's "last asked" is also painted under each model on the tray, as the control
@@ -160,8 +176,8 @@ end state.
   takes the crane.
 - **Outcome:** there is no fail screen. The whistle blows when the last order has been served or has
   given up, and the foreman reads the tally: served, timed out, longest wait. Of 46 orders, doing
-  nothing serves 19 and the demo's tidy least-recently-used play about 30. The tally is kept for
-  Shift 5.
+  nothing serves 19. The demo, which plays tidy least-recently-used by hand, serves some and loses
+  some by design. A player's tally is kept for Shift 5.
 - **Ways to fumble:** wake a model before making room for it.
 - **Card:** what the control plane does continuously, and why it has to be software.
 - **Simplified:** a parked order waits 20 seconds instead of up to two minutes. Real orders do not
@@ -199,12 +215,13 @@ end state.
      runtime) plus a small preallocated cache; the rest of the tray becomes room to grow.
   2. Lower D in. Three language models that declare 28 GB on one 24 GB tray, which the ledger alone
      would refuse.
-  3. Watch three orders for B. A busy fish swells as its cache grows and slims again afterwards. The
-     board's "room to grow" tightens when a model is added and when traffic rises.
-  4. Pull the desk lever for a rush of twelve orders, four for each model. Room to grow drops to
+  3. Watch three orders for B. A busy fish swells as its cache grows and slims again afterwards.
+     "Room to grow", on the board above the tray, tightens when a model is added and when traffic
+     rises.
+  4. A rush of twelve orders, four for each model: pull the desk lever for every one. Room to grow drops to
      about zero and comes back when the orders are done. Nobody is put to sleep.
 - **Ways to fumble:** lower D before opening the valve (it bounces); lift a model out in the rush to
-  "make room", so that its orders park and time out.
+  "make room". It finishes its orders in hand; later orders for it park and can time out.
 - **Card:** co-location is opt-in; placed beyond the sum of declared sizes; kvcached; used,
   preallocated, room to grow.
 - **Each model has its own cache.** The models share the GPU's free memory, not one common pool
@@ -212,6 +229,7 @@ end state.
 - **Simplified:**
   - The fixed sizes (6, 4 and 4 GB), cache per order (1.4 GB), idle preallocation (0.5 GB) and all
     speeds are invented for play.
+  - A parked order waits 20 seconds instead of up to two minutes.
   - At zero room, growth stalls and newly started orders take 8 seconds instead of 5. ADR-047 says
     kvcached refuses the page and the engine waits or preempts, from reading its source and not from
     a GPU run; the game does not show preemption.
@@ -224,8 +242,9 @@ end state.
 
 ### Later, not built
 
-Free play (a sandbox with every tool unlocked), a second tray with rebalancing between GPUs, and
-the slicing press as a "before" level.
+Free play (a sandbox with every tool unlocked), a second tray with rebalancing between GPUs, the
+slicing press as a "before" level, and more Lego-games extras: studs to collect and props that build
+themselves.
 
 ## Scores
 
@@ -235,10 +254,13 @@ comparison.
 
 ## Decisions so far
 
-| Date       | Decision                                                                                    |
-| ---------- | ------------------------------------------------------------------------------------------- |
-| 2026-12-23 | Cannery theme from the existing film, not a new metaphor                                    |
-| 2026-12-23 | First audience is a player at home; the game is a pitch for a concept, not product training |
-| 2026-12-23 | Third-person character over a top-down "hand"; Lego-games feel                              |
-| 2026-12-23 | One 24 GB tray for all six shifts; second GPU deferred                                      |
-| 2026-12-23 | Lives in `game/` of this repo; plain ES modules, no build step                              |
+| Date       | Decision                                                                                                                                                 |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-12-23 | Cannery theme from the existing film, not a new metaphor                                                                                                 |
+| 2026-12-23 | First audience is a player at home; the game is a pitch for a concept, not product training                                                              |
+| 2026-12-23 | Third-person character over a top-down "hand"; Lego-games feel                                                                                           |
+| 2026-12-23 | One 24 GB tray for all six shifts; second GPU deferred                                                                                                   |
+| 2026-12-23 | Lives in `game/` of this repo; plain ES modules, no build step                                                                                           |
+| 2026-12-24 | One engine and level API, one file per shift                                                                                                             |
+| 2026-12-24 | A model drains before it sleeps, as the docs describe                                                                                                    |
+| 2026-12-24 | Shift 5's operator is faster than the real control plane (a simplification): the real one keeps a model awake a minimum time and has an eviction breaker |
